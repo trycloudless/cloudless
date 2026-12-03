@@ -58,8 +58,32 @@ upsert fix if rotation is ever implemented.
 
 ### Token Expiry and Auto-Refresh
 
-**Reason:** E2E tests run fast enough that the JWT access token (120s TTL) never expires.
-A dedicated test with shortened TTL would be needed.
+Covered by `e2e_token_expiry_backup_and_restore_span_refreshes`. It runs against a second
+API server started with `JWT_ACCESS_TTL_SECS=5`. Both a backup and a restore span dozens
+of token refreshes. A restore after the token expired while the app was idle also
+succeeds. CI runs it in `unit-integration-tests.yml`.
+
+**Concurrent refreshes failed a backup (fixed).** Refresh tokens are single-use, because
+the server revokes each one when it issues the next. The desktop app shares one token
+store between background jobs and UI calls. If a UI call refreshed at the same moment as
+a running backup, both sent the same refresh token. The loser got "Your session has
+expired. Please sign in again." and the backup failed. This was reproduced by the test
+above, with a dashboard-like poller running during the backup. In production it can
+happen only in the last 60 s of each 30-minute token. `HttpApi` now lets only one refresh
+run at a time. A request that waited reuses the new token instead of sending the revoked
+one.
+
+Not covered:
+
+- **The 401 retry path end to end.** The server accepts tokens for 60 s past expiry (the
+  `jsonwebtoken` default leeway), and the client refreshes any token within 60 s of
+  expiry. A token therefore never actually expires in the E2E test. The 401 path is
+  covered by `http_api_with_auth.rs` unit tests against a fake server.
+- **Server-side refresh race.** `auth::refresh` reads the refresh token and revokes it in
+  two separate queries, not one atomic step. Two refreshes arriving at the same instant
+  with the same token could, rarely, both succeed and leave two valid refresh tokens. The
+  client fix stops our own app from doing this. Making it atomic would need an
+  `UPDATE ... WHERE revoked = false RETURNING` query.
 
 ### Network Failure Recovery
 

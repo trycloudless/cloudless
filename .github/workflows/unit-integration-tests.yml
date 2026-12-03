@@ -190,6 +190,29 @@ jobs:
         working-directory: rust
         run: RUST_LOG=error cargo test -p cloudless_core --test e2e_backup_restore -- --nocapture
 
+      # A second API server with a 5 s access-token lifetime, so a backup and a
+      # restore each span many token refreshes (e2e_token_expiry_*).
+      - name: Start short-token API server
+        working-directory: rust
+        run: |
+          PORT=9098 API_BASE_URL=http://localhost:9098 JWT_ACCESS_TTL_SECS=5 \
+            cargo run -p api_server &
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:9098/health > /dev/null 2>&1; then
+              echo "Short-token API server is ready (took ${i}s)"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Short-token API server failed to start within 30s"
+          exit 1
+
+      - name: Run token-expiry integration test
+        working-directory: rust
+        env:
+          TOKEN_EXPIRY_API_BASE_URL: "http://localhost:9098"
+        run: RUST_LOG=error cargo test -p cloudless_core --test e2e_backup_restore -- --ignored e2e_token_expiry --nocapture
+
       - name: Stop SFTP server
         if: always()
         run: docker rm -f cloudless-ci-sftp >/dev/null 2>&1 || true

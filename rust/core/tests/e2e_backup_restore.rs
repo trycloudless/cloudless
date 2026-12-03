@@ -2717,3 +2717,351 @@ async fn e2e_network_drop_backup_rerun_and_restore_resume() {
 
     println!("Network-drop backup/restore recovery test PASSED ✓");
 }
+
+// ─── Token-Expiry Integration Test ───────────────────────────────────────────
+
+/// Default address of the short-TTL API server used by the token-expiry test.
+const TOKEN_EXPIRY_DEFAULT_API: &str = "http://localhost:9098";
+
+/// Delay added to every client→server read in the [`RefreshCountingProxy`], so a
+/// small backup or restore runs for several access-token lifetimes.
+const TOKEN_EXPIRY_PROXY_LATENCY: std::time::Duration = std::time::Duration::from_millis(60);
+
+/// The token-expiry test needs its own server, started with a short access-token
+/// lifetime. Read from `TOKEN_EXPIRY_API_BASE_URL`, default `localhost:9098`.
+fn token_expiry_api_base_url() -> url::Url {
+    let base = std::env::var("TOKEN_EXPIRY_API_BASE_URL")
+        .unwrap_or_else(|_| TOKEN_EXPIRY_DEFAULT_API.to_string());
+    url::Url::parse(&base).expect("Invalid TOKEN_EXPIRY_API_BASE_URL")
+}
+
+/// Counts occurrences of `needle` in `haystack`. Used to spot refresh requests in
+/// the raw HTTP/1.1 bytes the proxy forwards.
+fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
+    haystack
+        .windows(needle.len())
+        .filter(|w| *w == needle)
+        .count()
+}
+
+/// An in-process TCP proxy that slows every client→server read down by a fixed
+/// latency and counts the `POST /auth/refresh` requests that pass through it.
+///
+/// Why a proxy and not a counter in the client: the test checks what actually went
+/// over the wire, so it proves the server issued new tokens mid-job, whatever the
+/// client thinks it did. The latency stretches a small job across several token
+/// lifetimes without needing gigabytes of test data.
+struct RefreshCountingProxy {
+    url: url::Url,
+    refreshes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl RefreshCountingProxy {
+    /// Starts the proxy on a random local port, forwarding to `upstream`.
+    async fn start(upstream: &url::Url, latency: std::time::Duration) -> Self {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let host = upstream
+            .host_str()
+            .expect("upstream URL has a host")
+            .to_string();
+        let port = upstream
+            .port_or_known_default()
+            .expect("upstream URL has a port");
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .expect("Failed to resolve API host")
+            .collect();
+        let upstream_addr = addrs
+            .iter()
+            .find(|a| a.is_ipv4())
+            .or_else(|| addrs.first())
+            .copied()
+            .expect("API host resolved to no addresses");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Failed to bind proxy");
+        let local = listener.local_addr().expect("proxy has a local addr");
+        let refreshes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = refreshes.clone();
+
+        tokio::spawn(async move {
+            while let Ok((inbound, _)) = listener.accept().await {
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let Ok(outbound) = tokio::net::TcpStream::connect(upstream_addr).await else {
+                        return;
+                    };
+                    let (mut in_read, mut in_write) = inbound.into_split();
+                    let (mut out_read, mut out_write) = outbound.into_split();
+
+                    // Server → client: forwarded untouched.
+                    let down = tokio::spawn(async move {
+                        let _ = tokio::io::copy(&mut out_read, &mut in_write).await;
+                    });
+
+                    // Client → server: delayed and inspected. The last few bytes of
+                    // each read are kept so a request line split across two reads
+                    // is still counted exactly once.
+                    const NEEDLE: &[u8] = b"POST /auth/refresh ";
+                    let mut buf = vec![0_u8; 64 * 1024];
+                    let mut tail: Vec<u8> = Vec::new();
+                    loop {
+                        let n = match in_read.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        let mut window = std::mem::take(&mut tail);
+                        let before = count_occurrences(&window, NEEDLE);
+                        window.extend_from_slice(&buf[..n]);
+                        let found = count_occurrences(&window, NEEDLE) - before;
+                        counter.fetch_add(found, Ordering::SeqCst);
+                        let keep = window.len().min(NEEDLE.len() - 1);
+                        tail = window[window.len() - keep..].to_vec();
+
+                        tokio::time::sleep(latency).await;
+                        if out_write.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = out_write.shutdown().await;
+                    let _ = down.await;
+                });
+            }
+        });
+
+        let mut url = upstream.clone();
+        url.set_host(Some("127.0.0.1")).expect("valid host");
+        url.set_port(Some(local.port())).expect("valid port");
+        Self { url, refreshes }
+    }
+
+    /// Number of refresh requests seen so far.
+    fn refreshes(&self) -> usize {
+        self.refreshes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Runs a backup and a restore that each span several access-token refreshes, and
+/// one restore that starts after the app sat idle past the token's expiry.
+///
+/// Needs an API server started with a short token lifetime:
+///
+/// ```text
+/// JWT_ACCESS_TTL_SECS=5 PORT=9098 cargo run -p api_server
+/// TOKEN_EXPIRY_API_BASE_URL=http://localhost:9098 \
+///   cargo test -p cloudless_core --test e2e_backup_restore -- --ignored e2e_token_expiry
+/// ```
+///
+/// | Phase | What | Expected |
+/// |---|---|---|
+/// | 1 | Backup of 6 two-chunk files through a slow proxy, while a second task polls the API like the dashboard | No failures in the backup or the poller; at least 2 refreshes during the backup |
+/// | 2 | Restore of all files | No failures; at least 2 refreshes; byte-identical files |
+/// | 3 | Idle longer than the token lifetime, then restore again (Overwrite) | No failures; byte-identical files |
+///
+/// The poller is the regression check for a bug this test found. The app shares one
+/// token store between background jobs and UI calls, and refresh tokens are
+/// single-use. Two concurrent refreshes used the same token, the loser got "session
+/// expired", and the backup failed. Refreshes are now serialised in `HttpApi`.
+///
+/// Note: the client refreshes any token within 60 s of expiry, so with a 5 s
+/// lifetime nearly every request refreshes. That makes refreshes very frequent here,
+/// which is the point.
+#[tokio::test]
+#[ignore = "needs an API server with JWT_ACCESS_TTL_SECS=5; see doc comment"]
+async fn e2e_token_expiry_backup_and_restore_span_refreshes() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    const FILE_COUNT: usize = 6;
+    const FILE_SIZE: usize = 5 * 1024 * 1024 + 17; // two chunks, partial last chunk
+    const MIN_REFRESHES_PER_JOB: usize = 2;
+    /// Longer than the 5 s token lifetime the server is started with.
+    const IDLE: std::time::Duration = std::time::Duration::from_secs(7);
+
+    let proxy =
+        RefreshCountingProxy::start(&token_expiry_api_base_url(), TOKEN_EXPIRY_PROXY_LATENCY).await;
+    let source_dir = TempDir::new().expect("Failed to create temp source dir");
+    let source_path = source_dir.path().to_string_lossy().to_string();
+    let storage_dir = TempDir::new().expect("Failed to create temp storage dir");
+    let index_dir = TempDir::new().expect("Failed to create temp index dir");
+    let local_index = SqliteLocalIndex::open(&index_dir.path().join(".cloudless_index.db"))
+        .await
+        .expect("SQLite index creation failed");
+    let env = AppEnv::new(proxy.url.clone(), local_index);
+
+    let (dek, derived_keys, device_id) = setup_e2e_user_dek_and_device(&env, "token_expiry").await;
+
+    let originals: HashMap<String, Vec<u8>> = (0..FILE_COUNT)
+        .map(|i| {
+            let rel = format!("videos/clip-{i}.mov");
+            let content = random_bytes(FILE_SIZE);
+            write_file(source_dir.path(), &rel, &content);
+            (rel, content)
+        })
+        .collect();
+
+    let config_id = register_storage_and_create_backup_config(
+        &env,
+        &dek,
+        &derived_keys,
+        device_id,
+        &source_path,
+        "E2E Token Expiry Storage",
+        RemoteStorageType::LocalFilesystem,
+        RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+            root_path: storage_dir.path().to_string_lossy().to_string(),
+        }),
+    )
+    .await;
+
+    // ── Phase 1: backup spanning several refreshes ──
+    println!("\n=== Phase 1: backup across token refreshes ===");
+    let before = proxy.refreshes();
+    let started = std::time::Instant::now();
+    let rx = start_backup(
+        env.clone(),
+        dek.clone(),
+        derived_keys.clone(),
+        device_id,
+        config_id,
+    );
+    // While the backup runs, a second task polls the API like the dashboard does.
+    // Both share one token store, so their refreshes can collide.
+    let poller = {
+        let env = env.clone();
+        let derived_keys = derived_keys.clone();
+        tokio::spawn(async move {
+            let mut errors = Vec::new();
+            for _ in 0..60 {
+                if let Err(e) = list_backed_up_files(&env, config_id, None, 50, &derived_keys).await
+                {
+                    errors.push(e.to_string());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            errors
+        })
+    };
+    let results = drain_backup_results(rx).await;
+    let poll_errors = poller.await.expect("poller task panicked");
+    assert!(
+        poll_errors.is_empty(),
+        "API calls made during the backup must survive token refreshes: {poll_errors:?}"
+    );
+    let backup_refreshes = proxy.refreshes() - before;
+    println!(
+        "  backup took {:?} with {backup_refreshes} token refresh(es)",
+        started.elapsed()
+    );
+    assert_no_backup_failures(&results);
+    assert!(
+        backup_refreshes >= MIN_REFRESHES_PER_JOB,
+        "The backup saw {backup_refreshes} token refresh(es), fewer than \
+         {MIN_REFRESHES_PER_JOB}. Is the server running with JWT_ACCESS_TTL_SECS=5?"
+    );
+
+    let browse = list_backed_up_files(&env, config_id, None, 50, &derived_keys)
+        .await
+        .expect("list_backed_up_files failed");
+    assert_eq!(
+        browse.files.len(),
+        FILE_COUNT,
+        "Every file must be backed up"
+    );
+    let selections: Vec<RestoreFileSelection> = browse
+        .files
+        .iter()
+        .map(|file| {
+            let v = &file.versions[0];
+            RestoreFileSelection {
+                version_id: v.version_id,
+                file_path: decrypt_backed_up_path(file, &derived_keys),
+                size: v.size,
+                version: v.version,
+            }
+        })
+        .collect();
+
+    let restore_dir = TempDir::new().expect("Failed to create temp restore dir");
+    let destination =
+        RestoreDestination::CustomPath(restore_dir.path().to_string_lossy().to_string());
+    let assert_restored = || {
+        for (rel, content) in &originals {
+            assert_file_content(&restore_dir.path().join(rel), content);
+        }
+        assert!(
+            leftover_temp_files(restore_dir.path()).is_empty(),
+            "A restore must not leave temp files behind"
+        );
+    };
+
+    // ── Phase 2: restore spanning several refreshes ──
+    println!("\n=== Phase 2: restore across token refreshes ===");
+    let before = proxy.refreshes();
+    let started = std::time::Instant::now();
+    let rx = start_restore(
+        env.clone(),
+        dek.clone(),
+        device_id,
+        config_id,
+        selections.clone(),
+        destination.clone(),
+        OverwriteBehavior::Overwrite,
+    );
+    let results = drain_restore_results(rx).await;
+    let restore_refreshes = proxy.refreshes() - before;
+    println!(
+        "  restore took {:?} with {restore_refreshes} token refresh(es)",
+        started.elapsed()
+    );
+    assert_no_restore_failures(&results);
+    assert!(
+        results
+            .iter()
+            .any(|r| matches!(r, RestoreResult::Completed { .. })),
+        "The restore must finish with Completed"
+    );
+    assert!(
+        restore_refreshes >= MIN_REFRESHES_PER_JOB,
+        "The restore saw {restore_refreshes} token refresh(es), fewer than \
+         {MIN_REFRESHES_PER_JOB}"
+    );
+    assert_restored();
+
+    // ── Phase 3: the app sat idle past expiry, then the user restores ──
+    println!("\n=== Phase 3: restore after the token expired while idle ===");
+    tokio::time::sleep(IDLE).await;
+    let rx = start_restore(
+        env.clone(),
+        dek.clone(),
+        device_id,
+        config_id,
+        selections,
+        destination,
+        OverwriteBehavior::Overwrite,
+    );
+    let results = drain_restore_results(rx).await;
+    assert_no_restore_failures(&results);
+    assert_restored();
+
+    println!("Token-expiry backup/restore test PASSED ✓");
+}
+
+/// The refresh counter finds the request line once, and only as a whole match.
+#[test]
+fn count_occurrences_counts_whole_matches() {
+    let needle = b"POST /auth/refresh ";
+    assert_eq!(count_occurrences(b"POST /auth/refresh HTTP/1.1", needle), 1);
+    assert_eq!(count_occurrences(b"POST /auth/login HTTP/1.1", needle), 0);
+    assert_eq!(
+        count_occurrences(b"POST /auth/refresh x POST /auth/refresh y", needle),
+        2
+    );
+    assert_eq!(count_occurrences(b"POST", needle), 0);
+}

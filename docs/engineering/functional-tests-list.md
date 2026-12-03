@@ -258,6 +258,13 @@ This section maps supported product features to the tests that currently protect
     - a second `resume_restore` of the same job fails with `Failed` (conflict)
   - a restore re-run with `SkipIfExists` skips all 4 files, and the contents still match
 
+### Token Expiry (`e2e_backup_restore.rs`)
+- **e2e_token_expiry_backup_and_restore_span_refreshes** (`#[ignore]`; CI starts a second API server with `JWT_ACCESS_TTL_SECS=5` on port 9098 and runs it with `--ignored`): API traffic goes through a `RefreshCountingProxy` that adds 60 ms per client→server read and counts `POST /auth/refresh` requests on the wire; storage is the local filesystem; 6 random files of 5 MiB + 17 bytes
+  - backup, with a second task polling `list_backed_up_files` like the dashboard: no failures in either; at least 2 token refreshes during the backup (regression check for concurrent refreshes with single-use refresh tokens)
+  - restore with Overwrite: no failures, `Completed`, at least 2 refreshes, byte-identical files, no `.cloudless.tmp`
+  - idle 7 s (past the 5 s token lifetime), then restore again: no failures, byte-identical files
+- **count_occurrences_counts_whole_matches**: the proxy's refresh counter matches whole request lines only
+
 ### Subscription Tier Enforcement (`e2e_backup_restore.rs`)
 - **e2e_tier_gate_enforcement**: validates server-side Free tier limits end to end:
   - registering the first device succeeds
@@ -309,6 +316,13 @@ This section maps supported product features to the tests that currently protect
 - **truncated_stream_is_rejected**: a stream that ends early is a length-mismatch error, never a short file
 - **failure_keeps_existing_file**: a failed write leaves an existing destination file untouched
 - **success_replaces_existing_file**: a successful write fully replaces a longer existing file
+
+#### HTTP API Auth (`rust/core/src/adapters/api/http_api_with_auth.rs`)
+Run against a small fake HTTP server on a local port. Like the real API, it rotates refresh tokens: each works once, and a reused one gets 401.
+- **refresh_still_needed_only_for_unchanged_token**: a refresh runs only while the stored refresh token is the one the caller saw
+- **concurrent_requests_share_one_proactive_refresh**: 10 concurrent requests with an access token about to expire cause exactly one refresh, and all succeed
+- **concurrent_401s_share_one_refresh_and_retry**: 10 concurrent requests rejected with 401 share one refresh, and all succeed on retry
+- **revoked_refresh_token_fails_loudly**: a refresh token the server rejects surfaces as `Unauthorized` (the user must sign in again), never a silent success
 
 #### Transient Retry (`rust/core/src/adapters/transient_retry.rs`)
 - **backoff_doubles_then_caps**: delay doubles per retry and is capped at `max_delay`
