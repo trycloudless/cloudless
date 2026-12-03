@@ -8,9 +8,9 @@ use tracing::{debug, error, info};
 use crate::{
     adapters::{aes_gcm_encryptor::AesGcmEncryptor, zstd_compressor::ZstdCompressor},
     domain::dek::Dek,
-    model::base::AppResult,
     model::file::ObjectKey,
-    ports::{Compressor, Encryptor, storage::StoragePort},
+    model::{app_error::AppError, base::AppResult},
+    ports::{Compressor, Encryptor, RestoreFileWriter, storage::StoragePort},
 };
 
 /// Metadata about a restored chunk, sent through the mpsc channel for progress tracking.
@@ -30,73 +30,105 @@ pub struct RestoreChunkMeta {
 ///    If the hash doesn't match, the restore is aborted for this file.
 /// 5. Streams `RestoreChunkMeta` back through an mpsc channel for progress tracking.
 ///
-/// After all chunks are processed, the file is reassembled and written atomically
-/// (write to a temp file then rename) to prevent partial files on failure.
+/// Each verified chunk is appended to `<dest>.cloudless.tmp` as soon as it is ready, so
+/// memory stays at about one chunk even for multi-GB files. When every chunk is done the
+/// temp file is fsynced and renamed onto `dest`; on any failure it is deleted, so a
+/// partial file never appears at `dest`.
 ///
 /// Note: integrity is verified per-chunk (SHA-256). A full-file hash is not stored
 /// in the current metadata schema, so no file-level verification is performed.
 ///
 /// The function spawns a background tokio task and returns a receiver immediately.
-#[tracing::instrument(skip(storage, dek, chunks_info), fields(dest = %dest_path.display(), num_chunks = chunks_info.len()))]
-pub fn restore_file<S>(
+#[tracing::instrument(skip(storage, writer, dek, chunks_info), fields(dest = %dest_path.display(), num_chunks = chunks_info.len()))]
+pub fn restore_file<S, W>(
     storage: S,
+    writer: W,
     chunks_info: Vec<RestoreChunkInfo>,
     dest_path: PathBuf,
     dek: Dek,
 ) -> mpsc::Receiver<AppResult<RestoreChunkMeta>>
 where
     S: StoragePort + 'static,
+    W: RestoreFileWriter + 'static,
 {
     let (tx, rx) = mpsc::channel(16);
 
     tokio::spawn(async move {
-        let encryptor = match AesGcmEncryptor::new(&dek) {
-            Ok(enc) => enc,
+        let setup = AesGcmEncryptor::new(&dek)
+            .and_then(|enc| expected_file_len(&chunks_info).map(|len| (enc, len)));
+        let (encryptor, expected_len) = match setup {
+            Ok(v) => v,
             Err(e) => {
-                error!(error = %e, "Failed to create encryptor for restore");
+                error!(error = %e, "Failed to prepare file restore");
                 let _ = tx.send(Err(e)).await;
                 return;
             }
         };
         let compressor = ZstdCompressor::new(4);
-
-        // Collect all decompressed chunk data in order for final reassembly and hash verification.
-        let mut all_chunk_data: Vec<Vec<u8>> = Vec::with_capacity(chunks_info.len());
         info!(num_chunks = chunks_info.len(), dest = %dest_path.display(), "Starting file restore");
 
-        for chunk_info in &chunks_info {
-            debug!(chunk_index = chunk_info.chunk_index, "Restoring chunk");
-            let result = restore_single_chunk(&storage, &encryptor, &compressor, chunk_info).await;
+        // Small buffer: at most a couple of decrypted chunks are in flight, so memory
+        // stays bounded no matter how large the file is.
+        let (data_tx, data_rx) = mpsc::channel::<AppResult<Vec<u8>>>(2);
 
-            match result {
-                Ok((decompressed_data, meta)) => {
-                    debug!(
-                        chunk_index = meta.index,
-                        size = meta.size,
-                        "Chunk restored successfully"
-                    );
-                    all_chunk_data.push(decompressed_data);
-                    if tx.send(Ok(meta)).await.is_err() {
+        // Producer: download → decrypt → decompress → verify each chunk, in order,
+        // feeding the writer and reporting progress. Stops at the first failure and
+        // hands that failure to the writer so it discards the partial file.
+        let produce = async {
+            // Move the sender in so it is dropped (closing the stream) when this ends.
+            let data_tx = data_tx;
+            for chunk_info in &chunks_info {
+                debug!(chunk_index = chunk_info.chunk_index, "Restoring chunk");
+                match restore_single_chunk(&storage, &encryptor, &compressor, chunk_info).await {
+                    Ok((data, meta)) => {
+                        if data_tx.send(Ok(data)).await.is_err() {
+                            // Writer already failed; its error is reported below.
+                            return;
+                        }
+                        if tx.send(Ok(meta)).await.is_err() {
+                            // Job cancelled: closing the stream early makes the writer's
+                            // length check reject the partial file.
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        error!(chunk_index = chunk_info.chunk_index, error = %e, "Chunk restore failed");
+                        let _ = data_tx.send(Err(e)).await;
                         return;
                     }
                 }
-                Err(e) => {
-                    error!(chunk_index = chunk_info.chunk_index, error = %e, "Chunk restore failed");
-                    let _ = tx.send(Err(e)).await;
-                    return;
-                }
             }
-        }
+        };
+        let ((), write_result) = tokio::join!(
+            produce,
+            writer.write_atomically(dest_path.clone(), expected_len, data_rx)
+        );
 
-        // Reassemble the complete file from chunks and write atomically.
-        info!(dest = %dest_path.display(), num_chunks = all_chunk_data.len(), "Writing restored file");
-        if let Err(e) = write_file_atomically(&dest_path, &all_chunk_data).await {
-            error!(error = %e, "Failed to write restored file");
+        if let Err(e) = write_result {
+            error!(dest = %dest_path.display(), error = %e, "Restored file was not written");
             let _ = tx.send(Err(e)).await;
         }
     });
 
     rx
+}
+
+/// Sums the plaintext chunk sizes into the exact file length the writer must produce.
+///
+/// Fails on a negative size rather than guessing: a negative size means corrupted
+/// metadata, and restoring with a wrong length would hide that.
+fn expected_file_len(chunks: &[RestoreChunkInfo]) -> AppResult<u64> {
+    chunks.iter().try_fold(0_u64, |total, chunk| {
+        u64::try_from(chunk.size)
+            .map(|size| total + size)
+            .map_err(|_| AppError::Internal {
+                message: format!(
+                    "Chunk {} has a negative size ({})",
+                    chunk.chunk_index, chunk.size
+                ),
+                source: None,
+            })
+    })
 }
 
 /// Downloads, decrypts, decompresses, and hash-verifies a single chunk.
@@ -168,47 +200,15 @@ pub(crate) async fn restore_single_chunk(
     Ok((decompressed_data, meta))
 }
 
-/// Writes reassembled chunk data to the destination path atomically.
-///
-/// First writes to a temporary file (`<dest>.cloudless.tmp`), then renames to the
-/// final path. This prevents partial files if the process is interrupted during write.
-/// Also creates parent directories if they don't exist. Cleans up the temp file on
-/// failure.
-async fn write_file_atomically(dest_path: &PathBuf, chunks: &[Vec<u8>]) -> AppResult<()> {
-    // Create parent directories if needed
-    if let Some(parent) = dest_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-
-    // Append `.cloudless.tmp` instead of replacing the extension, so
-    // `file.tar.gz` becomes `file.tar.gz.cloudless.tmp` (not `file.tar.tmp`).
-    let mut tmp_name = dest_path.as_os_str().to_os_string();
-    tmp_name.push(".cloudless.tmp");
-    let tmp_path = PathBuf::from(tmp_name);
-
-    // Write all chunk data to the temporary file
-    let mut file_data = Vec::new();
-    for chunk in chunks {
-        file_data.extend_from_slice(chunk);
-    }
-
-    tokio::fs::write(&tmp_path, &file_data).await?;
-
-    // Atomic rename from tmp to final destination
-    if let Err(e) = tokio::fs::rename(&tmp_path, dest_path).await {
-        // Clean up temp file on rename failure
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return Err(e.into());
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        adapters::{aes_gcm_encryptor::AesGcmEncryptor, zstd_compressor::ZstdCompressor},
+        adapters::{
+            aes_gcm_encryptor::AesGcmEncryptor,
+            local_fs_restore_file_writer::{LocalFsRestoreFileWriter, temp_path_for},
+            zstd_compressor::ZstdCompressor,
+        },
         model::file::ObjectKey,
         ports::{Compressor, Encryptor, storage::StoragePort},
     };
@@ -315,7 +315,13 @@ mod tests {
         let dest_dir = tempfile::tempdir().expect("failed to create temp dir");
         let dest_path = dest_dir.path().join("restored_file.txt");
 
-        let mut rx = restore_file(storage, vec![chunk_info], dest_path.clone(), dek);
+        let mut rx = restore_file(
+            storage,
+            LocalFsRestoreFileWriter,
+            vec![chunk_info],
+            dest_path.clone(),
+            dek,
+        );
 
         let mut received_metas = Vec::new();
         while let Some(result) = rx.recv().await {
@@ -381,7 +387,13 @@ mod tests {
         let dest_dir = tempfile::tempdir().expect("failed to create temp dir");
         let dest_path = dest_dir.path().join("multi_chunk_restored.txt");
 
-        let mut rx = restore_file(storage, chunks_info, dest_path.clone(), dek);
+        let mut rx = restore_file(
+            storage,
+            LocalFsRestoreFileWriter,
+            chunks_info,
+            dest_path.clone(),
+            dek,
+        );
 
         let mut count = 0;
         while let Some(result) = rx.recv().await {
@@ -421,7 +433,13 @@ mod tests {
         let dest_dir = tempfile::tempdir().expect("failed to create temp dir");
         let dest_path = dest_dir.path().join("should_not_exist.txt");
 
-        let mut rx = restore_file(storage, vec![chunk_info], dest_path.clone(), dek);
+        let mut rx = restore_file(
+            storage,
+            LocalFsRestoreFileWriter,
+            vec![chunk_info],
+            dest_path.clone(),
+            dek,
+        );
 
         let result = rx
             .recv()
@@ -459,7 +477,13 @@ mod tests {
         let dest_dir = tempfile::tempdir().expect("failed to create temp dir");
         let dest_path = dest_dir.path().join("hash_mismatch.txt");
 
-        let mut rx = restore_file(storage, vec![chunk_info], dest_path.clone(), dek);
+        let mut rx = restore_file(
+            storage,
+            LocalFsRestoreFileWriter,
+            vec![chunk_info],
+            dest_path.clone(),
+            dek,
+        );
 
         let result = rx.recv().await.expect("should receive a message");
         assert!(result.is_err(), "Expected hash mismatch error");
@@ -468,6 +492,212 @@ mod tests {
             err_msg.contains("hash mismatch"),
             "Error should mention hash mismatch, got: {err_msg}"
         );
+    }
+
+    /// Helper: encrypts each raw chunk with `dek`, stores it in `storage` under
+    /// `chunks/{prefix}-{i}`, and returns the matching `RestoreChunkInfo` list in order.
+    fn build_chunks(
+        storage: &MockStorage,
+        dek: &Dek,
+        prefix: &str,
+        raw_chunks: &[&[u8]],
+    ) -> Vec<RestoreChunkInfo> {
+        let encryptor = AesGcmEncryptor::new(dek).expect("encryptor creation should succeed");
+        let compressor = ZstdCompressor::new(4);
+        raw_chunks
+            .iter()
+            .enumerate()
+            .map(|(i, raw)| {
+                let compressed = compressor.compress(raw).expect("compress");
+                let encrypted = encryptor.encrypt(&compressed).expect("encrypt");
+                let key = format!("chunks/{prefix}-{i}");
+                storage.insert(&key, encrypted.ciphertext);
+                RestoreChunkInfo {
+                    chunk_id: uuid::Uuid::now_v7(),
+                    chunk_index: i as i32,
+                    hash: Sha256::digest(raw).to_vec(),
+                    size: raw.len() as i64,
+                    storage_meta: ChunkStorageMeta::ObjectStore(ChunkObjectStoreMeta {
+                        key,
+                        hash: "unused".into(),
+                        encryption: Some(ChunkEncryptionMeta {
+                            nonce: encrypted.nonce,
+                            algorithm: EncryptionAlgorithm::Aes256Gcm,
+                        }),
+                    }),
+                }
+            })
+            .collect()
+    }
+
+    /// Drains the receiver and returns (successful chunk count, first error if any).
+    async fn drain(
+        mut rx: mpsc::Receiver<AppResult<RestoreChunkMeta>>,
+    ) -> (usize, Option<crate::model::app_error::AppError>) {
+        let mut ok = 0;
+        while let Some(result) = rx.recv().await {
+            match result {
+                Ok(_) => ok += 1,
+                Err(e) => return (ok, Some(e)),
+            }
+        }
+        (ok, None)
+    }
+
+    /// Expected length is the sum of plaintext chunk sizes; an empty file is 0.
+    #[test]
+    fn test_expected_file_len_sums_sizes() {
+        let storage = MockStorage::new();
+        let dek = Dek::generate().expect("DEK generation should succeed");
+        let chunks = build_chunks(&storage, &dek, "len", &[b"abc", b"de"]);
+        assert_eq!(expected_file_len(&chunks).expect("valid sizes"), 5);
+        assert_eq!(expected_file_len(&[]).expect("empty is valid"), 0);
+    }
+
+    /// A negative chunk size means corrupted metadata: fail loudly, don't guess.
+    #[test]
+    fn test_expected_file_len_rejects_negative_size() {
+        let storage = MockStorage::new();
+        let dek = Dek::generate().expect("DEK generation should succeed");
+        let mut chunks = build_chunks(&storage, &dek, "neg", &[b"abc"]);
+        chunks[0].size = -1;
+        assert!(expected_file_len(&chunks).is_err());
+    }
+
+    /// A many-chunk file (realistic 4 MiB-ish chunks scaled down) restores byte-for-byte
+    /// and leaves no `.cloudless.tmp` behind. This is the streaming path: chunks are
+    /// appended to the temp file one at a time instead of being held in memory.
+    #[tokio::test]
+    async fn test_restore_file_streams_many_chunks_and_cleans_temp() {
+        let dek = Dek::generate().expect("DEK generation should succeed");
+        let storage = MockStorage::new();
+        // 20 chunks of 64 KiB with distinct content per chunk, so order mistakes show up.
+        let raw: Vec<Vec<u8>> = (0..20u8)
+            .map(|i| {
+                (0..65_536u32)
+                    .map(|b| (b as u8).wrapping_mul(31) ^ i)
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[u8]> = raw.iter().map(|c| c.as_slice()).collect();
+        let chunks = build_chunks(&storage, &dek, "many", &refs);
+
+        let dest_dir = tempfile::tempdir().expect("failed to create temp dir");
+        let dest_path = dest_dir.path().join("nested/dir/big.bin");
+
+        let (ok, err) = drain(restore_file(
+            storage,
+            LocalFsRestoreFileWriter,
+            chunks,
+            dest_path.clone(),
+            dek,
+        ))
+        .await;
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        assert_eq!(ok, 20);
+
+        let restored = tokio::fs::read(&dest_path)
+            .await
+            .expect("read restored file");
+        assert_eq!(
+            restored,
+            raw.concat(),
+            "restored bytes must match original exactly"
+        );
+        assert!(
+            !temp_path_for(&dest_path).exists(),
+            "temp file must be renamed away after a successful restore"
+        );
+    }
+
+    /// If a later chunk fails after earlier chunks were already written to the temp
+    /// file, the temp file is deleted and no file appears at the destination.
+    /// Before streaming this case never touched disk; now it does, so cleanup matters.
+    #[tokio::test]
+    async fn test_restore_file_mid_file_failure_removes_temp() {
+        let dek = Dek::generate().expect("DEK generation should succeed");
+        let storage = MockStorage::new();
+        let mut chunks = build_chunks(&storage, &dek, "mid", &[b"chunk zero", b"chunk one"]);
+        // Corrupt the expected hash of the second chunk so it fails verification.
+        chunks[1].hash = vec![0u8; 32];
+
+        let dest_dir = tempfile::tempdir().expect("failed to create temp dir");
+        let dest_path = dest_dir.path().join("partial.txt");
+
+        let (ok, err) = drain(restore_file(
+            storage,
+            LocalFsRestoreFileWriter,
+            chunks,
+            dest_path.clone(),
+            dek,
+        ))
+        .await;
+        assert_eq!(ok, 1, "first chunk should succeed before the failure");
+        assert!(err.is_some(), "second chunk must report an error");
+        assert!(!dest_path.exists(), "no partial file at the destination");
+        assert!(
+            !temp_path_for(&dest_path).exists(),
+            "temp file must be cleaned up after a failure"
+        );
+    }
+
+    /// A failed restore over an existing file must leave the existing file untouched
+    /// (the user's current copy is never replaced by a broken restore).
+    #[tokio::test]
+    async fn test_restore_file_failure_keeps_existing_destination() {
+        let dek = Dek::generate().expect("DEK generation should succeed");
+        let storage = MockStorage::new();
+        let mut chunks = build_chunks(&storage, &dek, "keep", &[b"new content"]);
+        chunks[0].hash = vec![0u8; 32];
+
+        let dest_dir = tempfile::tempdir().expect("failed to create temp dir");
+        let dest_path = dest_dir.path().join("existing.txt");
+        tokio::fs::write(&dest_path, b"original content")
+            .await
+            .expect("seed existing file");
+
+        let (_, err) = drain(restore_file(
+            storage,
+            LocalFsRestoreFileWriter,
+            chunks,
+            dest_path.clone(),
+            dek,
+        ))
+        .await;
+        assert!(err.is_some());
+        let still_there = tokio::fs::read(&dest_path)
+            .await
+            .expect("read existing file");
+        assert_eq!(still_there, b"original content");
+    }
+
+    /// A successful restore over an existing file replaces it completely (no leftover
+    /// bytes from a longer previous file, since the temp file is written fresh).
+    #[tokio::test]
+    async fn test_restore_file_success_replaces_existing_destination() {
+        let dek = Dek::generate().expect("DEK generation should succeed");
+        let storage = MockStorage::new();
+        let chunks = build_chunks(&storage, &dek, "replace", &[b"short"]);
+
+        let dest_dir = tempfile::tempdir().expect("failed to create temp dir");
+        let dest_path = dest_dir.path().join("existing.txt");
+        tokio::fs::write(&dest_path, b"a much longer previous version of the file")
+            .await
+            .expect("seed existing file");
+
+        let (_, err) = drain(restore_file(
+            storage,
+            LocalFsRestoreFileWriter,
+            chunks,
+            dest_path.clone(),
+            dek,
+        ))
+        .await;
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        let restored = tokio::fs::read(&dest_path)
+            .await
+            .expect("read restored file");
+        assert_eq!(restored, b"short");
     }
 
     /// Tests that RestoreChunkMeta fields are correctly populated.

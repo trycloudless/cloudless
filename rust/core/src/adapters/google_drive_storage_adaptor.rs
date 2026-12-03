@@ -7,6 +7,7 @@ use serde::Deserialize;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+use crate::adapters::transient_retry::retry_cloud_drive;
 use crate::model::app_error::AppError;
 use crate::model::base::AppResult;
 use crate::model::file::ObjectKey;
@@ -77,6 +78,14 @@ impl From<GDriveBackendError> for AppError {
                 AppError::Internal { message, source }
             }
         }
+    }
+}
+
+impl GDriveBackendError {
+    /// Errors worth retrying: rate limits and 5xx (`UserFacing`) and dropped or
+    /// timed-out connections (`Network`). Auth, not-found and other errors fail at once.
+    fn is_transient(&self) -> bool {
+        matches!(self, Self::Network { .. } | Self::UserFacing { .. })
     }
 }
 
@@ -267,12 +276,7 @@ impl GoogleDriveStorageAdaptor {
         if let Some(ref secret) = self.client_secret {
             form.push(("client_secret", secret.as_str()));
         }
-        let resp = self
-            .client
-            .post(TOKEN_ENDPOINT)
-            .form(&form)
-            .send()
-            .await?;
+        let resp = self.client.post(TOKEN_ENDPOINT).form(&form).send().await?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -474,8 +478,20 @@ impl GoogleDriveStorageAdaptor {
         Ok(list.files.and_then(|f| f.into_iter().next()))
     }
 
-    /// Executes an operation with automatic token refresh on 401.
+    /// Executes an operation with refresh-on-401 plus exponential backoff for
+    /// transient failures (429 rate limits, 5xx, dropped connections).
     async fn with_retry<F, Fut, T>(&self, f: F) -> Result<T, GDriveBackendError>
+    where
+        F: Fn(String) -> Fut,
+        Fut: std::future::Future<Output = Result<T, GDriveBackendError>>,
+    {
+        retry_cloud_drive(GDriveBackendError::is_transient, || self.with_auth_refresh(&f)).await
+    }
+
+    /// One attempt of an operation, refreshing the access token once on 401.
+    /// Kept separate from the backoff loop so token refresh and transient retry
+    /// compose: each backoff attempt gets its own refresh-on-401 chance.
+    async fn with_auth_refresh<F, Fut, T>(&self, f: &F) -> Result<T, GDriveBackendError>
     where
         F: Fn(String) -> Fut,
         Fut: std::future::Future<Output = Result<T, GDriveBackendError>>,
@@ -905,6 +921,18 @@ fn sanitized_google_drive_error_detail(body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// Only rate limits / 5xx (`UserFacing`) and dropped connections (`Network`) are
+    /// retried with backoff; auth, not-found and other errors must fail immediately so
+    /// reauth prompts and real errors surface without a 15s delay.
+    #[test]
+    fn google_drive_is_transient_classifies_errors() {
+        assert!(super::GDriveBackendError::UserFacing { message: "rate limited".into() }.is_transient());
+        assert!(super::GDriveBackendError::Network { source: None }.is_transient());
+        assert!(!super::GDriveBackendError::Auth { source: None }.is_transient());
+        assert!(!super::GDriveBackendError::NotFound { source: None }.is_transient());
+        assert!(!super::GDriveBackendError::Other { source: None }.is_transient());
+    }
     use super::*;
 
     /// Ensures transient Google HTML error pages are converted into a short

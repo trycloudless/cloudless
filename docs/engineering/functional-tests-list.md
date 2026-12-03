@@ -236,6 +236,15 @@ This section maps supported product features to the tests that currently protect
   - second backup run: verifies file-a and file-b in FileCompleted events; file-c chunks are deduplicated (ChunkUploaded deduplicated=true)
   - browse confirms file-a and file-b at version ≥2; file-c still at version 1
 
+### Large-File Streaming (`e2e_backup_restore.rs`, nightly: `nightly-large-file.yml`)
+- **e2e_large_file_backup_restore_streams_within_memory_budget** (`#[ignore]`, run with `--ignored --release`):
+  - 1 GiB + 123 bytes of random (incompressible) data, so the last 4 MiB chunk is partial; local-filesystem storage
+  - backup then restore to a custom path; server-recorded size equals the source size
+  - restored file matches length and SHA-256 (both sides hashed by streaming, never loaded into memory)
+  - no `.cloudless.tmp` file left after restore
+  - process peak RSS under 512 MiB, proving backup and restore both stream (a buffering pipeline needs at least 1 GiB)
+  - size and budget tunable with `CLOUDLESS_LARGE_FILE_MIB` and `CLOUDLESS_LARGE_FILE_RSS_BUDGET_MIB`
+
 ### Subscription Tier Enforcement (`e2e_backup_restore.rs`)
 - **e2e_tier_gate_enforcement**: validates server-side Free tier limits end to end:
   - registering the first device succeeds
@@ -277,6 +286,29 @@ This section maps supported product features to the tests that currently protect
 - **test_list_with_prefix**: prefix filter on object listing
 - **test_new_nonexistent_dir_returns_error**: error if root dir does not exist
 - **test_large_data_roundtrip**: large buffer round-trips without corruption
+
+#### Local Filesystem Restore Writer (`rust/core/src/adapters/local_fs_restore_file_writer.rs`)
+- **temp_path_appends_suffix**: temp path is `<dest>.cloudless.tmp`, keeping multi-part extensions
+- **verify_length_exact_match_only**: commit allowed only when bytes written equal the expected length
+- **writes_chunks_in_order_and_removes_temp**: chunks concatenated in order, parent dirs created, temp file renamed away
+- **writes_empty_file**: zero chunks with expected length 0 produce an empty file
+- **producer_error_aborts_and_cleans_up**: an error item mid-stream is returned unchanged; no destination file, no temp file
+- **truncated_stream_is_rejected**: a stream that ends early is a length-mismatch error, never a short file
+- **failure_keeps_existing_file**: a failed write leaves an existing destination file untouched
+- **success_replaces_existing_file**: a successful write fully replaces a longer existing file
+
+#### Transient Retry (`rust/core/src/adapters/transient_retry.rs`)
+- **backoff_doubles_then_caps**: delay doubles per retry and is capped at `max_delay`
+- **backoff_applies_and_clamps_jitter**: full jitter scales the delay; out-of-range jitter clamped
+- **first_try_success_does_not_sleep**: success on the first attempt never sleeps
+- **transient_errors_are_retried_until_success**: transient errors retried with growing delays until success
+- **non_transient_error_fails_immediately**: non-transient errors fail on the first attempt
+- **gives_up_after_max_attempts**: returns the last error after exactly `max_attempts` tries
+- **cloud_drive_policy_total_wait_is_bounded**: production policy worst-case total wait stays at or under ~16 s
+
+#### Cloud-Drive Error Classification
+- **google_drive_is_transient_classifies_errors** (`google_drive_storage_adaptor.rs`): only 429/5xx and network errors are retried
+- **onedrive_is_transient_classifies_errors** (`onedrive_storage_adaptor.rs`): only 429/5xx and network errors are retried
 
 #### Byte Stream Model (`rust/core/src/model/storage.rs`)
 - **test_byte_stream_from_bytes**: ByteStream wraps &[u8]
@@ -396,6 +428,12 @@ This section maps supported product features to the tests that currently protect
 - **test_restore_file_storage_error**: storage download error propagated
 - **test_restore_file_hash_mismatch**: chunk integrity failure detected and reported
 - **test_restore_chunk_meta_construction**: chunk metadata struct built correctly
+- **test_expected_file_len_sums_sizes**: expected file length is the sum of plaintext chunk sizes (0 for an empty file)
+- **test_expected_file_len_rejects_negative_size**: a negative chunk size fails loudly instead of being guessed
+- **test_restore_file_streams_many_chunks_and_cleans_temp**: 20-chunk file streamed to disk byte for byte, no temp file left
+- **test_restore_file_mid_file_failure_removes_temp**: failure on a later chunk removes the temp file and writes no destination
+- **test_restore_file_failure_keeps_existing_destination**: a failed restore over an existing file leaves it untouched
+- **test_restore_file_success_replaces_existing_destination**: a successful restore fully replaces an existing file
 
 ### Domain: Cryptography
 

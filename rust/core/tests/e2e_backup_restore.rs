@@ -2020,3 +2020,251 @@ async fn e2e_tier_gate_enforcement() {
 
     println!("Tier gate enforcement test PASSED ✓");
 }
+
+// ─── Large-File Integration Test (nightly) ───────────────────────────────────
+
+/// Default size of the large test file: 1 GiB plus a 123-byte tail, so the last
+/// chunk is a partial one (4 MiB chunk boundary).
+const LARGE_FILE_DEFAULT_MIB: u64 = 1024;
+
+/// Default peak-RSS budget for the whole test process. A pipeline that buffered the
+/// file in memory would need at least the file size (1 GiB), so 512 MiB proves that
+/// backup and restore both stream.
+const LARGE_FILE_DEFAULT_RSS_BUDGET_MIB: u64 = 512;
+
+/// Reads a `u64` from an env var, falling back to `default` when unset or invalid.
+/// Lets developers run the large-file test at a smaller size locally.
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Returns the process's peak resident set size (high-water mark) in bytes.
+///
+/// `getrusage` reports `ru_maxrss` in bytes on macOS and in KiB on Linux. The value
+/// only ever grows, so it captures the worst moment of backup *and* restore.
+fn peak_rss_bytes() -> u64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: getrusage only writes into the provided, correctly sized struct.
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+    assert_eq!(rc, 0, "getrusage failed");
+    // SAFETY: rc == 0 means the kernel filled the struct.
+    let max_rss = u64::try_from(unsafe { usage.assume_init() }.ru_maxrss).unwrap_or(0);
+    if cfg!(target_os = "macos") {
+        max_rss
+    } else {
+        max_rss * 1024
+    }
+}
+
+/// Writes `len` random bytes to `path` in 1 MiB blocks and returns their SHA-256.
+///
+/// Streaming keeps the generator out of the memory measurement. Random data is
+/// incompressible, so zstd can't shrink it and every chunk is full-size on storage.
+fn write_random_file_streaming(path: &Path, len: u64) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    let file = std::fs::File::create(path).expect("Failed to create large file");
+    let mut out = std::io::BufWriter::new(file);
+    let mut hasher = Sha256::new();
+    let mut block = vec![0_u8; 1024 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let n = usize::try_from(remaining.min(block.len() as u64)).expect("block fits usize");
+        rand::rng().fill_bytes(&mut block[..n]);
+        out.write_all(&block[..n])
+            .expect("Failed to write large file");
+        hasher.update(&block[..n]);
+        remaining -= n as u64;
+    }
+    out.flush().expect("Failed to flush large file");
+    hasher.finalize().into()
+}
+
+/// Streams a file through SHA-256 and returns (length, digest), without loading it.
+fn hash_file_streaming(path: &Path) -> (u64, [u8; 32]) {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)
+        .unwrap_or_else(|e| panic!("Failed to open {}: {e}", path.display()));
+    let mut hasher = Sha256::new();
+    let mut block = vec![0_u8; 1024 * 1024];
+    let mut len = 0_u64;
+    loop {
+        let n = file.read(&mut block).expect("Failed to read restored file");
+        if n == 0 {
+            break;
+        }
+        hasher.update(&block[..n]);
+        len += n as u64;
+    }
+    (len, hasher.finalize().into())
+}
+
+/// Converts bytes to MiB for readable assertion messages and logs.
+fn mib(bytes: u64) -> u64 {
+    bytes / (1024 * 1024)
+}
+
+/// Backs up and restores one large file (1 GiB by default) and checks that:
+///
+/// 1. The restored file is byte-for-byte identical (length + SHA-256, both streamed).
+/// 2. The restore leaves no `.cloudless.tmp` file behind.
+/// 3. The process's peak memory stays under a budget well below the file size, which
+///    proves both pipelines stream instead of holding the file in RAM. Before the
+///    `RestoreFileWriter` port, restore needed ~2x the file size.
+///
+/// Uses local-filesystem storage: the code under test (chunking, hashing, compression,
+/// encryption, API calls, restore assembly) is the same as for S3, without the S3 bill
+/// or network flakiness. Needs the API server, but no S3 credentials.
+///
+/// Ignored by default (slow, ~3 GiB of disk). The nightly workflow runs it with:
+/// `cargo test --release -p cloudless_core --test e2e_backup_restore -- --ignored e2e_large_file`
+///
+/// Tunables: `CLOUDLESS_LARGE_FILE_MIB` (default 1024) and
+/// `CLOUDLESS_LARGE_FILE_RSS_BUDGET_MIB` (default 512).
+#[tokio::test]
+#[ignore = "nightly: 1 GiB backup+restore; run with --ignored and --release"]
+async fn e2e_large_file_backup_restore_streams_within_memory_budget() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    let file_len = env_u64("CLOUDLESS_LARGE_FILE_MIB", LARGE_FILE_DEFAULT_MIB) * 1024 * 1024 + 123;
+    let rss_budget = env_u64(
+        "CLOUDLESS_LARGE_FILE_RSS_BUDGET_MIB",
+        LARGE_FILE_DEFAULT_RSS_BUDGET_MIB,
+    ) * 1024
+        * 1024;
+
+    // ── Setup: user, DEK, device, local-filesystem storage, config ──
+    let source_dir = TempDir::new().expect("Failed to create temp source dir");
+    let source_path = source_dir.path().to_string_lossy().to_string();
+    let storage_dir = TempDir::new().expect("Failed to create temp storage dir");
+    let index_dir = TempDir::new().expect("Failed to create temp index dir");
+    let restore_dir = TempDir::new().expect("Failed to create temp restore dir");
+    let local_index = SqliteLocalIndex::open(&index_dir.path().join(".cloudless_index.db"))
+        .await
+        .expect("SQLite index creation failed");
+    let env = AppEnv::new(api_base_url(), local_index);
+
+    let (dek, derived_keys, device_id) = setup_e2e_user_dek_and_device(&env, "large_file").await;
+
+    let large_path = source_dir.path().join("videos/large.bin");
+    std::fs::create_dir_all(large_path.parent().expect("has parent")).expect("mkdir");
+    let expected_hash = write_random_file_streaming(&large_path, file_len);
+    println!("Generated {} MiB test file", mib(file_len));
+
+    let config_id = register_storage_and_create_backup_config(
+        &env,
+        &dek,
+        &derived_keys,
+        device_id,
+        &source_path,
+        "E2E Large File Storage",
+        RemoteStorageType::LocalFilesystem,
+        RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+            root_path: storage_dir.path().to_string_lossy().to_string(),
+        }),
+    )
+    .await;
+
+    // ── Backup ──
+    let backup_start = std::time::Instant::now();
+    let rx = start_backup(
+        env.clone(),
+        dek.clone(),
+        derived_keys.clone(),
+        device_id,
+        config_id,
+    );
+    let backup_results = drain_backup_results(rx).await;
+    assert_no_backup_failures(&backup_results);
+    let peak_after_backup = peak_rss_bytes();
+    println!(
+        "Backup took {:?}, peak RSS so far {} MiB",
+        backup_start.elapsed(),
+        mib(peak_after_backup)
+    );
+
+    // ── Restore ──
+    let browse = list_backed_up_files(&env, config_id, None, 10, &derived_keys)
+        .await
+        .expect("list_backed_up_files failed");
+    assert_eq!(browse.files.len(), 1, "Expected exactly the large file");
+    let file = &browse.files[0];
+    let file_path = decrypt_backed_up_path(file, &derived_keys);
+    let version = file
+        .versions
+        .iter()
+        .max_by_key(|v| v.version)
+        .expect("has a version");
+    assert_eq!(
+        u64::try_from(version.size).expect("non-negative size"),
+        file_len,
+        "Server-recorded size must match the source file"
+    );
+
+    let restore_start = std::time::Instant::now();
+    let rx = start_restore(
+        env.clone(),
+        dek.clone(),
+        config_id,
+        vec![RestoreFileSelection {
+            version_id: version.version_id,
+            file_path: file_path.clone(),
+            size: version.size,
+            version: version.version,
+        }],
+        RestoreDestination::CustomPath(restore_dir.path().to_string_lossy().to_string()),
+        OverwriteBehavior::Overwrite,
+    );
+    let restore_results = drain_restore_results(rx).await;
+    assert_no_restore_failures(&restore_results);
+    let peak_after_restore = peak_rss_bytes();
+    println!(
+        "Restore took {:?}, peak RSS {} MiB (budget {} MiB, file {} MiB)",
+        restore_start.elapsed(),
+        mib(peak_after_restore),
+        mib(rss_budget),
+        mib(file_len)
+    );
+
+    // ── Verify content, temp cleanup and memory ──
+    let relative = file_path
+        .strip_prefix(&source_path)
+        .unwrap_or(&file_path)
+        .trim_start_matches('/');
+    let restored = restore_dir.path().join(relative);
+    let (restored_len, restored_hash) = hash_file_streaming(&restored);
+    assert_eq!(restored_len, file_len, "Restored length mismatch");
+    assert_eq!(
+        hex::encode(restored_hash),
+        hex::encode(expected_hash),
+        "Restored SHA-256 mismatch"
+    );
+
+    let mut tmp_name = restored.as_os_str().to_os_string();
+    tmp_name.push(".cloudless.tmp");
+    assert!(
+        !Path::new(&tmp_name).exists(),
+        "Restore left a temp file behind"
+    );
+
+    assert!(
+        peak_after_restore < rss_budget,
+        "Peak RSS {} MiB exceeded the {} MiB budget for a {} MiB file: backup or restore \
+         is buffering the file in memory (peak after backup was {} MiB)",
+        mib(peak_after_restore),
+        mib(rss_budget),
+        mib(file_len),
+        mib(peak_after_backup)
+    );
+
+    println!("Large-file backup/restore test PASSED ✓");
+}

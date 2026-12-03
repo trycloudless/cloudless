@@ -534,7 +534,13 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
         )
         .await?;
 
-        let mut chunk_rx = restore_file(file_storage, chunks, dest_path, dek.clone());
+        let mut chunk_rx = restore_file(
+            file_storage,
+            env.file_writer().clone(),
+            chunks,
+            dest_path,
+            dek.clone(),
+        );
 
         let mut bytes_restored: u64 = 0;
         let mut chunks_completed: u32 = 0;

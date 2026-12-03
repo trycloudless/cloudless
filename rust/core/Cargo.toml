@@ -52,3 +52,5 @@ tokio = { version = "1.47.1", features = ["full"] }
 tempfile = "3"
 rand = "0.9"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Peak-RSS measurement in the large-file E2E (getrusage).
+libc = "0.2"

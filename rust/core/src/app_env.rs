@@ -10,6 +10,7 @@ use crate::{
             http_security_event_api::HttpSecurityEventApi,
             http_subscription_api::HttpSubscriptionApi, http_user_api::HttpUserApi,
         },
+        local_fs_restore_file_writer::LocalFsRestoreFileWriter,
         sqlite_local_index::SqliteLocalIndex,
     },
     applications::{
@@ -35,6 +36,7 @@ pub struct AppEnv {
     subscription_api: HttpSubscriptionApi,
     policy_api: HttpPolicyApi,
     gc_api: HttpGcApi,
+    file_writer: LocalFsRestoreFileWriter,
 }
 
 impl AppEnv {
@@ -70,6 +72,7 @@ impl AppEnv {
             subscription_api,
             policy_api,
             gc_api,
+            file_writer: LocalFsRestoreFileWriter,
         }
     }
 
@@ -199,6 +202,7 @@ impl RestoreEnv for AppEnv {
     type RemoteFileVersionApi = HttpRemoteFileVersionApi;
     type ChunkApi = HttpChunkApi;
     type RestoreJobApi = HttpRestoreJobApi;
+    type FileWriter = LocalFsRestoreFileWriter;
 
     fn backup_config_api(&self) -> &Self::BackupConfigApi {
         &self.backup_config_api
@@ -218,6 +222,10 @@ impl RestoreEnv for AppEnv {
 
     fn restore_job_api(&self) -> &Self::RestoreJobApi {
         &self.restore_job_api
+    }
+
+    fn file_writer(&self) -> &Self::FileWriter {
+        &self.file_writer
     }
 
     fn clone_env(&self) -> Self {

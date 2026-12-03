@@ -19,7 +19,10 @@ bandwidth savings.
 ## DEK Rotation and Deduplication
 
 **File:** `rust/core/src/applications/backup/backup_file.rs`
-**Severity:** Medium
+**Severity:** Medium if DEK rotation is ever added. **Unreachable today:** there is no DEK
+rotation. Password and recovery-key changes re-wrap the same DEK
+(`test_key_rotation_preserves_dek`), and `rotate_dek` has been removed from the
+`KeyManager` port so it can't be wired up by accident without this fix.
 
 If the DEK is rotated between backups, deduplicated chunks will be re-encrypted with the new
 DEK (since we always encrypt now). However, the DB's `ON CONFLICT DO NOTHING` preserves the
@@ -50,8 +53,8 @@ Concurrent access may surface race conditions in job creation/resumption.
 
 ### DEK Rotation During Active Backup
 
-**Reason:** Known issue (see deduplication bug above). Testing this would confirm the bug
-but not add value until the fix is implemented.
+**Reason:** DEK rotation does not exist (see above). Add this test together with the
+upsert fix if rotation is ever implemented.
 
 ### Token Expiry and Auto-Refresh
 
@@ -63,8 +66,19 @@ A dedicated test with shortened TTL would be needed.
 **Reason:** Requires fault injection (e.g., toxiproxy) to simulate dropped connections
 mid-upload. Out of scope for the current integration test harness.
 
-### Very Large Files (>100 MB)
+### Very Large Files on Remote Storage
 
-**Reason:** Slow to upload/download in CI. The 1 MB test file is sufficient to validate
-multi-chunk backup and restore logic (4 MiB chunk size means even 1 MB is single-chunk,
-but the test includes a file large enough to trigger multiple chunks).
+Covered for local-filesystem storage by the nightly
+`e2e_large_file_backup_restore_streams_within_memory_budget` (1 GiB, peak-RSS check).
+Restore streams each verified chunk to `<dest>.cloudless.tmp` through the
+`RestoreFileWriter` port, so memory stays at a few chunks regardless of file size.
+
+Not covered: a 1 GiB run against S3 or Google Drive (cost and time), and restoring
+*to configured remote storage* (`restore_file_to_configured_storage`), which still
+buffers the whole file because `StoragePort::put` takes a `Vec<u8>`.
+
+### Cloud-Drive Rate Limits
+
+Google Drive and OneDrive 429/5xx responses and dropped connections are now retried with
+exponential backoff and full jitter (`adapters/transient_retry.rs`, up to 6 attempts,
+~15 s worst case) before a file is failed. `Retry-After` headers are not read yet.
