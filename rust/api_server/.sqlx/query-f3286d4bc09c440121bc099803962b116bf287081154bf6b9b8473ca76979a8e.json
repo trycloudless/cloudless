@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO restore_job_files (id, job_id, remote_file_version_id, encrypted_name, name_nonce, blind_index, original_size, status)\n            SELECT $1, $2, $3, $4, $5, $6, $7, 'pending'\n            WHERE EXISTS (SELECT 1 FROM restore_jobs WHERE id = $2 AND user_id = $8)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Bytea",
+        "Bytea",
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f3286d4bc09c440121bc099803962b116bf287081154bf6b9b8473ca76979a8e"
+}

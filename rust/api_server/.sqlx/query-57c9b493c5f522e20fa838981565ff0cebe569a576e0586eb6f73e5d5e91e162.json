@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE restore_jobs\n            SET status = 'interrupted',\n                error_message = 'Restore was interrupted (app closed or connection lost)'\n            WHERE user_id = $1 AND status = 'running'\n              AND (device_id = $2 OR device_id IS NULL)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "57c9b493c5f522e20fa838981565ff0cebe569a576e0586eb6f73e5d5e91e162"
+}

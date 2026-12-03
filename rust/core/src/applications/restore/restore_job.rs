@@ -9,7 +9,7 @@ use api_types::{
     restore_file_info::{GetFileVersionChunksRequest, RestoreChunkInfo},
     restore_job::{
         CompleteRestoreJobFileRequest, CompleteRestoreJobRequest, CreateRestoreJobFileRequest,
-        CreateRestoreJobRequest, OverwriteBehavior, RestoreDestination,
+        CreateRestoreJobRequest, OverwriteBehavior, RestoreDestination, ResumeRestoreJobRequest,
     },
 };
 use chrono::Utc;
@@ -25,6 +25,7 @@ use crate::{
         restore::{
             env::RestoreEnv,
             restore_file::{restore_file, restore_single_chunk},
+            resume::{RegisteredFile, resume_plan},
             storage_factory::{StorageLayout, create_storage_port},
         },
     },
@@ -82,9 +83,13 @@ enum RemoteRestoreOutcome {
 /// 3. Create restore job in DB
 /// 4. For each selected file: fetch chunks, download+decrypt+decompress, write atomically
 /// 5. Complete restore job
+///
+/// `device_id` is the device running the restore. It is stored on the job so stale-job
+/// cleanup and resume only ever touch restores that wrote to this device's disk.
 pub fn start_restore<E: RestoreEnv + Send + Sync + 'static>(
     env: E,
     dek: Dek,
+    device_id: Uuid,
     config_id: Uuid,
     file_selections: Vec<RestoreFileSelection>,
     destination: RestoreDestination,
@@ -93,17 +98,60 @@ pub fn start_restore<E: RestoreEnv + Send + Sync + 'static>(
     let (tx, rx) = mpsc::channel(32);
 
     tokio::spawn(async move {
-        if let Err(reason) = run_restore(
+        let result = run_restore(
             &tx,
             &env,
             &dek,
+            device_id,
             config_id,
             &file_selections,
             &destination,
             &overwrite_behavior,
         )
-        .await
-        {
+        .await;
+        report_restore_failure(&tx, &env, config_id, result).await;
+    });
+
+    rx
+}
+
+/// Resumes an interrupted restore job: claims it on the server (interrupted → running),
+/// then restores only its pending files, with the job's original destination and
+/// overwrite behaviour, updating the same job record. Streams the same events as
+/// [`start_restore`].
+///
+/// Files restored before the interruption are not touched again. A pending file that
+/// was in fact written just before the interruption (written, but the completion
+/// never reached the server) is handled by the job's overwrite behaviour: skipped
+/// with SkipIfExists, rewritten with Overwrite, and written as a second copy with
+/// KeepBoth.
+pub fn resume_restore<E: RestoreEnv + Send + Sync + 'static>(
+    env: E,
+    dek: Dek,
+    device_id: Uuid,
+    job_id: Uuid,
+) -> mpsc::Receiver<RestoreResult> {
+    let (tx, rx) = mpsc::channel(32);
+
+    tokio::spawn(async move {
+        let result = run_resume(&tx, &env, &dek, device_id, job_id).await;
+        // config_id is only used for logging here; the job id identifies the restore.
+        report_restore_failure(&tx, &env, job_id, result).await;
+    });
+
+    rx
+}
+
+/// Reports a failed restore or resume: logs it, flags expired storage auth so the UI
+/// can prompt for reauth, and sends a final `Failed` event. No-op on success.
+async fn report_restore_failure<E: RestoreEnv>(
+    tx: &mpsc::Sender<RestoreResult>,
+    env: &E,
+    config_id: Uuid,
+    result: AppResult<()>,
+) {
+    {
+        if let Err(reason) = result {
             error!(config_id = %config_id, error = %reason, "Restore failed");
 
             // If the token expired, mark the storage as AuthTokenExpired via the API
@@ -133,22 +181,24 @@ pub fn start_restore<E: RestoreEnv + Send + Sync + 'static>(
                 error!(config_id = %config_id, "Restore result channel closed — UI may not receive failure notification");
             }
         }
-    });
-
-    rx
+    }
 }
 
-#[tracing::instrument(skip(tx, env, dek, file_selections), fields(config_id = %config_id, num_files = file_selections.len()))]
-async fn run_restore<E: RestoreEnv + Send + Sync + 'static>(
+/// The backup a restore reads from: its decrypted config, storage config and keys.
+struct RestoreSource {
+    backup_config: api_types::backup_config::DecryptedBackupConfig,
+    storage_config: RemoteStorageConfig,
+    derived_keys: DerivedKeys,
+}
+
+/// Fetches and decrypts the backup config and its storage config, then announces
+/// `ConfigLoaded`. Shared by a new restore and a resumed one.
+async fn load_restore_source<E: RestoreEnv>(
     tx: &mpsc::Sender<RestoreResult>,
     env: &E,
     dek: &Dek,
     config_id: Uuid,
-    file_selections: &[RestoreFileSelection],
-    destination: &RestoreDestination,
-    overwrite_behavior: &OverwriteBehavior,
-) -> AppResult<()> {
-    // ── 1. Fetch backup config + remote storage config ────────────
+) -> AppResult<RestoreSource> {
     info!("Fetching backup config and storage config");
     let config_response = env
         .backup_config_api()
@@ -177,8 +227,30 @@ async fn run_restore<E: RestoreEnv + Send + Sync + 'static>(
         })
         .await;
 
+    Ok(RestoreSource {
+        backup_config,
+        storage_config,
+        derived_keys,
+    })
+}
+
+#[tracing::instrument(skip(tx, env, dek, file_selections), fields(config_id = %config_id, num_files = file_selections.len()))]
+#[allow(clippy::too_many_arguments)]
+async fn run_restore<E: RestoreEnv + Send + Sync + 'static>(
+    tx: &mpsc::Sender<RestoreResult>,
+    env: &E,
+    dek: &Dek,
+    device_id: Uuid,
+    config_id: Uuid,
+    file_selections: &[RestoreFileSelection],
+    destination: &RestoreDestination,
+    overwrite_behavior: &OverwriteBehavior,
+) -> AppResult<()> {
+    // ── 1. Fetch backup config + remote storage config ────────────
+    let source = load_restore_source(tx, env, dek, config_id).await?;
+
     let (destination_type, destination_storage_id, destination_prefix) =
-        restore_destination_metadata(destination, backup_config.user_id);
+        restore_destination_metadata(destination, source.backup_config.user_id);
 
     // ── 2. Create restore job in DB (early, so failures are recorded) ──
     let job_response = env
@@ -190,60 +262,159 @@ async fn run_restore<E: RestoreEnv + Send + Sync + 'static>(
             destination_storage_id,
             destination_prefix,
             started_at: Utc::now(),
+            device_id: Some(device_id),
         })
         .await?;
     let job_id = job_response.id;
 
     // From here on, any failure must be recorded against this job.
-    // We delegate to `run_restore_inner` and handle errors in the caller.
-    match run_restore_inner(
-        tx,
-        env,
-        dek,
-        &backup_config,
-        &storage_config,
-        file_selections,
-        destination,
-        overwrite_behavior,
-        &derived_keys,
-        job_id,
-    )
-    .await
-    {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            // Mark the job as failed in DB so it appears in reports
-            if let Err(api_err) = env
-                .restore_job_api()
-                .complete_job(CompleteRestoreJobRequest {
-                    id: job_id,
-                    status: "failed".to_string(),
-                    error_message: Some(e.to_string()),
-                })
-                .await
-            {
-                error!(job_id = %job_id, error = %api_err, "Failed to mark restore job as failed");
-            }
-            Err(e)
-        }
+    let result = async {
+        // Register every file as 'pending' before restoring any, so if the restore is
+        // interrupted the job knows exactly which files are left to resume.
+        let files = register_job_files(env, job_id, file_selections, &source.derived_keys).await?;
+        run_restore_inner(
+            tx,
+            env,
+            dek,
+            &source,
+            &files,
+            destination,
+            overwrite_behavior,
+            job_id,
+        )
+        .await
     }
+    .await;
+    record_job_failure(env, job_id, result).await
+}
+
+/// Claims an interrupted job and restores its pending files (see [`resume_restore`]).
+async fn run_resume<E: RestoreEnv + Send + Sync + 'static>(
+    tx: &mpsc::Sender<RestoreResult>,
+    env: &E,
+    dek: &Dek,
+    device_id: Uuid,
+    job_id: Uuid,
+) -> AppResult<()> {
+    // Claiming first means a second resume of the same job fails with 409 here,
+    // before anything is written.
+    let claimed = env
+        .restore_job_api()
+        .resume_job(ResumeRestoreJobRequest {
+            id: job_id,
+            device_id,
+        })
+        .await?
+        .job;
+    info!(job_id = %job_id, pending = claimed.pending_files.len(), "Resuming interrupted restore");
+
+    // The job is 'running' again: from here on, failures are recorded against it.
+    let result = async {
+        let source = load_restore_source(tx, env, dek, claimed.job.backup_config_id).await?;
+        let plan = resume_plan(&claimed, &source.derived_keys.metadata_key)?;
+        run_restore_inner(
+            tx,
+            env,
+            dek,
+            &source,
+            &plan.files,
+            &plan.destination,
+            &plan.overwrite_behavior,
+            job_id,
+        )
+        .await
+    }
+    .await;
+    record_job_failure(env, job_id, result).await
+}
+
+/// Creates one 'pending' restore_job_files row per selected file (path encrypted),
+/// returning each selection paired with its row id.
+async fn register_job_files<E: RestoreEnv>(
+    env: &E,
+    job_id: Uuid,
+    file_selections: &[RestoreFileSelection],
+    derived_keys: &DerivedKeys,
+) -> AppResult<Vec<RegisteredFile>> {
+    let mut files = Vec::with_capacity(file_selections.len());
+    for selection in file_selections {
+        let encrypted = encrypt_file_path(
+            &selection.file_path,
+            &derived_keys.metadata_key,
+            &derived_keys.index_key,
+        )?;
+        let response = env
+            .restore_job_api()
+            .create_job_file(CreateRestoreJobFileRequest {
+                job_id,
+                remote_file_version_id: selection.version_id,
+                encrypted_name: encrypted.encrypted_name,
+                name_nonce: encrypted.nonce,
+                blind_index: encrypted.blind_index,
+                original_size: selection.size,
+            })
+            .await?;
+        files.push(RegisteredFile {
+            selection: selection.clone(),
+            job_file_id: response.id,
+        });
+    }
+    Ok(files)
+}
+
+/// Marks the job failed when `result` is an error, then passes `result` through.
+/// If the server can't be reached (connection lost) the job stays 'running'; the next
+/// app start marks it 'interrupted' so the user can resume it.
+async fn record_job_failure<E: RestoreEnv>(
+    env: &E,
+    job_id: Uuid,
+    result: AppResult<()>,
+) -> AppResult<()> {
+    if let Err(e) = &result
+        && let Err(api_err) = env
+            .restore_job_api()
+            .complete_job(CompleteRestoreJobRequest {
+                id: job_id,
+                status: "failed".to_string(),
+                error_message: Some(e.to_string()),
+            })
+            .await
+    {
+        error!(job_id = %job_id, error = %api_err, "Failed to mark restore job as failed");
+    }
+    result
+}
+
+/// Records a finished file (completed or skipped) on the server.
+///
+/// Errors are returned, not just logged: the job record is how an interrupted restore
+/// knows what is left, so if progress can't be saved (e.g. the connection dropped)
+/// the restore stops here rather than carry on with a record that no longer matches
+/// the disk.
+async fn record_file_done<E: RestoreEnv>(
+    env: &E,
+    req: CompleteRestoreJobFileRequest,
+) -> AppResult<()> {
+    env.restore_job_api().complete_job_file(req).await?;
+    Ok(())
 }
 
 /// Inner restore logic, called after the job is created in the DB.
 /// Any error returned will be recorded against the job by the caller.
 #[tracing::instrument(skip_all, fields(job_id = %job_id))]
+#[allow(clippy::too_many_arguments)]
 async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
     tx: &mpsc::Sender<RestoreResult>,
     env: &E,
     dek: &Dek,
-    backup_config: &api_types::backup_config::DecryptedBackupConfig,
-    storage_config: &RemoteStorageConfig,
-    file_selections: &[RestoreFileSelection],
+    source: &RestoreSource,
+    files: &[RegisteredFile],
     destination: &RestoreDestination,
     overwrite_behavior: &OverwriteBehavior,
-    derived_keys: &DerivedKeys,
     job_id: Uuid,
 ) -> AppResult<()> {
+    let backup_config = &source.backup_config;
+    let storage_config = &source.storage_config;
     // ── Pre-restore integrity check ────────────────────────────
     info!("Starting pre-restore integrity check");
     // Fetch chunks for every selected file version and verify they exist in storage.
@@ -263,10 +434,14 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
     .await?;
     info!("Storage adaptor created successfully");
 
-    let mut file_chunks = Vec::with_capacity(file_selections.len());
+    let mut file_chunks = Vec::with_capacity(files.len());
     let mut total_chunks: usize = 0;
 
-    for selection in file_selections {
+    for RegisteredFile {
+        selection,
+        job_file_id,
+    } in files
+    {
         let chunks_response = env
             .chunk_api()
             .get_chunks_for_version(GetFileVersionChunksRequest {
@@ -280,12 +455,12 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
             "Fetched chunks for file version"
         );
         total_chunks += chunks_response.chunks.len();
-        file_chunks.push((selection, chunks_response.chunks));
+        file_chunks.push((selection, *job_file_id, chunks_response.chunks));
     }
 
     let _ = tx
         .send(RestoreResult::VerifyingChunks {
-            total_files: file_selections.len(),
+            total_files: files.len(),
             total_chunks,
         })
         .await;
@@ -293,7 +468,7 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
     let mut available: usize = 0;
     let mut missing: usize = 0;
 
-    for (selection, chunks) in &file_chunks {
+    for (selection, _, chunks) in &file_chunks {
         for chunk_info in chunks {
             let key = match &chunk_info.storage_meta {
                 ChunkStorageMeta::ObjectStore(s3) => ObjectKey::new(s3.key.clone()),
@@ -367,7 +542,7 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
     let mut completed_files: usize = 0;
     let mut completed_bytes: u64 = 0;
 
-    for (selection, chunks) in file_chunks {
+    for (selection, job_file_id, chunks) in file_chunks {
         let file_size = selection.size as u64;
         let num_chunks = chunks.len() as u32;
 
@@ -378,25 +553,6 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
                 version: selection.version,
             })
             .await;
-
-        // Create restore job file entry (encrypted)
-        let encrypted = encrypt_file_path(
-            &selection.file_path,
-            &derived_keys.metadata_key,
-            &derived_keys.index_key,
-        )?;
-        let job_file_response = env
-            .restore_job_api()
-            .create_job_file(CreateRestoreJobFileRequest {
-                job_id,
-                remote_file_version_id: selection.version_id,
-                encrypted_name: encrypted.encrypted_name,
-                name_nonce: encrypted.nonce,
-                blind_index: encrypted.blind_index,
-                original_size: selection.size,
-            })
-            .await?;
-        let job_file_id = job_file_response.id;
 
         if let RestoreTarget::ConfiguredStorage {
             storage: destination_storage,
@@ -420,20 +576,18 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
                     chunks_completed,
                     destination_key,
                 }) => {
-                    if let Err(api_err) = env
-                        .restore_job_api()
-                        .complete_job_file(CompleteRestoreJobFileRequest {
+                    record_file_done(
+                        env,
+                        CompleteRestoreJobFileRequest {
                             id: job_file_id,
                             restored_size: bytes_restored as i64,
                             total_chunks: chunks_completed as i32,
                             status: "completed".to_string(),
                             destination_path: Some(destination_key.as_str().to_string()),
                             error_message: None,
-                        })
-                        .await
-                    {
-                        error!(job_file_id = %job_file_id, error = %api_err, "Failed to mark restore job file as completed");
-                    }
+                        },
+                    )
+                    .await?;
 
                     completed_files += 1;
                     completed_bytes += bytes_restored;
@@ -446,9 +600,9 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
                         .await;
                 }
                 Ok(RemoteRestoreOutcome::Skipped) => {
-                    if let Err(api_err) = env
-                        .restore_job_api()
-                        .complete_job_file(CompleteRestoreJobFileRequest {
+                    record_file_done(
+                        env,
+                        CompleteRestoreJobFileRequest {
                             id: job_file_id,
                             restored_size: 0,
                             total_chunks: 0,
@@ -461,11 +615,9 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
                             .map(|key| key.as_str().to_string())
                             .ok(),
                             error_message: None,
-                        })
-                        .await
-                    {
-                        error!(job_file_id = %job_file_id, error = %api_err, "Failed to mark restore job file as skipped");
-                    }
+                        },
+                    )
+                    .await?;
                     completed_files += 1;
                     let _ = tx
                         .send(RestoreResult::FileSkipped {
@@ -524,6 +676,33 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
             overwrite_behavior,
         );
         let dest_path_string = dest_path.to_string_lossy().to_string();
+
+        // "Skip if exists" must leave any file already at the destination alone. Because
+        // restores are written atomically (temp file + rename), a file that exists is
+        // complete, so re-running an interrupted restore with SkipIfExists resumes it.
+        let dest_exists = tokio::fs::try_exists(&dest_path).await?;
+        if skip_existing_local_file(overwrite_behavior, dest_exists) {
+            record_file_done(
+                env,
+                CompleteRestoreJobFileRequest {
+                    id: job_file_id,
+                    restored_size: 0,
+                    total_chunks: 0,
+                    status: "skipped".to_string(),
+                    destination_path: Some(dest_path_string),
+                    error_message: None,
+                },
+            )
+            .await?;
+            completed_files += 1;
+            info!(file_path = %selection.file_path, "Destination exists, skipped (SkipIfExists)");
+            let _ = tx
+                .send(RestoreResult::FileSkipped {
+                    file_path: selection.file_path.clone(),
+                })
+                .await;
+            continue;
+        }
 
         // Build a new source storage client for this file so the spawned local
         // restore task can own it.
@@ -614,20 +793,18 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
         }
 
         // Complete the job file as succeeded
-        if let Err(api_err) = env
-            .restore_job_api()
-            .complete_job_file(CompleteRestoreJobFileRequest {
+        record_file_done(
+            env,
+            CompleteRestoreJobFileRequest {
                 id: job_file_id,
                 restored_size: bytes_restored as i64,
                 total_chunks: num_chunks as i32,
                 status: "completed".to_string(),
                 destination_path: Some(dest_path_string),
                 error_message: None,
-            })
-            .await
-        {
-            error!(job_file_id = %job_file_id, error = %api_err, "Failed to mark restore job file as completed");
-        }
+            },
+        )
+        .await?;
 
         completed_files += 1;
         completed_bytes += bytes_restored;
@@ -845,6 +1022,15 @@ fn resolve_base_destination(destination: &RestoreDestination) -> PathBuf {
     }
 }
 
+/// Decides whether a local restore should skip a file because it already exists.
+///
+/// Only `SkipIfExists` skips; `Overwrite` replaces the file and `KeepBoth` has already
+/// picked a free name in `resolve_file_destination`. Kept pure (existence is passed in)
+/// so the rule is unit-testable without a filesystem.
+fn skip_existing_local_file(overwrite_behavior: &OverwriteBehavior, dest_exists: bool) -> bool {
+    matches!(overwrite_behavior, OverwriteBehavior::SkipIfExists) && dest_exists
+}
+
 /// Determines the final file path, preserving folder structure relative to
 /// the backup source directory, and applying overwrite behavior.
 fn resolve_file_destination(
@@ -1037,6 +1223,36 @@ mod tests {
             &OverwriteBehavior::Overwrite,
         );
         assert_eq!(dest, PathBuf::from("/tmp/restore/main.rs"));
+    }
+
+    /// SkipIfExists skips only when the destination already exists. Before this rule
+    /// existed, local restores ignored SkipIfExists and overwrote the user's file.
+    #[test]
+    fn test_skip_existing_local_file_only_for_skip_if_exists_and_existing() {
+        assert!(skip_existing_local_file(
+            &OverwriteBehavior::SkipIfExists,
+            true
+        ));
+        assert!(!skip_existing_local_file(
+            &OverwriteBehavior::SkipIfExists,
+            false
+        ));
+    }
+
+    /// Overwrite and KeepBoth never skip: Overwrite replaces the file and KeepBoth has
+    /// already chosen a non-conflicting name.
+    #[test]
+    fn test_skip_existing_local_file_never_for_overwrite_or_keep_both() {
+        for exists in [true, false] {
+            assert!(!skip_existing_local_file(
+                &OverwriteBehavior::Overwrite,
+                exists
+            ));
+            assert!(!skip_existing_local_file(
+                &OverwriteBehavior::KeepBoth,
+                exists
+            ));
+        }
     }
 
     /// Tests that SkipIfExists returns the path as-is (caller decides whether to skip).

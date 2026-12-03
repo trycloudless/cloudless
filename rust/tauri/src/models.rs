@@ -5,7 +5,7 @@ use cloudless_core::{
     domain::{dek::Dek, derived_keys::DerivedKeys},
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{atomic::AtomicBool, Arc};
 use tokio::sync::{watch, RwLock};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -39,6 +39,9 @@ pub struct AppState {
     pub derived_keys_cache: Arc<RwLock<Option<DerivedKeys>>>,
     pub device_id_cache: Arc<RwLock<Option<Uuid>>>,
     pub scheduler_handle: Arc<RwLock<Option<SchedulerHandle>>>,
+    /// Set once this process has marked the device's leftover 'running' restore jobs
+    /// as interrupted. Doing that again later could flag a restore that is live now.
+    pub restore_stale_jobs_abandoned: Arc<AtomicBool>,
 }
 
 /// Handle to control the running auto-backup scheduler.

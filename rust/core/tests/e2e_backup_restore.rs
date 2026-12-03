@@ -73,7 +73,9 @@ use cloudless_core::{
         config::application as config_app,
         dashboard::application as dashboard_app,
         gc::application as gc_app,
-        restore::application::{RestoreFileSelection, start_restore},
+        restore::application::{
+            RestoreFileSelection, find_interrupted_restore, resume_restore, start_restore,
+        },
         user::application as user_app,
     },
     domain::{
@@ -82,7 +84,11 @@ use cloudless_core::{
         metadata_crypto::{EncryptedMetadata, decrypt_file_path},
     },
     ports::{
-        Encryptor, api::remote_file_version_api_port::RemoteFileVersionApiPort,
+        Encryptor,
+        api::{
+            remote_file_version_api_port::RemoteFileVersionApiPort,
+            restore_job_api_port::RestoreJobApiPort,
+        },
         local_index::LocalIndexPort,
     },
 };
@@ -1148,6 +1154,7 @@ async fn e2e_full_backup_and_restore_flow() {
     let rx = start_restore(
         env.clone(),
         dek.clone(),
+        device.id,
         config_id,
         selections,
         RestoreDestination::CustomPath(restore_dir_single.path().to_string_lossy().to_string()),
@@ -1233,6 +1240,7 @@ async fn e2e_full_backup_and_restore_flow() {
     let rx = start_restore(
         env.clone(),
         dek.clone(),
+        device.id,
         config_id,
         docs_selections.clone(),
         RestoreDestination::CustomPath(restore_dir_folder.path().to_string_lossy().to_string()),
@@ -1334,6 +1342,7 @@ async fn e2e_full_backup_and_restore_flow() {
     let rx = start_restore(
         env.clone(),
         dek.clone(),
+        device.id,
         config_id,
         selections_v1,
         RestoreDestination::CustomPath(restore_dir_original.path().to_string_lossy().to_string()),
@@ -1382,6 +1391,7 @@ async fn e2e_full_backup_and_restore_flow() {
     let rx = start_restore(
         env.clone(),
         dek.clone(),
+        device.id,
         config_id,
         new_file_selections,
         RestoreDestination::CustomPath(restore_dir_new.path().to_string_lossy().to_string()),
@@ -2214,6 +2224,7 @@ async fn e2e_large_file_backup_restore_streams_within_memory_budget() {
     let rx = start_restore(
         env.clone(),
         dek.clone(),
+        device_id,
         config_id,
         vec![RestoreFileSelection {
             version_id: version.version_id,
@@ -2267,4 +2278,442 @@ async fn e2e_large_file_backup_restore_streams_within_memory_budget() {
     );
 
     println!("Large-file backup/restore test PASSED ✓");
+}
+
+// ─── Network-Drop Integration Test ───────────────────────────────────────────
+
+/// An in-process TCP proxy between the client and the API server that the test can
+/// cut and heal at exact moments.
+///
+/// - `cut()` drops every open connection (including reqwest's pooled keep-alive ones)
+///   and closes each new connection as soon as it's accepted, like a dead network.
+/// - `heal()` forwards new connections again, like the network coming back.
+///
+/// Chosen over toxiproxy so the test needs no extra container, runs the same on a
+/// laptop and in CI, and can cut at an exact pipeline event rather than after a timer.
+struct CuttableProxy {
+    url: url::Url,
+    cut_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl CuttableProxy {
+    /// Starts the proxy on a random local port, forwarding to the host and port of
+    /// `upstream`. Prefers an IPv4 address because the API server binds `0.0.0.0`.
+    async fn start(upstream: &url::Url) -> Self {
+        let host = upstream
+            .host_str()
+            .expect("upstream URL has a host")
+            .to_string();
+        let port = upstream
+            .port_or_known_default()
+            .expect("upstream URL has a port");
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .expect("Failed to resolve API host")
+            .collect();
+        let upstream_addr = addrs
+            .iter()
+            .find(|a| a.is_ipv4())
+            .or_else(|| addrs.first())
+            .copied()
+            .expect("API host resolved to no addresses");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Failed to bind proxy");
+        let local = listener.local_addr().expect("proxy has a local addr");
+        let (cut_tx, cut_rx) = tokio::sync::watch::channel(false);
+
+        tokio::spawn(async move {
+            while let Ok((inbound, _)) = listener.accept().await {
+                if *cut_rx.borrow() {
+                    // Network is "down": close the connection immediately.
+                    drop(inbound);
+                    continue;
+                }
+                let mut cut_rx = cut_rx.clone();
+                tokio::spawn(async move {
+                    let mut inbound = inbound;
+                    let Ok(mut outbound) = tokio::net::TcpStream::connect(upstream_addr).await
+                    else {
+                        return;
+                    };
+                    // Forward until either side closes or the proxy is cut; on cut both
+                    // sockets are dropped mid-stream.
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                        _ = cut_rx.wait_for(|cut| *cut) => {}
+                    }
+                });
+            }
+        });
+
+        let mut url = upstream.clone();
+        url.set_host(Some("127.0.0.1")).expect("valid host");
+        url.set_port(Some(local.port())).expect("valid port");
+        Self { url, cut_tx }
+    }
+
+    /// Simulates the network going down: drops all connections, refuses new ones.
+    fn cut(&self) {
+        self.cut_tx.send_replace(true);
+    }
+
+    /// Simulates the network coming back.
+    fn heal(&self) {
+        self.cut_tx.send_replace(false);
+    }
+}
+
+/// Drains a result channel, cutting the proxy the first time `is_trigger` matches an
+/// event. The pipeline keeps running after the cut, so this shows what a real
+/// connection drop at that moment does: every later API call fails.
+async fn drain_cutting_when<T>(
+    mut rx: mpsc::Receiver<T>,
+    proxy: &CuttableProxy,
+    is_trigger: impl Fn(&T) -> bool,
+) -> Vec<T> {
+    let mut events = Vec::new();
+    let mut cut = false;
+    while let Some(event) = rx.recv().await {
+        if !cut && is_trigger(&event) {
+            proxy.cut();
+            cut = true;
+        }
+        events.push(event);
+    }
+    assert!(
+        cut,
+        "The trigger event never arrived, so the network was never cut"
+    );
+    events
+}
+
+/// Lists every `*.cloudless.tmp` file under `dir`; a restore must never leave one.
+fn leftover_temp_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".cloudless.tmp"))
+        .map(|e| e.into_path())
+        .collect()
+}
+
+/// Drops the network in the middle of a backup and in the middle of a restore, then
+/// checks that both fail loudly, leave nothing corrupt, and recover by re-running.
+///
+/// All API traffic goes through a [`CuttableProxy`]; storage is the local filesystem.
+/// Four 5 MiB random files (two chunks each) make each file take long enough that the
+/// cut lands while the pipeline is working, not after it has finished.
+///
+/// | Phase | What | Expected |
+/// |---|---|---|
+/// | 1 | Backup, network cut after the first file completes | Failure reported, not every file completes |
+/// | 2 | Network back, backup re-run | No failures; each of the 4 files exactly once at version 1 |
+/// | 3 | Restore, network cut after the first file completes | Failure reported; every restored file intact; no temp files |
+/// | 4 | Network back, "app restart": stale jobs marked interrupted, job resumed | Only the pending files restored; job completed; nothing left to resume; a second resume is refused |
+/// | 5 | Restore re-run with SkipIfExists | All files skipped, nothing rewritten |
+///
+/// Not covered here: a drop *inside* a file's chunk download (local storage has no
+/// network). The adapter unit tests cover that: a failed or truncated chunk stream
+/// never replaces the destination.
+#[tokio::test]
+async fn e2e_network_drop_backup_rerun_and_restore_resume() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    const FILE_COUNT: usize = 4;
+    const FILE_SIZE: usize = 5 * 1024 * 1024 + 17; // two chunks, partial last chunk
+
+    let proxy = CuttableProxy::start(&api_base_url()).await;
+    let source_dir = TempDir::new().expect("Failed to create temp source dir");
+    let source_path = source_dir.path().to_string_lossy().to_string();
+    let storage_dir = TempDir::new().expect("Failed to create temp storage dir");
+    let index_dir = TempDir::new().expect("Failed to create temp index dir");
+    let local_index = SqliteLocalIndex::open(&index_dir.path().join(".cloudless_index.db"))
+        .await
+        .expect("SQLite index creation failed");
+    let env = AppEnv::new(proxy.url.clone(), local_index);
+
+    let (dek, derived_keys, device_id) = setup_e2e_user_dek_and_device(&env, "network_drop").await;
+
+    let originals: HashMap<String, Vec<u8>> = (0..FILE_COUNT)
+        .map(|i| {
+            let rel = format!("photos/img-{i}.raw");
+            let content = random_bytes(FILE_SIZE);
+            write_file(source_dir.path(), &rel, &content);
+            (rel, content)
+        })
+        .collect();
+
+    let config_id = register_storage_and_create_backup_config(
+        &env,
+        &dek,
+        &derived_keys,
+        device_id,
+        &source_path,
+        "E2E Network Drop Storage",
+        RemoteStorageType::LocalFilesystem,
+        RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+            root_path: storage_dir.path().to_string_lossy().to_string(),
+        }),
+    )
+    .await;
+
+    // ── Phase 1: backup, cut the network after the first file completes ──
+    println!("\n=== Phase 1: backup with network drop ===");
+    let rx = start_backup(
+        env.clone(),
+        dek.clone(),
+        derived_keys.clone(),
+        device_id,
+        config_id,
+    );
+    let results = drain_cutting_when(rx, &proxy, |r| {
+        matches!(r, BackupResult::FileCompleted { .. })
+    })
+    .await;
+    let completed = results
+        .iter()
+        .filter(|r| matches!(r, BackupResult::FileCompleted { .. }))
+        .count();
+    let failures: Vec<_> = results
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                BackupResult::Failed { .. } | BackupResult::FileFailed { .. }
+            )
+        })
+        .collect();
+    println!("  completed {completed} file(s), failures: {failures:?}");
+    assert!(
+        !failures.is_empty(),
+        "A network drop mid-backup must be reported, never silently ignored"
+    );
+    assert!(
+        completed < FILE_COUNT,
+        "Expected the drop to stop some files, but all {FILE_COUNT} completed"
+    );
+
+    // ── Phase 2: network back, re-run backup ──
+    println!("\n=== Phase 2: backup re-run after network returns ===");
+    proxy.heal();
+    let rx = start_backup(
+        env.clone(),
+        dek.clone(),
+        derived_keys.clone(),
+        device_id,
+        config_id,
+    );
+    let results = drain_backup_results(rx).await;
+    assert_no_backup_failures(&results);
+
+    let browse = list_backed_up_files(&env, config_id, None, 50, &derived_keys)
+        .await
+        .expect("list_backed_up_files failed");
+    assert_eq!(
+        browse.files.len(),
+        FILE_COUNT,
+        "Every file must be backed up exactly once after the re-run"
+    );
+    for file in &browse.files {
+        let path = decrypt_backed_up_path(file, &derived_keys);
+        let versions: Vec<u32> = file.versions.iter().map(|v| v.version).collect();
+        assert_eq!(
+            versions,
+            vec![1],
+            "{path}: an interrupted backup must not leave extra versions behind"
+        );
+    }
+
+    let selections: Vec<RestoreFileSelection> = browse
+        .files
+        .iter()
+        .map(|file| {
+            let v = &file.versions[0];
+            RestoreFileSelection {
+                version_id: v.version_id,
+                file_path: decrypt_backed_up_path(file, &derived_keys),
+                size: v.size,
+                version: v.version,
+            }
+        })
+        .collect();
+    let restore_dir = TempDir::new().expect("Failed to create temp restore dir");
+    let destination =
+        RestoreDestination::CustomPath(restore_dir.path().to_string_lossy().to_string());
+
+    /// Relative path of a restored file under the restore dir, e.g. `photos/img-0.raw`.
+    fn relative<'a>(file_path: &'a str, source_path: &str) -> &'a str {
+        file_path
+            .strip_prefix(source_path)
+            .unwrap_or(file_path)
+            .trim_start_matches('/')
+    }
+
+    // ── Phase 3: restore, cut the network after the first file completes ──
+    println!("\n=== Phase 3: restore with network drop ===");
+    let rx = start_restore(
+        env.clone(),
+        dek.clone(),
+        device_id,
+        config_id,
+        selections.clone(),
+        destination.clone(),
+        OverwriteBehavior::SkipIfExists,
+    );
+    let results = drain_cutting_when(rx, &proxy, |r| {
+        matches!(r, RestoreResult::FileCompleted { .. })
+    })
+    .await;
+    assert!(
+        results
+            .iter()
+            .any(|r| matches!(r, RestoreResult::Failed { .. })),
+        "A network drop mid-restore must be reported: {results:?}"
+    );
+    assert!(
+        !results
+            .iter()
+            .any(|r| matches!(r, RestoreResult::Completed { .. })),
+        "An interrupted restore must not report Completed"
+    );
+
+    let present: Vec<&str> = originals
+        .keys()
+        .map(String::as_str)
+        .filter(|rel| restore_dir.path().join(rel).exists())
+        .collect();
+    println!(
+        "  {} of {FILE_COUNT} file(s) present after the drop",
+        present.len()
+    );
+    assert!(
+        !present.is_empty() && present.len() < FILE_COUNT,
+        "Expected a partial restore, got {} of {FILE_COUNT} files",
+        present.len()
+    );
+    // Whatever made it to disk must be complete and correct: no half-written files.
+    for rel in &present {
+        assert_file_content(&restore_dir.path().join(rel), &originals[*rel]);
+    }
+    assert_eq!(
+        leftover_temp_files(restore_dir.path()),
+        Vec::<std::path::PathBuf>::new(),
+        "An interrupted restore must not leave temp files"
+    );
+
+    // Each FileCompleted is sent only after the server recorded the file, so this is
+    // exactly how many files the job knows are done.
+    let recorded_before_drop = results
+        .iter()
+        .filter(|r| matches!(r, RestoreResult::FileCompleted { .. }))
+        .count();
+
+    // ── Phase 4: network back, app "restarts", interrupted job is resumed ──
+    println!("\n=== Phase 4: resume the interrupted restore job ===");
+    proxy.heal();
+    // Fully qualified: AppEnv implements both BackupEnv and RestoreEnv.
+    let job_api = cloudless_core::applications::restore::env::RestoreEnv::restore_job_api(&env);
+
+    // The drop left the job 'running' (marking it failed needed the network). The
+    // first check after restart marks it interrupted and offers it for resume.
+    let summary = find_interrupted_restore(job_api, device_id, true)
+        .await
+        .expect("find_interrupted_restore failed")
+        .expect("The interrupted restore must be offered for resume");
+    println!(
+        "  interrupted job {} with {} pending file(s)",
+        summary.job_id, summary.pending_files
+    );
+    assert_eq!(
+        summary.pending_files,
+        FILE_COUNT - recorded_before_drop,
+        "Pending files must be exactly those the job had not recorded as done"
+    );
+
+    let rx = resume_restore(env.clone(), dek.clone(), device_id, summary.job_id);
+    let results = drain_restore_results(rx).await;
+    assert_no_restore_failures(&results);
+    let total = results
+        .iter()
+        .find_map(|r| match r {
+            RestoreResult::Completed { total_files, .. } => Some(*total_files),
+            _ => None,
+        })
+        .expect("Expected Completed event on resume");
+    assert_eq!(
+        total, summary.pending_files,
+        "Resume must process exactly the pending files"
+    );
+
+    for (rel, content) in &originals {
+        assert_file_content(&restore_dir.path().join(rel), content);
+    }
+    assert!(leftover_temp_files(restore_dir.path()).is_empty());
+
+    // The job record is closed and nothing is left to offer.
+    let latest = job_api
+        .get_latest_job()
+        .await
+        .expect("get_latest_job failed")
+        .job
+        .expect("Expected a latest restore job");
+    assert_eq!(
+        latest.id, summary.job_id,
+        "The resumed job must be the same job"
+    );
+    assert_eq!(latest.status, "completed");
+    assert!(
+        find_interrupted_restore(job_api, device_id, false)
+            .await
+            .expect("find_interrupted_restore failed")
+            .is_none(),
+        "A finished job must not be offered for resume again"
+    );
+
+    // Claiming is atomic: resuming the same job again is refused, not run twice.
+    let rx = resume_restore(env.clone(), dek.clone(), device_id, summary.job_id);
+    let results = drain_restore_results(rx).await;
+    assert!(
+        results
+            .iter()
+            .any(|r| matches!(r, RestoreResult::Failed { .. })),
+        "Resuming a job that is no longer interrupted must fail: {results:?}"
+    );
+
+    // ── Phase 5: a plain re-run with SkipIfExists skips everything ──
+    println!("\n=== Phase 5: restore re-run with SkipIfExists ===");
+    let rx = start_restore(
+        env.clone(),
+        dek.clone(),
+        device_id,
+        config_id,
+        selections.clone(),
+        destination,
+        OverwriteBehavior::SkipIfExists,
+    );
+    let results = drain_restore_results(rx).await;
+    assert_no_restore_failures(&results);
+    let skipped: Vec<&str> = results
+        .iter()
+        .filter_map(|r| match r {
+            RestoreResult::FileSkipped { file_path } => Some(relative(file_path, &source_path)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        skipped.len(),
+        FILE_COUNT,
+        "Every already-restored file must be skipped: {skipped:?}"
+    );
+    for (rel, content) in &originals {
+        assert_file_content(&restore_dir.path().join(rel), content);
+    }
+
+    println!("Network-drop backup/restore recovery test PASSED ✓");
 }

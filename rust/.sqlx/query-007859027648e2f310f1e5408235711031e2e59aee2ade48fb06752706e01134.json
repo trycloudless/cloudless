@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id, backup_config_id, overwrite_behavior,\n                   destination_type, destination_storage_id, destination_prefix,\n                   status,\n                   total_files, original_bytes, restored_bytes, started_at, completed_at\n            FROM restore_jobs\n            WHERE user_id = $1 AND status = 'running'\n            ORDER BY started_at DESC\n            LIMIT 1\n            ",
+  "query": "\n            SELECT id, backup_config_id, overwrite_behavior,\n                   destination_type, destination_storage_id, destination_prefix,\n                   status,\n                   total_files, original_bytes, restored_bytes, started_at, completed_at\n            FROM restore_jobs\n            WHERE user_id = $1 AND status = 'interrupted'\n              AND (device_id = $2 OR device_id IS NULL)\n            ORDER BY started_at DESC\n            LIMIT 1\n            ",
   "describe": {
     "columns": [
       {
@@ -66,6 +66,7 @@
     ],
     "parameters": {
       "Left": [
+        "Uuid",
         "Uuid"
       ]
     },
@@ -84,5 +85,5 @@
       true
     ]
   },
-  "hash": "98c6910b873b3948e4c5de4c5037f9f7f4e727a556343197229e7a47ab206d15"
+  "hash": "007859027648e2f310f1e5408235711031e2e59aee2ade48fb06752706e01134"
 }

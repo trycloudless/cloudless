@@ -42,7 +42,7 @@ use api_types::{
     },
     restore_job::{
         DecryptedRestoreJobDetailResponse, GetLatestRestoreJobResponse, GetRestoreJobDetailRequest,
-        ListRestoreJobsRequest, ListRestoreJobsResponse,
+        InterruptedRestoreSummary, ListRestoreJobsRequest, ListRestoreJobsResponse,
     },
     subscription::SubscriptionResponse,
     user::{UserCreateRequest, UserCreateResponse},
@@ -60,8 +60,11 @@ use cloudless_core::{
     applications::backup::backup_job::start_backup,
     applications::backup::env::BackupEnv,
     applications::backup::scheduler::{self, SchedulerConfig, SchedulerEvent},
+    applications::restore::application::{
+        discard_interrupted_restore, find_interrupted_restore, resume_restore,
+    },
     applications::restore::env::RestoreEnv,
-    applications::restore::restore_job::{start_restore, RestoreFileSelection},
+    applications::restore::restore_job::{start_restore, RestoreFileSelection, RestoreResultType},
     domain::{dek::Dek, derived_keys::DerivedKeys},
     model::file::ObjectKey,
     ports::api::backup_job_api_port::BackupJobApiPort,
@@ -1064,12 +1067,9 @@ pub async fn add_google_drive_storage(
 
     // 1. Run OAuth flow (opens browser, waits for callback)
     let client_secret = crate::google_auth::google_client_secret();
-    let creds = crate::google_auth::google_drive_oauth_flow(
-        &app,
-        &client_id,
-        client_secret.as_deref(),
-    )
-    .await?;
+    let creds =
+        crate::google_auth::google_drive_oauth_flow(&app, &client_id, client_secret.as_deref())
+            .await?;
 
     // 2. Get DEK for encryption
     let dek = state
@@ -1159,12 +1159,9 @@ pub async fn reauth_google_drive_storage(
         .client_secret
         .clone()
         .or_else(crate::google_auth::google_client_secret);
-    let new_creds = crate::google_auth::google_drive_oauth_flow(
-        &app,
-        &client_id,
-        client_secret.as_deref(),
-    )
-    .await?;
+    let new_creds =
+        crate::google_auth::google_drive_oauth_flow(&app, &client_id, client_secret.as_deref())
+            .await?;
 
     // 3. Client-side identity verification
     // Compare the new google_user_id with the stored one.
@@ -1662,16 +1659,35 @@ pub async fn start_restore_command(
         })
         .collect();
 
+    let device_id = require_device_id(&state).await?;
     let env_clone = (*state.env).clone();
-    let mut rx = start_restore(
+    let rx = start_restore(
         env_clone,
         dek,
+        device_id,
         request.config_id,
         file_selections,
         request.destination,
         request.overwrite_behavior,
     );
+    forward_restore_events(app_handle, rx);
 
+    Ok(())
+}
+
+/// The device this app runs as. Restores are recorded against it, so stale-job
+/// cleanup and resume only touch restores that wrote to this machine.
+async fn require_device_id(state: &State<'_, AppState>) -> TauriResult<uuid::Uuid> {
+    state.device_id_cache.read().await.ok_or(TauriError::from(
+        "Device not registered. Please complete setup first.",
+    ))
+}
+
+/// Relays restore events to the UI as "restore-progress" until the restore ends.
+fn forward_restore_events(
+    app_handle: AppHandle,
+    mut rx: tokio::sync::mpsc::Receiver<RestoreResultType>,
+) {
     tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
             match &event {
@@ -1679,11 +1695,7 @@ pub async fn start_restore_command(
                     reason,
                     file_path,
                 } => {
-                    tracing::error!(
-                        ?file_path,
-                        reason,
-                        "Restore failed"
-                    );
+                    tracing::error!(?file_path, reason, "Restore failed");
                 }
                 cloudless_core::applications::restore::restore_job::RestoreResultType::Completed {
                     total_files,
@@ -1699,7 +1711,67 @@ pub async fn start_restore_command(
             }
         }
     });
+}
 
+/// Returns this device's interrupted restore, if any, for the resume prompt.
+///
+/// The first call in each app run also marks the device's leftover 'running' jobs as
+/// interrupted (they can't be live: this process hasn't restored anything yet).
+/// Returns `None` until the device is known, since jobs are matched by device.
+#[tauri::command]
+pub async fn check_interrupted_restore(
+    state: State<'_, AppState>,
+) -> TauriResult<Option<InterruptedRestoreSummary>> {
+    use std::sync::atomic::Ordering;
+
+    let Some(device_id) = *state.device_id_cache.read().await else {
+        return Ok(None);
+    };
+    // swap: exactly one caller per process gets `true`, even if called concurrently.
+    let abandon_stale = !state
+        .restore_stale_jobs_abandoned
+        .swap(true, Ordering::SeqCst);
+    let result =
+        find_interrupted_restore(state.env.restore_job_api(), device_id, abandon_stale).await;
+    if result.is_err() && abandon_stale {
+        // The cleanup didn't happen; let the next check try again.
+        state
+            .restore_stale_jobs_abandoned
+            .store(false, Ordering::SeqCst);
+    }
+    Ok(result?)
+}
+
+/// Resumes an interrupted restore job; progress streams as "restore-progress",
+/// exactly like a new restore.
+#[tauri::command]
+#[tracing::instrument(skip(state, app_handle))]
+pub async fn resume_restore_command(
+    state: State<'_, AppState>,
+    app_handle: AppHandle,
+    job_id: uuid::Uuid,
+) -> TauriResult<()> {
+    let dek = state
+        .dek_cache
+        .read()
+        .await
+        .clone()
+        .ok_or(TauriError::from(
+            "Encryption not unlocked. Please enter your encryption password first.",
+        ))?;
+    let device_id = require_device_id(&state).await?;
+    let rx = resume_restore((*state.env).clone(), dek, device_id, job_id);
+    forward_restore_events(app_handle, rx);
+    Ok(())
+}
+
+/// Closes an interrupted restore the user chose not to resume.
+#[tauri::command]
+pub async fn discard_interrupted_restore_command(
+    state: State<'_, AppState>,
+    job_id: uuid::Uuid,
+) -> TauriResult<()> {
+    discard_interrupted_restore(state.env.restore_job_api(), job_id).await?;
     Ok(())
 }
 

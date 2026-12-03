@@ -63,8 +63,47 @@ A dedicated test with shortened TTL would be needed.
 
 ### Network Failure Recovery
 
-**Reason:** Requires fault injection (e.g., toxiproxy) to simulate dropped connections
-mid-upload. Out of scope for the current integration test harness.
+Covered by `e2e_network_drop_backup_rerun_and_restore_resume`. The test cuts the
+client-to-API connection with an in-process TCP proxy, once mid-backup and once
+mid-restore. Both fail loudly and leave no partial or temp files. A backup recovers
+when it is re-run. An interrupted restore is resumed from its stored job record.
+
+Fixed (December 2026):
+
+- **Restore jobs stayed `running` after a drop (fixed).** The client cannot reach the
+  server to mark a job failed while the network is down. The job is now marked
+  `interrupted` the next time the app starts. Tauri's `check_interrupted_restore`
+  calls `abandon_stale_jobs` once per process, scoped to this device; the new
+  `restore_jobs.device_id` column provides that scope. The migration is
+  `20261203000000_restore_job_interrupted_and_device.sql`.
+- **No automatic restore resumption (fixed).** Every job file is registered as
+  `pending` before any file is restored. Recording `completed` or `skipped` on the
+  server is now fatal if it fails. This means the server always knows which files are
+  left. On start, the dashboard and the files view show a banner for an interrupted
+  restore, with Resume and Discard buttons. Resume (`resume_restore`) claims the job
+  atomically with `interrupted` → `running`, so it cannot be resumed twice. It then
+  restores only the pending files, to the original destination and with the original
+  overwrite mode. Discard marks the job `failed`.
+- **Restore-job file writes did not check ownership (fixed).** `create_job_file`,
+  `complete_job_file` and `complete_job` now require the job to belong to the calling
+  user, and return Not Found otherwise.
+
+Remaining gaps:
+
+- **KeepBoth can duplicate one file on resume.** A file may be written to disk just
+  before the drop, while its `completed` record never reaches the server. On resume
+  it is restored again. With KeepBoth, this produces a second copy with a suffixed
+  name. SkipIfExists skips the file and Overwrite rewrites it, so only KeepBoth is
+  affected.
+- **No drop inside a chunk transfer.** Storage in this test is the local filesystem;
+  a drop mid-chunk against S3/SFTP is covered only by the restore-writer unit tests
+  (a failed or truncated stream never replaces the destination).
+
+### Local Restore With "Skip If Exists" Overwrote Files (fixed)
+
+Local restores ignored `SkipIfExists` and overwrote existing files; only restores to
+remote storage skipped. Fixed in `restore_job.rs` (`skip_existing_local_file`): the
+file is skipped, marked `skipped` on the server, and reported as `FileSkipped`.
 
 ### Very Large Files on Remote Storage
 

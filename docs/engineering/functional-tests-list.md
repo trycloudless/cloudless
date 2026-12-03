@@ -245,6 +245,19 @@ This section maps supported product features to the tests that currently protect
   - process peak RSS under 512 MiB, proving backup and restore both stream (a buffering pipeline needs at least 1 GiB)
   - size and budget tunable with `CLOUDLESS_LARGE_FILE_MIB` and `CLOUDLESS_LARGE_FILE_RSS_BUDGET_MIB`
 
+### Network-Drop Recovery (`e2e_backup_restore.rs`)
+- **e2e_network_drop_backup_rerun_and_restore_resume**: all API traffic goes through an in-process `CuttableProxy` that drops every open connection and refuses new ones on demand; storage is the local filesystem; 4 random files of 5 MiB + 17 bytes (two chunks each)
+  - backup with the network cut after the first `FileCompleted`: a failure is reported and not every file completes
+  - backup re-run after the network returns: no failures; each of the 4 files exists exactly once at version 1 (an interrupted run leaves no extra versions)
+  - restore with the network cut after the first `FileCompleted`: `Failed` reported, no `Completed`; every file on disk is complete and byte-for-byte correct; no `.cloudless.tmp` left
+  - resume after the network returns:
+    - `find_interrupted_restore` (abandoning stale jobs) finds the job marked `interrupted`, and its pending count equals 4 minus the files recorded before the drop
+    - `resume_restore` reports no failures, and `Completed` counts exactly the pending files
+    - all files match byte for byte and no `.cloudless.tmp` file is left
+    - the same job ends up `completed`, and no interrupted job remains
+    - a second `resume_restore` of the same job fails with `Failed` (conflict)
+  - a restore re-run with `SkipIfExists` skips all 4 files, and the contents still match
+
 ### Subscription Tier Enforcement (`e2e_backup_restore.rs`)
 - **e2e_tier_gate_enforcement**: validates server-side Free tier limits end to end:
   - registering the first device succeeds
@@ -421,6 +434,22 @@ This section maps supported product features to the tests that currently protect
 - **test_resolve_file_destination_keep_both_no_conflict**: no conflict → path unchanged
 - **test_resolve_file_destination_file_outside_source**: file path outside source dir handled correctly
 - **test_restore_file_selection_construction**: RestoreFileSelection built with correct fields
+- **test_skip_existing_local_file_only_for_skip_if_exists_and_existing**: a local restore with SkipIfExists skips only when the destination already exists
+- **test_skip_existing_local_file_never_for_overwrite_or_keep_both**: Overwrite and KeepBoth never skip, whether or not the destination exists
+
+#### Restore Resume (`rust/core/src/applications/restore/resume.rs`)
+- **destination_round_trips_every_variant**: every destination stored on a job maps back to the same `RestoreDestination`
+- **destination_rejects_incomplete_or_unknown_metadata**: an unknown type or missing path/storage id fails instead of guessing a location
+- **overwrite_behavior_parses_stored_strings_only**: the three stored overwrite strings parse; anything else is an error
+- **resume_plan_decrypts_paths_and_keeps_ids**: the plan decrypts file paths and carries job-file ids, sizes and versions through unchanged
+- **resume_plan_fails_with_wrong_key**: a path that does not decrypt fails the whole plan (never restore under a garbled name)
+- **resume_plan_rejects_negative_version**: a negative stored version is rejected rather than wrapped
+- **summary_counts_pending_files_and_bytes**: the interrupted-restore summary counts pending files and bytes
+
+#### Interrupted Restore (`rust/core/src/applications/restore/interrupted.rs`)
+- **first_check_abandons_stale_jobs_then_looks_up**: on the first check of the process, stale `running` jobs are marked interrupted before the lookup
+- **later_checks_do_not_abandon**: later checks never abandon jobs (a restore may be live)
+- **discard_marks_job_failed_with_reason**: discarding closes the job as `failed` with a reason shown in history
 
 #### Restore File (`rust/core/src/applications/restore/restore_file.rs`)
 - **test_restore_file_single_chunk_success**: single-chunk file restored correctly
@@ -515,6 +544,10 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **test_get_or_create_new_device_at_limit_is_rejected**: get-or-create rejects new devices at tier limit
 - **test_get_or_create_pro_tier_no_limit**: Pro tier get-or-create allows additional devices
 
+#### Restore Job Repository (`rust/api_server/src/infra/psql/pg_restore_job_repo.rs`)
+- **require_affected_ok_when_a_row_matched**: a write that matched a row succeeds
+- **require_affected_not_found_when_nothing_matched**: a write that matched nothing (unknown id, or another user's job) is NotFound, never a silent success
+
 #### Policy Repository (`rust/api_server/src/infra/psql/pg_policy_repo.rs`)
 - **skip_blocked_when_max_skips_zero**: cannot skip when max_skips is 0
 - **skip_blocked_when_exhausted**: skip blocked after exhausting skip budget
@@ -559,6 +592,10 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **drive_scope_absent_field_is_not_missing**: a token response with no `scope` field is not blocked
 
 ### Desktop UI (Leptos)
+
+#### Interrupted Restore Banner (`rust/leptos_ui/src/components/main_layout/interrupted_restore_banner.rs`)
+- **message_lists_files_and_size**: the banner names the number of pending files (plural) and their formatted size
+- **message_uses_singular_for_one_file**: one pending file reads "1 file", not "1 files"
 
 #### Policy Markdown Renderer (`rust/leptos_ui/src/markdown.rs`)
 - **renders_headings_paragraphs_and_lists**: policy markdown renders headings, paragraphs (soft-wrapped lines joined) and lists
@@ -624,7 +661,8 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 The following flows have no automated test coverage. Candidates for a future sprint:
 
 - **Multi-device dedup**: two devices sharing same S3 bucket, verify shared chunk references across devices
-- **Restore job resumption**: interrupt mid-restore, resume, verify files restored correctly
+- **Interrupted-restore banner UI**: the Resume/Discard banner is covered only by its message unit tests; no WebDriver E2E clicks it
+- **Network drop inside one chunk download**: the network-drop E2E uses local storage, so a drop mid-chunk is covered only by the restore-writer unit tests
 - **Google Drive OAuth flow**: requires real OAuth credentials; not testable in CI
 - **Storage reauth**: Google Drive token refresh + identity verification flow
 - **Password reset via email**: requires email delivery; server auto-verifies in test environment

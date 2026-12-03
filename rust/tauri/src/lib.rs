@@ -116,6 +116,9 @@ pub fn run() {
             get_dashboard_stats,
             get_subscription,
             start_restore_command,
+            check_interrupted_restore,
+            resume_restore_command,
+            discard_interrupted_restore_command,
             list_restore_jobs,
             get_restore_job_detail,
             get_latest_restore_job,
@@ -194,6 +197,7 @@ pub fn run() {
                 derived_keys_cache: Arc::new(RwLock::new(None)),
                 device_id_cache: Arc::new(RwLock::new(None)),
                 scheduler_handle: Arc::new(RwLock::new(None)),
+                restore_stale_jobs_abandoned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             });
 
             // System tray: full menu built at startup with current autostart state.
