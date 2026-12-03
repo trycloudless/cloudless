@@ -300,12 +300,35 @@ async fn setup_e2e_user_dek_and_device(env: &AppEnv, label: &str) -> (Dek, Deriv
     (dek, derived_keys, device.id)
 }
 
+/// Registers a storage (config encrypted with the DEK, as the app does) and creates
+/// one backup config on it. Returns the backup config id.
 async fn register_storage_and_create_backup_config(
     env: &AppEnv,
     dek: &Dek,
     derived_keys: &DerivedKeys,
     device_id: Uuid,
     source_path: &str,
+    storage_name: &str,
+    storage_type: RemoteStorageType,
+    storage_config: RemoteStorageConfig,
+) -> Uuid {
+    let storage_id = register_storage(env, dek, storage_name, storage_type, storage_config).await;
+    create_backup_config_on_storage(
+        env,
+        derived_keys,
+        device_id,
+        source_path,
+        storage_id,
+        &format!("{storage_name} Backup"),
+    )
+    .await
+}
+
+/// Registers a remote storage with its config encrypted under the DEK and returns
+/// the storage id.
+async fn register_storage(
+    env: &AppEnv,
+    dek: &Dek,
     storage_name: &str,
     storage_type: RemoteStorageType,
     storage_config: RemoteStorageConfig,
@@ -317,7 +340,7 @@ async fn register_storage_and_create_backup_config(
         .encrypt(&config_json)
         .expect("Failed to encrypt storage config");
 
-    let storage = config_app::register_remote_storage(
+    config_app::register_remote_storage(
         env,
         CreateRemoteStorageRequest {
             name: storage_name.to_string(),
@@ -326,12 +349,25 @@ async fn register_storage_and_create_backup_config(
         },
     )
     .await
-    .expect("Storage registration failed");
+    .expect("Storage registration failed")
+    .id
+}
 
+/// Creates a backup config for `source_path` on an already registered storage and
+/// returns its id. Several configs can share one storage this way, like a user who
+/// backs up two folders to the same Google Drive.
+async fn create_backup_config_on_storage(
+    env: &AppEnv,
+    derived_keys: &DerivedKeys,
+    device_id: Uuid,
+    source_path: &str,
+    storage_id: Uuid,
+    config_name: &str,
+) -> Uuid {
     let backup_config_request = encrypt_create_config_request(
         source_path,
-        storage.id,
-        format!("{storage_name} Backup"),
+        storage_id,
+        config_name.to_string(),
         device_id,
         Default::default(),
         &BackupExclusionConfig::default(),
@@ -3064,4 +3100,281 @@ fn count_occurrences_counts_whole_matches() {
         2
     );
     assert_eq!(count_occurrences(b"POST", needle), 0);
+}
+
+// ─── Concurrent jobs ─────────────────────────────────────────────
+
+/// Lists every backed-up file of `config_id` and returns a restore selection of
+/// each file's latest version, sorted by path so two lists can be compared.
+async fn latest_version_selections(
+    env: &AppEnv,
+    config_id: Uuid,
+    derived_keys: &DerivedKeys,
+) -> Vec<RestoreFileSelection> {
+    let browse = list_backed_up_files(env, config_id, None, 200, derived_keys)
+        .await
+        .expect("list_backed_up_files failed");
+    let mut selections: Vec<RestoreFileSelection> = browse
+        .files
+        .iter()
+        .map(|file| {
+            let v = &file.versions[0];
+            RestoreFileSelection {
+                version_id: v.version_id,
+                file_path: decrypt_backed_up_path(file, derived_keys),
+                size: v.size,
+                version: v.version,
+            }
+        })
+        .collect();
+    selections.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+    selections
+}
+
+/// Writes one backup source for the concurrent-jobs test and returns its files
+/// (relative path → content).
+///
+/// Every source gets the same `shared` files (same bytes and same relative path),
+/// so two jobs upload identical chunks to the same storage at the same moment. It
+/// also gets `notes.txt` with content unique to this source (same path, different
+/// bytes: the two configs must never be merged), and `unique_count` files that only
+/// this source has.
+fn write_concurrent_source(
+    dir: &Path,
+    label: &str,
+    shared: &HashMap<String, Vec<u8>>,
+    unique_count: usize,
+) -> HashMap<String, Vec<u8>> {
+    let mut files = shared.clone();
+    files.insert(
+        "notes.txt".to_string(),
+        format!("notes for {label} {}", Uuid::now_v7()).into_bytes(),
+    );
+    for i in 0..unique_count {
+        files.insert(
+            format!("{label}-only/file-{i}.bin"),
+            random_bytes(300 * 1024 + i),
+        );
+    }
+    for (rel, content) in &files {
+        write_file(dir, rel, content);
+    }
+    files
+}
+
+/// Asserts a backup run finished: no failures, a `Completed` event, and one
+/// `FileCompleted` per expected file.
+fn assert_backup_completed(label: &str, results: &[BackupResult], expected_files: usize) {
+    assert_no_backup_failures(results);
+    let completed = results
+        .iter()
+        .filter(|r| matches!(r, BackupResult::FileCompleted { .. }))
+        .count();
+    assert_eq!(
+        completed, expected_files,
+        "{label}: expected {expected_files} completed files, got {completed}"
+    );
+    assert!(
+        results
+            .iter()
+            .any(|r| matches!(r, BackupResult::Completed { .. })),
+        "{label}: the backup must finish with Completed"
+    );
+}
+
+/// Asserts a restore run finished with no failures and a `Completed` event, and
+/// that every file under `dir` matches `expected` byte for byte.
+fn assert_restore_completed(
+    label: &str,
+    results: &[RestoreResult],
+    dir: &Path,
+    expected: &HashMap<String, Vec<u8>>,
+) {
+    assert_no_restore_failures(results);
+    assert!(
+        results
+            .iter()
+            .any(|r| matches!(r, RestoreResult::Completed { .. })),
+        "{label}: the restore must finish with Completed"
+    );
+    for (rel, content) in expected {
+        assert_file_content(&dir.join(rel), content);
+    }
+    assert!(
+        leftover_temp_files(dir).is_empty(),
+        "{label}: a restore must not leave temp files behind"
+    );
+}
+
+/// Two backup configs on one device, sharing one storage, back up at the same
+/// time; then both are restored at the same time.
+///
+/// This is the "Photos and Documents to the same Drive" case. Both folders hold
+/// the same large files, so the two jobs race to upload identical chunks, and
+/// chunks are deduplicated per storage. Both folders also hold a `notes.txt` with
+/// different content.
+///
+/// | Phase | What | Expected |
+/// |---|---|---|
+/// | 1 | Back up both configs concurrently | No failures; each config lists exactly its own files at version 1 |
+/// | 2 | Restore both concurrently, each to its own folder | No failures; byte-identical files, including the shared ones and each `notes.txt` |
+/// | 3 | Change the shared files in both folders and back up concurrently again | No failures; every file restores to its new content |
+///
+/// Phase 3 repeats the race with fresh chunks, so a race that loses only some of
+/// the time gets a second chance to show up.
+#[tokio::test]
+async fn e2e_concurrent_backup_jobs_share_storage_then_restore_both() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    const SHARED_FILES: usize = 6;
+    const SHARED_FILE_SIZE: usize = 4 * 1024 * 1024 + 5; // two chunks, the second tiny
+    const UNIQUE_FILES: usize = 3;
+
+    let storage_dir = TempDir::new().expect("Failed to create temp storage dir");
+    let index_dir = TempDir::new().expect("Failed to create temp index dir");
+    let local_index = SqliteLocalIndex::open(&index_dir.path().join(".cloudless_index.db"))
+        .await
+        .expect("SQLite index creation failed");
+    let env = AppEnv::new(api_base_url(), local_index);
+    let (dek, derived_keys, device_id) = setup_e2e_user_dek_and_device(&env, "concurrent").await;
+
+    let storage_id = register_storage(
+        &env,
+        &dek,
+        "E2E Concurrent Storage",
+        RemoteStorageType::LocalFilesystem,
+        RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+            root_path: storage_dir.path().to_string_lossy().to_string(),
+        }),
+    )
+    .await;
+
+    let new_shared = || -> HashMap<String, Vec<u8>> {
+        (0..SHARED_FILES)
+            .map(|i| {
+                (
+                    format!("shared/clip-{i}.mov"),
+                    random_bytes(SHARED_FILE_SIZE),
+                )
+            })
+            .collect()
+    };
+    let shared = new_shared();
+    let dir_a = TempDir::new().expect("Failed to create source dir A");
+    let dir_b = TempDir::new().expect("Failed to create source dir B");
+    let mut files_a = write_concurrent_source(dir_a.path(), "photos", &shared, UNIQUE_FILES);
+    let mut files_b = write_concurrent_source(dir_b.path(), "documents", &shared, UNIQUE_FILES);
+
+    let config_a = create_backup_config_on_storage(
+        &env,
+        &derived_keys,
+        device_id,
+        &dir_a.path().to_string_lossy(),
+        storage_id,
+        "E2E Photos",
+    )
+    .await;
+    let config_b = create_backup_config_on_storage(
+        &env,
+        &derived_keys,
+        device_id,
+        &dir_b.path().to_string_lossy(),
+        storage_id,
+        "E2E Documents",
+    )
+    .await;
+
+    // Runs both backups at once and checks both finished.
+    let backup_both = |expected_a: usize, expected_b: usize| {
+        let (env, dek, dk) = (env.clone(), dek.clone(), derived_keys.clone());
+        async move {
+            let rx_a = start_backup(env.clone(), dek.clone(), dk.clone(), device_id, config_a);
+            let rx_b = start_backup(env.clone(), dek.clone(), dk.clone(), device_id, config_b);
+            let (results_a, results_b) =
+                tokio::join!(drain_backup_results(rx_a), drain_backup_results(rx_b));
+            assert_backup_completed("photos", &results_a, expected_a);
+            assert_backup_completed("documents", &results_b, expected_b);
+        }
+    };
+
+    // Restores both configs at once into fresh folders and checks every file.
+    let restore_both = |expected_a: HashMap<String, Vec<u8>>,
+                        expected_b: HashMap<String, Vec<u8>>| {
+        let (env, dek, dk) = (env.clone(), dek.clone(), derived_keys.clone());
+        async move {
+            let sel_a = latest_version_selections(&env, config_a, &dk).await;
+            let sel_b = latest_version_selections(&env, config_b, &dk).await;
+            let out_a = TempDir::new().expect("Failed to create restore dir A");
+            let out_b = TempDir::new().expect("Failed to create restore dir B");
+            let rx_a = start_restore(
+                env.clone(),
+                dek.clone(),
+                device_id,
+                config_a,
+                sel_a,
+                RestoreDestination::CustomPath(out_a.path().to_string_lossy().to_string()),
+                OverwriteBehavior::Overwrite,
+            );
+            let rx_b = start_restore(
+                env.clone(),
+                dek.clone(),
+                device_id,
+                config_b,
+                sel_b,
+                RestoreDestination::CustomPath(out_b.path().to_string_lossy().to_string()),
+                OverwriteBehavior::Overwrite,
+            );
+            let (results_a, results_b) =
+                tokio::join!(drain_restore_results(rx_a), drain_restore_results(rx_b));
+            assert_restore_completed("photos", &results_a, out_a.path(), &expected_a);
+            assert_restore_completed("documents", &results_b, out_b.path(), &expected_b);
+        }
+    };
+
+    // ── Phase 1: both configs back up at the same time ──
+    println!("\n=== Phase 1: concurrent backups to one storage ===");
+    backup_both(files_a.len(), files_b.len()).await;
+
+    // Each config lists exactly its own files: same-path files are not merged.
+    // Listed paths are absolute, so compare them with the files under each source.
+    for (label, config_id, dir, files) in [
+        ("photos", config_a, dir_a.path(), &files_a),
+        ("documents", config_b, dir_b.path(), &files_b),
+    ] {
+        let selections = latest_version_selections(&env, config_id, &derived_keys).await;
+        let mut listed: Vec<String> = selections.iter().map(|s| s.file_path.clone()).collect();
+        let mut expected: Vec<String> = files
+            .keys()
+            .map(|rel| dir.join(rel).to_string_lossy().to_string())
+            .collect();
+        listed.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(listed, expected, "{label} must list exactly its own files");
+        assert!(
+            selections.iter().all(|s| s.version == 1),
+            "{label}: every file must be at version 1 after the first backup"
+        );
+    }
+
+    // ── Phase 2: both configs restore at the same time ──
+    println!("\n=== Phase 2: concurrent restores ===");
+    restore_both(files_a.clone(), files_b.clone()).await;
+
+    // ── Phase 3: new shared content, race again ──
+    println!("\n=== Phase 3: change shared files, concurrent backups again ===");
+    let shared = new_shared();
+    for (dir, files) in [(dir_a.path(), &mut files_a), (dir_b.path(), &mut files_b)] {
+        for (rel, content) in &shared {
+            write_file(dir, rel, content);
+            files.insert(rel.clone(), content.clone());
+        }
+    }
+    backup_both(SHARED_FILES, SHARED_FILES).await;
+    restore_both(files_a, files_b).await;
+
+    println!("Concurrent backup/restore test PASSED ✓");
 }

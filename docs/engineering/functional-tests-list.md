@@ -265,6 +265,13 @@ This section maps supported product features to the tests that currently protect
   - idle 7 s (past the 5 s token lifetime), then restore again: no failures, byte-identical files
 - **count_occurrences_counts_whole_matches**: the proxy's refresh counter matches whole request lines only
 
+### Concurrent Jobs (`e2e_backup_restore.rs`)
+- **e2e_concurrent_backup_jobs_share_storage_then_restore_both**: one device, two backup configs (two folders) on one local-filesystem storage. Both folders hold the same 6 two-chunk files (same bytes, same relative path), so the two jobs upload identical chunks to the same storage at the same moment. Each folder also has its own `notes.txt` (same path, different content) and 3 files only it has
+  - both configs back up at the same time: no failures, `Completed` for each; each config lists exactly its own files, all at version 1 (configs are never merged)
+  - both configs restore at the same time, each to its own folder: no failures, byte-identical files including the shared ones and each `notes.txt`, no `.cloudless.tmp`
+  - the shared files change in both folders and both back up at the same time again, then both restore: only the changed files are backed up, and every file restores to its new content
+  - Regression check: without the per-chunk lock this failed every run, because restoring a shared file gave "Encryption failed"
+
 ### Subscription Tier Enforcement (`e2e_backup_restore.rs`)
 - **e2e_tier_gate_enforcement**: validates server-side Free tier limits end to end:
   - registering the first device succeeds
@@ -415,6 +422,12 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **test_backup_nonexistent_file_returns_error**: missing file returns error
 - **test_file_version_created_with_correct_metadata**: version record has correct size, mtime
 - **test_chunk_entries_have_correct_metadata**: chunk records have correct hash and index
+
+#### Chunk Locks (`rust/core/src/applications/backup/chunk_lock.rs`)
+- **same_chunk_same_storage_is_exclusive**: 8 tasks locking the same chunk on the same storage take turns; at most one is ever inside
+- **different_chunk_or_storage_does_not_block**: a different chunk, or the same chunk key on another storage, gets its lock while the first is held
+- **waiter_gets_lock_after_release**: a second caller waits while the chunk is locked and gets the lock once it is released
+- **released_locks_are_freed**: released locks are dropped from the map, so a long backup does not grow it without bound
 
 #### Backup Candidates (`rust/core/src/applications/backup/backup_candidates.rs`)
 - **test_no_candidates_when_all_backed_up**: no files returned when all hashes match S3

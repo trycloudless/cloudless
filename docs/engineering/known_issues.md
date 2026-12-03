@@ -48,8 +48,31 @@ the storage adapter code path. Google Drive uses the same `StoragePort` trait.
 
 ### Concurrent Backup Jobs
 
-**Reason:** Out of scope for initial E2E tests. Sequential correctness is validated first.
-Concurrent access may surface race conditions in job creation/resumption.
+Covered by `e2e_concurrent_backup_jobs_share_storage_then_restore_both`. Two configs on
+one device share one storage and hold identical files. They back up at the same time,
+then restore at the same time, twice.
+
+**Concurrent uploads of the same chunk made it unrestorable (fixed for one app).**
+Chunks are deduplicated per storage, and each upload is encrypted with a fresh random
+nonce. Two jobs uploading the same chunk to the same storage could both find it missing
+and both upload it. Storage kept the upload that finished last; the database kept the
+nonce of the job that registered first. When those differed, restore failed with
+"Encryption failed", although both backups had reported success. In the app this
+happens when "Back up now" runs while the scheduler backs up another folder on the
+same storage. `backup_file` now holds a per-chunk lock (`chunk_lock.rs`) from the
+existence check until the chunk is registered, so the second job waits and then
+deduplicates.
+
+Not covered:
+
+- **Two devices, same storage, same chunk, same moment.** The lock is per app process.
+  Two devices of one user backing up the same file to the same storage at the same
+  moment can still hit the race above. Rare: it needs the same file on two devices
+  backed up within the same few seconds. Planned fix: store the nonce at the start of
+  each uploaded object, so whichever upload survives can be decrypted. Restore keeps
+  reading the database nonce for older chunks.
+- **Two jobs on the same config at once.** Not tested. The scheduler skips a config
+  with a running job, but the manual "Back up now" does not check.
 
 ### DEK Rotation During Active Backup
 
