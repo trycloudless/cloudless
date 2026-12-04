@@ -30,6 +30,7 @@ pub mod restore_job_route;
 pub mod security_event_route;
 pub mod subscription_route;
 pub mod user_route;
+pub mod waitlist_route;
 pub mod webhook_route;
 
 use axum::{Json, response::IntoResponse};
@@ -115,6 +116,8 @@ pub fn create_router(env: AppEnv, opts: RouterOptions) -> Router {
         .nest("/media", media_route::public_router())
         .nest("/password-reset", password_reset_route::create_router())
         .nest("/api/policy", policy_route::public_router())
+        // Public, unauthenticated waitlist signup (create only).
+        .nest("/api/waitlist", waitlist_route::public_router())
         .nest("/api", api_routes);
 
     // Webhook route is absent in self-hosted mode: no provider credentials,

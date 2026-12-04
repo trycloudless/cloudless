@@ -22,6 +22,7 @@ pub mod pg_security_event_repo;
 pub mod pg_subscription_repo;
 pub mod pg_user_repo;
 pub mod pg_verification_code_repo;
+pub mod pg_waitlist_repo;
 pub mod user_role_type;
 
 pub fn map_sqlx_error(error: sqlx::Error) -> CoreError {

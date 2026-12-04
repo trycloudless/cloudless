@@ -24,6 +24,7 @@ use crate::{
         security_event::env::SecurityEventEnv,
         subscription::env::{PaymentEnv, SubscriptionEnv},
         user::env::UserEnv,
+        waitlist::env::WaitlistEnv,
     },
     infra::{
         billing::{BillingAdapter, disabled::DisabledPaymentProvider},
@@ -39,6 +40,7 @@ use crate::{
             pg_remote_storage_repo::PgRemoteStorageRepo, pg_restore_job_repo::PgRestoreJobRepo,
             pg_security_event_repo::PgSecurityEventRepo, pg_subscription_repo::PgSubscriptionRepo,
             pg_user_repo::PgUserRepo, pg_verification_code_repo::PgVerificationCodeRepo,
+            pg_waitlist_repo::PgWaitlistRepo,
         },
         ses::EmailAdapter,
     },
@@ -78,6 +80,8 @@ pub struct AppEnv {
     pub restore_job_repo: PgRestoreJobRepo,
     pub subscription_repo: PgSubscriptionRepo,
     pub verification_code_repo: PgVerificationCodeRepo,
+    /// Pre-launch waitlist signups (public marketing form).
+    pub waitlist_repo: PgWaitlistRepo,
     pub email_adapter: EmailAdapter,
     pub frontend_base_url: String,
     pub media_storage: Arc<Box<dyn cloudless_core::ports::storage::StoragePort>>,
@@ -333,6 +337,14 @@ impl EmailVerificationEnv for AppEnv {
 
     fn email_adapter(&self) -> &Self::EmailAdapter {
         &self.email_adapter
+    }
+}
+
+impl WaitlistEnv for AppEnv {
+    type Repo = PgWaitlistRepo;
+
+    fn waitlist_repo(&self) -> &Self::Repo {
+        &self.waitlist_repo
     }
 }
 

@@ -424,6 +424,21 @@ pub trait EmailPort: Send + Sync {
     async fn send_email(&self, to: &str, subject: &str, body_html: &str) -> CoreResult<()>;
 }
 
+/// Persistence for pre-launch waitlist signups (public marketing form).
+#[async_trait]
+pub trait WaitlistRepo {
+    /// Idempotently records a signup keyed by the normalised email.
+    ///
+    /// First call inserts a row. Later calls for the same email update only
+    /// `computer`, `consent_version` and `updated_at`; the original signup time and
+    /// first-touch attribution are preserved. Returns nothing so callers cannot
+    /// (accidentally) reveal whether the email was already on the list.
+    async fn upsert_signup(
+        &self,
+        signup: &api_types::waitlist::ValidatedWaitlistSignup,
+    ) -> CoreResult<()>;
+}
+
 #[async_trait]
 pub trait PolicyRepo {
     // Admin - policies

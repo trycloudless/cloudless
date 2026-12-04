@@ -25,6 +25,7 @@ pub mod restore_job;
 pub mod security_event;
 pub mod subscription;
 pub mod user;
+pub mod waitlist;
 
 /// Core error type with business-specific variants.
 ///

@@ -428,6 +428,7 @@ There are no snapshots or DAGs.
 | `/api/blog/*` | 3 | Blog CRUD (admin) |
 | `/api/email_template/*` | 5 | Email template CRUD |
 | `/blog/*` | 2 | Public blog (no auth) |
+| `/api/waitlist/signup` | 1 | Public pre-launch waitlist signup (no auth, create only, idempotent per email, 32 KiB body limit, no IP/cookie storage). No read/list/delete route |
 | `/webhooks/dodo` | 1 | Payment webhook (HMAC signature-verified, unauthenticated). Hosted only: mounted when `RouterOptions::enable_billing_webhooks` is set; the Dodo adapter is compiled only with the `api_server` `billing-dodo` feature |
 
 ---

@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO waitlist_signups (\n                id, email, computer, consent_version,\n                utm_source, utm_medium, utm_campaign, utm_content, utm_term,\n                referrer, landing_path, user_agent, language\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)\n            ON CONFLICT (email) DO UPDATE\n            SET computer        = EXCLUDED.computer,\n                consent_version = EXCLUDED.consent_version,\n                updated_at      = now()\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c9b47025057a063a4d146b4fb125ce8dd402c72da85057b4240093ad447e6584"
+}

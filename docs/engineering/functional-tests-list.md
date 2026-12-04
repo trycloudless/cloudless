@@ -1,6 +1,6 @@
 # Functional Test Cases
 
-> Last updated: 2026-05-16 (added get_checkout_policy unit tests for checkout policy gate; updated coverage matrix for policy consent and checkout rows)
+> Last updated: 2026-12-04 (added waitlist signup tests: validation in `api_types`, application, route body limit, and DB-backed repo tests; added waitlist row to coverage matrix)
 > All test suites listed by layer and file. Update this file whenever tests are added or removed.
 
 ---
@@ -69,6 +69,7 @@ This section maps supported product features to the tests that currently protect
 | Email template admin | Not covered | API and website admin pages exist; no automated tests listed |
 | Media upload for blog images | Not covered | API and website upload handler exist; no automated tests listed |
 | Markdown sanitization | Covered | `rust/website/src/markdown.rs` |
+| Waitlist signup (public, idempotent) | Covered | `rust/api_types/src/waitlist.rs` (validation and normalisation), `rust/api_server/src/core/waitlist/application.rs`, `rust/api_server/src/web/routes/waitlist_route.rs`, `rust/api_server/src/infra/psql/pg_waitlist_repo.rs` (DB-backed, `#[ignore]`d; needs `WAITLIST_TEST_DATABASE_URL`); no web form E2E (form lives in the hosting repo) |
 
 ---
 
@@ -510,6 +511,24 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **test_list_all_versions_paid_tier_passes_none**: paid tier version list does not apply the Free tier cutoff
 - **test_list_all_versions_starter_tier_passes_none**: Starter tier version list keeps full version history
 
+#### Waitlist Application (`rust/api_server/src/core/waitlist/application.rs`)
+- **join_waitlist_persists_normalised_signup**: valid signup reaches the repo with trimmed, lowercased email and returns `accepted: true`
+- **join_waitlist_repeat_response_is_indistinguishable**: new and repeat signups return identical responses (no email enumeration)
+- **join_waitlist_rejects_invalid_email_before_repo**: invalid email is a Validation error, never hits the DB, message does not echo the email
+- **join_waitlist_requires_computer**: missing `computer` is rejected, not defaulted
+- **join_waitlist_rejects_oversized_optional_field**: over-long attribution is rejected with a field-specific message
+- **join_waitlist_propagates_repo_errors**: DB failure is surfaced, not swallowed
+
+#### Waitlist Route (`rust/api_server/src/web/routes/waitlist_route.rs`)
+- **body_limit_fits_largest_valid_request**: the 32 KiB body limit still fits a request with every field at its cap (worst-case UTF-8)
+
+#### Waitlist Repository (`rust/api_server/src/infra/psql/pg_waitlist_repo.rs`)
+DB-backed; `#[ignore]`d by default. Run with `WAITLIST_TEST_DATABASE_URL=<disposable db> cargo test -p api_server pg_waitlist_repo -- --ignored`.
+- **first_signup_inserts_normalised_row**: first signup stores normalised email, computer, and referrer/landing path without query strings
+- **repeat_signup_is_idempotent_and_keeps_first_touch**: repeat signup keeps one row, updates `computer`/`consent_version`/`updated_at`, preserves `created_at` and first-touch attribution
+- **concurrent_duplicate_signups_produce_one_row**: 10 concurrent identical signups succeed and produce one row
+- **db_constraints_reject_unvalidated_values**: DB CHECKs reject un-normalised emails, unknown computers and over-long values
+
 ### Tauri
 
 #### Google Drive OAuth (`rust/tauri/src/google_auth.rs`)
@@ -569,6 +588,20 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 #### Backup Job Status (`rust/api_types/src/backup_job.rs`)
 - **job_status_display_labels**: raw backend tokens map to display-friendly labels
 - **file_status_display_labels**: raw file status tokens map to display-friendly labels
+
+#### Waitlist (`rust/api_types/src/waitlist.rs`)
+- **computer_round_trips_through_str_and_serde**: `mac`/`linux`/`windows` agree across Display, FromStr, serde and the DB CHECK
+- **validate_normalises_email_and_keeps_required_fields**: email trimmed and lowercased for dedup
+- **validate_treats_blank_optionals_as_absent**: blank optional fields stored as NULL
+- **validate_keeps_valid_attribution**: valid UTM, user agent, language and landing path kept (trimmed)
+- **normalize_email_accepts_common_addresses / rejects_malformed_addresses / enforces_length_limits**: email shape and RFC length caps (64 local / 254 total)
+- **validate_rejects_bad_email_without_echoing_it**: error messages never contain the submitted email
+- **validate_requires_computer / validate_checks_consent_version**: required fields enforced
+- **utm_fields_are_length_capped_in_characters / user_agent_is_length_capped / language_must_look_like_a_bcp47_tag**: optional field caps
+- **optional_text_rejects_control_characters**: newline/NUL/escape rejected (log and CSV injection guard)
+- **referrer_strips_query_and_fragment / referrer_drops_userinfo_and_lowercases_scheme / referrer_rejects_non_http_and_malformed_values / referrer_length_cap_applies_after_stripping**: referrer privacy and shape rules
+- **landing_path_strips_query_and_requires_leading_slash**: landing path stored without query string; full URLs and `//host` rejected
+- **request_deserialises_with_only_required_fields / request_rejects_unknown_computer / response_shape_is_stable**: wire format
 
 ### Website
 

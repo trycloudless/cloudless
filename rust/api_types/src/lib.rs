@@ -25,3 +25,4 @@ pub mod scheduler;
 pub mod security_event;
 pub mod subscription;
 pub mod user;
+pub mod waitlist;
