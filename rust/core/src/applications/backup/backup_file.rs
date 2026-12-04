@@ -423,6 +423,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use crate::adapters::sqlite_local_index::SqliteLocalIndex;
+    use crate::model::app_error::AppError;
     use crate::ports::api::{
         ApiClientError, ApiResult, backup_config_api_port::BackupConfigApiPort,
         backup_job_api_port::BackupJobApiPort, chunk_api_port::ChunkApiPort,
@@ -431,7 +432,6 @@ mod tests {
         remote_storage_api_port::RemoteStorageApiPort, user_api_port::UserApiPort,
     };
     use api_types::error::ApiError;
-    use crate::model::app_error::AppError;
 
     #[derive(Clone)]
     struct MockStorage {
@@ -1338,7 +1338,8 @@ mod tests {
             file_version_idempotency_key(Uuid::now_v7(), &blind_index, Some(2));
         assert_ne!(key_a, key_different_config);
 
-        let key_none_base_version = file_version_idempotency_key(backup_config_id, &blind_index, None);
+        let key_none_base_version =
+            file_version_idempotency_key(backup_config_id, &blind_index, None);
         assert_ne!(key_a, key_none_base_version);
     }
 
