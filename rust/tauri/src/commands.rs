@@ -165,6 +165,8 @@ pub async fn login(
 ) -> TauriResult<LoginResponse> {
     tracing::info!("Login attempt for email: {}", request.email);
     *state.dek_cache.write().await = None;
+    // A recovery key shown to a previous session must never be confirmed by this one.
+    *state.pending_recovery.lock().await = None;
     Ok(cloudless_core::applications::user::application::login(&*state.env, request).await?)
 }
 
@@ -206,13 +208,11 @@ pub async fn setup_encryption(
 ) -> TauriResult<()> {
     tracing::info!("Setting up encryption (generating DEK)");
 
-    let dek = Dek::generate()?;
-
-    cloudless_core::applications::user::application::update_dek(
+    // Core refuses with Conflict if the account already has a password key, so a
+    // second setup can never replace the key existing backups are encrypted with.
+    let dek = cloudless_core::applications::user::application::setup_encryption(
         &*state.env,
-        dek.clone(),
         &request.password,
-        DekKeyType::Password,
     )
     .await?;
 
@@ -259,28 +259,65 @@ pub async fn unlock_encryption(
                 .subscription_api()
                 .get_subscription()
                 .await
-                .map(|s| s.limits.auto_backup_enabled)
-                .unwrap_or(false);
-
-            if allowed {
-                if let Err(e) = start_scheduler_internal(&state, &app_handle, dek, &settings).await
-                {
-                    tracing::warn!("Failed to auto-start backup scheduler: {}", e);
-                }
-            } else {
-                tracing::info!(
-                    "Auto-backup not permitted by subscription tier — disabling saved setting"
+                .map(|s| s.limits.auto_backup_enabled);
+            if let Err(e) = &allowed {
+                tracing::warn!(
+                    "Could not check subscription on unlock; keeping auto-backup setting: {}",
+                    e
                 );
-                let disabled = AutoBackupSettings {
-                    enabled: false,
-                    interval_minutes: settings.interval_minutes,
-                };
-                let _ = save_auto_backup_settings(&app_handle, &disabled);
+            }
+
+            match auto_backup_decision(allowed.map_err(|_| ())) {
+                AutoBackupDecision::Start => {
+                    if let Err(e) =
+                        start_scheduler_internal(&state, &app_handle, dek, &settings).await
+                    {
+                        tracing::warn!("Failed to auto-start backup scheduler: {}", e);
+                    }
+                }
+                AutoBackupDecision::Disable => {
+                    tracing::info!(
+                        "Auto-backup not permitted by subscription tier — disabling saved setting"
+                    );
+                    let disabled = AutoBackupSettings {
+                        enabled: false,
+                        interval_minutes: settings.interval_minutes,
+                    };
+                    if let Err(e) = save_auto_backup_settings(&app_handle, &disabled) {
+                        tracing::warn!("Failed to save disabled auto-backup setting: {}", e);
+                    }
+                }
+                AutoBackupDecision::KeepWithoutStarting => {}
             }
         }
     }
 
     Ok(())
+}
+
+/// What to do with a locally enabled auto-backup setting after unlock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoBackupDecision {
+    /// The subscription allows auto-backup: start the scheduler.
+    Start,
+    /// The subscription definitely does not allow it: turn the saved setting off.
+    Disable,
+    /// The subscription could not be checked (offline, server error): keep the saved
+    /// setting as it is, but do not start the scheduler this time.
+    KeepWithoutStarting,
+}
+
+/// Decide what to do with an enabled auto-backup setting given the subscription check.
+///
+/// Before this existed a failed check was treated as "not allowed" and silently turned
+/// the user's setting off, so one offline unlock lost their choice. Only a definite
+/// answer from the server may change the saved setting.
+pub(crate) fn auto_backup_decision(allowed: Result<bool, ()>) -> AutoBackupDecision {
+    match allowed {
+        Ok(true) => AutoBackupDecision::Start,
+        Ok(false) => AutoBackupDecision::Disable,
+        Err(()) => AutoBackupDecision::KeepWithoutStarting,
+    }
 }
 
 // ── Config commands ────────────────────────────────────────────────
@@ -516,7 +553,7 @@ pub async fn preview_backup_exclusions(
     )
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn update_backup_exclusions(
     state: State<'_, AppState>,
     id: uuid::Uuid,
@@ -1148,7 +1185,7 @@ pub async fn reauth_google_drive_storage(
         _ => {
             return Err(TauriError::from(
                 "Storage is not Google Drive — cannot reauth",
-            ))
+            ));
         }
     };
 
@@ -1325,7 +1362,7 @@ pub async fn reauth_onedrive_storage(
         _ => {
             return Err(TauriError::from(
                 "Storage is not Microsoft OneDrive — cannot reauth",
-            ))
+            ));
         }
     };
 
@@ -1744,7 +1781,7 @@ pub async fn check_interrupted_restore(
 
 /// Resumes an interrupted restore job; progress streams as "restore-progress",
 /// exactly like a new restore.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 #[tracing::instrument(skip(state, app_handle))]
 pub async fn resume_restore_command(
     state: State<'_, AppState>,
@@ -1766,7 +1803,7 @@ pub async fn resume_restore_command(
 }
 
 /// Closes an interrupted restore the user chose not to resume.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn discard_interrupted_restore_command(
     state: State<'_, AppState>,
     job_id: uuid::Uuid,
@@ -1852,7 +1889,7 @@ pub async fn resolve_standard_dir(app: tauri::AppHandle, dir: String) -> TauriRe
         "Desktop" => {
             return Err(TauriError::from(
                 "Desktop directory is not available on Android".to_string(),
-            ))
+            ));
         }
         "Documents" => path_resolver.document_dir(),
         "Pictures" => path_resolver.picture_dir(),
@@ -1996,7 +2033,7 @@ pub async fn open_checkout(
     Ok(checkout_id.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn get_checkout_status(
     state: State<'_, AppState>,
     checkout_id: String,
@@ -2234,33 +2271,46 @@ pub async fn skip_policy(
 
 // ── Recovery key commands ─────────────────────────────────────────
 
+/// Generate a recovery key and keep it in memory only.
+///
+/// Returns the display string for the UI to show. Nothing is stored on the server:
+/// the account's current recovery key (if any) stays valid until
+/// [`confirm_recovery_key`] succeeds. Calling this again replaces the pending key.
 #[tauri::command]
-#[tracing::instrument(skip(state))]
-pub async fn export_recovery_key(
+#[tracing::instrument(skip(state, request))]
+pub async fn begin_recovery_key(
     state: State<'_, AppState>,
-) -> TauriResult<ExportRecoveryKeyResponse> {
-    let dek = state
-        .dek_cache
-        .read()
-        .await
-        .clone()
-        .ok_or(TauriError::from("Encryption not unlocked."))?;
-
-    let display_string =
-        cloudless_core::applications::user::application::generate_recovery_key(&*state.env, &dek)
-            .await?;
-
-    tracing::info!("Recovery key exported");
-    Ok(ExportRecoveryKeyResponse {
-        recovery_key: display_string,
-    })
+    request: api_types::encryption::BeginRecoveryKeyRequest,
+) -> TauriResult<api_types::encryption::BeginRecoveryKeyResponse> {
+    if state.dek_cache.read().await.is_none() {
+        return Err(TauriError::from("Encryption not unlocked."));
+    }
+    let secret = cloudless_core::applications::user::application::new_recovery_secret()?;
+    let recovery_key = secret.to_display_string();
+    *state.pending_recovery.lock().await = Some(PendingRecoveryKey {
+        secret,
+        mode: request.mode,
+    });
+    tracing::info!(mode = ?request.mode, "Recovery key generated, awaiting confirmation");
+    Ok(api_types::encryption::BeginRecoveryKeyResponse { recovery_key })
 }
 
+/// Store the pending recovery key once the user has typed it back correctly.
+///
+/// A wrong value, or no pending key, returns a validation error and stores nothing.
+/// The pending key is kept after a failure (so the user can correct a typo or retry
+/// after a network error) and cleared only after a successful store.
 #[tauri::command]
-#[tracing::instrument(skip(state))]
-pub async fn rotate_recovery_key(
+#[tracing::instrument(skip(state, request))]
+pub async fn confirm_recovery_key(
     state: State<'_, AppState>,
-) -> TauriResult<ExportRecoveryKeyResponse> {
+    request: api_types::encryption::ConfirmRecoveryKeyRequest,
+) -> TauriResult<()> {
+    use cloudless_core::applications::user::application::store_recovery_key;
+
+    let mut pending = state.pending_recovery.lock().await;
+    let entry = check_pending_recovery(pending.as_ref(), &request.recovery_key)?;
+
     let dek = state
         .dek_cache
         .read()
@@ -2268,14 +2318,50 @@ pub async fn rotate_recovery_key(
         .clone()
         .ok_or(TauriError::from("Encryption not unlocked."))?;
 
-    let display_string =
-        cloudless_core::applications::user::application::generate_recovery_key(&*state.env, &dek)
-            .await?;
+    // On any error below, `pending` is left as it was: nothing new was stored and
+    // the user can retry. It is cleared only after the store succeeded.
+    store_recovery_key(&*state.env, &dek, &entry.secret, store_mode_for(entry.mode)).await?;
 
-    tracing::info!("Recovery key rotated");
-    Ok(ExportRecoveryKeyResponse {
-        recovery_key: display_string,
-    })
+    let mode = entry.mode;
+    *pending = None;
+    tracing::info!(mode = ?mode, "Recovery key confirmed and stored");
+    Ok(())
+}
+
+/// Check the retyped key against the pending one, before anything is stored.
+///
+/// No pending key, or a key that does not match, is a `Validation` error. Kept
+/// separate from the Tauri command so it can be unit-tested without app state.
+fn check_pending_recovery<'a>(
+    pending: Option<&'a PendingRecoveryKey>,
+    typed: &str,
+) -> TauriResult<&'a PendingRecoveryKey> {
+    let entry = pending.ok_or_else(|| TauriError::Validation {
+        message: "No recovery key is waiting to be confirmed. Start again.".to_string(),
+    })?;
+    cloudless_core::applications::user::application::confirm_recovery_secret(&entry.secret, typed)?;
+    Ok(entry)
+}
+
+/// Drop the pending recovery key without storing it. The account's existing
+/// recovery key, if any, is unaffected.
+#[tauri::command]
+#[tracing::instrument(skip(state))]
+pub async fn cancel_recovery_key(state: State<'_, AppState>) -> TauriResult<()> {
+    *state.pending_recovery.lock().await = None;
+    Ok(())
+}
+
+/// Map the UI's recovery-key mode onto core's store mode.
+fn store_mode_for(
+    mode: api_types::encryption::RecoveryKeyMode,
+) -> cloudless_core::applications::user::application::RecoveryKeyStoreMode {
+    use api_types::encryption::RecoveryKeyMode;
+    use cloudless_core::applications::user::application::RecoveryKeyStoreMode;
+    match mode {
+        RecoveryKeyMode::Create => RecoveryKeyStoreMode::CreateOnly,
+        RecoveryKeyMode::Replace => RecoveryKeyStoreMode::Replace,
+    }
 }
 
 #[tauri::command]
@@ -2906,5 +2992,87 @@ pub async fn is_start_at_login_enabled(app_handle: AppHandle) -> TauriResult<boo
     {
         let _ = app_handle;
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Subscription says auto-backup is allowed: start the scheduler.
+    #[test]
+    fn auto_backup_starts_when_subscription_allows_it() {
+        assert_eq!(auto_backup_decision(Ok(true)), AutoBackupDecision::Start);
+    }
+
+    /// Subscription definitely forbids auto-backup (e.g. after a downgrade): the saved
+    /// setting is turned off so the scheduler does not keep running.
+    #[test]
+    fn auto_backup_disabled_when_subscription_forbids_it() {
+        assert_eq!(auto_backup_decision(Ok(false)), AutoBackupDecision::Disable);
+    }
+
+    /// The check failed (offline, server error). We must not guess: keep the user's
+    /// saved setting and simply skip starting the scheduler this time.
+    #[test]
+    fn auto_backup_setting_kept_when_check_fails() {
+        assert_eq!(
+            auto_backup_decision(Err(())),
+            AutoBackupDecision::KeepWithoutStarting
+        );
+    }
+
+    use api_types::encryption::RecoveryKeyMode;
+
+    /// A pending key as `begin_recovery_key` would create it.
+    fn pending(mode: RecoveryKeyMode) -> PendingRecoveryKey {
+        PendingRecoveryKey {
+            secret: cloudless_core::applications::user::application::new_recovery_secret()
+                .expect("secret"),
+            mode,
+        }
+    }
+
+    /// Confirming when nothing is pending (app restarted, or cancelled) is a
+    /// validation error, so the command never reaches the store call.
+    #[test]
+    fn confirm_without_pending_key_is_validation_error() {
+        let result = check_pending_recovery(None, "CLRK-AAAA");
+        assert!(matches!(result, Err(TauriError::Validation { .. })));
+    }
+
+    /// A wrong retyped key is a validation error: the command stops before storing.
+    #[test]
+    fn confirm_with_wrong_key_is_validation_error() {
+        let entry = pending(RecoveryKeyMode::Create);
+        let other = pending(RecoveryKeyMode::Create);
+        let result = check_pending_recovery(Some(&entry), &other.secret.to_display_string());
+        assert!(matches!(result, Err(TauriError::Validation { .. })));
+    }
+
+    /// The right key passes and hands back the pending entry (with its mode) to be
+    /// stored.
+    #[test]
+    fn confirm_with_right_key_returns_entry() {
+        let entry = pending(RecoveryKeyMode::Replace);
+        let typed = entry.secret.to_display_string();
+        let result = check_pending_recovery(Some(&entry), &typed);
+        assert!(matches!(result, Ok(e) if e.mode == RecoveryKeyMode::Replace));
+    }
+
+    /// UI recovery-key modes map onto the matching core store modes. Create must map
+    /// to CreateOnly so it can never overwrite an existing key.
+    #[test]
+    fn recovery_store_mode_mapping() {
+        use api_types::encryption::RecoveryKeyMode;
+        use cloudless_core::applications::user::application::RecoveryKeyStoreMode;
+        assert_eq!(
+            store_mode_for(RecoveryKeyMode::Create),
+            RecoveryKeyStoreMode::CreateOnly
+        );
+        assert_eq!(
+            store_mode_for(RecoveryKeyMode::Replace),
+            RecoveryKeyStoreMode::Replace
+        );
     }
 }

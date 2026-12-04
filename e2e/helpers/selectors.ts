@@ -58,8 +58,18 @@ export const Selectors = {
   tabPreferences: "button=Preferences",
 
   // ── Settings — Security ───────────────────────────────────────────
-  exportRecoveryKeyButton: "button=Save Recovery Key",
-  rotateRecoveryKeyButton: "button=Rotate Recovery Key",
+  // Only one of these is shown: Create when the account has no recovery key,
+  // Replace when it has one. There is no "Show" action.
+  createRecoveryKeyButton: "button=Create Recovery Key",
+  replaceRecoveryKeyButton: "button=Replace Recovery Key",
+
+  // ── Recovery key flow (setup wizard, unlock nudge, Settings) ──────
+  recoveryKeyValue: '[data-testid="recovery-key-value"]',
+  recoveryAckCannotRecover: 'input[aria-label="I understand that CloudLess cannot recover this key"]',
+  recoveryAckCannotReset: 'input[aria-label="I understand that CloudLess cannot reset my encryption password"]',
+  recoveryContinueButton: "button=I've saved it, continue",
+  recoveryConfirmInput: 'textarea[aria-label="Confirm recovery key"]',
+  recoveryConfirmSubmit: "button=Confirm and save",
   changePasswordButton: "button=Change Password",
 
   // ── Settings — Data (Retention & GC) ──────────────────────────────
@@ -97,6 +107,7 @@ export const Headings = {
   // Setup wizard
   beforeYouContinue: "Before you continue",
   setEncryptionPassword: "Set Encryption Password",
+  saveRecoveryKey: "Save Your Recovery Key",
   encryptionReady: "Encryption is ready on this device.",
   registerDevice: "Register Device",
   configureStorage: "Choose backup storage",
@@ -293,6 +304,38 @@ export async function acceptPendingPoliciesIfShown(timeout = 60000): Promise<voi
       timeoutMsg: `Did not reach "${Headings.setEncryptionPassword}" after resolving pending policies`,
     }
   );
+}
+
+/**
+ * Completes the recovery key flow shown on screen: reads the key from
+ * `[data-testid=recovery-key-value]`, ticks both acknowledgements, types the key
+ * back and confirms. Returns the key so a spec can use it later (e.g. recovery unlock).
+ * The key is stored only after this confirmation, never when it is first shown.
+ */
+export async function completeRecoveryKeyFlow(): Promise<string> {
+  const keyEl = await $(Selectors.recoveryKeyValue);
+  await keyEl.waitForDisplayed({ timeout: 30000, timeoutMsg: "Recovery key was not shown" });
+  const recoveryKey = (await keyEl.getText()).trim();
+
+  // Continue stays disabled until both acknowledgements are ticked.
+  await (await $(Selectors.recoveryAckCannotRecover)).click();
+  await (await $(Selectors.recoveryAckCannotReset)).click();
+  await clickButton("I've saved it, continue");
+
+  await fillField(Selectors.recoveryConfirmInput, recoveryKey);
+  await clickButton("Confirm and save");
+
+  // Success screen, then Done moves on.
+  await clickButton("Done");
+  return recoveryKey;
+}
+
+/**
+ * Setup wizard step 2: wait for the recovery key step and complete it.
+ */
+export async function completeRecoveryKeyStep(): Promise<string> {
+  await waitForHeading(Headings.saveRecoveryKey);
+  return completeRecoveryKeyFlow();
 }
 
 /**

@@ -116,6 +116,32 @@ pub struct BackedUpFile {
     pub versions: Vec<FileVersionSummary>,
 }
 
+impl FileVersionStatus {
+    /// Whether a version in this status can be restored: its upload finished (and
+    /// was possibly verified), or it came back from the bin. Uploading, failed,
+    /// binned and deleted versions are not restorable (N3).
+    pub fn is_restorable(&self) -> bool {
+        matches!(
+            self,
+            FileVersionStatus::UploadCompleted
+                | FileVersionStatus::VerifiedOnRemoteStorage
+                | FileVersionStatus::Restored
+        )
+    }
+}
+
+impl BackedUpFile {
+    /// The newest version that can be restored (N2): highest version number among
+    /// restorable versions, whatever order the list arrives in. `None` when no
+    /// version is restorable yet (for example, the only version is still uploading).
+    pub fn latest_restorable_version(&self) -> Option<&FileVersionSummary> {
+        self.versions
+            .iter()
+            .filter(|v| v.status.is_restorable())
+            .max_by_key(|v| v.version)
+    }
+}
+
 // ── Recovery types ─────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,4 +208,81 @@ pub struct ListBinVersionsRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListBinVersionsResponse {
     pub files: Vec<BackedUpFile>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    /// A version summary with the given number and status.
+    fn version(number: u32, status: FileVersionStatus) -> FileVersionSummary {
+        FileVersionSummary {
+            version_id: Uuid::now_v7(),
+            version: number,
+            size: 10,
+            status,
+            created_at: Utc.with_ymd_and_hms(2026, 1, 1, 0, number, 0).unwrap(),
+        }
+    }
+
+    /// A file with the given versions, in the given order.
+    fn file(versions: Vec<FileVersionSummary>) -> BackedUpFile {
+        BackedUpFile {
+            file_id: Uuid::now_v7(),
+            encrypted_name: Vec::new(),
+            name_nonce: Vec::new(),
+            blind_index: Vec::new(),
+            path: "/a.txt".to_string(),
+            size: 10,
+            file_updated_at: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+            versions,
+        }
+    }
+
+    /// The UI used `versions.last()`, which is the OLDEST version when the server
+    /// sends newest first. The helper must return the highest version number
+    /// whatever the order.
+    #[test]
+    fn newest_first_input_returns_highest_version() {
+        let f = file(vec![
+            version(3, FileVersionStatus::VerifiedOnRemoteStorage),
+            version(2, FileVersionStatus::UploadCompleted),
+            version(1, FileVersionStatus::UploadCompleted),
+        ]);
+        assert_eq!(f.latest_restorable_version().map(|v| v.version), Some(3));
+    }
+
+    /// A newer version that is still uploading (or failed) is skipped: restore
+    /// uses the newest version that is actually complete.
+    #[test]
+    fn incomplete_newer_version_is_skipped() {
+        let f = file(vec![
+            version(1, FileVersionStatus::UploadCompleted),
+            version(2, FileVersionStatus::UploadFailed("network".to_string())),
+            version(3, FileVersionStatus::Uploading),
+        ]);
+        assert_eq!(f.latest_restorable_version().map(|v| v.version), Some(1));
+    }
+
+    /// Only an uploading version ⇒ nothing to restore.
+    #[test]
+    fn uploading_only_returns_none() {
+        let f = file(vec![version(1, FileVersionStatus::Uploading)]);
+        assert!(f.latest_restorable_version().is_none());
+    }
+
+    /// Restorable statuses: completed, verified and back-from-bin. Everything else
+    /// (uploading, failed, verify failed, in bin, deleted) is not.
+    #[test]
+    fn restorable_statuses() {
+        assert!(FileVersionStatus::UploadCompleted.is_restorable());
+        assert!(FileVersionStatus::VerifiedOnRemoteStorage.is_restorable());
+        assert!(FileVersionStatus::Restored.is_restorable());
+        assert!(!FileVersionStatus::Uploading.is_restorable());
+        assert!(!FileVersionStatus::UploadFailed(String::new()).is_restorable());
+        assert!(!FileVersionStatus::VerifiedOnRemoteStorageFailed(String::new()).is_restorable());
+        assert!(!FileVersionStatus::MovedToBin.is_restorable());
+        assert!(!FileVersionStatus::Deleted.is_restorable());
+    }
 }

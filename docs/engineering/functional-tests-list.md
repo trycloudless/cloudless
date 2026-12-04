@@ -1,6 +1,6 @@
 # Functional Test Cases
 
-> Last updated: 2026-12-04 (e2e_concurrent_backup_jobs_share_storage_then_restore_both is now `#[ignore]` and runs in CI against a third API server with `BILLING_MODE=disabled`)
+> Last updated: 2026-12-04 (UX-2 run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
 > All test suites listed by layer and file. Update this file whenever tests are added or removed.
 
 ---
@@ -15,7 +15,7 @@ This section maps supported product features to the tests that currently protect
 | Email verification flow | Partial | Tauri commands and API application exist; signup E2E relies on test auto-verification |
 | Policy consent and policy skipping | Covered | `rust/api_server/src/core/policy/application.rs` (create, update, list, version CRUD, pending, accept, skip, checkout gate), `rust/api_server/src/infra/psql/pg_policy_repo.rs`; no UI E2E |
 | Encryption password setup and unlock | Covered | `signup.e2e.ts`, `signup-wizard.e2e.ts`, `navigation.e2e.ts`, user application tests |
-| Recovery key export and recovery unlock | Partial | Settings E2E opens export modal; core recovery key and recovery unlock tests cover cryptography and app flow |
+| Recovery key creation and recovery unlock | Covered (create/confirm); recovery unlock still Partial | Wizard E2E creates and confirms the key by retyping (stored only after confirmation); Settings E2E covers Replace confirmation, mismatch rejection and cancel; core `store_recovery_key`/`confirm_recovery_secret` and Tauri pending-key tests; recovery unlock covered by core tests only |
 | Encryption password change | Partial | Settings E2E opens dialog; user application tests cover password rotation behavior |
 | Device registration and device limits | Covered | signup wizard E2E, local storage wizard E2E, `e2e_tier_gate_enforcement`, local device unit tests |
 | Mobile device resolution and confirmation | Not covered | Tauri commands exist; no automated tests listed |
@@ -77,7 +77,7 @@ This section maps supported product features to the tests that currently protect
 ### Login Flow (`login.e2e.ts`)
 - **should display the login form by default**: verifies email, password, submit fields render; name field absent
 - **should show error for invalid credentials**: verifies error message appears on bad login
-- **should successfully login with valid credentials**: signs up, logs in, lands on Unlock Encryption screen
+- **should successfully login with valid credentials**: signs up, sets the encryption password, completes the recovery key step, logs in, lands on Unlock Encryption screen
 - **should toggle from login to signup**: toggle button switches heading and reveals name field
 
 ### Signup Flow (`signup.e2e.ts`)
@@ -86,10 +86,10 @@ This section maps supported product features to the tests that currently protect
 - **should successfully sign up and reach encryption setup**: full signup routes to Set Encryption Password
 
 ### Signup Wizard (`signup-wizard.e2e.ts`)
-- **should complete the entire signup wizard end to end**: 5-step wizard: account creation → encryption setup → device registration → storage configuration → backup setup; lands on Dashboard
+- **should complete the entire signup wizard end to end**: 6-step flow: account creation → encryption setup → recovery key (shown, both acknowledgements ticked, confirmed by retyping, stored only after confirmation) → device registration → storage configuration → backup setup; lands on Dashboard
 
 ### Local Filesystem Storage Wizard (`local-storage-wizard.e2e.ts`)
-- **should complete the full signup wizard with local storage**: same 5-step wizard using Local Filesystem storage instead of S3
+- **should complete the full signup wizard with local storage**: same 6-step flow (including the recovery key step) using Local Filesystem storage instead of S3
 - **should show the local storage in the dashboard**: verifies dashboard loads Quick Actions and Start Backup after local storage onboarding
 - **should start and complete a backup to local storage**: triggers the quick backup button and waits for Running/Completed/uploaded state
 - **should show local filesystem storage type in Settings**: navigates to Settings > Storage and verifies E2E Local Storage / Local Filesystem appears
@@ -174,9 +174,10 @@ This section maps supported product features to the tests that currently protect
 - **should display encryption info section**: "AES-256-GCM" / "Encryption" text present
 - **should show non-zero byte metrics when files have been backed up**: Original data and Storage used are non-zero
 - **should mask device IDs (not show full UUIDs in primary view)**: masked format (…) used for device IDs
-- **should display the Save Recovery Key button**: export recovery key button rendered
+- **should offer Replace (not Show) for the wizard-created recovery key**: Replace Recovery Key shown; Create and Show absent
 - **should display the Change Password button**: change password button rendered
-- **should open and close export recovery key modal**: modal shows recovery key, Copy/Download buttons, disabled Continue until checkbox; closes cleanly
+- **should ask before replacing the recovery key, and cancel keeps it**: Replace opens an `aria-modal` confirmation; Cancel closes it and Replace is still offered
+- **should show a new key but store nothing until it is retyped**: new `CLRK-` key shown with Download; Continue disabled until both acknowledgements are ticked; a wrong retyped key is rejected inline; Escape closes the dialog and the old key is kept
 - **should open and close change password dialog**: dialog shows Current/New Password fields; closes cleanly
 
 #### Retention Tab
@@ -195,7 +196,7 @@ This section maps supported product features to the tests that currently protect
 ### Backup Config Management (`backup-config-management.e2e.ts`)
 - **should rename a backup config**: clicks config name, enters new name, saves, verifies new name appears
 - **should toggle a backup config off then back on**: two-step confirm flow to disable then re-enable; verifies "Disabled" badge
-- **should update the cleanup policy on a backup config**: opens Edit inline form, checks "Delete after" checkbox, enters 7 days, saves, verifies persisted
+- **should update the cleanup policy on a backup config**: opens Edit inline form, checks "Delete after" checkbox, enters 7 days, saves, accepts the "Confirm cleanup" dialog when it appears (turning cleanup on or shortening it), verifies persisted
 
 ### Navigation (`navigation.e2e.ts`)
 - **should navigate to Files**: Files heading appears after sidebar click
@@ -363,6 +364,10 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **test_list_devices_by_platform_success / failure**: platform-filtered device list
 - **test_list_all_devices_success / failure**: all devices for user
 - **test_toggle_backup_config_success / failure**: enable/disable config
+- **test_validate_cleanup_days_bounds**: delete-after days must be 1 to 3650
+- **test_validate_cleanup_type_no_cleanup_is_always_ok**: NoCleanup needs no days check
+- **test_create_backup_config_rejects_invalid_cleanup_days_before_api**: an out-of-range value is rejected before the server is called
+- **test_update_cleanup_type_validates_days**: editing the policy uses the same rule
 
 #### User Application (`rust/core/src/applications/user/application.rs`)
 - **test_create_user_success / failure**: user creation happy/sad path
@@ -371,7 +376,20 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **test_login_returns_tokens**: login response includes access + refresh tokens
 - **test_login_returns_user_info**: login response includes user metadata
 - **test_update_dek_success / failure**: DEK storage happy/sad path
-- **test_generate_recovery_key_success / api_failure**: recovery key generation
+- **test_new_recovery_secret_stores_nothing**: generating a recovery secret makes no API call
+- **test_confirm_recovery_secret_exact_match / normalises_formatting**: the retyped key matches with or without dashes, spaces or case differences
+- **test_confirm_recovery_secret_rejects_other_key / rejects_malformed_input**: a different or malformed key is a validation error
+- **test_constant_time_eq**: the comparison helper is correct for equal, different and different-length inputs
+- **test_store_recovery_key_create_only_when_none_exists**: CreateOnly stores when the account has no recovery key
+- **test_store_recovery_key_create_only_conflicts_and_keeps_old_key**: CreateOnly with an existing key returns Conflict and does not store
+- **test_store_recovery_key_create_only_propagates_check_error**: a failed existence check is returned and nothing is stored
+- **test_store_recovery_key_replace_swaps_key**: Replace stores the new key; the old key stops working only then
+- **test_store_recovery_key_api_failure**: a failed store is returned as an error
+- **test_setup_encryption_stores_new_dek_when_none_exists**: setup stores a DEK when no password key exists
+- **test_setup_encryption_conflicts_when_key_exists**: setup with an existing password key returns Conflict and keeps the original key
+- **test_setup_encryption_propagates_check_error**: a failed existence check is returned and nothing is stored
+- **test_setup_encryption_rejects_short_password**: setup rejects an 11-character password
+- **test_change_password_rejects_short_password_and_keeps_old**: change password rejects 11 characters and the old password still unlocks
 - **test_unlock_with_recovery_key_success**: correct phrase decrypts DEK
 - **test_unlock_with_recovery_key_invalid_format**: malformed phrase rejected
 - **test_unlock_with_recovery_key_wrong_key**: wrong phrase fails decryption
@@ -406,7 +424,12 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **empty_candidates_skips_log_call**: no log API call when no candidates
 - **deletes_file_and_logs_to_server**: file deleted from disk; deletion logged
 - **server_log_failure_does_not_abort_cleanup**: partial failure does not stop cleanup
-- **nonexistent_file_counts_as_already_freed**: missing file treated as already deleted
+- **nonexistent_file_is_not_counted_as_freed**: a file already gone frees no bytes in the report
+- **file_changed_after_indexing_is_kept**: a file whose size changed since it was backed up is not deleted
+- **file_with_same_size_but_different_mtime_is_kept**: a same-size file with a new modified time is not deleted
+- **bytes_freed_counts_only_files_actually_removed**: freed bytes count only files really deleted
+- **stored_zero_days_behaves_as_one_day**: a stored 0 (from before the minimum) waits 1 day
+- **effective_cleanup_days_maps_zero_to_one**: the 0 to 1 mapping
 
 #### Index Recovery (`rust/core/src/applications/backup/recovery.rs`)
 - **test_recovery_empty_remote**: empty remote state produces empty index
@@ -463,6 +486,9 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **test_restore_file_selection_construction**: RestoreFileSelection built with correct fields
 - **test_skip_existing_local_file_only_for_skip_if_exists_and_existing**: a local restore with SkipIfExists skips only when the destination already exists
 - **test_skip_existing_local_file_never_for_overwrite_or_keep_both**: Overwrite and KeepBoth never skip, whether or not the destination exists
+- **version_chunks_cover_size_requires_exact_sum**: a version's chunks must add up exactly to its size
+- **size_mismatch_fails_file_without_touching_destination**: an incomplete version fails with "Backup of this version is incomplete" and writes nothing
+- **matching_size_restores_file**: a complete version still restores
 
 #### Restore Resume (`rust/core/src/applications/restore/resume.rs`)
 - **destination_round_trips_every_variant**: every destination stored on a job maps back to the same `RestoreDestination`
@@ -610,6 +636,21 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 
 ### Tauri
 
+#### Commands (`rust/tauri/src/commands.rs`)
+- **auto_backup_starts_when_subscription_allows_it**: unlock starts auto-backup when the subscription allows it
+- **auto_backup_disabled_when_subscription_forbids_it**: auto-backup is turned off when the subscription does not allow it
+- **auto_backup_setting_kept_when_check_fails**: a failed subscription check keeps the setting and does not start auto-backup
+- **confirm_without_pending_key_is_validation_error**: confirming with no pending recovery key is a validation error
+- **confirm_with_wrong_key_is_validation_error**: a wrong retyped key is a validation error (nothing is stored)
+- **confirm_with_right_key_returns_entry**: the right key returns the pending entry to store
+- **recovery_store_mode_mapping**: UI Create/Replace map to core CreateOnly/Replace
+
+#### Command Argument Lint (`rust/tauri/src/command_args_lint.rs`)
+- **all_commands_with_multi_word_args_use_snake_case**: every command with a multi-word argument has `rename_all = "snake_case"`
+- **flags_multi_word_arg_without_rename / accepts_multi_word_arg_with_rename**: the scanner flags and accepts the right commands
+- **ignores_single_word_and_injected_args**: single-word and Tauri-injected arguments need no rename
+- **split_signature_respects_generics**: commas inside generic types do not split parameters
+
 #### Google Drive OAuth (`rust/tauri/src/google_auth.rs`)
 - **token_form_omits_secret_when_absent**: token exchange is PKCE-only when no client secret is configured
 - **token_form_includes_secret_when_present**: configured client secret is sent (Google requires it for Desktop app clients)
@@ -619,6 +660,56 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **drive_scope_absent_field_is_not_missing**: a token response with no `scope` field is not blocked
 
 ### Desktop UI (Leptos)
+
+#### Tauri Client Errors (`rust/leptos_ui/src/components/common.rs`)
+- **conflict_code_parses_to_conflict_variant**: `{"code":"conflict"}` parses to `TauriClientError::Conflict`
+- **conflict_user_message_is_the_server_message**: Conflict shows the server's message
+- **existing_codes_still_parse**: the other error codes still parse
+
+#### Recovery Key Flow (`rust/leptos_ui/src/components/recovery_key_flow.rs`)
+- **ack_complete_requires_all_three**: confirm stays disabled until both acknowledgements are ticked and a key is typed
+- **typed_key_present_ignores_whitespace_only**: whitespace alone does not count as a typed key
+
+#### Setup Wizard and Unlock (`setup_wizard.rs`, `encryption_setup.rs`, `auth/unlock_form.rs`, `settings_view.rs`)
+- **steps_and_indices_agree**: the wizard shows 5 steps with the recovery key straight after the encryption password
+- **only_conflict_routes_to_unlock**: an "already set up" Conflict from encryption setup routes to unlock; other errors stay on the form
+- **min_len_label_matches_shared_rule**: the length checklist label names the shared minimum
+- **recovery_check_outcome_never_guesses**: after unlock, no key shows the create screen, a failed check shows Retry, never a guess
+- **change_password_after_recovery_uses_shared_rule**: the post-recovery password form uses the 12-character rule
+- **action_follows_status_and_never_guesses**: Settings offers Create or Replace from the recovery key status, and nothing while the check is pending or failed
+
+#### Policy Gates (`auth/policy_acceptance.rs`, `main_layout/checkout_policy_modal.rs`)
+- **empty_list_proceeds_to_the_right_phase**: with nothing to accept, the login gate continues to the next phase
+- **pending_policies_are_reviewed**: pending policies are shown; a failed load shows the error with Retry and never skips the gate
+- **no_policy_proceeds**: checkout continues when no policy is pending
+- **pending_policy_is_shown**: a pending checkout policy is shown; a failed load shows the error
+
+#### Load Errors (`state.rs`, `auth/unlock_form.rs`, `load_error_lint_tests.rs`)
+- **failed_load_is_not_empty / ready_empty_list_is_empty / loading_is_neither_empty_nor_failed**: `LoadState` keeps "couldn't load" apart from "nothing here"
+- **configs_load_error_names_reason_and_retry**: a failed config load after unlock names the reason and offers Retry
+- **load_sites_surface_errors**: Files, Backups, Dashboard and Settings load sites have no `if let Ok(` and use `LoadState` or a load error
+- **dashboard_status_and_stats_surface_errors**: the same for the protection status bar, stats row and quick actions
+
+#### Dashboard Protection Status (`main_layout/dashboard.rs`)
+- **no_config_on_this_device_is_not_set_up**: no folder on this device shows "not set up"
+- **config_without_success_is_never_backed_up**: a folder with no successful backup is not shown as protected
+- **failure_after_success_needs_attention**: a newer failure turns the bar amber with "Last successful backup"
+- **completed_with_errors_needs_attention**: completed with errors needs attention
+- **other_devices_jobs_are_ignored**: other devices' folders and jobs do not count
+- **success_on_one_folder_does_not_hide_failure_on_another**: one healthy folder never hides another's failure
+- **newer_success_is_healthy_and_running_wins**: a newer success is healthy; a running job shows as running
+
+#### Backup Outcome Panel (`main_layout/backup_outcome_panel.rs`)
+- **completed_with_errors_is_visible_and_amber**: "Completed with errors" stays on screen in amber with the failed count
+- **cleanup_after_completion_keeps_outcome**: the cleanup event does not hide the outcome
+- **failure_is_red_and_flags_expired_login**: a failure is red; an expired storage login offers "Reconnect storage"
+- **running_up_to_date_and_hidden**: running and up-to-date states, and counters reset on a new run
+
+#### Cleanup Policy Settings (`main_layout/settings_view.rs`)
+- **parse_cleanup_days_rejects_bad_input**: blank, text, 0 and values over 3650 are inline errors, never a silent 30
+- **confirmation_only_when_files_go_sooner**: turning cleanup on or lowering the days asks for confirmation; turning it off or raising it does not
+- **confirm_body_names_folder_and_days**: the confirmation names the folder and the delay
+- **stored_zero_label_asks_for_update**: a stored 0 reads "Minimum is 1 day; please update"
 
 #### Interrupted Restore Banner (`rust/leptos_ui/src/components/main_layout/interrupted_restore_banner.rs`)
 - **message_lists_files_and_size**: the banner names the number of pending files (plural) and their formatted size
@@ -634,6 +725,13 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **images_keep_only_alt_text**: images are not loaded; only their alt text is shown
 
 ### API Types
+
+#### Encryption Password Rule (`rust/api_types/src/encryption.rs`)
+- **empty_password_is_rejected / eleven_chars_is_rejected / twelve_chars_is_accepted**: 12-character minimum
+- **counts_characters_not_bytes / twelve_emoji_is_accepted**: characters are counted, not bytes
+- **surrounding_spaces_count**: spaces are not trimmed
+- **error_message_names_the_minimum**: the message names the minimum
+- **recovery_key_mode_serialises_as_snake_case**: recovery key mode JSON is `create` / `replace`
 
 #### File Filter (`rust/api_types/src/file_filter.rs`)
 - **hides_macos_artifacts**: .DS_Store, .localized, etc. filtered
@@ -668,9 +766,29 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **test_tier_change_reason_roundtrip / from_str_invalid**: parse + display roundtrip
 - **test_tier_usage_under/at/over_limit / unlimited**: usage limit enforcement
 
+#### Backup Cleanup Days (`rust/api_types/src/backup_config.rs`)
+- **validate_cleanup_days_accepts_bounds_and_rejects_outside**: 1 and 3650 pass; 0 and 3651 fail
+- **cleanup_days_error_message_is_user_facing**: the error reads "Delete-after days must be between 1 and 3650"
+- **cleanup_type_validate_only_checks_days_when_enabled**: NoCleanup always passes
+
+#### Restorable Versions (`rust/api_types/src/remote_file_version.rs`)
+- **newest_first_input_returns_highest_version**: the latest version is picked by number, not list order
+- **incomplete_newer_version_is_skipped**: a newer version still uploading is skipped for an older complete one
+- **uploading_only_returns_none**: no complete version means nothing to restore
+- **restorable_statuses**: only uploaded, verified and restored versions can be restored
+
 #### Backup Job Status (`rust/api_types/src/backup_job.rs`)
 - **job_status_display_labels**: raw backend tokens map to display-friendly labels
 - **file_status_display_labels**: raw file status tokens map to display-friendly labels
+
+### Shared UI
+
+#### Dialog (`rust/shared_ui/src/dialog.rs`)
+- **tab_on_last_wraps_to_first / shift_tab_on_first_wraps_to_last**: Tab stays inside an open dialog
+- **middle_elements_use_browser_default / single_element_keeps_focus / no_focusable_elements**: focus-trap edge cases
+- **focus_outside_is_pulled_in**: focus outside the dialog is moved into it
+- **focusable_selector_covers_dialog_controls**: the focus selector includes enabled buttons, inputs and textareas, links and tabbable elements
+- **title_ids_are_unique**: each dialog gets its own `aria-labelledby` id
 
 ### Website
 

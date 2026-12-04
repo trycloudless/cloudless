@@ -1,3 +1,4 @@
+use super::backup_outcome_panel::{BackupOutcomePanel, PanelState, panel_state};
 use crate::components::common::{
     file_basename, format_local_datetime, format_local_datetime_sec, tauri_invoke,
     tauri_invoke_no_args, tauri_invoke_with_args,
@@ -17,6 +18,7 @@ use api_types::restore_job::{
 };
 use leptos::prelude::*;
 use serde::Serialize;
+use shared_ui::display::LoadError;
 use uuid::Uuid;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -205,28 +207,41 @@ pub fn BackupView(#[prop(default = "backups")] initial_tab: &'static str) -> imp
 
     let configs: RwSignal<Vec<DecryptedBackupConfigWithRemoteStorage>> = RwSignal::new(Vec::new());
     let loading: RwSignal<bool> = RwSignal::new(true);
+    // Set when the config load fails, so the tab shows the error with Retry instead
+    // of "No folders are being protected yet".
+    let load_error: RwSignal<Option<String>> = RwSignal::new(None);
 
-    // Fetch all backup configs for the user
+    // Fetch all backup configs for the user (on unlock and on Retry).
+    let load_configs = move || {
+        loading.set(true);
+        load_error.set(None);
+        spawn_local(async move {
+            let result = tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
+                "list_all_backup_configs",
+            )
+            .await;
+            match LoadState::from_result(result.map_err(|e| {
+                leptos::logging::warn!("BackupView: failed to load configs: {}", e);
+                format!("Couldn't load your backups. {}", e.user_message())
+            })) {
+                LoadState::Ready(resp) => {
+                    let _ = configs.try_set(resp);
+                }
+                LoadState::Failed(message) => {
+                    let _ = load_error.try_set(Some(message));
+                }
+                LoadState::Loading => {}
+            }
+            let _ = loading.try_set(false);
+        });
+    };
     Effect::new(move || {
         if !is_unlocked.get() {
             return;
         }
-        spawn_local(async move {
-            match tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
-                "list_all_backup_configs",
-            )
-            .await
-            {
-                Ok(resp) => {
-                    configs.set(resp);
-                }
-                Err(e) => {
-                    leptos::logging::warn!("BackupView: failed to load configs: {}", e);
-                }
-            }
-            loading.set(false);
-        });
+        load_configs();
     });
+    let retry_configs = Callback::new(move |_: ()| load_configs());
 
     let tabs = vec![("backups", "Backups"), ("reports", "Reports")];
 
@@ -256,7 +271,7 @@ pub fn BackupView(#[prop(default = "backups")] initial_tab: &'static str) -> imp
             // Tab content
             {move || match active_tab.get() {
                 "reports" => view! { <ReportsTab configs=configs /> }.into_any(),
-                _ => view! { <BackupsTab configs=configs loading=loading session=session /> }.into_any(),
+                _ => view! { <BackupsTab configs=configs loading=loading load_error=load_error on_retry=retry_configs session=session /> }.into_any(),
             }}
         </div>
     }
@@ -268,22 +283,18 @@ pub fn BackupView(#[prop(default = "backups")] initial_tab: &'static str) -> imp
 fn BackupsTab(
     configs: RwSignal<Vec<DecryptedBackupConfigWithRemoteStorage>>,
     loading: RwSignal<bool>,
+    /// Why the config load failed, if it did.
+    load_error: RwSignal<Option<String>>,
+    /// Reload the configs after a failure.
+    on_retry: Callback<()>,
     session: ReadSignal<SessionInfo>,
 ) -> impl IntoView {
     let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
-    let (backup_progress, _) = use_context::<BackupProgressSignal>().unwrap();
 
     view! {
         <div>
-            // Show backup progress panel while running or just completed
-            {move || {
-                let bp = backup_progress.get();
-                if bp.is_running || bp.phase == "Completed" {
-                    view! { <BackupProgressPanel /> }.into_any()
-                } else {
-                    ().into_any()
-                }
-            }}
+            // Live progress while running; the result panel after it ends (until dismissed).
+            <BackupProgressPanel />
 
             // Config cards — show ALL configs (active + disabled)
             {move || {
@@ -304,6 +315,10 @@ fn BackupsTab(
                             }).collect_view()}
                         </div>
                     }.into_any();
+                }
+
+                if let Some(message) = load_error.get() {
+                    return view! { <LoadError message=message on_retry=on_retry /> }.into_any();
                 }
 
                 let mut cfgs = configs.get();
@@ -1207,29 +1222,9 @@ fn BackupProgressPanel() -> impl IntoView {
 
     move || {
         let bp = backup_progress.get();
-        if !bp.is_running && bp.phase != "Completed" {
-            return ().into_any();
-        }
-
-        // Completed with zero files — show a clean "up to date" message instead
-        // of an empty progress bar with 0/0 stats
-        if !bp.is_running && bp.phase == "Completed" && bp.total_files == 0 {
-            return view! {
-                <div class="glass bg-surface border border-border rounded-2xl p-4 md:p-6 mb-6">
-                    <div class="flex items-center gap-3">
-                        <div class="w-10 h-10 rounded-xl bg-success-tint flex items-center justify-center flex-shrink-0">
-                            <svg class="w-5 h-5 text-success" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                <path d="M22 11.08V12a10 10 0 11-5.93-9.14"/>
-                                <polyline points="22 4 12 14.01 9 11.01"/>
-                            </svg>
-                        </div>
-                        <div>
-                            <span class="font-semibold">"All files are up to date"</span>
-                            <p class="text-xs text-text-secondary">"No new or modified files found since the last backup."</p>
-                        </div>
-                    </div>
-                </div>
-            }.into_any();
+        // Anything but a running backup is the result panel's job (or nothing).
+        if panel_state(&bp) != PanelState::Running {
+            return view! { <BackupOutcomePanel /> }.into_any();
         }
 
         let overall_pct = if bp.total_files > 0 {

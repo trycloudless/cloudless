@@ -1,10 +1,12 @@
-use crate::components::common::tauri_invoke;
+use crate::components::common::{TauriClientError, tauri_invoke};
 use crate::state::*;
+use api_types::encryption::{MIN_ENCRYPTION_PASSWORD_CHARS, validate_new_encryption_password};
 use leptos::prelude::*;
 use serde::Serialize;
 use wasm_bindgen_futures::spawn_local;
 
-const MIN_PASSWORD_LEN: usize = 12;
+/// Shared minimum (characters, not bytes) for a new encryption password.
+const MIN_PASSWORD_LEN: usize = MIN_ENCRYPTION_PASSWORD_CHARS;
 
 #[derive(Debug, Clone, Serialize)]
 struct SetupEncryptionRequest {
@@ -15,6 +17,7 @@ struct SetupEncryptionRequest {
 pub fn EncryptionSetup() -> impl IntoView {
     let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
     let (_, set_session) = use_context::<SessionSignal>().unwrap();
+    let auth_mode = use_context::<AuthModeSignal>();
 
     let (password, set_password) = signal(String::new());
     let (confirm, set_confirm) = signal(String::new());
@@ -35,10 +38,8 @@ pub fn EncryptionSetup() -> impl IntoView {
             return;
         }
 
-        if pw.len() < MIN_PASSWORD_LEN {
-            set_error.set(Some(format!(
-                "Password must be at least {MIN_PASSWORD_LEN} characters"
-            )));
+        if let Err(rule) = validate_new_encryption_password(&pw) {
+            set_error.set(Some(rule.to_string()));
             return;
         }
 
@@ -53,10 +54,22 @@ pub fn EncryptionSetup() -> impl IntoView {
                     let _ = set_session.try_update(|s| {
                         s.encryption_ready_banner = true;
                     });
-                    let _ = set_phase.try_set(AppPhase::Setup(SetupStep::Device));
+                    // The recovery key step is next and cannot be skipped.
+                    let _ = set_phase.try_set(AppPhase::Setup(SetupStep::RecoveryKey));
                     return;
                 }
                 Err(e) => {
+                    // Encryption already exists for this account: never create a second
+                    // key. Send the user to unlock and show the message there.
+                    if setup_conflict_routes_to_unlock(&e) {
+                        let message = e.user_message().to_string();
+                        let _ = set_session.try_update(|s| s.unlock_notice = Some(message));
+                        if let Some((_, set_auth_mode)) = auth_mode {
+                            let _ = set_auth_mode.try_set(AuthMode::UnlockEncryption);
+                        }
+                        let _ = set_phase.try_set(AppPhase::Auth);
+                        return;
+                    }
                     let _ = set_error.try_set(Some(e.to_string()));
                 }
             }
@@ -65,7 +78,7 @@ pub fn EncryptionSetup() -> impl IntoView {
     };
 
     // Real-time requirement checks
-    let pw_long_enough = move || password.get().len() >= MIN_PASSWORD_LEN;
+    let pw_long_enough = move || validate_new_encryption_password(&password.get()).is_ok();
     let pw_has_upper = move || password.get().chars().any(|c| c.is_uppercase());
     let pw_has_lower = move || password.get().chars().any(|c| c.is_lowercase());
     let pw_has_digit = move || password.get().chars().any(|c| c.is_ascii_digit());
@@ -85,7 +98,7 @@ pub fn EncryptionSetup() -> impl IntoView {
     let pw_match_ok = move || {
         let cf = confirm.get();
         let pw = password.get();
-        !cf.is_empty() && cf == pw && pw.len() >= MIN_PASSWORD_LEN
+        !cf.is_empty() && cf == pw && validate_new_encryption_password(&pw).is_ok()
     };
 
     // A requirement row: grey dot → green check (met) or red X (field non-empty, unmet).
@@ -182,7 +195,7 @@ pub fn EncryptionSetup() -> impl IntoView {
                             let ne = pw_nonempty();
                             view! {
                                 <div class="mt-2 space-y-1 pl-1">
-                                    {req_row("At least 12 characters", pw_long_enough(), ne)}
+                                    {req_row(MIN_LEN_LABEL, pw_long_enough(), ne)}
                                     {req_row("One upper-case letter",  pw_has_upper(),   ne)}
                                     {req_row("One lower-case letter",  pw_has_lower(),   ne)}
                                     {req_row("One number",             pw_has_digit(),   ne)}
@@ -242,5 +255,46 @@ pub fn EncryptionSetup() -> impl IntoView {
                         {move || if loading.try_get().unwrap_or(false) { "Securing..." } else { "Continue" }}
                     </button>
         </form>
+    }
+}
+
+/// Label for the length requirement row, kept in step with the shared minimum.
+const MIN_LEN_LABEL: &str = "At least 12 characters";
+
+/// Whether a `setup_encryption` error means "already set up": the desktop app returns
+/// Conflict when the account already has a password key, and the UI must then route
+/// to unlock instead of offering to create another key.
+fn setup_conflict_routes_to_unlock(err: &TauriClientError) -> bool {
+    matches!(err, TauriClientError::Conflict { .. })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only Conflict sends the user to unlock; other failures stay on the form so the
+    /// user can retry.
+    #[test]
+    fn only_conflict_routes_to_unlock() {
+        assert!(setup_conflict_routes_to_unlock(
+            &TauriClientError::Conflict {
+                message: "Encryption is already set up for this account".into()
+            }
+        ));
+        assert!(!setup_conflict_routes_to_unlock(
+            &TauriClientError::Validation {
+                message: "short".into()
+            }
+        ));
+    }
+
+    /// The checklist label must name the shared minimum, so changing the constant
+    /// without the label fails here.
+    #[test]
+    fn min_len_label_matches_shared_rule() {
+        assert_eq!(
+            MIN_LEN_LABEL,
+            format!("At least {MIN_ENCRYPTION_PASSWORD_CHARS} characters")
+        );
     }
 }

@@ -22,6 +22,7 @@ use crate::components::common::{
     tauri_invoke_with_args,
 };
 use crate::state::*;
+use shared_ui::display::LoadError;
 
 /// Arguments for the paginated `list_backed_up_files` Tauri command.
 #[derive(Serialize)]
@@ -42,6 +43,10 @@ struct MoveAllVersionsToBinArgs {
 // ═══════════════════════════════════════════════════════════════════
 // SHARED HELPERS
 // ═══════════════════════════════════════════════════════════════════
+
+/// Tooltip on the disabled Restore button of a version that isn't complete.
+const INCOMPLETE_VERSION_TITLE: &str =
+    "This version isn't fully backed up yet, so it can't be restored";
 
 fn format_size(bytes: i64) -> String {
     shared_ui::utils::format_bytes(bytes as u64)
@@ -205,8 +210,10 @@ fn sort_files(files: &mut [BackedUpFile], field: SortField, dir: SortDirection) 
             SortField::Name => a.path.to_lowercase().cmp(&b.path.to_lowercase()),
             SortField::Size => a.size.cmp(&b.size),
             SortField::Date => {
-                let a_date = a.versions.last().map(|v| &v.created_at);
-                let b_date = b.versions.last().map(|v| &v.created_at);
+                // Date of the newest restorable version (N2), not `versions.last()`,
+                // which depends on the order the server sends.
+                let a_date = a.latest_restorable_version().map(|v| &v.created_at);
+                let b_date = b.latest_restorable_version().map(|v| &v.created_at);
                 a_date.cmp(&b_date)
             }
         };
@@ -420,12 +427,15 @@ fn RestoreProgressBanner() -> impl IntoView {
 fn FileBrowser() -> impl IntoView {
     let (session, _) = use_context::<SessionSignal>().unwrap();
     let is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
-    let configs: RwSignal<Vec<DecryptedBackupConfigWithRemoteStorage>> = RwSignal::new(Vec::new());
+    let configs: RwSignal<LoadState<Vec<DecryptedBackupConfigWithRemoteStorage>>> =
+        RwSignal::new(LoadState::Loading);
     let selected_config: RwSignal<Option<DecryptedBackupConfigWithRemoteStorage>> =
         RwSignal::new(None);
     let files: RwSignal<Vec<BackedUpFile>> = RwSignal::new(Vec::new());
     let bin_files: RwSignal<Vec<BackedUpFile>> = RwSignal::new(Vec::new());
-    let loading_files: RwSignal<bool> = RwSignal::new(false);
+    // State of the first-page load for the selected config (files plus bin). The
+    // file list itself stays in `files` because later pages are appended to it.
+    let files_load: RwSignal<LoadState<()>> = RwSignal::new(LoadState::Ready(()));
     let loading_more: RwSignal<bool> = RwSignal::new(false);
     let next_cursor: RwSignal<Option<Vec<u8>>> = RwSignal::new(None);
     let has_more: RwSignal<bool> = RwSignal::new(false);
@@ -442,31 +452,35 @@ fn FileBrowser() -> impl IntoView {
     // True while a bulk move-to-bin operation is in flight; disables all bulk buttons.
     let bulk_op_pending: RwSignal<bool> = RwSignal::new(false);
 
-    // Fetch all backup configs on mount
+    // Fetch all backup configs (on mount, on unlock and on Retry). A failure is kept
+    // as `LoadState::Failed` so the grid shows the error, not "No folders".
+    let load_configs = move || {
+        configs.set(LoadState::Loading);
+        spawn_local(async move {
+            let result = tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
+                "list_all_backup_configs",
+            )
+            .await;
+            if let Err(e) = &result {
+                leptos::logging::warn!("FileBrowser: failed to load configs: {}", e);
+            }
+            let _ =
+                configs.try_set(LoadState::from_result(result.map_err(|e| {
+                    format!("Couldn't load your backups. {}", e.user_message())
+                })));
+        });
+    };
     Effect::new(move || {
         if !is_unlocked.get() {
             return;
         }
-        spawn_local(async move {
-            match tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
-                "list_all_backup_configs",
-            )
-            .await
-            {
-                Ok(resp) => {
-                    configs.set(resp);
-                }
-                Err(e) => {
-                    leptos::logging::warn!("FileBrowser: failed to load configs: {}", e);
-                }
-            }
-        });
+        load_configs();
     });
 
     let on_select_config = Callback::new(move |config: DecryptedBackupConfigWithRemoteStorage| {
         let config_id = config.config_id;
         selected_config.set(Some(config));
-        loading_files.set(true);
+        files_load.set(LoadState::Loading);
         files.set(Vec::new());
         bin_files.set(Vec::new());
         next_cursor.set(None);
@@ -495,6 +509,11 @@ fn FileBrowser() -> impl IntoView {
                 }
                 Err(e) => {
                     leptos::logging::warn!("Failed to load files: {}", e);
+                    files_load.set(LoadState::Failed(format!(
+                        "Couldn't load the files in this backup. {}",
+                        e.user_message()
+                    )));
+                    return;
                 }
             }
             // Also load bin files
@@ -510,9 +529,14 @@ fn FileBrowser() -> impl IntoView {
                 }
                 Err(e) => {
                     leptos::logging::warn!("Failed to load bin files: {}", e);
+                    files_load.set(LoadState::Failed(format!(
+                        "Couldn't load the bin for this backup. {}",
+                        e.user_message()
+                    )));
+                    return;
                 }
             }
-            loading_files.set(false);
+            files_load.set(LoadState::Ready(()));
         });
     });
 
@@ -521,7 +545,9 @@ fn FileBrowser() -> impl IntoView {
     // auto-selects the target config, then clears the signal.
     let tray_nav = use_context::<TrayNavSignal>().unwrap();
     Effect::new(move || {
-        let current_configs = configs.get();
+        let Some(current_configs) = configs.get().ready().cloned() else {
+            return;
+        };
         if current_configs.is_empty() {
             return;
         }
@@ -681,12 +707,33 @@ fn FileBrowser() -> impl IntoView {
                             configs=configs
                             session=session
                             on_select_config=on_select_config
+                            on_retry=Callback::new(move |_| load_configs())
                         />
                     }.into_any()
-                } else if loading_files.get() {
+                } else if files_load.get().is_loading() {
                     view! { <LoadingSkeleton /> }.into_any()
-                } else {
-                    let config = selected_config.get().unwrap();
+                } else if let Some(message) = files_load.get().error().map(str::to_string) {
+                    // Retry re-selects the same config, which reloads files and bin.
+                    view! {
+                        <div class="p-4">
+                            <LoadError
+                                message=message
+                                on_retry=Callback::new(move |_| {
+                                    if let Some(cfg) = selected_config.get_untracked() {
+                                        on_select_config.run(cfg);
+                                    }
+                                })
+                            />
+                            <button
+                                type="button"
+                                class="text-sm text-primary hover:text-primary-hover underline"
+                                on:click=move |_| on_back.run(())
+                            >
+                                "Back to backups"
+                            </button>
+                        </div>
+                    }.into_any()
+                } else if let Some(config) = selected_config.get() {
                     view! {
                         <FileListView
                             config=config
@@ -709,6 +756,8 @@ fn FileBrowser() -> impl IntoView {
                             bulk_op_pending=bulk_op_pending
                         />
                     }.into_any()
+                } else {
+                    ().into_any()
                 }
             }}
         </div>
@@ -721,15 +770,29 @@ fn FileBrowser() -> impl IntoView {
 
 #[component]
 fn ConfigGrid(
-    configs: RwSignal<Vec<DecryptedBackupConfigWithRemoteStorage>>,
+    configs: RwSignal<LoadState<Vec<DecryptedBackupConfigWithRemoteStorage>>>,
     session: ReadSignal<SessionInfo>,
     on_select_config: Callback<DecryptedBackupConfigWithRemoteStorage>,
+    /// Reload the configs after a failed load.
+    on_retry: Callback<()>,
 ) -> impl IntoView {
     let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
 
     move || {
         let physical_device_id = session.get().physical_device_id.clone();
-        let mut cfgs: Vec<_> = configs.get().into_iter().filter(|c| c.is_active).collect();
+        let all = match configs.get() {
+            LoadState::Loading => return view! { <LoadingSkeleton /> }.into_any(),
+            LoadState::Failed(message) => {
+                return view! {
+                    <div class="p-4">
+                        <LoadError message=message on_retry=on_retry />
+                    </div>
+                }
+                .into_any();
+            }
+            LoadState::Ready(list) => list,
+        };
+        let mut cfgs: Vec<_> = all.into_iter().filter(|c| c.is_active).collect();
         if cfgs.is_empty() {
             return view! {
                 <div class="flex flex-col items-center justify-center h-64 gap-3 text-center">
@@ -1238,7 +1301,7 @@ fn BulkActionBar(
             .iter()
             .filter_map(|id| all_files.iter().find(|f| &f.file_id == id))
             .filter_map(|f| {
-                f.versions.last().map(|v| RestoreSelection {
+                f.latest_restorable_version().map(|v| RestoreSelection {
                     version_id: v.version_id,
                     file_path: f.path.clone(),
                     size: v.size,
@@ -1513,7 +1576,7 @@ fn FileListTableDesktop(
                             let versions = file.versions.clone();
                             let file_name = relative_path.rsplit('/').next().unwrap_or(&relative_path).to_string();
                             let icon = file_type_icon(&file_name);
-                            let last_date = file.versions.last()
+                            let last_date = file.latest_restorable_version()
                                 .map(|v| format_local_datetime(&v.created_at))
                                 .unwrap_or_default();
 
@@ -1861,6 +1924,8 @@ fn VersionRowDesktop(
     let v_size = format_size(v.size);
     let v_date = format_local_datetime(&v.created_at);
     let v_status = format!("{:?}", v.status);
+    // Only finished versions can be restored (N3); others get a disabled button.
+    let restorable = v.status.is_restorable();
     let version_id = v.version_id;
     let version = v.version;
     let size = v.size;
@@ -1875,9 +1940,11 @@ fn VersionRowDesktop(
             <span class="truncate flex-1">{v_status}</span>
             <span class="flex-shrink-0 w-36 text-right">{v_date}</span>
             <button
-                class="flex-shrink-0 flex items-center gap-1 px-2 py-1 rounded-lg text-accent opacity-0 group-hover:opacity-100 hover:bg-accent-tint transition-all text-xs font-medium"
+                class="flex-shrink-0 flex items-center gap-1 px-2 py-1 rounded-lg text-accent opacity-0 group-hover:opacity-100 hover:bg-accent-tint transition-all text-xs font-medium disabled:cursor-not-allowed disabled:text-text-secondary disabled:hover:bg-transparent"
                 style="min-height: 26px"
                 data-testid="version-restore-button"
+                disabled=!restorable
+                title=(!restorable).then_some(INCOMPLETE_VERSION_TITLE)
                 on:click=move |ev: leptos::ev::MouseEvent| {
                     ev.stop_propagation();
                     restore_modal.set(Some((config_id, vec![RestoreSelection {
@@ -1945,6 +2012,8 @@ fn VersionRowMobile(
 ) -> impl IntoView {
     let v_size = format_size(v.size);
     let v_date = format_local_datetime(&v.created_at);
+    // Only finished versions can be restored (N3); others get a disabled button.
+    let restorable = v.status.is_restorable();
     let version_id = v.version_id;
     let version = v.version;
     let size = v.size;
@@ -1961,7 +2030,10 @@ fn VersionRowMobile(
                 </div>
                 <div class="flex items-center gap-1">
                     <button
-                        class="flex-shrink-0 w-10 h-10 flex items-center justify-center rounded-lg text-accent hover:bg-accent-tint transition-colors"
+                        class="flex-shrink-0 w-10 h-10 flex items-center justify-center rounded-lg text-accent hover:bg-accent-tint transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                        aria-label="Restore"
+                        disabled=!restorable
+                        title=(!restorable).then_some(INCOMPLETE_VERSION_TITLE)
                         on:click=move |ev: leptos::ev::MouseEvent| {
                             ev.stop_propagation();
                             restore_modal.set(Some((config_id, vec![RestoreSelection {
@@ -2165,7 +2237,7 @@ fn TreeNodeView(
                                 move |ev: leptos::ev::MouseEvent| {
                                     ev.stop_propagation();
                                     let selections: Vec<RestoreSelection> = files.iter().flat_map(|f| {
-                                        f.versions.last().map(|v| RestoreSelection {
+                                        f.latest_restorable_version().map(|v| RestoreSelection {
                                             version_id: v.version_id,
                                             file_path: f.path.clone(),
                                             size: v.size,

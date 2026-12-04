@@ -6,11 +6,38 @@ use leptos::portal::Portal;
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
+/// What the checkout policy modal shows.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum CheckoutModalState<T> {
+    /// Fetching the policy: a spinner with Cancel.
+    Loading,
+    /// Nothing to accept: close the modal and go straight to checkout.
+    Proceed,
+    /// Show this policy with "I Accept" and Cancel.
+    Show(T),
+    /// The policy could not be loaded: show the message with Retry and Close.
+    Failed(String),
+}
+
+/// Map the `get_checkout_policy` result onto what the modal shows. A load error is
+/// shown inside the modal (UX-PAY-01): it used to leave an invisible overlay with no
+/// way to close it.
+pub(crate) fn checkout_modal_view<T>(result: Result<Option<T>, String>) -> CheckoutModalState<T> {
+    match result {
+        Ok(None) => CheckoutModalState::Proceed,
+        Ok(Some(policy)) => CheckoutModalState::Show(policy),
+        Err(message) => {
+            CheckoutModalState::Failed(format!("Couldn't load the refund policy. {message}"))
+        }
+    }
+}
+
 /// Shown before checkout opens. Fetches the Refund & Cancellation policy for the user:
 /// - If already accepted: calls `on_close(true)` immediately (no UI shown).
 /// - If pending: shows the policy with "I Accept" and "Cancel" buttons.
 /// - "I Accept" writes to user_policy_acceptances, then calls `on_close(true)`.
 /// - "Cancel" / backdrop click calls `on_close(false)`.
+/// - While loading, Cancel closes; on a load error, Retry and Close are shown.
 #[component]
 pub fn CheckoutPolicyModal(
     /// `true` = accepted (proceed to checkout), `false` = cancelled.
@@ -18,29 +45,28 @@ pub fn CheckoutPolicyModal(
 ) -> impl IntoView {
     let (session, _) = use_context::<SessionSignal>().unwrap();
 
-    // None = loading, Some(None) = no policy needed, Some(Some(_)) = policy to show
-    let (policy, set_policy) = signal(Option::<Option<PendingPolicyResponse>>::None);
+    let (state, set_state) = signal(CheckoutModalState::<PendingPolicyResponse>::Loading);
     let (accepting, set_accepting) = signal(false);
     let (error, set_error) = signal(Option::<String>::None);
 
-    Effect::new(move || {
+    // Fetch the policy (on mount and on Retry).
+    let load_policy = move || {
+        set_state.set(CheckoutModalState::Loading);
         spawn_local(async move {
-            match tauri_invoke_no_args::<GetCheckoutPolicyResponse>("get_checkout_policy").await {
-                Ok(resp) => {
-                    if resp.policy.is_none() {
-                        // Already accepted — skip the modal and proceed
-                        on_close.run(true);
-                    } else {
-                        set_policy.set(Some(resp.policy));
-                    }
-                }
-                Err(e) => {
-                    set_policy.set(Some(None)); // show nothing but surface the error
-                    set_error.set(Some(format!("Failed to load policy: {}", e)));
+            let result = tauri_invoke_no_args::<GetCheckoutPolicyResponse>("get_checkout_policy")
+                .await
+                .map(|resp| resp.policy)
+                .map_err(|e| e.user_message().to_string());
+            match checkout_modal_view(result) {
+                // Already accepted: skip the modal and proceed.
+                CheckoutModalState::Proceed => on_close.run(true),
+                next => {
+                    let _ = set_state.try_set(next);
                 }
             }
         });
-    });
+    };
+    load_policy();
 
     let on_accept = move |policy_version_id: uuid::Uuid| {
         set_accepting.set(true);
@@ -63,7 +89,10 @@ pub fn CheckoutPolicyModal(
             {
                 Ok(_) => on_close.run(true),
                 Err(e) => {
-                    set_error.set(Some(format!("Failed to accept policy: {}", e)));
+                    set_error.set(Some(format!(
+                        "Couldn't save your acceptance. {}",
+                        e.user_message()
+                    )));
                     set_accepting.set(false);
                 }
             }
@@ -76,18 +105,61 @@ pub fn CheckoutPolicyModal(
     view! {
         <Portal>
         {move || {
-            // Still loading — show backdrop with spinner
-            if policy.get().is_none() {
-                return view! {
-                    <div class="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-                        <div class="text-text-secondary text-sm">"Loading…"</div>
-                    </div>
-                }.into_any();
-            }
-
-            let p = match policy.get().flatten() {
-                Some(p) => p,
-                None => return view! { <div /> }.into_any(), // error state, error shown below
+            let p = match state.get() {
+                CheckoutModalState::Loading | CheckoutModalState::Proceed => {
+                    return view! {
+                        <div class="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+                            <div role="status" class="glass bg-surface border border-border rounded-2xl p-5 flex items-center gap-4">
+                                <span class="text-text-secondary text-sm">"Loading…"</span>
+                                <button
+                                    type="button"
+                                    class="px-3 py-1.5 rounded-xl text-sm text-text-secondary border border-border hover:bg-bg transition-all"
+                                    on:click=move |_| on_close.run(false)
+                                >
+                                    "Cancel"
+                                </button>
+                            </div>
+                        </div>
+                    }.into_any();
+                }
+                CheckoutModalState::Failed(message) => {
+                    return view! {
+                        <div
+                            class="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+                            on:click=move |_| on_close.run(false)
+                        >
+                            <div
+                                role="alertdialog"
+                                aria-modal="true"
+                                aria-label="Couldn't open checkout"
+                                class="glass bg-surface border border-border rounded-2xl w-full max-w-md p-5 animate-slide-up"
+                                on:click=move |ev: leptos::ev::MouseEvent| ev.stop_propagation()
+                            >
+                                <h3 class="text-lg font-semibold mb-3">"Couldn't open checkout"</h3>
+                                <div role="alert" class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-4">
+                                    {message}
+                                </div>
+                                <div class="flex items-center justify-end gap-3">
+                                    <button
+                                        type="button"
+                                        class="px-4 py-2 rounded-xl text-sm text-text-secondary border border-border hover:bg-bg transition-all"
+                                        on:click=move |_| on_close.run(false)
+                                    >
+                                        "Close"
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="btn-gradient text-white px-6 py-2 rounded-xl font-semibold"
+                                        on:click=move |_| load_policy()
+                                    >
+                                        "Retry"
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    }.into_any();
+                }
+                CheckoutModalState::Show(p) => p,
             };
 
             let version_id = p.policy_version_id;
@@ -106,6 +178,7 @@ pub fn CheckoutPolicyModal(
                             <h3 class="text-lg font-semibold">{p.policy_title.clone()}</h3>
                             <button
                                 class="text-text-secondary hover:text-text-primary transition-colors"
+                                aria-label="Close"
                                 on:click=move |_| on_close.run(false)
                             >
                                 <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
@@ -151,5 +224,38 @@ pub fn CheckoutPolicyModal(
             }.into_any()
         }}
         </Portal>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No pending policy: go straight to checkout.
+    #[test]
+    fn no_policy_proceeds() {
+        assert_eq!(
+            checkout_modal_view::<u8>(Ok(None)),
+            CheckoutModalState::Proceed
+        );
+    }
+
+    /// A pending policy is shown.
+    #[test]
+    fn pending_policy_is_shown() {
+        assert_eq!(
+            checkout_modal_view(Ok(Some(7u8))),
+            CheckoutModalState::Show(7)
+        );
+    }
+
+    /// UX-PAY-01: a load error becomes a visible error state (with Retry and Close in
+    /// the view), never an empty overlay.
+    #[test]
+    fn load_error_is_visible() {
+        match checkout_modal_view::<u8>(Err("Can't reach CloudLess".to_string())) {
+            CheckoutModalState::Failed(m) => assert!(m.contains("Can't reach CloudLess")),
+            other => panic!("expected Failed, got {other:?}"),
+        }
     }
 }

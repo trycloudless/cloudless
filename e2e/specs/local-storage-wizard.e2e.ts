@@ -10,6 +10,7 @@ import {
   clickButton,
   uniqueEmail,
   navigateTo,
+  completeRecoveryKeyStep,
 } from "../helpers/selectors";
 
 // This test runs the complete signup wizard using Local Filesystem instead of S3.
@@ -48,9 +49,12 @@ describe("Local Filesystem Storage Wizard", () => {
     await fillField(Selectors.encryptionConfirm, TEST_ENCRYPTION_PASSWORD);
     await submitForm();
 
-    // ── Step 2: Register Device ─────────────────────────────────────
-    // After encryption setup, the app transitions directly to the device
-    // registration step (no intermediate confirmation page).
+    // ── Step 2: Recovery key ────────────────────────────────────────
+    // After encryption setup the wizard shows the recovery key step, which cannot
+    // be skipped. The key is stored only after it is typed back.
+    await completeRecoveryKeyStep();
+
+    // ── Step 3: Register Device ─────────────────────────────────────
     await waitForHeading(Headings.registerDevice);
     // Wait for hostname to be auto-filled (fetched asynchronously via Tauri).
     await browser.waitUntil(
@@ -62,7 +66,7 @@ describe("Local Filesystem Storage Wizard", () => {
     );
     await submitForm();
 
-    // ── Step 3: Configure Storage — Local Filesystem ─────────────────
+    // ── Step 4: Configure Storage — Local Filesystem ─────────────────
     await waitForHeading(Headings.configureStorage);
 
     // Select "External Folder" provider
@@ -74,7 +78,7 @@ describe("Local Filesystem Storage Wizard", () => {
 
     await submitForm();
 
-    // ── Step 4: Configure Backup ────────────────────────────────────
+    // ── Step 5: Configure Backup ────────────────────────────────────
     await waitForHeading(Headings.configureBackup);
     // The source directory field is read-only; set its value programmatically.
     await fillReadonlyField(Selectors.sourceDirectory, LOCAL_BACKUP_DIR);

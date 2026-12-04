@@ -1,12 +1,19 @@
 use api_types::backup_config::DecryptedBackupConfigWithRemoteStorage;
-use api_types::backup_job::{BackupJobSummary, GetLatestBackupJobResponse};
+use std::collections::{HashMap, HashSet};
+
+use api_types::backup_job::{
+    BackupJobSummary, GetLatestBackupJobResponse, ListBackupJobsRequest, ListBackupJobsResponse,
+};
 use api_types::dashboard::GetDashboardStatsResponse;
 use api_types::restore_job::{GetLatestRestoreJobResponse, RestoreJobSummary};
+use chrono::{DateTime, Utc};
 use leptos::prelude::*;
 use serde::Serialize;
+use shared_ui::display::LoadError;
 use uuid::Uuid;
 use wasm_bindgen_futures::spawn_local;
 
+use super::backup_outcome_panel::{BackupOutcomePanel, PanelState, panel_state};
 use super::interrupted_restore_banner::InterruptedRestoreBanner;
 use crate::components::common::{
     abbrev_home_path, file_basename, format_local_datetime, format_relative_time, tauri_invoke,
@@ -24,21 +31,27 @@ pub fn Dashboard() -> impl IntoView {
     let is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
 
     // Fetch latest backup job once, share with ProtectionStatusBar and RecentActivitySection
-    let (latest_backup, set_latest_backup) = signal(Option::<BackupJobSummary>::None);
-    let (latest_backup_loaded, set_latest_backup_loaded) = signal(false);
-
+    // Latest backup job for Recent Activity. A failed load is kept as `Failed` so the
+    // section shows the error instead of "No activity yet".
+    let latest_backup: RwSignal<LoadState<Option<BackupJobSummary>>> =
+        RwSignal::new(LoadState::Loading);
+    let load_latest_backup = move || {
+        latest_backup.set(LoadState::Loading);
+        spawn_local(async move {
+            let result =
+                tauri_invoke_no_args::<GetLatestBackupJobResponse>("get_latest_backup_job").await;
+            let _ = latest_backup.try_set(LoadState::from_result(
+                result
+                    .map(|resp| resp.job)
+                    .map_err(|e| format!("Couldn't load recent activity. {}", e.user_message())),
+            ));
+        });
+    };
     Effect::new(move || {
         if !is_unlocked.get() {
             return;
         }
-        spawn_local(async move {
-            if let Ok(resp) =
-                tauri_invoke_no_args::<GetLatestBackupJobResponse>("get_latest_backup_job").await
-            {
-                let _ = set_latest_backup.try_set(resp.job);
-            }
-            let _ = set_latest_backup_loaded.try_set(true);
-        });
+        load_latest_backup();
     });
 
     view! {
@@ -50,7 +63,7 @@ pub fn Dashboard() -> impl IntoView {
             <SecurityStatusSummary />
 
             // 2. Protection Status bar
-            <ProtectionStatusBar latest_backup=latest_backup latest_backup_loaded=latest_backup_loaded />
+            <ProtectionStatusBar session=session />
 
             // 3. Live progress panels (shown only when running)
             <BackupProgressWidget />
@@ -64,7 +77,10 @@ pub fn Dashboard() -> impl IntoView {
             <StatsRow />
 
             // 6. Recent Activity (Level 2)
-            <RecentActivitySection latest_backup=latest_backup />
+            <RecentActivitySection
+                latest_backup=latest_backup
+                on_retry_backup=Callback::new(move |_| load_latest_backup())
+            />
 
             // 7. Device info (Level 3)
             <LocalDeviceWidget session=session />
@@ -74,89 +90,266 @@ pub fn Dashboard() -> impl IntoView {
 
 // ── Protection Status Bar ──────────────────────────────────────────
 
-#[component]
-fn ProtectionStatusBar(
-    latest_backup: ReadSignal<Option<BackupJobSummary>>,
-    latest_backup_loaded: ReadSignal<bool>,
-) -> impl IntoView {
-    let is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
-    let (stats, set_stats) = signal(Option::<GetDashboardStatsResponse>::None);
+/// How well this device is protected, derived from its configs and recent jobs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProtectionStatus {
+    /// This device has no active backup config.
+    NotSetUp,
+    /// Configs exist but none has ever completed a backup.
+    NeverBackedUp,
+    /// Every config's latest finished backup succeeded.
+    Healthy { last_ok: DateTime<Utc> },
+    /// At least one config's latest finished backup failed (`latest_failed`) or
+    /// completed with errors. `last_ok` is the last fully successful backup, if any.
+    Attention {
+        last_ok: Option<DateTime<Utc>>,
+        latest_failed: bool,
+    },
+    /// A backup is running now.
+    Running { last_ok: Option<DateTime<Utc>> },
+}
 
+/// Jobs still in progress (the server uses both spellings).
+fn job_is_running(status: &str) -> bool {
+    matches!(status, "running" | "in_progress" | "pending")
+}
+
+/// When a job finished (falls back to its start time if `completed_at` is missing).
+fn job_finished_at(job: &BackupJobSummary) -> DateTime<Utc> {
+    job.completed_at.unwrap_or(job.started_at)
+}
+
+/// Work out the protection status of the device `physical_device_id` (UX-SAFE-03).
+///
+/// Only this device's configs and jobs count: jobs of other devices are ignored.
+/// Each config is judged by its own latest finished job, so a later success on one
+/// folder can't hide a failure on another. `jobs` is one page of the job history
+/// (newest 50), in any order.
+pub(crate) fn protection_status(
+    configs: &[DecryptedBackupConfigWithRemoteStorage],
+    physical_device_id: &str,
+    jobs: &[BackupJobSummary],
+) -> ProtectionStatus {
+    let device_configs: Vec<_> = configs
+        .iter()
+        .filter(|c| c.physical_device_id.as_deref() == Some(physical_device_id))
+        .collect();
+    if !device_configs.iter().any(|c| c.is_active) {
+        return ProtectionStatus::NotSetUp;
+    }
+    let active_ids: HashSet<Uuid> = device_configs
+        .iter()
+        .filter(|c| c.is_active)
+        .map(|c| c.config_id)
+        .collect();
+    let device_jobs: Vec<_> = jobs
+        .iter()
+        .filter(|j| active_ids.contains(&j.backup_config_id))
+        .collect();
+
+    let last_ok = device_jobs
+        .iter()
+        .filter(|j| j.status == "completed")
+        .map(|j| job_finished_at(j))
+        .max();
+
+    if device_jobs.iter().any(|j| job_is_running(&j.status)) {
+        return ProtectionStatus::Running { last_ok };
+    }
+
+    // Latest finished job per config. Cancelled jobs say nothing about health.
+    let mut latest: HashMap<Uuid, &BackupJobSummary> = HashMap::new();
+    for job in device_jobs.iter().filter(|j| j.status != "cancelled") {
+        let newer = latest
+            .get(&job.backup_config_id)
+            .is_none_or(|cur| job.started_at > cur.started_at);
+        if newer {
+            latest.insert(job.backup_config_id, job);
+        }
+    }
+    let any_failed = latest.values().any(|j| j.status == "failed");
+    let any_with_errors = latest.values().any(|j| j.status == "completed_with_errors");
+    if any_failed || any_with_errors {
+        return ProtectionStatus::Attention {
+            last_ok,
+            latest_failed: any_failed,
+        };
+    }
+    match last_ok {
+        Some(last_ok) => ProtectionStatus::Healthy { last_ok },
+        None => ProtectionStatus::NeverBackedUp,
+    }
+}
+
+/// Configs and the first page of jobs, loaded together for the status bar.
+type ProtectionInputs = (
+    Vec<DecryptedBackupConfigWithRemoteStorage>,
+    Vec<BackupJobSummary>,
+);
+
+/// Number of recent jobs the status bar looks at.
+const PROTECTION_JOBS_PAGE_SIZE: i64 = 50;
+
+/// "Last successful backup: 5 minutes ago" line, with the full date as a tooltip.
+fn last_ok_line(last_ok: Option<DateTime<Utc>>) -> impl IntoView {
+    let (text, title) = match last_ok {
+        Some(at) => (
+            format!("Last successful backup: {}", format_relative_time(&at)),
+            format_local_datetime(&at),
+        ),
+        None => ("No successful backup yet".to_string(), String::new()),
+    };
+    view! { <span class="text-xs text-text-secondary" title=title>{text}</span> }
+}
+
+#[component]
+fn ProtectionStatusBar(session: ReadSignal<SessionInfo>) -> impl IntoView {
+    let Some(is_unlocked) = use_context::<IsUnlockedSignal>() else {
+        leptos::logging::error!("ProtectionStatusBar rendered without IsUnlockedSignal context");
+        return ().into_any();
+    };
+    let Some((_, set_phase)) = use_context::<PhaseSignal>() else {
+        leptos::logging::error!("ProtectionStatusBar rendered without PhaseSignal context");
+        return ().into_any();
+    };
+    let inputs: RwSignal<LoadState<ProtectionInputs>> = RwSignal::new(LoadState::Loading);
+
+    // Load configs and the newest jobs. Either failing shows the error, never a
+    // made-up "protected" or "not set up" state.
+    let load = move || {
+        inputs.set(LoadState::Loading);
+        spawn_local(async move {
+            let configs = tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
+                "list_all_backup_configs",
+            )
+            .await;
+            let req = ListBackupJobsRequest {
+                page: 1,
+                page_size: PROTECTION_JOBS_PAGE_SIZE,
+            };
+            let jobs =
+                tauri_invoke::<_, ListBackupJobsResponse>("list_backup_jobs", "request", req).await;
+            let result = match (configs, jobs) {
+                (Ok(c), Ok(j)) => Ok((c, j.jobs)),
+                (Err(e), _) | (_, Err(e)) => Err(format!(
+                    "Couldn't check your backup status. {}",
+                    e.user_message()
+                )),
+            };
+            let _ = inputs.try_set(LoadState::from_result(result));
+        });
+    };
     Effect::new(move || {
         if !is_unlocked.get() {
             return;
         }
-        spawn_local(async move {
-            if let Ok(resp) =
-                tauri_invoke_no_args::<GetDashboardStatsResponse>("get_dashboard_stats").await
-            {
-                let _ = set_stats.try_set(Some(resp));
-            }
-        });
+        load();
     });
 
-    move || {
-        let Some(s) = stats.get() else {
-            return ().into_any();
+    // Reload when a backup finishes so the bar never shows a stale state.
+    let Some((backup_progress, _)) = use_context::<BackupProgressSignal>() else {
+        leptos::logging::error!(
+            "ProtectionStatusBar rendered without BackupProgressSignal context"
+        );
+        return ().into_any();
+    };
+    let was_running = RwSignal::new(false);
+    Effect::new(move || {
+        let running = backup_progress.get().is_running;
+        if was_running.get_untracked() && !running {
+            load();
+        }
+        was_running.set(running);
+    });
+
+    let shield = r#"<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>"#;
+    let shield_ok = r#"<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>"#;
+
+    (move || {
+        let (configs, jobs) = match inputs.get() {
+            LoadState::Loading => return ().into_any(),
+            LoadState::Failed(message) => {
+                return view! {
+                    <div class="mb-6">
+                        <LoadError message=message on_retry=Callback::new(move |_| load()) />
+                    </div>
+                }
+                .into_any();
+            }
+            LoadState::Ready(inputs) => inputs,
         };
+        let device_id = session.get().physical_device_id.clone();
 
-        let is_healthy = s.total_files_protected > 0;
-
-        if !is_healthy {
-            // First-run state: no files backed up yet.
-            return view! {
+        match protection_status(&configs, &device_id, &jobs) {
+            ProtectionStatus::NotSetUp => view! {
                 <div class="flex items-start gap-3 px-4 py-3 rounded-xl border border-primary-glow bg-primary-tint mb-6">
-                    <span class="text-primary mt-0.5 flex-shrink-0" inner_html=r#"<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>"#></span>
+                    <span class="text-primary mt-0.5 flex-shrink-0" inner_html=shield></span>
+                    <div class="flex-1">
+                        <p class="text-sm font-medium text-text-primary">"This device isn't protected yet"</p>
+                        <p class="text-xs text-text-secondary mt-0.5">"Choose a folder to protect to start backing up this device."</p>
+                    </div>
+                    <button
+                        type="button"
+                        class="text-xs font-medium text-primary hover:text-primary-hover underline"
+                        on:click=move |_| set_phase.set(AppPhase::Main(MainView::Settings))
+                    >
+                        "Choose a folder to protect"
+                    </button>
+                </div>
+            }.into_any(),
+            ProtectionStatus::NeverBackedUp => view! {
+                <div class="flex items-start gap-3 px-4 py-3 rounded-xl border border-primary-glow bg-primary-tint mb-6">
+                    <span class="text-primary mt-0.5 flex-shrink-0" inner_html=shield></span>
                     <div>
                         <p class="text-sm font-medium text-text-primary">"Your first backup is ready to start"</p>
                         <p class="text-xs text-text-secondary mt-0.5">"Setup is complete. Start your first backup to protect files on this device."</p>
                     </div>
                 </div>
-            }.into_any();
-        }
-
-        let message = format!(
-            "{} files protected across {} active configs",
-            s.total_files_protected, s.active_backup_configs
-        );
-        let icon = r#"<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>"#;
-
-        // Last backup timestamp
-        let last_backup_text = if latest_backup_loaded.get() {
-            match latest_backup.get() {
-                Some(job) if job.status == "completed" => {
-                    let completed = job.completed_at.unwrap_or(job.started_at);
-                    let relative = format_relative_time(&completed);
-                    let full = format_local_datetime(&completed);
-                    Some((relative, full))
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-
-        view! {
-            <div class="flex flex-col gap-1.5 px-4 py-2.5 rounded-xl border border-success-tint bg-success-tint mb-6">
-                <div class="flex items-center gap-2">
-                    <span class="text-success" inner_html=icon></span>
-                    <span class="text-sm text-success">{message}</span>
-                </div>
-                {last_backup_text.map(|(relative, full)| view! {
-                    <div class="flex items-center gap-2 ml-6">
-                        <svg class="w-3.5 h-3.5 text-text-secondary" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <circle cx="12" cy="12" r="10"/>
-                            <polyline points="12 6 12 12 16 14"/>
-                        </svg>
-                        <span class="text-xs text-text-secondary" title=full>
-                            {format!("Last backup: {}", relative)}
-                        </span>
+            }.into_any(),
+            ProtectionStatus::Running { last_ok } => view! {
+                <div role="status" class="flex flex-col gap-1.5 px-4 py-2.5 rounded-xl border border-border bg-surface mb-6">
+                    <div class="flex items-center gap-2">
+                        <span class="text-primary" inner_html=shield></span>
+                        <span class="text-sm text-text-primary">"Backup in progress"</span>
                     </div>
-                })}
-            </div>
+                    <div class="ml-6">{last_ok_line(last_ok)}</div>
+                </div>
+            }.into_any(),
+            ProtectionStatus::Healthy { last_ok } => view! {
+                <div class="flex flex-col gap-1.5 px-4 py-2.5 rounded-xl border border-success-tint bg-success-tint mb-6">
+                    <div class="flex items-center gap-2">
+                        <span class="text-success" inner_html=shield_ok></span>
+                        <span class="text-sm text-success">"This device is protected"</span>
+                    </div>
+                    <div class="ml-6">{last_ok_line(Some(last_ok))}</div>
+                </div>
+            }.into_any(),
+            ProtectionStatus::Attention { last_ok, latest_failed } => {
+                let headline = if latest_failed {
+                    "Your latest backup failed"
+                } else {
+                    "Your latest backup finished with errors"
+                };
+                view! {
+                    <div role="alert" class="flex flex-col gap-1.5 px-4 py-2.5 rounded-xl border border-warning-border bg-warning-tint mb-6">
+                        <div class="flex items-center gap-2">
+                            <span class="text-warning" inner_html=shield></span>
+                            <span class="text-sm font-medium text-warning">{headline}</span>
+                            <button
+                                type="button"
+                                class="ml-auto text-xs font-medium text-warning underline"
+                                on:click=move |_| set_phase.set(AppPhase::Main(MainView::BackupReports))
+                            >
+                                "View report"
+                            </button>
+                        </div>
+                        <div class="ml-6">{last_ok_line(last_ok)}</div>
+                    </div>
+                }.into_any()
+            }
         }
-        .into_any()
-    }
+    })
+    .into_any()
 }
 
 // ── Stats Row ──────────────────────────────────────────────────────
@@ -166,21 +359,44 @@ fn StatsRow() -> impl IntoView {
     let is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
     let (stats, set_stats) = signal(Option::<GetDashboardStatsResponse>::None);
     let (loading, set_loading) = signal(true);
+    // Why the stats failed to load, shown instead of "--" placeholders.
+    let (load_error, set_load_error) = signal(Option::<String>::None);
 
+    let load = move || {
+        set_loading.set(true);
+        set_load_error.set(None);
+        spawn_local(async move {
+            match tauri_invoke_no_args::<GetDashboardStatsResponse>("get_dashboard_stats").await {
+                Ok(resp) => {
+                    let _ = set_stats.try_set(Some(resp));
+                }
+                Err(e) => {
+                    leptos::logging::warn!("Failed to fetch dashboard stats: {}", e);
+                    let _ = set_load_error.try_set(Some(format!(
+                        "Couldn't load your backup stats. {}",
+                        e.user_message()
+                    )));
+                }
+            }
+            let _ = set_loading.try_set(false);
+        });
+    };
     Effect::new(move || {
         if !is_unlocked.get() {
             return;
         }
-        spawn_local(async move {
-            match tauri_invoke_no_args::<GetDashboardStatsResponse>("get_dashboard_stats").await {
-                Ok(resp) => set_stats.set(Some(resp)),
-                Err(e) => leptos::logging::warn!("Failed to fetch dashboard stats: {}", e),
-            }
-            set_loading.set(false);
-        });
+        load();
     });
 
     move || {
+        if let Some(message) = load_error.get() {
+            return view! {
+                <div class="mb-6">
+                    <LoadError message=message on_retry=Callback::new(move |_| load()) />
+                </div>
+            }
+            .into_any();
+        }
         if loading.get() {
             return view! {
                 <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6 min-h-[120px]">
@@ -262,42 +478,15 @@ fn StatCard(
 #[component]
 fn BackupProgressWidget() -> impl IntoView {
     let (backup_progress, _) = use_context::<BackupProgressSignal>().unwrap();
-    let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
-    let (_, set_settings_tab) = use_context::<SettingsTabSignal>().unwrap();
 
     move || {
         let bp = backup_progress.get();
-        if !bp.is_running && bp.phase != "Completed" && !bp.phase.starts_with("Failed") {
-            return ().into_any();
+        // Finished (or idle): the shared result panel decides what to show.
+        if panel_state(&bp) != PanelState::Running {
+            return view! { <BackupOutcomePanel /> }.into_any();
         }
 
-        // Completed with zero files — show a clean "up to date" message
-        if !bp.is_running && bp.phase == "Completed" && bp.total_files == 0 {
-            return view! {
-                <div class="glass bg-elevation-1 border border-elevation-1-border shadow-elevation-1 rounded-2xl p-4 md:p-6 mb-6">
-                    <div class="flex items-center gap-3">
-                        <div class="w-10 h-10 rounded-xl bg-success-tint flex items-center justify-center flex-shrink-0">
-                            <svg class="w-5 h-5 text-success" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                <path d="M22 11.08V12a10 10 0 11-5.93-9.14"/>
-                                <polyline points="22 4 12 14.01 9 11.01"/>
-                            </svg>
-                        </div>
-                        <div>
-                            <span class="font-semibold">"All files are up to date"</span>
-                            <p class="text-xs text-text-secondary">"No new or modified files found since the last backup."</p>
-                        </div>
-                    </div>
-                </div>
-            }.into_any();
-        }
-
-        let is_failed = bp.phase.starts_with("Failed");
-        let is_auth_error = bp.phase.contains("Auth token expired");
-        let card_class = if is_failed {
-            "glass bg-error-tint border border-error-border shadow-elevation-1 rounded-2xl p-4 md:p-6 mb-6"
-        } else {
-            "glass bg-elevation-1 border border-elevation-1-border shadow-elevation-1 rounded-2xl p-4 md:p-6 mb-6"
-        };
+        let card_class = "glass bg-elevation-1 border border-elevation-1-border shadow-elevation-1 rounded-2xl p-4 md:p-6 mb-6";
 
         let overall_pct = if bp.total_files > 0 {
             (bp.completed_files as f64 / bp.total_files as f64 * 100.0).min(100.0)
@@ -320,39 +509,18 @@ fn BackupProgressWidget() -> impl IntoView {
                     <span class="font-semibold">{bp.phase.clone()}</span>
                 </div>
 
-                {if is_auth_error {
-                    view! {
-                        <div class="mt-1 mb-2">
-                            <p class="text-xs text-text-secondary mb-2">
-                                "Your storage authorization has expired. Reconnect it in Settings to resume backups."
-                            </p>
-                            <button
-                                class="text-sm font-medium text-primary-light hover:text-primary bg-primary-tint px-4 py-1.5 rounded-lg transition-colors"
-                                on:click=move |_| {
-                                    set_settings_tab.set("infrastructure");
-                                    set_phase.set(AppPhase::Main(MainView::Settings));
-                                }
-                            >
-                                "Reconnect Storage"
-                            </button>
-                        </div>
-                    }.into_any()
-                } else {
-                    view! {
-                        <div class="mb-4">
-                            <div class="text-xs text-text-secondary mb-1">
-                                {format!("Encrypting and uploading {} of {} files", bp.completed_files, bp.total_files)}
-                            </div>
-                            <div class="h-3 bg-input border border-border rounded-full overflow-hidden"
-                                aria-label={format!("{}% complete", overall_pct as u32)}>
-                                <div
-                                    class="h-full bg-gradient-to-r from-accent to-accent-light rounded-full progress-glow transition-all duration-500"
-                                    style:width=format!("{}%", overall_pct)
-                                ></div>
-                            </div>
-                        </div>
-                    }.into_any()
-                }}
+                <div class="mb-4">
+                    <div class="text-xs text-text-secondary mb-1">
+                        {format!("Encrypting and uploading {} of {} files", bp.completed_files, bp.total_files)}
+                    </div>
+                    <div class="h-3 bg-input border border-border rounded-full overflow-hidden"
+                        aria-label={format!("{}% complete", overall_pct as u32)}>
+                        <div
+                            class="h-full bg-gradient-to-r from-accent to-accent-light rounded-full progress-glow transition-all duration-500"
+                            style:width=format!("{}%", overall_pct)
+                        ></div>
+                    </div>
+                </div>
 
                 {if bp.is_running && !bp.current_file.is_empty() {
                     view! {
@@ -373,16 +541,10 @@ fn BackupProgressWidget() -> impl IntoView {
                     ().into_any()
                 }}
 
-                {if !is_auth_error {
-                    view! {
-                        <div class="flex flex-wrap gap-4 md:gap-6 mt-4 text-xs md:text-sm text-text-secondary">
-                            <span>{format!("Uploaded so far: {}", format_bytes(bp.uploaded_bytes))}</span>
-                            <span>{format!("Total size: {}", format_bytes(bp.total_bytes))}</span>
-                        </div>
-                    }.into_any()
-                } else {
-                    ().into_any()
-                }}
+                <div class="flex flex-wrap gap-4 md:gap-6 mt-4 text-xs md:text-sm text-text-secondary">
+                    <span>{format!("Uploaded so far: {}", format_bytes(bp.uploaded_bytes))}</span>
+                    <span>{format!("Total size: {}", format_bytes(bp.total_bytes))}</span>
+                </div>
             </div>
         }.into_any()
     }
@@ -519,22 +681,37 @@ fn QuickActionsWidget(session: ReadSignal<SessionInfo>) -> impl IntoView {
     let is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
     let configs: RwSignal<Vec<DecryptedBackupConfigWithRemoteStorage>> = RwSignal::new(Vec::new());
     let loading: RwSignal<bool> = RwSignal::new(true);
+    // Why the configs failed to load; shown instead of "Set up your first backup".
+    let load_error: RwSignal<Option<String>> = RwSignal::new(None);
 
-    Effect::new(move || {
-        if !is_unlocked.get() {
-            return;
-        }
+    let load = move || {
+        loading.set(true);
+        load_error.set(None);
         spawn_local(async move {
             match tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
                 "list_all_backup_configs",
             )
             .await
             {
-                Ok(resp) => configs.set(resp),
-                Err(e) => leptos::logging::warn!("Dashboard: failed to load configs: {}", e),
+                Ok(resp) => {
+                    let _ = configs.try_set(resp);
+                }
+                Err(e) => {
+                    leptos::logging::warn!("Dashboard: failed to load configs: {}", e);
+                    let _ = load_error.try_set(Some(format!(
+                        "Couldn't load your backups. {}",
+                        e.user_message()
+                    )));
+                }
             }
-            loading.set(false);
+            let _ = loading.try_set(false);
         });
+    };
+    Effect::new(move || {
+        if !is_unlocked.get() {
+            return;
+        }
+        load();
     });
 
     view! {
@@ -556,6 +733,11 @@ fn QuickActionsWidget(session: ReadSignal<SessionInfo>) -> impl IntoView {
                 if loading.get() {
                     return view! {
                         <div class="text-sm text-text-secondary">"Loading configs..."</div>
+                    }.into_any();
+                }
+                if let Some(message) = load_error.get() {
+                    return view! {
+                        <LoadError message=message on_retry=Callback::new(move |_| load()) />
                     }.into_any();
                 }
 
@@ -674,25 +856,44 @@ fn QuickBackupButton(config: DecryptedBackupConfigWithRemoteStorage) -> impl Int
 // ── Recent Activity ────────────────────────────────────────────────
 
 #[component]
-fn RecentActivitySection(latest_backup: ReadSignal<Option<BackupJobSummary>>) -> impl IntoView {
+fn RecentActivitySection(
+    latest_backup: RwSignal<LoadState<Option<BackupJobSummary>>>,
+    /// Reload the latest backup job after a failure.
+    on_retry_backup: Callback<()>,
+) -> impl IntoView {
     let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
     let is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
-    let (latest_restore, set_latest_restore) = signal(Option::<RestoreJobSummary>::None);
-    let (loading, set_loading) = signal(true);
+    let latest_restore: RwSignal<LoadState<Option<RestoreJobSummary>>> =
+        RwSignal::new(LoadState::Loading);
 
+    let load_restore = move || {
+        latest_restore.set(LoadState::Loading);
+        spawn_local(async move {
+            let result =
+                tauri_invoke_no_args::<GetLatestRestoreJobResponse>("get_latest_restore_job").await;
+            let _ = latest_restore.try_set(LoadState::from_result(
+                result
+                    .map(|resp| resp.job)
+                    .map_err(|e| format!("Couldn't load recent activity. {}", e.user_message())),
+            ));
+        });
+    };
     Effect::new(move || {
         if !is_unlocked.get() {
             return;
         }
-        spawn_local(async move {
-            if let Ok(resp) =
-                tauri_invoke_no_args::<GetLatestRestoreJobResponse>("get_latest_restore_job").await
-            {
-                let _ = set_latest_restore.try_set(resp.job);
-            }
-            let _ = set_loading.try_set(false);
-        });
+        load_restore();
     });
+    // Retry reloads whichever of the two failed.
+    let retry = Callback::new(move |_: ()| {
+        if latest_backup.get_untracked().error().is_some() {
+            on_retry_backup.run(());
+        }
+        if latest_restore.get_untracked().error().is_some() {
+            load_restore();
+        }
+    });
+    let loading = move || latest_backup.get().is_loading() || latest_restore.get().is_loading();
 
     view! {
         <div class="glass bg-elevation-2 border border-elevation-2-border shadow-elevation-2 rounded-2xl p-5 mb-6">
@@ -707,7 +908,7 @@ fn RecentActivitySection(latest_backup: ReadSignal<Option<BackupJobSummary>>) ->
             </div>
 
             {move || {
-                if loading.get() {
+                if loading() {
                     return view! {
                         <div class="space-y-3 min-h-[80px]">
                             {(0..2).map(|_| view! {
@@ -723,8 +924,17 @@ fn RecentActivitySection(latest_backup: ReadSignal<Option<BackupJobSummary>>) ->
                     }.into_any();
                 }
 
-                let backup = latest_backup.get();
-                let restore = latest_restore.get();
+                let (backup, restore) = match (latest_backup.get(), latest_restore.get()) {
+                    (LoadState::Ready(b), LoadState::Ready(r)) => (b, r),
+                    (backup, restore) => {
+                        let message = backup
+                            .error()
+                            .or(restore.error())
+                            .unwrap_or("Couldn't load recent activity.")
+                            .to_string();
+                        return view! { <LoadError message=message on_retry=retry /> }.into_any();
+                    }
+                };
 
                 if backup.is_none() && restore.is_none() {
                     return view! {
@@ -849,4 +1059,162 @@ const ICON_CONFIGS: &str = r#"<svg class="w-4 h-4" fill="none" stroke="currentCo
 
 fn format_bytes(bytes: u64) -> String {
     shared_ui::utils::format_bytes(bytes)
+}
+
+#[cfg(test)]
+mod protection_status_tests {
+    use super::*;
+    use api_types::{
+        backup_config::CleanupType,
+        common::{Base64EncryptedData, EncryptionAlgorithm},
+        remote_storage::RemoteStorageType,
+    };
+    use chrono::TimeZone;
+
+    const THIS_DEVICE: &str = "this-mac";
+
+    /// A minimal active config on `device`.
+    fn config(config_id: Uuid, device: &str) -> DecryptedBackupConfigWithRemoteStorage {
+        DecryptedBackupConfigWithRemoteStorage {
+            storage_id: Uuid::nil(),
+            source_directory: "/Users/me/Docs".to_string(),
+            config_id,
+            display_name: "Docs".to_string(),
+            storage_type: RemoteStorageType::GoogleDrive,
+            config: Base64EncryptedData {
+                nonce: String::new(),
+                ciphertext: String::new(),
+                algorithm: EncryptionAlgorithm::Aes256Gcm,
+            },
+            local_device_id: None,
+            physical_device_id: Some(device.to_string()),
+            is_active: true,
+            cleanup_type: CleanupType::NoCleanup,
+            exclusion_config: Default::default(),
+        }
+    }
+
+    /// A job for `config_id` that started at minute `minute` and ended a minute later.
+    fn job(config_id: Uuid, status: &str, minute: u32) -> BackupJobSummary {
+        let started = Utc.with_ymd_and_hms(2026, 1, 1, 10, minute, 0).unwrap();
+        BackupJobSummary {
+            id: Uuid::now_v7(),
+            backup_config_id: config_id,
+            status: status.to_string(),
+            total_files: 1,
+            original_bytes: 1,
+            uploaded_bytes: 1,
+            deduplicated_bytes: 0,
+            started_at: started,
+            completed_at: Some(started + chrono::Duration::minutes(1)),
+        }
+    }
+
+    fn at(minute: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 1, 1, 10, minute, 0).unwrap()
+    }
+
+    /// No active config on this device ⇒ NotSetUp, even if other devices have some.
+    #[test]
+    fn no_config_on_this_device_is_not_set_up() {
+        let other = config(Uuid::now_v7(), "other-pc");
+        assert_eq!(
+            protection_status(&[other], THIS_DEVICE, &[]),
+            ProtectionStatus::NotSetUp
+        );
+    }
+
+    /// A config with no successful job ⇒ NeverBackedUp (the "first backup" banner).
+    #[test]
+    fn config_without_success_is_never_backed_up() {
+        let id = Uuid::now_v7();
+        assert_eq!(
+            protection_status(&[config(id, THIS_DEVICE)], THIS_DEVICE, &[]),
+            ProtectionStatus::NeverBackedUp
+        );
+    }
+
+    /// The bug this fixes: a failure after a success used to show "protected".
+    /// It must be Attention, keeping the last successful time.
+    #[test]
+    fn failure_after_success_needs_attention() {
+        let id = Uuid::now_v7();
+        let jobs = [job(id, "failed", 30), job(id, "completed", 10)];
+        assert_eq!(
+            protection_status(&[config(id, THIS_DEVICE)], THIS_DEVICE, &jobs),
+            ProtectionStatus::Attention {
+                last_ok: Some(at(11)),
+                latest_failed: true
+            }
+        );
+    }
+
+    /// A backup that completed with errors also needs attention (not "failed").
+    #[test]
+    fn completed_with_errors_needs_attention() {
+        let id = Uuid::now_v7();
+        let jobs = [job(id, "completed_with_errors", 5)];
+        assert_eq!(
+            protection_status(&[config(id, THIS_DEVICE)], THIS_DEVICE, &jobs),
+            ProtectionStatus::Attention {
+                last_ok: None,
+                latest_failed: false
+            }
+        );
+    }
+
+    /// A failure on another device must not affect this device's status, and
+    /// another device's success must not make this one look protected.
+    #[test]
+    fn other_devices_jobs_are_ignored() {
+        let mine = Uuid::now_v7();
+        let theirs = Uuid::now_v7();
+        let configs = [config(mine, THIS_DEVICE), config(theirs, "other-pc")];
+        let jobs = [job(theirs, "failed", 50), job(mine, "completed", 10)];
+        assert_eq!(
+            protection_status(&configs, THIS_DEVICE, &jobs),
+            ProtectionStatus::Healthy { last_ok: at(11) }
+        );
+        let only_theirs = [job(theirs, "completed", 50)];
+        assert_eq!(
+            protection_status(&configs, THIS_DEVICE, &only_theirs),
+            ProtectionStatus::NeverBackedUp
+        );
+    }
+
+    /// Each folder is judged by its own latest job: a later success on folder B
+    /// doesn't hide a failure on folder A.
+    #[test]
+    fn success_on_one_folder_does_not_hide_failure_on_another() {
+        let a = Uuid::now_v7();
+        let b = Uuid::now_v7();
+        let configs = [config(a, THIS_DEVICE), config(b, THIS_DEVICE)];
+        let jobs = [job(b, "completed", 40), job(a, "failed", 20)];
+        assert_eq!(
+            protection_status(&configs, THIS_DEVICE, &jobs),
+            ProtectionStatus::Attention {
+                last_ok: Some(at(41)),
+                latest_failed: true
+            }
+        );
+    }
+
+    /// A newer success clears an older failure; a running job shows Running.
+    #[test]
+    fn newer_success_is_healthy_and_running_wins() {
+        let id = Uuid::now_v7();
+        let cfg = [config(id, THIS_DEVICE)];
+        let jobs = [job(id, "completed", 30), job(id, "failed", 10)];
+        assert_eq!(
+            protection_status(&cfg, THIS_DEVICE, &jobs),
+            ProtectionStatus::Healthy { last_ok: at(31) }
+        );
+        let running = [job(id, "running", 40), job(id, "completed", 30)];
+        assert_eq!(
+            protection_status(&cfg, THIS_DEVICE, &running),
+            ProtectionStatus::Running {
+                last_ok: Some(at(31))
+            }
+        );
+    }
 }

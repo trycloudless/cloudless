@@ -1,3 +1,4 @@
+pub mod backup_outcome_panel;
 pub mod backup_view;
 pub mod checkout_policy_modal;
 pub mod dashboard;

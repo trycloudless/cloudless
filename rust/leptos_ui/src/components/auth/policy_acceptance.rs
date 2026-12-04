@@ -26,45 +26,115 @@ fn policy_slug(policy_type: &PolicyType) -> Option<&'static str> {
     }
 }
 
+/// What the policy gate does next, given the result of `get_pending_policies`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PolicyGateStep<T> {
+    /// Nothing to review: move on to this phase.
+    Proceed(AppPhase),
+    /// Show these policies for review.
+    Review(Vec<T>),
+    /// Loading failed: stay on the gate with this message, Retry and Sign out.
+    Failed(String),
+}
+
+/// Where to go once every pending policy is accepted or skipped: the setup wizard
+/// for a new account, otherwise the recovery key reminder (which continues to the
+/// dashboard straight away when a key exists).
+pub(crate) fn phase_after_policies(is_first_time_setup: bool) -> AppPhase {
+    if is_first_time_setup {
+        AppPhase::Setup(SetupStep::EncryptionPassword)
+    } else {
+        AppPhase::RecoveryKeyReminder
+    }
+}
+
+/// Decide the gate's next step. A failed load never lets the user through: the
+/// server would otherwise never learn whether updated policies were accepted.
+pub(crate) fn next_phase_after_policies<T>(
+    result: Result<Vec<T>, String>,
+    is_first_time_setup: bool,
+) -> PolicyGateStep<T> {
+    match result {
+        Ok(list) if list.is_empty() => {
+            PolicyGateStep::Proceed(phase_after_policies(is_first_time_setup))
+        }
+        Ok(list) => PolicyGateStep::Review(list),
+        Err(message) => PolicyGateStep::Failed(format!(
+            "Couldn't load the policies you need to review. {message}"
+        )),
+    }
+}
+
+/// Policy gate shown after every unlock and after sign-up. Loads pending policies and
+/// continues when none are pending; on a load error it stays put with Retry and Sign
+/// out rather than skipping the check.
 #[component]
 pub fn PolicyAcceptance() -> impl IntoView {
-    let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
-    let (session, _) = use_context::<SessionSignal>().unwrap();
-    let is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
+    let Some((_, set_phase)) = use_context::<PhaseSignal>() else {
+        leptos::logging::error!("PolicyAcceptance rendered without PhaseSignal context");
+        return ().into_any();
+    };
+    let Some((session, set_session)) = use_context::<SessionSignal>() else {
+        leptos::logging::error!("PolicyAcceptance rendered without SessionSignal context");
+        return ().into_any();
+    };
+    let Some((_, set_auth_mode)) = use_context::<AuthModeSignal>() else {
+        leptos::logging::error!("PolicyAcceptance rendered without AuthModeSignal context");
+        return ().into_any();
+    };
 
     let navigate_after_policies = move || {
-        if session.get_untracked().is_first_time_setup {
-            set_phase.set(AppPhase::Setup(SetupStep::EncryptionPassword));
-        } else {
-            is_unlocked.set(true);
-            set_phase.set(AppPhase::Main(MainView::Dashboard));
-        }
+        set_phase.set(phase_after_policies(
+            session.get_untracked().is_first_time_setup,
+        ));
     };
 
     let (policies, set_policies) = signal(Vec::<PendingPolicyResponse>::new());
     let (loading, set_loading) = signal(true);
     let (error, set_error) = signal(Option::<String>::None);
+    // True when the list itself failed to load (as opposed to an accept/skip error).
+    let (load_failed, set_load_failed) = signal(false);
     let (processing, set_processing) = signal(false);
 
-    // Fetch pending policies on mount
-    Effect::new(move || {
+    // Fetch pending policies (on mount and on Retry).
+    let load_policies = move || {
+        set_loading.set(true);
+        set_error.set(None);
+        set_load_failed.set(false);
         spawn_local(async move {
-            match tauri_invoke_no_args::<GetPendingPoliciesResponse>("get_pending_policies").await {
-                Ok(response) => {
-                    if response.list.is_empty() {
-                        navigate_after_policies();
-                    } else {
-                        set_policies.set(response.list);
-                        set_loading.set(false);
-                    }
+            let result = tauri_invoke_no_args::<GetPendingPoliciesResponse>("get_pending_policies")
+                .await
+                .map(|r| r.list)
+                .map_err(|e| e.user_message().to_string());
+            match next_phase_after_policies(result, session.get_untracked().is_first_time_setup) {
+                PolicyGateStep::Proceed(next) => set_phase.set(next),
+                PolicyGateStep::Review(list) => {
+                    let _ = set_policies.try_set(list);
+                    let _ = set_loading.try_set(false);
                 }
-                Err(e) => {
-                    set_error.set(Some(format!("Failed to load policies: {}", e)));
-                    set_loading.set(false);
+                PolicyGateStep::Failed(message) => {
+                    let _ = set_error.try_set(Some(message));
+                    let _ = set_load_failed.try_set(true);
+                    let _ = set_loading.try_set(false);
                 }
             }
         });
-    });
+    };
+    load_policies();
+
+    // Sign out from the gate. Keeps the machine-level fields (device id, platform),
+    // which are read once at launch and are not user data.
+    let on_sign_out = move |_: leptos::ev::MouseEvent| {
+        set_session.update(|s| {
+            *s = SessionInfo {
+                physical_device_id: std::mem::take(&mut s.physical_device_id),
+                device_platform: std::mem::take(&mut s.device_platform),
+                ..SessionInfo::default()
+            };
+        });
+        set_auth_mode.set(AuthMode::Login);
+        set_phase.set(AppPhase::Auth);
+    };
 
     let on_accept = move |policy_version_id: uuid::Uuid| {
         set_processing.set(true);
@@ -89,7 +159,10 @@ pub fn PolicyAcceptance() -> impl IntoView {
                     }
                 }
                 Err(e) => {
-                    set_error.set(Some(format!("Failed to accept policy: {}", e)));
+                    set_error.set(Some(format!(
+                        "Couldn't save your answer. {}",
+                        e.user_message()
+                    )));
                 }
             }
             set_processing.set(false);
@@ -119,7 +192,10 @@ pub fn PolicyAcceptance() -> impl IntoView {
                     }
                 }
                 Err(e) => {
-                    set_error.set(Some(format!("Failed to skip policy: {}", e)));
+                    set_error.set(Some(format!(
+                        "Couldn't save your answer. {}",
+                        e.user_message()
+                    )));
                 }
             }
             set_processing.set(false);
@@ -136,21 +212,42 @@ pub fn PolicyAcceptance() -> impl IntoView {
                     {move || if session.get().is_first_time_setup {
                         "To complete your account setup, please review and accept the following policies."
                     } else {
-                        "Our policies have been updated. Please review and accept them to continue using Cloudless."
+                        "Our policies have been updated. Please review and accept them to continue using CloudLess."
                     }}
                 </p>
 
                 {move || error.get().map(|e| view! {
-                    <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-5">
+                    <div role="alert" class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-5">
                         {e}
+                    </div>
+                })}
+
+                {move || load_failed.get().then(|| view! {
+                    <div class="flex items-center justify-center gap-3 mb-5">
+                        <button
+                            type="button"
+                            class="px-4 py-2 rounded-xl text-sm text-text-secondary border border-border hover:bg-bg transition-all"
+                            on:click=on_sign_out
+                        >
+                            "Sign out"
+                        </button>
+                        <button
+                            type="button"
+                            class="btn-gradient text-white px-6 py-2 rounded-xl font-semibold"
+                            on:click=move |_| load_policies()
+                        >
+                            "Retry"
+                        </button>
                     </div>
                 })}
 
                 {move || {
                     if loading.get() {
                         view! {
-                            <div class="text-center text-text-secondary">"Loading policies..."</div>
+                            <div role="status" class="text-center text-text-secondary">"Loading policies..."</div>
                         }.into_any()
+                    } else if load_failed.get() {
+                        ().into_any()
                     } else {
                         let current_policies = policies.get();
                         view! {
@@ -226,5 +323,44 @@ pub fn PolicyAcceptance() -> impl IntoView {
                 }}
             </div>
         </div>
+    }
+    .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No pending policies: a returning user goes to the recovery key reminder
+    /// (which passes straight through when a key exists), a new account goes to setup.
+    #[test]
+    fn empty_list_proceeds_to_the_right_phase() {
+        assert_eq!(
+            next_phase_after_policies::<u8>(Ok(vec![]), false),
+            PolicyGateStep::Proceed(AppPhase::RecoveryKeyReminder)
+        );
+        assert_eq!(
+            next_phase_after_policies::<u8>(Ok(vec![]), true),
+            PolicyGateStep::Proceed(AppPhase::Setup(SetupStep::EncryptionPassword))
+        );
+    }
+
+    /// Pending policies are shown for review.
+    #[test]
+    fn pending_policies_are_reviewed() {
+        assert_eq!(
+            next_phase_after_policies(Ok(vec![1u8, 2]), false),
+            PolicyGateStep::Review(vec![1, 2])
+        );
+    }
+
+    /// UX-AUTH-02: a load error keeps the user on the gate with a message. It used to
+    /// be ignored, letting the user straight into the app.
+    #[test]
+    fn load_error_stays_on_the_gate() {
+        match next_phase_after_policies::<u8>(Err("Can't reach CloudLess".to_string()), false) {
+            PolicyGateStep::Failed(message) => assert!(message.contains("Can't reach CloudLess")),
+            other => panic!("expected Failed, got {other:?}"),
+        }
     }
 }

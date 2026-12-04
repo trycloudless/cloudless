@@ -1,3 +1,4 @@
+pub mod dialog;
 pub mod display;
 pub mod forms;
 pub mod pagination;

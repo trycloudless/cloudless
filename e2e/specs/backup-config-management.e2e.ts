@@ -108,6 +108,15 @@ describe("Backup Config Management", () => {
     await saveBtn.click();
     await browser.pause(500);
 
+    // Turning cleanup on (or shortening it) asks for confirmation first, naming the
+    // folder whose local copies will be deleted. Raising the delay saves directly.
+    const confirmBtn = await $("button=Confirm cleanup");
+    if (await confirmBtn.isExisting()) {
+      await confirmBtn.waitForClickable({ timeout: 5000 });
+      await confirmBtn.click();
+      await browser.pause(500);
+    }
+
     await browser.waitUntil(
       async () => (await hasText("7 days")) || (await hasText("Delete after")),
       { timeout: 10000, timeoutMsg: "Cleanup policy update did not persist" }

@@ -74,6 +74,33 @@ pub fn ErrorAlert(message: String) -> impl IntoView {
     }
 }
 
+/// Text of the Retry button in [`LoadError`].
+pub const LOAD_ERROR_RETRY_LABEL: &str = "Retry";
+
+/// Shown in place of a list or panel whose data failed to load (UX-SAFE-05).
+///
+/// Use it instead of an empty state after an error: "No files yet" after a network
+/// failure tells the user their backup is empty when it is not. `message` should say
+/// what failed to load; the Retry button calls `on_retry`.
+#[component]
+pub fn LoadError(message: String, on_retry: Callback<()>) -> impl IntoView {
+    view! {
+        <div
+            role="alert"
+            class="bg-error-tint border border-error-border text-error rounded-[var(--radius-base)] px-4 py-3 text-sm mb-5 flex items-center justify-between gap-4"
+        >
+            <span>{message}</span>
+            <button
+                type="button"
+                class="flex-shrink-0 px-3 py-1.5 rounded-lg border border-error-border font-medium hover:bg-error-tint transition-all"
+                on:click=move |_| on_retry.run(())
+            >
+                {LOAD_ERROR_RETRY_LABEL}
+            </button>
+        </div>
+    }
+}
+
 #[component]
 pub fn SuccessAlert(message: String) -> impl IntoView {
     view! {

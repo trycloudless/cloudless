@@ -1,4 +1,6 @@
 pub mod bootstrap;
+#[cfg(test)]
+mod command_args_lint;
 pub mod commands;
 pub mod error;
 pub mod google_auth;
@@ -137,8 +139,9 @@ pub fn run() {
             get_pending_policies,
             accept_policy,
             skip_policy,
-            export_recovery_key,
-            rotate_recovery_key,
+            begin_recovery_key,
+            confirm_recovery_key,
+            cancel_recovery_key,
             has_recovery_key,
             unlock_with_recovery_key,
             change_password_after_recovery,
@@ -198,6 +201,7 @@ pub fn run() {
                 device_id_cache: Arc::new(RwLock::new(None)),
                 scheduler_handle: Arc::new(RwLock::new(None)),
                 restore_stale_jobs_abandoned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                pending_recovery: Arc::new(tokio::sync::Mutex::new(None)),
             });
 
             // System tray: full menu built at startup with current autostart state.

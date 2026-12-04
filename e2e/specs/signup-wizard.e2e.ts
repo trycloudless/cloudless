@@ -7,6 +7,7 @@ import {
   waitForHeading,
   clickButton,
   acceptPendingPoliciesIfShown,
+  completeRecoveryKeyStep,
   uniqueEmail,
 } from "../helpers/selectors";
 
@@ -42,7 +43,12 @@ describe("Signup Wizard (full flow)", () => {
     await fillField(Selectors.encryptionConfirm, TEST_ENCRYPTION_PASSWORD);
     await submitForm();
 
-    // ── Step 2: Register Device ─────────────────────────────────────
+    // ── Step 2: Recovery key ────────────────────────────────────────
+    // Shown once, both acknowledgements ticked, typed back; stored only after that.
+    const recoveryKey = await completeRecoveryKeyStep();
+    expect(recoveryKey.startsWith("CLRK-")).toBe(true);
+
+    // ── Step 3: Register Device ─────────────────────────────────────
     await waitForHeading(Headings.registerDevice);
 
     // Wait for hostname to be auto-filled before submitting (fetched asynchronously).
@@ -58,7 +64,7 @@ describe("Signup Wizard (full flow)", () => {
 
     await submitForm();
 
-    // ── Step 3: Configure Storage — Local Filesystem ────────────────
+    // ── Step 4: Configure Storage — Local Filesystem ────────────────
     await waitForHeading(Headings.configureStorage);
 
     // Select "External Folder" provider (default is Amazon S3)
@@ -70,7 +76,7 @@ describe("Signup Wizard (full flow)", () => {
 
     await submitForm();
 
-    // ── Step 4: Configure Backup ────────────────────────────────────
+    // ── Step 5: Configure Backup ────────────────────────────────────
     await waitForHeading(Headings.configureBackup);
 
     // The source directory field is read-only; set its value programmatically.

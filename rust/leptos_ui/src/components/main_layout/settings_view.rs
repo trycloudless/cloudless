@@ -1,8 +1,9 @@
 use crate::components::common::{
-    download_text_file, format_bytes, format_local_date, format_local_datetime, read_local_storage,
-    tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args, write_local_storage,
+    format_bytes, format_local_date, format_local_datetime, read_local_storage, tauri_invoke,
+    tauri_invoke_no_args, tauri_invoke_with_args, write_local_storage,
 };
 use crate::components::main_layout::checkout_policy_modal::CheckoutPolicyModal;
+use crate::components::recovery_key_flow::RecoveryKeyFlow;
 use crate::components::storage::sftp_storage_form::{
     CreateRemoteStorageResponse as SftpCreateRemoteStorageResponse, SftpStorageForm,
 };
@@ -13,9 +14,10 @@ use api_types::backup_config::{
     DecryptedBackupConfigWithRemoteStorage, PreviewBackupExclusionsRequest,
     PreviewBackupExclusionsResponse, RenameBackupConfigRequest, RenameBackupConfigResponse,
     ToggleBackupConfigRequest, ToggleBackupConfigResponse, UpdateCleanupTypeRequest,
-    UpdateCleanupTypeResponse, UpdateExclusionConfigResponse,
+    UpdateCleanupTypeResponse, UpdateExclusionConfigResponse, validate_cleanup_days,
 };
 use api_types::dashboard::GetDashboardStatsResponse;
+use api_types::encryption::RecoveryKeyMode;
 use api_types::gc::{GcRunStatus, GcRunSummary, GetRetentionSettingsResponse, ListGcRunsResponse};
 use api_types::local_device::{
     DeviceSummary, GetOrCreateLocalDeviceResponse, ListAllDevicesResponse,
@@ -28,6 +30,8 @@ use api_types::subscription::{SubscriptionResponse, SubscriptionStatus, Subscrip
 use leptos::portal::Portal;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
+use shared_ui::dialog::{ConfirmDialog, Modal};
+use shared_ui::display::LoadError;
 use shared_ui::theme;
 use uuid::Uuid;
 use wasm_bindgen::JsCast;
@@ -225,6 +229,59 @@ pub fn SettingsView() -> impl IntoView {
 // ═══════════════════════════════════════════════════════════════════
 // SYSTEM TAB — Auto-Backup + Backup Configs
 // ═══════════════════════════════════════════════════════════════════
+
+/// Parse the "delete after N days" input. Rejects blanks, non-numbers and values
+/// outside the allowed range with a message the form shows inline, instead of the old
+/// silent fallback to 30 days (deleting on the wrong schedule is worse than an error).
+pub(crate) fn parse_cleanup_days(input: &str) -> Result<u16, String> {
+    let rule_message = |e: api_types::backup_config::CleanupDaysRuleError| e.to_string();
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Enter how many days to wait before deleting local files.".to_string());
+    }
+    // Numbers too big for u16 are still "out of range", so report the same rule.
+    let days: u16 = match trimmed.parse::<u64>() {
+        Ok(n) => u16::try_from(n).unwrap_or(u16::MAX),
+        Err(_) => return Err("Delete-after days must be a whole number.".to_string()),
+    };
+    validate_cleanup_days(days).map_err(rule_message)?;
+    Ok(days)
+}
+
+/// Whether changing the cleanup policy from `old` to `new` deletes local files sooner
+/// than before, which must be confirmed: turning cleanup on, or lowering N. Turning it
+/// off or raising N only keeps files longer, so it saves straight away.
+pub(crate) fn cleanup_needs_confirmation(old: &CleanupType, new: &CleanupType) -> bool {
+    match (old, new) {
+        (_, CleanupType::NoCleanup) => false,
+        (CleanupType::NoCleanup, CleanupType::DaysAfterLastBackup(_)) => true,
+        (CleanupType::DaysAfterLastBackup(before), CleanupType::DaysAfterLastBackup(after)) => {
+            after < before
+        }
+    }
+}
+
+/// Body of the cleanup confirmation, naming the folder so the user knows exactly
+/// which local files will go.
+pub(crate) fn cleanup_confirm_body(folder: &str, days: u16) -> String {
+    let unit = if days == 1 { "day" } else { "days" };
+    format!(
+        "Files in {folder} will be deleted from this computer {days} {unit} after they're backed up. They stay in your backup."
+    )
+}
+
+/// Label for a stored cleanup policy. A stored 0 (allowed before the 1-day minimum
+/// existed) is shown as needing an update; the engine already treats it as 1 day.
+pub(crate) fn cleanup_policy_label(cleanup: &CleanupType) -> String {
+    match cleanup {
+        CleanupType::NoCleanup => "No cleanup".to_string(),
+        CleanupType::DaysAfterLastBackup(0) => {
+            "Delete after 0 days. Minimum is 1 day; please update".to_string()
+        }
+        CleanupType::DaysAfterLastBackup(1) => "Delete after 1 day".to_string(),
+        CleanupType::DaysAfterLastBackup(d) => format!("Delete after {d} days"),
+    }
+}
 
 #[component]
 fn SystemTab() -> impl IntoView {
@@ -673,6 +730,13 @@ fn BackupConfigsSection() -> impl IntoView {
     let (editing_cleanup_days, set_editing_cleanup_days) = signal(String::new());
     let (editing_cleanup_enabled, set_editing_cleanup_enabled) = signal(false);
     let (cleanup_edit_loading, set_cleanup_edit_loading) = signal(false);
+    // Inline error for the cleanup edit row (bad days value or a failed save).
+    let (cleanup_edit_error, set_cleanup_edit_error) = signal(Option::<String>::None);
+    // Cleanup change waiting for confirmation: (config id, new policy, folder).
+    let (pending_cleanup, set_pending_cleanup) =
+        signal(Option::<(Uuid, CleanupType, String)>::None);
+    // The wizard's "Create Config" is waiting for the cleanup confirmation.
+    let (confirm_create_cleanup, set_confirm_create_cleanup) = signal(false);
 
     // Wizard step 1: Source
     let (config_name, set_config_name) = signal(String::new());
@@ -708,25 +772,53 @@ fn BackupConfigsSection() -> impl IntoView {
     let (edit_excl_loading, set_edit_excl_loading) = signal(false);
     let (edit_excl_error, set_edit_excl_error) = signal(Option::<String>::None);
 
-    spawn_local(async move {
-        if let Ok(resp) = tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
-            "list_all_backup_configs",
-        )
-        .await
-        {
-            let _ = set_configs.try_set(resp);
-        }
-        if let Ok(resp) =
-            tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await
-        {
-            let _ = set_storages.try_set(resp.list);
-        }
-        if let Ok(sub) = tauri_invoke_no_args::<SubscriptionResponse>("get_subscription").await {
-            let _ = set_max_configs_limit.try_set(sub.limits.max_backup_configs);
-            let _ = set_current_tier.try_set(sub.effective_tier);
-        }
-        let _ = set_loading.try_set(false);
-    });
+    // Why configs or storages failed to load. Shown with Retry instead of the
+    // "no folders" empty state, which would be a lie after an error.
+    let (load_error, set_load_error) = signal(Option::<String>::None);
+
+    let load_section = move || {
+        let _ = set_loading.try_set(true);
+        let _ = set_load_error.try_set(None);
+        spawn_local(async move {
+            let mut failure: Option<String> = None;
+            match tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
+                "list_all_backup_configs",
+            )
+            .await
+            {
+                Ok(resp) => {
+                    let _ = set_configs.try_set(resp);
+                }
+                Err(e) => {
+                    leptos::logging::warn!("Settings: failed to load configs: {}", e);
+                    failure = Some(format!("Couldn't load your backups. {}", e.user_message()));
+                }
+            }
+            match tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await {
+                Ok(resp) => {
+                    let _ = set_storages.try_set(resp.list);
+                }
+                Err(e) => {
+                    leptos::logging::warn!("Settings: failed to load storages: {}", e);
+                    failure.get_or_insert_with(|| {
+                        format!("Couldn't load your storage locations. {}", e.user_message())
+                    });
+                }
+            }
+            // Plan limits. A failure here keeps the defaults; the "couldn't check your
+            // plan" state is UX-PAY-02 (C2).
+            match tauri_invoke_no_args::<SubscriptionResponse>("get_subscription").await {
+                Ok(sub) => {
+                    let _ = set_max_configs_limit.try_set(sub.limits.max_backup_configs);
+                    let _ = set_current_tier.try_set(sub.effective_tier);
+                }
+                Err(e) => leptos::logging::warn!("Settings: failed to load subscription: {}", e),
+            }
+            let _ = set_load_error.try_set(failure);
+            let _ = set_loading.try_set(false);
+        });
+    };
+    load_section();
 
     let build_wiz_exclusion_config = move || {
         let mut entries = Vec::<BackupExclusionEntry>::new();
@@ -863,12 +955,14 @@ fn BackupConfigsSection() -> impl IntoView {
             };
 
             let cleanup_type = if form_cleanup_enabled.get_untracked() {
-                let days: u16 = form_cleanup_days
-                    .get_untracked()
-                    .trim()
-                    .parse()
-                    .unwrap_or(30);
-                CleanupType::DaysAfterLastBackup(days)
+                match parse_cleanup_days(&form_cleanup_days.get_untracked()) {
+                    Ok(days) => CleanupType::DaysAfterLastBackup(days),
+                    Err(message) => {
+                        let _ = set_form_error.try_set(Some(message));
+                        let _ = set_form_loading.try_set(false);
+                        return;
+                    }
+                }
             } else {
                 CleanupType::NoCleanup
             };
@@ -914,11 +1008,84 @@ fn BackupConfigsSection() -> impl IntoView {
         });
     };
 
+    // Save a cleanup policy and refresh the list. A failed save keeps the edit row open
+    // with the reason instead of closing as if it had worked.
+    let save_cleanup = move |config_id: Uuid, new_cleanup: CleanupType| {
+        set_cleanup_edit_loading.set(true);
+        spawn_local(async move {
+            let req = UpdateCleanupTypeRequest {
+                id: config_id,
+                cleanup_type: new_cleanup,
+            };
+            match tauri_invoke::<_, UpdateCleanupTypeResponse>(
+                "update_cleanup_type",
+                "request",
+                req,
+            )
+            .await
+            {
+                Ok(_) => {
+                    if let Ok(resp) = tauri_invoke_no_args::<
+                        Vec<DecryptedBackupConfigWithRemoteStorage>,
+                    >("list_all_backup_configs")
+                    .await
+                    {
+                        let _ = set_configs.try_set(resp);
+                    }
+                    let _ = set_editing_cleanup_id.try_set(None);
+                }
+                Err(e) => {
+                    let _ = set_cleanup_edit_error.try_set(Some(format!(
+                        "Couldn't save the cleanup setting. {}",
+                        e.user_message()
+                    )));
+                }
+            }
+            let _ = set_cleanup_edit_loading.try_set(false);
+        });
+    };
+
     let input_class = "w-full bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all";
     let label_class = "block text-sm font-medium text-text-secondary mb-1.5";
 
     view! {
         <div>
+            // Item 13: confirm before cleanup deletes local files sooner than before.
+            {move || pending_cleanup.get().map(|(config_id, new_cleanup, folder)| {
+                let days = match new_cleanup {
+                    CleanupType::DaysAfterLastBackup(d) => d,
+                    CleanupType::NoCleanup => 0,
+                };
+                view! {
+                    <ConfirmDialog
+                        title="Delete local copies after backup?"
+                        body=cleanup_confirm_body(&folder, days)
+                        confirm_label="Confirm cleanup"
+                        destructive=true
+                        on_confirm=Callback::new(move |_| {
+                            set_pending_cleanup.set(None);
+                            save_cleanup(config_id, new_cleanup.clone());
+                        })
+                        on_cancel=Callback::new(move |_| set_pending_cleanup.set(None))
+                    />
+                }
+            })}
+            {move || confirm_create_cleanup.get().then(|| {
+                let days = parse_cleanup_days(&form_cleanup_days.get_untracked()).unwrap_or_default();
+                view! {
+                    <ConfirmDialog
+                        title="Delete local copies after backup?"
+                        body=cleanup_confirm_body(&source_dir.get_untracked(), days)
+                        confirm_label="Confirm cleanup"
+                        destructive=true
+                        on_confirm=Callback::new(move |_| {
+                            set_confirm_create_cleanup.set(false);
+                            on_add();
+                        })
+                        on_cancel=Callback::new(move |_| set_confirm_create_cleanup.set(false))
+                    />
+                }
+            })}
             {move || checkout_banner.get().map(|msg| {
                 let is_success = msg.starts_with("Upgrade successful");
                 let is_error = msg.starts_with("Failed") || msg.starts_with("Payment failed");
@@ -1387,6 +1554,9 @@ fn BackupConfigsSection() -> impl IntoView {
                                                             Some("Please select a remote storage.".to_string())
                                                         } else { None }
                                                     }
+                                                    4 if form_cleanup_enabled.get_untracked() => {
+                                                        parse_cleanup_days(&form_cleanup_days.get_untracked()).err()
+                                                    }
                                                     _ => None,
                                                 };
                                                 if let Some(e) = err {
@@ -1403,7 +1573,14 @@ fn BackupConfigsSection() -> impl IntoView {
                                         <button type="button"
                                             class="btn-gradient text-white px-6 py-2 rounded-xl font-medium text-sm shadow-lg shadow-primary-tint disabled:opacity-50"
                                             disabled=move || form_loading.try_get().unwrap_or(false)
-                                            on:click=move |_| on_add()
+                                            on:click=move |_| {
+                                                // Turning cleanup on deletes local files: confirm first.
+                                                if form_cleanup_enabled.get_untracked() {
+                                                    set_confirm_create_cleanup.set(true);
+                                                } else {
+                                                    on_add();
+                                                }
+                                            }
                                         >
                                             {move || if form_loading.try_get().unwrap_or(false) { "Creating…" } else { "Create Config" }}
                                         </button>
@@ -1434,6 +1611,11 @@ fn BackupConfigsSection() -> impl IntoView {
                         </div>
                     }.into_any();
                 }
+                if let Some(message) = load_error.get() {
+                    return view! {
+                        <LoadError message=message on_retry=Callback::new(move |_| load_section()) />
+                    }.into_any();
+                }
 
                 let physical_device_id = session.get().physical_device_id.clone();
                 let mut list = configs.get();
@@ -1461,6 +1643,8 @@ fn BackupConfigsSection() -> impl IntoView {
                             let icon = storage_type_icon(&c.storage_type);
                             let cleanup_type = c.cleanup_type.clone();
                             let cleanup_type_for_edit = cleanup_type.clone();
+                            let cleanup_type_for_save = cleanup_type.clone();
+                            let source_dir_for_cleanup = source_dir.clone();
                             let device_label = c.physical_device_id.clone().unwrap_or_else(|| "Unknown".to_string());
                             let card_opacity = if is_active { "" } else { "opacity-60" };
                             let exclusion_summary_label = c.exclusion_config.summary_label();
@@ -1578,6 +1762,8 @@ fn BackupConfigsSection() -> impl IntoView {
                                             <div class="mt-1.5">
                                         {move || {
                                             if editing_cleanup_id.get() == Some(config_id) {
+                                                let old_cleanup = cleanup_type_for_save.clone();
+                                                let folder = source_dir_for_cleanup.clone();
                                                 view! {
                                                     <div class="flex flex-wrap items-center gap-2">
                                                         <label class="flex items-center gap-2 text-xs text-text-secondary cursor-pointer select-none">
@@ -1612,31 +1798,23 @@ fn BackupConfigsSection() -> impl IntoView {
                                                             disabled=move || cleanup_edit_loading.get()
                                                             on:click=move |_| {
                                                                 let new_cleanup = if editing_cleanup_enabled.get_untracked() {
-                                                                    let days: u16 = editing_cleanup_days.get_untracked().trim().parse().unwrap_or(30);
-                                                                    CleanupType::DaysAfterLastBackup(days)
+                                                                    match parse_cleanup_days(&editing_cleanup_days.get_untracked()) {
+                                                                        Ok(days) => CleanupType::DaysAfterLastBackup(days),
+                                                                        Err(message) => {
+                                                                            set_cleanup_edit_error.set(Some(message));
+                                                                            return;
+                                                                        }
+                                                                    }
                                                                 } else {
                                                                     CleanupType::NoCleanup
                                                                 };
-                                                                set_cleanup_edit_loading.set(true);
-                                                                spawn_local(async move {
-                                                                    let req = UpdateCleanupTypeRequest {
-                                                                        id: config_id,
-                                                                        cleanup_type: new_cleanup,
-                                                                    };
-                                                                    if let Ok(_) = tauri_invoke::<_, UpdateCleanupTypeResponse>(
-                                                                        "update_cleanup_type",
-                                                                        "request",
-                                                                        req,
-                                                                    ).await {
-                                                                        if let Ok(resp) = tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
-                                                                            "list_all_backup_configs",
-                                                                        ).await {
-                                                                            let _ = set_configs.try_set(resp);
-                                                                        }
-                                                                    }
-                                                                    let _ = set_cleanup_edit_loading.try_set(false);
-                                                                    let _ = set_editing_cleanup_id.try_set(None);
-                                                                });
+                                                                set_cleanup_edit_error.set(None);
+                                                                // Deleting local files sooner than before needs a confirmation.
+                                                                if cleanup_needs_confirmation(&old_cleanup, &new_cleanup) {
+                                                                    set_pending_cleanup.set(Some((config_id, new_cleanup, folder.clone())));
+                                                                } else {
+                                                                    save_cleanup(config_id, new_cleanup);
+                                                                }
                                                             }
                                                         >
                                                             {move || if cleanup_edit_loading.get() { "..." } else { "Save" }}
@@ -1644,17 +1822,20 @@ fn BackupConfigsSection() -> impl IntoView {
                                                         <button
                                                             type="button"
                                                             class="text-xs px-2 py-1 rounded-lg text-text-secondary hover:bg-elevation-1-border"
-                                                            on:click=move |_| set_editing_cleanup_id.set(None)
+                                                            on:click=move |_| {
+                                                                set_cleanup_edit_error.set(None);
+                                                                set_editing_cleanup_id.set(None);
+                                                            }
                                                         >
                                                             "Cancel"
                                                         </button>
+                                                        {move || cleanup_edit_error.get().map(|e| view! {
+                                                            <p role="alert" class="w-full text-xs text-error">{e}</p>
+                                                        })}
                                                     </div>
                                                 }.into_any()
                                             } else {
-                                                let cleanup_label = match &cleanup_type {
-                                                    CleanupType::NoCleanup => "No cleanup".to_string(),
-                                                    CleanupType::DaysAfterLastBackup(d) => format!("Delete after {} days", d),
-                                                };
+                                                let cleanup_label = cleanup_policy_label(&cleanup_type);
                                                 let ct = cleanup_type_for_edit.clone();
                                                 view! {
                                                     <div class="flex items-center gap-2">
@@ -1676,6 +1857,7 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                         set_editing_cleanup_days.set(d.to_string());
                                                                     }
                                                                 }
+                                                                set_cleanup_edit_error.set(None);
                                                                 set_editing_cleanup_id.set(Some(config_id));
                                                             }
                                                         >
@@ -2191,13 +2373,25 @@ fn StorageSection() -> impl IntoView {
     let (local_name, set_local_name) = signal(String::new());
     let (local_path, set_local_path) = signal(String::new());
 
+    // Why the storage list failed to load; shown with Retry instead of "No remote
+    // storages registered yet".
+    let (load_error, set_load_error) = signal(Option::<String>::None);
+
     let refresh_storages = move || {
         spawn_local(async move {
             let _ = set_loading.try_set(true);
-            if let Ok(resp) =
-                tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await
-            {
-                let _ = set_storages.try_set(resp.list);
+            match tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await {
+                Ok(resp) => {
+                    let _ = set_storages.try_set(resp.list);
+                    let _ = set_load_error.try_set(None);
+                }
+                Err(e) => {
+                    leptos::logging::warn!("Settings: failed to load storages: {}", e);
+                    let _ = set_load_error.try_set(Some(format!(
+                        "Couldn't load your storage locations. {}",
+                        e.user_message()
+                    )));
+                }
             }
             let _ = set_loading.try_set(false);
         });
@@ -2741,6 +2935,10 @@ fn StorageSection() -> impl IntoView {
             {move || {
                 if loading.get() {
                     view! { <p class="text-text-secondary text-sm">"Loading..."</p> }.into_any()
+                } else if let Some(message) = load_error.get() {
+                    view! {
+                        <LoadError message=message on_retry=Callback::new(move |_| refresh_storages()) />
+                    }.into_any()
                 } else {
                     let list = storages.get();
                     if list.is_empty() {
@@ -2900,15 +3098,37 @@ const ICON_CHECK_CIRCLE: &str = r#"<svg class="w-4 h-4" fill="none" stroke="curr
 #[derive(Clone, PartialEq)]
 enum EncryptionModal {
     None,
-    ExportRecoveryKey,
-    ChangeRecoveryKey,
+    /// Create the account's first recovery key.
+    CreateRecoveryKey,
+    /// Ask before replacing the existing key.
+    ConfirmReplaceRecoveryKey,
+    /// Replace the key (old key stays valid until the new one is confirmed).
+    ReplaceRecoveryKey,
     ChangePassword,
 }
 
-/// Response type matching Tauri's ExportRecoveryKeyResponse.
-#[derive(Debug, Clone, Deserialize)]
-struct ExportRecoveryKeyResponse {
-    pub recovery_key: String,
+/// What the Security tab knows about the account's recovery key.
+#[derive(Debug, Clone, PartialEq)]
+enum RecoveryKeyStatus {
+    /// `has_recovery_key` has not answered yet.
+    Checking,
+    /// The account has a recovery key.
+    Present,
+    /// The account has no recovery key.
+    Missing,
+    /// The check failed; show a Retry banner rather than guessing.
+    CheckFailed(String),
+}
+
+/// Which recovery key action the Security tab offers for a status. A failed or
+/// pending check offers neither, so a network error can never lead to "Create" on an
+/// account that already has a key, or hide a missing one.
+fn recovery_key_action(status: &RecoveryKeyStatus) -> Option<RecoveryKeyMode> {
+    match status {
+        RecoveryKeyStatus::Present => Some(RecoveryKeyMode::Replace),
+        RecoveryKeyStatus::Missing => Some(RecoveryKeyMode::Create),
+        RecoveryKeyStatus::Checking | RecoveryKeyStatus::CheckFailed(_) => None,
+    }
 }
 
 /// Request type matching Tauri's ChangeEncryptionPasswordRequest.
@@ -2926,8 +3146,7 @@ struct BiometricStatusResponse {
 
 #[component]
 fn EncryptionSection() -> impl IntoView {
-    let (has_rk, set_has_rk) = signal(false);
-    let (rk_loading, set_rk_loading) = signal(true);
+    let (rk_status, set_rk_status) = signal(RecoveryKeyStatus::Checking);
     let (active_modal, set_active_modal) = signal(EncryptionModal::None);
 
     // Biometric unlock state
@@ -2937,16 +3156,20 @@ fn EncryptionSection() -> impl IntoView {
     let (bio_action_loading, set_bio_action_loading) = signal(false);
     let (bio_error, set_bio_error) = signal(Option::<String>::None);
 
-    // Check if recovery key exists on load
-    spawn_local(async move {
-        match tauri_invoke_no_args::<bool>("has_recovery_key").await {
-            Ok(exists) => {
-                let _ = set_has_rk.try_set(exists);
-            }
-            Err(_) => {}
-        }
-        let _ = set_rk_loading.try_set(false);
-    });
+    // Ask the desktop app whether the account has a recovery key. Errors are shown,
+    // never treated as "no key".
+    let check_recovery_key = move || {
+        set_rk_status.set(RecoveryKeyStatus::Checking);
+        spawn_local(async move {
+            let status = match tauri_invoke_no_args::<bool>("has_recovery_key").await {
+                Ok(true) => RecoveryKeyStatus::Present,
+                Ok(false) => RecoveryKeyStatus::Missing,
+                Err(e) => RecoveryKeyStatus::CheckFailed(e.user_message().to_string()),
+            };
+            let _ = set_rk_status.try_set(status);
+        });
+    };
+    check_recovery_key();
 
     // Check biometric availability + enabled state on load
     spawn_local(async move {
@@ -2964,6 +3187,21 @@ fn EncryptionSection() -> impl IntoView {
         }
 
         let _ = set_bio_loading.try_set(false);
+    });
+
+    // Close a recovery key modal without saving (pending key already dropped).
+    let close_rk_modal = Callback::new(move |_: ()| set_active_modal.set(EncryptionModal::None));
+    // A key was confirmed and stored: remember when, and show it as present.
+    let rk_saved = Callback::new(move |_: ()| {
+        set_active_modal.set(EncryptionModal::None);
+        write_local_storage(
+            "cloudless_rk_verified_at",
+            &js_sys::Date::new_0()
+                .to_iso_string()
+                .as_string()
+                .unwrap_or_default(),
+        );
+        set_rk_status.set(RecoveryKeyStatus::Present);
     });
 
     view! {
@@ -2986,20 +3224,28 @@ fn EncryptionSection() -> impl IntoView {
                 <EncryptionRow label="Key Storage" value="Local Device Only" />
                 <EncryptionRow label="Key Status" value="Active" />
                 {move || {
-                    if rk_loading.get() {
+                    let status = rk_status.get();
+                    if matches!(status, RecoveryKeyStatus::Checking) {
                         view! {
                             <div class="flex items-center justify-between py-1.5">
                                 <span class="text-sm text-text-secondary">"Recovery Key"</span>
                                 <span class="text-sm text-text-secondary">"Checking..."</span>
                             </div>
                         }.into_any()
-                    } else if has_rk.get() {
+                    } else if matches!(status, RecoveryKeyStatus::CheckFailed(_)) {
+                        view! {
+                            <div class="flex items-center justify-between py-1.5">
+                                <span class="text-sm text-text-secondary">"Recovery Key"</span>
+                                <span class="text-sm text-text-secondary">"Unknown"</span>
+                            </div>
+                        }.into_any()
+                    } else if status == RecoveryKeyStatus::Present {
                         let verified_label = read_local_storage("cloudless_rk_verified_at")
                             .and_then(|iso| {
                                 chrono::DateTime::parse_from_rfc3339(&iso).ok()
                             })
                             .map(|dt| format!("Verified {}", format_local_date(&dt.with_timezone(&chrono::Utc))))
-                            .unwrap_or_else(|| "Exported".to_string());
+                            .unwrap_or_else(|| "Saved".to_string());
                         view! {
                             <div class="flex items-center justify-between py-1.5">
                                 <span class="text-sm text-text-secondary">"Recovery Key"</span>
@@ -3014,7 +3260,7 @@ fn EncryptionSection() -> impl IntoView {
                             <div class="flex items-center justify-between py-1.5">
                                 <span class="text-sm text-text-secondary">"Recovery Key"</span>
                                 <div class="flex items-center gap-2">
-                                    <span class="text-sm font-medium text-warning">"Not exported"</span>
+                                    <span class="text-sm font-medium text-warning">"Not created"</span>
                                     <svg class="w-4 h-4 text-warning" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                         <path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/>
                                         <line x1="12" y1="9" x2="12" y2="13"/>
@@ -3064,19 +3310,19 @@ fn EncryptionSection() -> impl IntoView {
             <div class="border-t border-elevation-1-border mt-4 pt-4">
                 <h4 class="text-sm font-medium text-text-secondary mb-3">"Actions"</h4>
                 <div class="flex flex-wrap gap-2">
-                    <button
-                        class="px-4 py-2 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-primary-tint hover:text-primary hover:border-primary-glow transition-all"
-                        on:click=move |_| set_active_modal.set(EncryptionModal::ExportRecoveryKey)
-                    >
-                        {move || if has_rk.get() { "Show Recovery Key" } else { "Save Recovery Key" }}
-                    </button>
-                    {move || has_rk.get().then(|| view! {
-                        <button
-                            class="px-4 py-2 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-primary-tint hover:text-primary hover:border-primary-glow transition-all"
-                            on:click=move |_| set_active_modal.set(EncryptionModal::ChangeRecoveryKey)
-                        >
-                            "Rotate Recovery Key"
-                        </button>
+                    {move || recovery_key_action(&rk_status.get()).map(|mode| {
+                        let (label, next) = match mode {
+                            RecoveryKeyMode::Create => ("Create Recovery Key", EncryptionModal::CreateRecoveryKey),
+                            RecoveryKeyMode::Replace => ("Replace Recovery Key", EncryptionModal::ConfirmReplaceRecoveryKey),
+                        };
+                        view! {
+                            <button
+                                class="px-4 py-2 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-primary-tint hover:text-primary hover:border-primary-glow transition-all"
+                                on:click=move |_| set_active_modal.set(next.clone())
+                            >
+                                {label}
+                            </button>
+                        }
                     })}
                     <button
                         class="px-4 py-2 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-primary-tint hover:text-primary hover:border-primary-glow transition-all"
@@ -3149,8 +3395,24 @@ fn EncryptionSection() -> impl IntoView {
                 </div>
             })}
 
+            // Couldn't check the recovery key: say so and offer Retry.
+            {move || match rk_status.get() {
+                RecoveryKeyStatus::CheckFailed(detail) => view! {
+                    <div role="alert" class="mt-4 flex items-center justify-between gap-3 p-3 bg-error-tint border border-error-border rounded-xl">
+                        <p class="text-xs text-error">{format!("Couldn't check your recovery key. {detail}")}</p>
+                        <button
+                            class="px-3 py-1.5 rounded-lg text-xs font-medium border border-error-border text-error hover:bg-error-tint transition-all"
+                            on:click=move |_| check_recovery_key()
+                        >
+                            "Retry"
+                        </button>
+                    </div>
+                }.into_any(),
+                _ => ().into_any(),
+            }}
+
             // Warning (only shown if no recovery key)
-            {move || (!rk_loading.get() && !has_rk.get()).then(|| view! {
+            {move || (rk_status.get() == RecoveryKeyStatus::Missing).then(|| view! {
                 <div class="mt-4 flex items-start gap-2 p-3 bg-warning-tint border border-warning-tint rounded-xl">
                     <svg class="w-4 h-4 text-warning flex-shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/>
@@ -3164,25 +3426,20 @@ fn EncryptionSection() -> impl IntoView {
 
         // Modals
         {move || match active_modal.get() {
-            EncryptionModal::ExportRecoveryKey => view! {
-                <RecoveryKeyModal
-                    is_rotation=false
-                    on_close=Callback::new(move |exported| {
-                        set_active_modal.set(EncryptionModal::None);
-                        if exported {
-                            write_local_storage("cloudless_rk_verified_at", &js_sys::Date::new_0().to_iso_string().as_string().unwrap_or_default());
-                            set_has_rk.set(true);
-                        }
-                    })
+            EncryptionModal::CreateRecoveryKey => view! {
+                <RecoveryKeyModal mode=RecoveryKeyMode::Create on_close=close_rk_modal on_saved=rk_saved />
+            }.into_any(),
+            EncryptionModal::ConfirmReplaceRecoveryKey => view! {
+                <ConfirmDialog
+                    title="Replace recovery key?"
+                    body="You will get a new recovery key. Your current key keeps working until you confirm the new one, then it stops working. Your backups are not affected."
+                    confirm_label="Continue"
+                    on_confirm=Callback::new(move |_| set_active_modal.set(EncryptionModal::ReplaceRecoveryKey))
+                    on_cancel=Callback::new(move |_| set_active_modal.set(EncryptionModal::None))
                 />
             }.into_any(),
-            EncryptionModal::ChangeRecoveryKey => view! {
-                <RecoveryKeyModal
-                    is_rotation=true
-                    on_close=Callback::new(move |_| {
-                        set_active_modal.set(EncryptionModal::None);
-                    })
-                />
+            EncryptionModal::ReplaceRecoveryKey => view! {
+                <RecoveryKeyModal mode=RecoveryKeyMode::Replace on_close=close_rk_modal on_saved=rk_saved />
             }.into_any(),
             EncryptionModal::ChangePassword => view! {
                 <ChangePasswordModal
@@ -3196,20 +3453,7 @@ fn EncryptionSection() -> impl IntoView {
     }
 }
 
-// ── Recovery Key Modal (Export / Rotate) ────────────────────────────
-
-/// Phases of the recovery key export/rotate flow.
-#[derive(Clone, PartialEq)]
-enum RecoveryKeyPhase {
-    /// Generating the key (loading state).
-    Generating,
-    /// Phase 1: Display the key for user to copy.
-    Display,
-    /// Phase 2: User confirms by re-entering the key.
-    Confirm,
-    /// Phase 3: Success.
-    Success,
-}
+// ── Recovery Key Modal (Create / Replace) ──────────────────────────
 
 /// Copies text to clipboard using the Clipboard API.
 fn copy_to_clipboard(text: &str) {
@@ -3228,297 +3472,35 @@ fn copy_to_clipboard(text: &str) {
     }
 }
 
+/// Settings wrapper around the shared [`RecoveryKeyFlow`], inside an accessible
+/// [`Modal`]. Closing the modal (button, Escape, Cancel) drops the pending key in the
+/// desktop app; nothing was stored, so an existing key keeps working.
 #[component]
 fn RecoveryKeyModal(
-    is_rotation: bool,
-    /// Callback with `true` if key was exported successfully, `false` if cancelled.
-    on_close: Callback<bool>,
+    mode: RecoveryKeyMode,
+    /// Closed without saving.
+    on_close: Callback<()>,
+    /// The new key was confirmed and stored.
+    on_saved: Callback<()>,
 ) -> impl IntoView {
-    let (phase, set_phase) = signal(RecoveryKeyPhase::Generating);
-    let (recovery_key, set_recovery_key) = signal(String::new());
-    let (error, set_error) = signal(Option::<String>::None);
-    let (confirm_input, set_confirm_input) = signal(String::new());
-    let (confirm_error, set_confirm_error) = signal(Option::<String>::None);
-    let (copied, set_copied) = signal(false);
-    let (acknowledged, set_acknowledged) = signal(false);
-    let (confirming_rotation, set_confirming_rotation) = signal(false);
-
-    // If rotation, show confirmation dialog first
-    if is_rotation {
-        set_confirming_rotation.set(true);
-        set_phase.set(RecoveryKeyPhase::Generating);
-    }
-
-    let generate_key = move |cmd: &'static str| {
-        set_error.set(None);
+    let title = match mode {
+        RecoveryKeyMode::Create => "Create Recovery Key",
+        RecoveryKeyMode::Replace => "Replace Recovery Key",
+    };
+    // Escape and the close button skip the flow's own Cancel, so drop the pending key here too.
+    let close = Callback::new(move |_: ()| {
         spawn_local(async move {
-            match tauri_invoke_no_args::<ExportRecoveryKeyResponse>(cmd).await {
-                Ok(resp) => {
-                    let _ = set_recovery_key.try_set(resp.recovery_key);
-                    let _ = set_phase.try_set(RecoveryKeyPhase::Display);
-                }
-                Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
-                }
+            if let Err(e) = tauri_invoke_no_args::<()>("cancel_recovery_key").await {
+                leptos::logging::warn!("cancel_recovery_key failed: {e}");
             }
         });
-    };
-
-    // For non-rotation, start generating immediately
-    if !is_rotation {
-        generate_key("export_recovery_key");
-    }
-
-    let title = if is_rotation {
-        "Rotate Recovery Key"
-    } else {
-        "Save Recovery Key"
-    };
-
-    /// Normalizes a recovery key string for comparison: uppercase, strip non-alphanumeric.
-    fn normalize_rk(s: &str) -> String {
-        s.to_uppercase()
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .collect()
-    }
-
+        on_close.run(());
+    });
     view! {
         <Portal>
-        // Modal overlay
-        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
-            <div class="bg-surface border border-border rounded-2xl shadow-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto">
-                // Header
-                <div class="flex items-center justify-between p-6 pb-0">
-                    <h3 class="text-lg font-semibold">{title}</h3>
-                    <button
-                        class="w-8 h-8 rounded-lg flex items-center justify-center text-text-secondary hover:bg-bg hover:text-text-primary transition-all"
-                        on:click=move |_| on_close.run(false)
-                    >
-                        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <line x1="18" y1="6" x2="6" y2="18"/>
-                            <line x1="6" y1="6" x2="18" y2="18"/>
-                        </svg>
-                    </button>
-                </div>
-
-                <div class="p-6 space-y-4">
-                    // Rotation confirmation
-                    {move || (is_rotation && confirming_rotation.get()).then(|| view! {
-                        <div class="space-y-4">
-                            <div class="flex items-start gap-2 p-3 bg-warning-tint border border-warning-tint rounded-xl">
-                                <svg class="w-4 h-4 text-warning flex-shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                    <path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/>
-                                    <line x1="12" y1="9" x2="12" y2="13"/>
-                                    <line x1="12" y1="17" x2="12.01" y2="17"/>
-                                </svg>
-                                <p class="text-xs text-warning">"This will invalidate your current recovery key. You will need to save a new one. Your existing backups will not be affected."</p>
-                            </div>
-                            <div class="flex gap-3">
-                                <button
-                                    class="flex-1 py-2.5 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-bg transition-all"
-                                    on:click=move |_| on_close.run(false)
-                                >
-                                    "Cancel"
-                                </button>
-                                <button
-                                    class="flex-1 py-2.5 rounded-xl text-sm font-medium bg-warning text-white hover:opacity-90 transition-all"
-                                    on:click=move |_| {
-                                        set_confirming_rotation.set(false);
-                                        generate_key("rotate_recovery_key");
-                                    }
-                                >
-                                    "Continue"
-                                </button>
-                            </div>
-                        </div>
-                    })}
-
-                    // Error display
-                    {move || error.get().map(|e| view! {
-                        <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
-                    })}
-
-                    // Phase: Generating
-                    {move || (phase.get() == RecoveryKeyPhase::Generating && !confirming_rotation.get()).then(|| view! {
-                        <div class="flex items-center justify-center py-8">
-                            <div class="text-center">
-                                <div class="animate-spin w-8 h-8 border-2 border-primary border-t-transparent rounded-full mx-auto mb-3"></div>
-                                <p class="text-sm text-text-secondary">"Generating recovery key..."</p>
-                            </div>
-                        </div>
-                    })}
-
-                    // Phase 1: Display
-                    {move || (phase.get() == RecoveryKeyPhase::Display).then(|| {
-                        let key = recovery_key.get();
-                        let key_for_copy = key.clone();
-                        let key_for_download = key.clone();
-                        view! {
-                            <div class="space-y-4">
-                                <p class="text-sm text-text-secondary">
-                                    "Write down or save this recovery key somewhere safe. You will need to confirm it in the next step."
-                                </p>
-
-                                // Recovery key display
-                                <div class="bg-bg border border-border rounded-xl p-4">
-                                    <pre class="font-mono text-sm text-text-primary whitespace-pre-wrap break-all leading-relaxed select-all">{key}</pre>
-                                </div>
-
-                                // Copy + Download row
-                                <div class="flex gap-2">
-                                    <button
-                                        class=move || if copied.get() {
-                                            "flex-1 py-2.5 rounded-xl text-sm font-medium bg-success-tint text-success border border-success transition-all"
-                                        } else {
-                                            "flex-1 py-2.5 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-primary-tint hover:text-primary hover:border-primary-glow transition-all"
-                                        }
-                                        on:click=move |_| {
-                                            copy_to_clipboard(&key_for_copy);
-                                            set_copied.set(true);
-                                            let window = web_sys::window().unwrap();
-                                            let cb = wasm_bindgen::closure::Closure::once(move || {
-                                                let _ = set_copied.try_set(false);
-                                            });
-                                            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                                                cb.as_ref().unchecked_ref(),
-                                                2000,
-                                            );
-                                            cb.forget();
-                                        }
-                                    >
-                                        {move || if copied.get() { "Copied — paste it somewhere safe" } else { "Copy to Clipboard" }}
-                                    </button>
-                                    <button
-                                        class="px-4 py-2.5 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-primary-tint hover:text-primary hover:border-primary-glow transition-all"
-                                        aria-label="Download recovery key as text file"
-                                        on:click=move |_| {
-                                            download_text_file("cloudless-recovery-key.txt", &key_for_download);
-                                        }
-                                    >
-                                        "Download .txt"
-                                    </button>
-                                </div>
-
-                                // Warning
-                                <div class="flex items-start gap-2 p-3 bg-warning-tint border border-warning-tint rounded-xl">
-                                    <svg class="w-4 h-4 text-warning flex-shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                        <path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/>
-                                        <line x1="12" y1="9" x2="12" y2="13"/>
-                                        <line x1="12" y1="17" x2="12.01" y2="17"/>
-                                    </svg>
-                                    <p class="text-xs text-warning">
-                                        "You must remember this password. If you lose it and do not have your recovery key, your backup cannot be decrypted."
-                                    </p>
-                                </div>
-
-                                // Acknowledgment checkbox
-                                <label class="flex items-start gap-3 cursor-pointer">
-                                    <input
-                                        type="checkbox"
-                                        class="mt-0.5 w-4 h-4 rounded border-border text-primary focus:ring-primary-tint cursor-pointer"
-                                        prop:checked=move || acknowledged.get()
-                                        on:change=move |ev| {
-                                            use wasm_bindgen::JsCast;
-                                            let checked = ev.target()
-                                                .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
-                                                .map(|i| i.checked())
-                                                .unwrap_or(false);
-                                            set_acknowledged.set(checked);
-                                        }
-                                    />
-                                    <span class="text-sm text-text-secondary">
-                                        "I understand that CloudLess cannot recover this key for me."
-                                    </span>
-                                </label>
-
-                                // Continue button — disabled until acknowledged
-                                <button
-                                    class="w-full btn-gradient text-white py-2.5 rounded-xl font-medium text-sm shadow-lg shadow-primary-tint disabled:opacity-50 disabled:cursor-not-allowed"
-                                    disabled=move || !acknowledged.get()
-                                    on:click=move |_| {
-                                        set_confirm_input.set(String::new());
-                                        set_confirm_error.set(None);
-                                        set_phase.set(RecoveryKeyPhase::Confirm);
-                                    }
-                                >
-                                    "I've saved it — Continue"
-                                </button>
-                            </div>
-                        }
-                    })}
-
-                    // Phase 2: Confirm
-                    {move || (phase.get() == RecoveryKeyPhase::Confirm).then(|| view! {
-                        <div class="space-y-4">
-                            <p class="text-sm text-text-secondary">
-                                "Enter your recovery key below to confirm you've saved it correctly."
-                            </p>
-
-                            <textarea
-                                class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary text-sm font-mono focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all resize-none"
-                                rows=3
-                                placeholder="CLRK-XXXX-XXXX-..."
-                                prop:value=move || confirm_input.get()
-                                on:input=move |ev| {
-                                    set_confirm_input.set(event_target_value(&ev));
-                                    set_confirm_error.set(None);
-                                }
-                            ></textarea>
-
-                            {move || confirm_error.get().map(|e| view! {
-                                <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
-                            })}
-
-                            <div class="flex gap-3">
-                                <button
-                                    class="flex-1 py-2.5 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-bg transition-all"
-                                    on:click=move |_| set_phase.set(RecoveryKeyPhase::Display)
-                                >
-                                    "Back"
-                                </button>
-                                <button
-                                    class="flex-1 btn-gradient text-white py-2.5 rounded-xl font-medium text-sm shadow-lg shadow-primary-tint"
-                                    on:click=move |_| {
-                                        let input = normalize_rk(&confirm_input.get());
-                                        let expected = normalize_rk(&recovery_key.get());
-                                        if input == expected {
-                                            set_phase.set(RecoveryKeyPhase::Success);
-                                        } else {
-                                            set_confirm_error.set(Some("Recovery key does not match. Please try again.".to_string()));
-                                        }
-                                    }
-                                >
-                                    "Verify & Save"
-                                </button>
-                            </div>
-                        </div>
-                    })}
-
-                    // Phase 3: Success
-                    {move || (phase.get() == RecoveryKeyPhase::Success).then(|| view! {
-                        <div class="space-y-4 text-center py-4">
-                            <div class="w-16 h-16 rounded-full bg-success-tint flex items-center justify-center mx-auto">
-                                <svg class="w-8 h-8 text-success" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                    <path d="M22 11.08V12a10 10 0 11-5.93-9.14"/>
-                                    <polyline points="22 4 12 14.01 9 11.01"/>
-                                </svg>
-                            </div>
-                            <div>
-                                <h4 class="text-lg font-semibold">"Recovery key verified and saved"</h4>
-                                <p class="text-sm text-text-secondary mt-1">"You can use this key to recover your data if you forget your password."</p>
-                            </div>
-                            <button
-                                class="w-full btn-gradient text-white py-2.5 rounded-xl font-medium text-sm shadow-lg shadow-primary-tint"
-                                on:click=move |_| on_close.run(true)
-                            >
-                                "Done"
-                            </button>
-                        </div>
-                    })}
-                </div>
-            </div>
-        </div>
+            <Modal on_close=close title=title>
+                <RecoveryKeyFlow mode=mode on_done=on_saved on_cancel=on_close />
+            </Modal>
         </Portal>
     }
 }
@@ -3548,8 +3530,9 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
             return;
         }
 
-        if new_pw.is_empty() {
-            set_error.set(Some("New password cannot be empty.".to_string()));
+        // Same rule as initial setup (CRY-2): at least 12 characters.
+        if let Err(rule) = api_types::encryption::validate_new_encryption_password(&new_pw) {
+            set_error.set(Some(rule.to_string()));
             return;
         }
 
@@ -4746,5 +4729,108 @@ fn DisplayDensitySection() -> impl IntoView {
                 </div>
             </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod recovery_key_status_tests {
+    use super::*;
+
+    /// Present offers Replace, Missing offers Create, and a pending or failed check
+    /// offers nothing (the Retry banner is shown instead). There is no "Show" action.
+    #[test]
+    fn action_follows_status_and_never_guesses() {
+        assert_eq!(
+            recovery_key_action(&RecoveryKeyStatus::Present),
+            Some(RecoveryKeyMode::Replace)
+        );
+        assert_eq!(
+            recovery_key_action(&RecoveryKeyStatus::Missing),
+            Some(RecoveryKeyMode::Create)
+        );
+        assert_eq!(recovery_key_action(&RecoveryKeyStatus::Checking), None);
+        assert_eq!(
+            recovery_key_action(&RecoveryKeyStatus::CheckFailed("offline".into())),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod cleanup_policy_tests {
+    use super::*;
+
+    /// Item 13: the days input must never silently fall back to 30. Blank, text,
+    /// 0 and values above the maximum are errors shown to the user.
+    #[test]
+    fn parse_cleanup_days_rejects_bad_input() {
+        assert_eq!(parse_cleanup_days(" 7 "), Ok(7));
+        assert_eq!(parse_cleanup_days("1"), Ok(1));
+        assert_eq!(parse_cleanup_days("3650"), Ok(3650));
+        assert!(parse_cleanup_days("").is_err());
+        assert!(parse_cleanup_days("abc").is_err());
+        assert!(parse_cleanup_days("-3").is_err());
+        assert!(parse_cleanup_days("2.5").is_err());
+        assert_eq!(
+            parse_cleanup_days("0"),
+            Err("Delete-after days must be between 1 and 3650".to_string())
+        );
+        assert_eq!(
+            parse_cleanup_days("3651"),
+            Err("Delete-after days must be between 1 and 3650".to_string())
+        );
+        // Larger than u16 must still be "out of range", not wrap around.
+        assert!(parse_cleanup_days("70000").is_err());
+    }
+
+    /// Only changes that delete local files sooner need confirming.
+    #[test]
+    fn confirmation_only_when_files_go_sooner() {
+        use CleanupType::*;
+        assert!(cleanup_needs_confirmation(
+            &NoCleanup,
+            &DaysAfterLastBackup(30)
+        ));
+        assert!(cleanup_needs_confirmation(
+            &DaysAfterLastBackup(30),
+            &DaysAfterLastBackup(7)
+        ));
+        assert!(!cleanup_needs_confirmation(
+            &DaysAfterLastBackup(7),
+            &DaysAfterLastBackup(30)
+        ));
+        assert!(!cleanup_needs_confirmation(
+            &DaysAfterLastBackup(7),
+            &DaysAfterLastBackup(7)
+        ));
+        assert!(!cleanup_needs_confirmation(
+            &DaysAfterLastBackup(7),
+            &NoCleanup
+        ));
+        assert!(!cleanup_needs_confirmation(&NoCleanup, &NoCleanup));
+    }
+
+    /// The confirmation names the folder and the delay, and says the backup is kept.
+    #[test]
+    fn confirm_body_names_folder_and_days() {
+        assert_eq!(
+            cleanup_confirm_body("~/Photos", 7),
+            "Files in ~/Photos will be deleted from this computer 7 days after they're backed up. They stay in your backup."
+        );
+        assert!(cleanup_confirm_body("~/Photos", 1).contains("1 day after"));
+    }
+
+    /// A stored 0 from before the minimum existed asks the user to update it.
+    #[test]
+    fn stored_zero_label_asks_for_update() {
+        assert_eq!(cleanup_policy_label(&CleanupType::NoCleanup), "No cleanup");
+        assert_eq!(
+            cleanup_policy_label(&CleanupType::DaysAfterLastBackup(30)),
+            "Delete after 30 days"
+        );
+        assert!(
+            cleanup_policy_label(&CleanupType::DaysAfterLastBackup(0))
+                .contains("Minimum is 1 day; please update")
+        );
     }
 }

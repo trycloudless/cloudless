@@ -42,6 +42,16 @@ pub struct AppState {
     /// Set once this process has marked the device's leftover 'running' restore jobs
     /// as interrupted. Doing that again later could flag a restore that is live now.
     pub restore_stale_jobs_abandoned: Arc<AtomicBool>,
+    /// Recovery key shown to the user but not yet confirmed. It lives only in memory
+    /// and is stored on the server only by `confirm_recovery_key`, after the user has
+    /// typed it back correctly. Until then the account's existing key is untouched.
+    pub pending_recovery: Arc<tokio::sync::Mutex<Option<PendingRecoveryKey>>>,
+}
+
+/// A generated recovery secret waiting for the user to confirm they saved it.
+pub struct PendingRecoveryKey {
+    pub secret: cloudless_core::domain::recovery_key::RecoverySecret,
+    pub mode: api_types::encryption::RecoveryKeyMode,
 }
 
 /// Handle to control the running auto-backup scheduler.
@@ -189,11 +199,6 @@ pub struct UnlockWithRecoveryKeyRequest {
 #[derive(Debug, Deserialize)]
 pub struct ChangePasswordAfterRecoveryRequest {
     pub new_password: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ExportRecoveryKeyResponse {
-    pub recovery_key: String,
 }
 
 #[derive(Debug, Deserialize)]

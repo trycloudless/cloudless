@@ -399,6 +399,92 @@ async fn record_file_done<E: RestoreEnv>(
     Ok(())
 }
 
+/// Reason recorded for a file whose backed-up chunks do not add up to its size.
+pub(crate) const INCOMPLETE_VERSION_MESSAGE: &str = "Backup of this version is incomplete";
+
+/// Whether a version's chunks (plaintext `size` per chunk) add up exactly to the
+/// version's recorded size.
+///
+/// A shortfall means the backup stopped before every chunk was recorded, so restoring
+/// would produce a truncated file. A negative chunk size is corrupt metadata and also
+/// counts as incomplete. Summed as `i128` so no realistic input can overflow.
+fn version_chunks_cover_size(expected_size: i64, chunks: &[RestoreChunkInfo]) -> bool {
+    if chunks.iter().any(|chunk| chunk.size < 0) {
+        return false;
+    }
+    let total: i128 = chunks.iter().map(|chunk| i128::from(chunk.size)).sum();
+    total == i128::from(expected_size)
+}
+
+/// What to record about a file that failed to restore.
+struct FileFailure<'a> {
+    job_file_id: Uuid,
+    file_path: &'a str,
+    restored_size: i64,
+    total_chunks: i32,
+    destination_path: Option<String>,
+    reason: String,
+}
+
+/// The single per-file failure path: marks the job file failed, tells the UI, and
+/// marks the whole job failed (a failed file stops the restore).
+///
+/// Server errors are logged rather than returned: the restore has already failed and
+/// the original reason is what the user needs to see.
+async fn fail_file_and_job<E: RestoreEnv>(
+    tx: &mpsc::Sender<RestoreResult>,
+    env: &E,
+    job_id: Uuid,
+    failure: FileFailure<'_>,
+) {
+    let FileFailure {
+        job_file_id,
+        file_path,
+        restored_size,
+        total_chunks,
+        destination_path,
+        reason,
+    } = failure;
+
+    if let Err(api_err) = env
+        .restore_job_api()
+        .complete_job_file(CompleteRestoreJobFileRequest {
+            id: job_file_id,
+            restored_size,
+            total_chunks,
+            status: "failed".to_string(),
+            destination_path,
+            error_message: Some(reason.clone()),
+        })
+        .await
+    {
+        error!(job_file_id = %job_file_id, error = %api_err, "Failed to mark restore job file as failed");
+    }
+
+    if tx
+        .send(RestoreResult::Failed {
+            reason: reason.clone(),
+            file_path: Some(file_path.to_string()),
+        })
+        .await
+        .is_err()
+    {
+        error!(file_path = %file_path, error = %reason, "Restore file failed and result channel closed");
+    }
+
+    if let Err(api_err) = env
+        .restore_job_api()
+        .complete_job(CompleteRestoreJobRequest {
+            id: job_id,
+            status: "failed".to_string(),
+            error_message: Some(reason),
+        })
+        .await
+    {
+        error!(job_id = %job_id, error = %api_err, "Failed to mark restore job as failed");
+    }
+}
+
 /// Inner restore logic, called after the job is created in the DB.
 /// Any error returned will be recorded against the job by the caller.
 #[tracing::instrument(skip_all, fields(job_id = %job_id))]
@@ -554,6 +640,34 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
             })
             .await;
 
+        // A version whose chunks do not add up to its size was never fully backed
+        // up. Fail it before anything is written, so neither the destination nor a
+        // `.cloudless.tmp` file is created for data that cannot be restored whole.
+        if !version_chunks_cover_size(selection.size, &chunks) {
+            error!(
+                file_path = %selection.file_path,
+                version_id = %selection.version_id,
+                expected_size = selection.size,
+                num_chunks,
+                "Backup of this version is incomplete; not restoring it"
+            );
+            fail_file_and_job(
+                tx,
+                env,
+                job_id,
+                FileFailure {
+                    job_file_id,
+                    file_path: &selection.file_path,
+                    restored_size: 0,
+                    total_chunks: 0,
+                    destination_path: None,
+                    reason: INCOMPLETE_VERSION_MESSAGE.to_string(),
+                },
+            )
+            .await;
+            return Ok(());
+        }
+
         if let RestoreTarget::ConfiguredStorage {
             storage: destination_storage,
         } = &restore_target
@@ -626,37 +740,20 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
                         .await;
                 }
                 Err(e) => {
-                    if let Err(api_err) = env
-                        .restore_job_api()
-                        .complete_job_file(CompleteRestoreJobFileRequest {
-                            id: job_file_id,
+                    fail_file_and_job(
+                        tx,
+                        env,
+                        job_id,
+                        FileFailure {
+                            job_file_id,
+                            file_path: &selection.file_path,
                             restored_size: 0,
                             total_chunks: 0,
-                            status: "failed".to_string(),
                             destination_path: None,
-                            error_message: Some(e.to_string()),
-                        })
-                        .await
-                    {
-                        error!(job_file_id = %job_file_id, error = %api_err, "Failed to mark restore job file as failed");
-                    }
-                    let _ = tx
-                        .send(RestoreResult::Failed {
                             reason: e.to_string(),
-                            file_path: Some(selection.file_path.clone()),
-                        })
-                        .await;
-                    if let Err(api_err) = env
-                        .restore_job_api()
-                        .complete_job(CompleteRestoreJobRequest {
-                            id: job_id,
-                            status: "failed".to_string(),
-                            error_message: Some(e.to_string()),
-                        })
-                        .await
-                    {
-                        error!(job_id = %job_id, error = %api_err, "Failed to mark restore job as failed");
-                    }
+                        },
+                    )
+                    .await;
                     return Ok(());
                 }
             }
@@ -742,46 +839,20 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
                         .await;
                 }
                 Err(e) => {
-                    // Complete the job file as failed
-                    if let Err(api_err) = env
-                        .restore_job_api()
-                        .complete_job_file(CompleteRestoreJobFileRequest {
-                            id: job_file_id,
+                    fail_file_and_job(
+                        tx,
+                        env,
+                        job_id,
+                        FileFailure {
+                            job_file_id,
+                            file_path: &selection.file_path,
                             restored_size: bytes_restored as i64,
                             total_chunks: chunks_completed as i32,
-                            status: "failed".to_string(),
                             destination_path: Some(dest_path_string.clone()),
-                            error_message: Some(e.to_string()),
-                        })
-                        .await
-                    {
-                        error!(job_file_id = %job_file_id, error = %api_err, "Failed to mark restore job file as failed");
-                    }
-
-                    if tx
-                        .send(RestoreResult::Failed {
                             reason: e.to_string(),
-                            file_path: Some(selection.file_path.clone()),
-                        })
-                        .await
-                        .is_err()
-                    {
-                        error!(file_path = %selection.file_path, error = %e, "Restore file failed and result channel closed");
-                    }
-
-                    // Complete the entire job as failed
-                    if let Err(api_err) = env
-                        .restore_job_api()
-                        .complete_job(CompleteRestoreJobRequest {
-                            id: job_id,
-                            status: "failed".to_string(),
-                            error_message: Some(e.to_string()),
-                        })
-                        .await
-                    {
-                        error!(job_id = %job_id, error = %api_err, "Failed to mark restore job as failed");
-                    }
-
+                        },
+                    )
+                    .await;
                     file_failed = true;
                     break;
                 }
@@ -1401,5 +1472,486 @@ mod tests {
                 .unwrap();
 
         assert!(matches!(decision, RemoteConflictDecision::Skip));
+    }
+
+    // ── Incomplete versions (chunk sizes do not add up to the file size) ─────
+
+    /// Pure check: the chunks must add up exactly to the version size; short, long,
+    /// or negative-size chunk lists are all incomplete. An empty file with no
+    /// chunks is complete.
+    #[test]
+    fn version_chunks_cover_size_requires_exact_sum() {
+        fn chunk(size: i64) -> RestoreChunkInfo {
+            RestoreChunkInfo {
+                chunk_id: Uuid::now_v7(),
+                chunk_index: 0,
+                hash: vec![],
+                size,
+                storage_meta: ChunkStorageMeta::ObjectStore(
+                    api_types::chunk::ChunkObjectStoreMeta {
+                        key: "k".into(),
+                        hash: "h".into(),
+                        encryption: None,
+                    },
+                ),
+            }
+        }
+        assert!(version_chunks_cover_size(30, &[chunk(10), chunk(20)]));
+        assert!(version_chunks_cover_size(0, &[]));
+        assert!(
+            !version_chunks_cover_size(31, &[chunk(10), chunk(20)]),
+            "short"
+        );
+        assert!(
+            !version_chunks_cover_size(29, &[chunk(10), chunk(20)]),
+            "long"
+        );
+        assert!(!version_chunks_cover_size(10, &[]), "no chunks recorded");
+        assert!(
+            !version_chunks_cover_size(10, &[chunk(15), chunk(-5)]),
+            "negative size is corrupt even if the sum matches"
+        );
+    }
+
+    mod incomplete_version {
+        use super::super::*;
+        use crate::adapters::local_fs_restore_file_writer::{
+            LocalFsRestoreFileWriter, temp_path_for,
+        };
+        use crate::ports::api::{
+            ApiClientError, ApiResult, remote_file_version_api_port::RemoteFileVersionApiPort,
+        };
+        use crate::ports::{Compressor, Encryptor};
+        use api_types::{
+            backup_config::*,
+            chunk::{
+                ChunkEncryptionMeta, ChunkObjectStoreMeta, CreateChunkRequest, CreateChunkResponse,
+                UpdateChunkStorageMetaRequest,
+            },
+            common::EncryptionAlgorithm,
+            remote_file_version::*,
+            remote_storage::{
+                CreateRemoteStorageRequest, CreateRemoteStorageResponse, GetRemoteStorageResponse,
+                ListRemoteStoragesResponse, LocalFilesystemConfig, ReauthRemoteStorageRequest,
+                ReauthRemoteStorageResponse, UpdateRemoteStorageStatusResponse,
+            },
+            restore_file_info::GetFileVersionChunksResponse,
+            restore_job::*,
+        };
+        use async_trait::async_trait;
+        use sha2::{Digest, Sha256};
+        use std::sync::{Arc, Mutex};
+
+        /// Error for port methods the restore loop never calls in these tests.
+        fn unused<T>() -> ApiResult<T> {
+            Err(ApiClientError::InvalidUrl("not used in this test".into()))
+        }
+
+        /// One mock implementing every API port the restore env needs. Only the
+        /// chunk listing and the restore-job completion calls are real: the chunk
+        /// listing returns `chunks`, and completion calls are recorded so tests can
+        /// check what was reported to the server.
+        #[derive(Clone, Default)]
+        struct MockApis {
+            chunks: Vec<RestoreChunkInfo>,
+            files_done: Arc<Mutex<Vec<CompleteRestoreJobFileRequest>>>,
+            jobs_done: Arc<Mutex<Vec<CompleteRestoreJobRequest>>>,
+        }
+
+        #[async_trait]
+        impl ChunkApiPort for MockApis {
+            async fn create(&self, _: CreateChunkRequest) -> ApiResult<CreateChunkResponse> {
+                unused()
+            }
+            async fn get_chunks_for_version(
+                &self,
+                _: GetFileVersionChunksRequest,
+            ) -> ApiResult<GetFileVersionChunksResponse> {
+                Ok(GetFileVersionChunksResponse {
+                    chunks: self.chunks.clone(),
+                })
+            }
+            async fn update_storage_meta(&self, _: UpdateChunkStorageMetaRequest) -> ApiResult<()> {
+                unused()
+            }
+        }
+
+        #[async_trait]
+        impl RestoreJobApiPort for MockApis {
+            async fn create_job(
+                &self,
+                _: CreateRestoreJobRequest,
+            ) -> ApiResult<CreateRestoreJobResponse> {
+                unused()
+            }
+            async fn create_job_file(
+                &self,
+                _: CreateRestoreJobFileRequest,
+            ) -> ApiResult<CreateRestoreJobFileResponse> {
+                unused()
+            }
+            async fn complete_job_file(&self, req: CompleteRestoreJobFileRequest) -> ApiResult<()> {
+                self.files_done.lock().expect("lock").push(req);
+                Ok(())
+            }
+            async fn complete_job(&self, req: CompleteRestoreJobRequest) -> ApiResult<()> {
+                self.jobs_done.lock().expect("lock").push(req);
+                Ok(())
+            }
+            async fn list_jobs(
+                &self,
+                _: ListRestoreJobsRequest,
+            ) -> ApiResult<ListRestoreJobsResponse> {
+                unused()
+            }
+            async fn get_job_detail(
+                &self,
+                _: GetRestoreJobDetailRequest,
+            ) -> ApiResult<GetRestoreJobDetailResponse> {
+                unused()
+            }
+            async fn get_latest_job(&self) -> ApiResult<GetLatestRestoreJobResponse> {
+                unused()
+            }
+            async fn get_resumable_job(
+                &self,
+                _: GetResumableRestoreJobRequest,
+            ) -> ApiResult<GetResumableRestoreJobResponse> {
+                unused()
+            }
+            async fn abandon_stale_jobs(
+                &self,
+                _: AbandonStaleRestoreJobsRequest,
+            ) -> ApiResult<AbandonStaleRestoreJobsResponse> {
+                unused()
+            }
+            async fn resume_job(
+                &self,
+                _: ResumeRestoreJobRequest,
+            ) -> ApiResult<ResumeRestoreJobResponse> {
+                unused()
+            }
+        }
+
+        #[async_trait]
+        impl BackupConfigApiPort for MockApis {
+            async fn create(
+                &self,
+                _: CreateBackupConfigRequest,
+            ) -> ApiResult<CreateBackupConfigResponse> {
+                unused()
+            }
+            async fn list_with_remote_storage(
+                &self,
+                _: ListBackupConfigWithRemoteStorageRequest,
+            ) -> ApiResult<ListBackupConfigWithRemoteStorageResponse> {
+                unused()
+            }
+            async fn get_by_id(
+                &self,
+                _: GetBackupConfigRequest,
+            ) -> ApiResult<GetBackupConfigResponse> {
+                unused()
+            }
+            async fn list_all(&self) -> ApiResult<ListAllBackupConfigsResponse> {
+                unused()
+            }
+            async fn toggle_active(
+                &self,
+                _: ToggleBackupConfigRequest,
+            ) -> ApiResult<ToggleBackupConfigResponse> {
+                unused()
+            }
+            async fn rename(
+                &self,
+                _: RenameBackupConfigRequest,
+            ) -> ApiResult<RenameBackupConfigResponse> {
+                unused()
+            }
+            async fn update_cleanup_type(
+                &self,
+                _: UpdateCleanupTypeRequest,
+            ) -> ApiResult<UpdateCleanupTypeResponse> {
+                unused()
+            }
+            async fn update_exclusion_config(
+                &self,
+                _: UpdateExclusionConfigRequest,
+            ) -> ApiResult<UpdateExclusionConfigResponse> {
+                unused()
+            }
+        }
+
+        #[async_trait]
+        impl RemoteStorageApiPort for MockApis {
+            async fn create(
+                &self,
+                _: CreateRemoteStorageRequest,
+            ) -> ApiResult<CreateRemoteStorageResponse> {
+                unused()
+            }
+            async fn get_by_id(
+                &self,
+                _: GetRemoteStorageRequest,
+            ) -> ApiResult<GetRemoteStorageResponse> {
+                unused()
+            }
+            async fn list(&self) -> ApiResult<ListRemoteStoragesResponse> {
+                unused()
+            }
+            async fn update_status(
+                &self,
+                _: UpdateRemoteStorageStatusRequest,
+            ) -> ApiResult<UpdateRemoteStorageStatusResponse> {
+                unused()
+            }
+            async fn reauth(
+                &self,
+                _: ReauthRemoteStorageRequest,
+            ) -> ApiResult<ReauthRemoteStorageResponse> {
+                unused()
+            }
+        }
+
+        #[async_trait]
+        impl RemoteFileVersionApiPort for MockApis {
+            async fn create(
+                &self,
+                _: CreateFileVersionRequest,
+            ) -> ApiResult<CreateFileVersionResponse> {
+                unused()
+            }
+            async fn update_status(&self, _: UpdateFileVersionStatusRequest) -> ApiResult<()> {
+                unused()
+            }
+            async fn list_backed_up_files(
+                &self,
+                _: ListBackedUpFilesRequest,
+            ) -> ApiResult<ListBackedUpFilesResponse> {
+                unused()
+            }
+            async fn list_all_versions(
+                &self,
+                _: ListAllVersionsRequest,
+            ) -> ApiResult<ListAllVersionsResponse> {
+                unused()
+            }
+            async fn move_to_bin(&self, _: MoveVersionToBinRequest) -> ApiResult<()> {
+                unused()
+            }
+            async fn move_all_to_bin(&self, _: MoveAllVersionsToBinRequest) -> ApiResult<()> {
+                unused()
+            }
+            async fn restore_from_bin(&self, _: RestoreVersionFromBinRequest) -> ApiResult<()> {
+                unused()
+            }
+            async fn list_bin_versions(
+                &self,
+                _: ListBinVersionsRequest,
+            ) -> ApiResult<ListBinVersionsResponse> {
+                unused()
+            }
+        }
+
+        /// Restore env backed by `MockApis` and the real local-disk writer, so the
+        /// test sees exactly what a real restore would leave on disk.
+        #[derive(Clone)]
+        struct MockEnv {
+            apis: MockApis,
+            writer: LocalFsRestoreFileWriter,
+        }
+
+        impl RestoreEnv for MockEnv {
+            type BackupConfigApi = MockApis;
+            type RemoteStorageApi = MockApis;
+            type RemoteFileVersionApi = MockApis;
+            type ChunkApi = MockApis;
+            type RestoreJobApi = MockApis;
+            type FileWriter = LocalFsRestoreFileWriter;
+
+            fn clone_env(&self) -> Self {
+                self.clone()
+            }
+            fn backup_config_api(&self) -> &MockApis {
+                &self.apis
+            }
+            fn remote_storage_api(&self) -> &MockApis {
+                &self.apis
+            }
+            fn remote_file_version_api(&self) -> &MockApis {
+                &self.apis
+            }
+            fn chunk_api(&self) -> &MockApis {
+                &self.apis
+            }
+            fn restore_job_api(&self) -> &MockApis {
+                &self.apis
+            }
+            fn file_writer(&self) -> &LocalFsRestoreFileWriter {
+                &self.writer
+            }
+        }
+
+        /// What a restore of one file left behind.
+        struct Outcome {
+            dest: PathBuf,
+            apis: MockApis,
+            events: Vec<RestoreResult>,
+            // Kept alive so the temp dirs exist until the test's assertions run.
+            _dirs: (tempfile::TempDir, tempfile::TempDir),
+        }
+
+        /// Back up `content` as one real (compressed + encrypted) chunk in a local
+        /// filesystem "remote", then restore it with the version size claimed to be
+        /// `claimed_size` into a custom destination folder.
+        async fn restore_one_file(content: &[u8], claimed_size: i64) -> Outcome {
+            let dek = Dek::generate().expect("dek");
+            let storage_dir = tempfile::tempdir().expect("storage dir");
+            let dest_dir = tempfile::tempdir().expect("dest dir");
+            let storage_id = Uuid::now_v7();
+            let storage_config = RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+                root_path: storage_dir.path().to_string_lossy().to_string(),
+            });
+
+            // Store the chunk exactly as backup would: hash plaintext, compress, encrypt.
+            let compressed = ZstdCompressor::new(4).compress(content).expect("compress");
+            let encrypted = AesGcmEncryptor::new(&dek)
+                .expect("encryptor")
+                .encrypt(&compressed)
+                .expect("encrypt");
+            let key = "chunks/only-chunk".to_string();
+            create_storage_port(&storage_config, storage_id, StorageLayout::BackupChunks)
+                .await
+                .expect("storage")
+                .put(&ObjectKey::new(key.clone()), encrypted.ciphertext)
+                .await
+                .expect("put chunk");
+
+            let chunk = RestoreChunkInfo {
+                chunk_id: Uuid::now_v7(),
+                chunk_index: 0,
+                hash: Sha256::digest(content).to_vec(),
+                size: content.len() as i64,
+                storage_meta: ChunkStorageMeta::ObjectStore(ChunkObjectStoreMeta {
+                    key,
+                    hash: "unused".into(),
+                    encryption: Some(ChunkEncryptionMeta {
+                        nonce: encrypted.nonce,
+                        algorithm: EncryptionAlgorithm::Aes256Gcm,
+                    }),
+                }),
+            };
+
+            let apis = MockApis {
+                chunks: vec![chunk],
+                ..Default::default()
+            };
+            let env = MockEnv {
+                apis: apis.clone(),
+                writer: LocalFsRestoreFileWriter,
+            };
+            let source = RestoreSource {
+                backup_config: DecryptedBackupConfig {
+                    id: Uuid::now_v7(),
+                    user_id: Uuid::now_v7(),
+                    storage_id,
+                    local_device_id: Uuid::now_v7(),
+                    source_directory: "/src".into(),
+                    created_at: None,
+                    cleanup_type: CleanupType::NoCleanup,
+                    exclusion_config: BackupExclusionConfig::default(),
+                },
+                storage_config,
+                derived_keys: DerivedKeys::derive(&dek).expect("keys"),
+            };
+            let files = vec![RegisteredFile {
+                selection: RestoreFileSelection {
+                    version_id: Uuid::now_v7(),
+                    file_path: "/src/photo.txt".into(),
+                    size: claimed_size,
+                    version: 1,
+                },
+                job_file_id: Uuid::now_v7(),
+            }];
+            let destination =
+                RestoreDestination::CustomPath(dest_dir.path().to_string_lossy().to_string());
+
+            let (tx, mut rx) = mpsc::channel(64);
+            run_restore_inner(
+                &tx,
+                &env,
+                &dek,
+                &source,
+                &files,
+                &destination,
+                &OverwriteBehavior::Overwrite,
+                Uuid::now_v7(),
+            )
+            .await
+            .expect("per-file failures are recorded, not returned");
+            drop(tx);
+            let mut events = Vec::new();
+            while let Some(event) = rx.recv().await {
+                events.push(event);
+            }
+
+            Outcome {
+                dest: dest_dir.path().join("photo.txt"),
+                apis,
+                events,
+                _dirs: (storage_dir, dest_dir),
+            }
+        }
+
+        /// The version claims 20 bytes but its only chunk holds 11: the backup never
+        /// finished. The file must be failed with "Backup of this version is
+        /// incomplete" through the normal failure path (job file + job marked failed,
+        /// `Failed` event sent), and nothing may be written: no destination file and
+        /// no `<dest>.cloudless.tmp`. Without the check, the 11-byte chunk would be
+        /// restored as a complete-looking file.
+        #[tokio::test]
+        async fn size_mismatch_fails_file_without_touching_destination() {
+            let out = restore_one_file(b"hello world", 20).await;
+
+            let files_done = out.apis.files_done.lock().expect("lock");
+            assert_eq!(files_done.len(), 1);
+            assert_eq!(files_done[0].status, "failed");
+            assert_eq!(
+                files_done[0].error_message.as_deref(),
+                Some("Backup of this version is incomplete")
+            );
+            assert_eq!(files_done[0].destination_path, None);
+
+            let jobs_done = out.apis.jobs_done.lock().expect("lock");
+            assert_eq!(jobs_done.len(), 1);
+            assert_eq!(jobs_done[0].status, "failed");
+
+            assert!(out.events.iter().any(|e| matches!(
+                e,
+                RestoreResult::Failed { reason, file_path: Some(_) }
+                    if reason == "Backup of this version is incomplete"
+            )));
+
+            assert!(!out.dest.exists(), "destination must not be created");
+            assert!(
+                !temp_path_for(&out.dest).exists(),
+                "no .cloudless.tmp file may be created"
+            );
+        }
+
+        /// Control for the test above, using the same harness: when the size matches,
+        /// the file is restored and the job completes. This proves the mismatch test
+        /// fails because of the size check and not because the harness is broken.
+        #[tokio::test]
+        async fn matching_size_restores_file() {
+            let out = restore_one_file(b"hello world", 11).await;
+
+            assert_eq!(std::fs::read(&out.dest).expect("restored"), b"hello world");
+            let files_done = out.apis.files_done.lock().expect("lock");
+            assert_eq!(files_done.len(), 1);
+            assert_eq!(files_done[0].status, "completed");
+            let jobs_done = out.apis.jobs_done.lock().expect("lock");
+            assert_eq!(jobs_done[0].status, "completed");
+        }
     }
 }

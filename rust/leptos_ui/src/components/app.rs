@@ -2,6 +2,7 @@ use crate::components::{
     auth::auth_page::AuthPage,
     auth::email_verification::EmailVerification,
     auth::policy_acceptance::PolicyAcceptance,
+    auth::recovery_key_reminder::RecoveryKeyReminder,
     common::{tauri_invoke_no_args, tauri_invoke_with_args, tauri_listen_event},
     main_layout::main_layout::MainLayout,
     setup::setup_wizard::SetupWizard,
@@ -62,75 +63,7 @@ pub fn App() -> impl IntoView {
     tauri_listen_event::<BackupResult, _>("backup-progress", move |event| {
         // Check before the move into .update() so we can spawn the tray update afterwards.
         let is_completed = matches!(event, BackupResult::Completed { .. });
-        set_backup_progress.update(|bp| match event {
-            BackupResult::ConfigLoaded { .. } => {
-                bp.phase = "Config loaded".to_string();
-            }
-            BackupResult::IndexUpdated { files_updated, .. } => {
-                bp.phase = format!("Synced {} files", files_updated);
-            }
-            BackupResult::CandidatesFound {
-                total_files,
-                total_bytes,
-            } => {
-                bp.phase = "Uploading".to_string();
-                bp.total_files = total_files;
-                bp.total_bytes = total_bytes;
-            }
-            BackupResult::FileStarted {
-                ref file_path,
-                file_size,
-                ..
-            } => {
-                bp.phase = "Uploading".to_string();
-                bp.current_file = file_path.clone();
-                bp.current_file_size = file_size;
-                bp.current_file_uploaded = 0;
-            }
-            BackupResult::ChunkUploaded {
-                ref file_path,
-                bytes_uploaded,
-                ..
-            } => {
-                bp.current_file = file_path.clone();
-                bp.current_file_uploaded = bytes_uploaded;
-                bp.uploaded_bytes = bp.completed_bytes + bytes_uploaded;
-            }
-            BackupResult::FileCompleted {
-                uploaded_bytes,
-                deduplicated_bytes,
-                ..
-            } => {
-                bp.completed_files += 1;
-                bp.completed_bytes += uploaded_bytes;
-                bp.uploaded_bytes = bp.completed_bytes;
-                bp.deduplicated_bytes += deduplicated_bytes;
-                bp.completed_original_bytes += bp.current_file_size;
-                bp.current_file_uploaded = bp.current_file_size;
-            }
-            BackupResult::FileFailed { .. } => {
-                bp.phase = "Uploading".to_string();
-                bp.failed_files += 1;
-            }
-            BackupResult::Completed { .. } => {
-                bp.phase = "Completed".to_string();
-                // Keep total_files/total_bytes from CandidatesFound (the full candidate set).
-                // Completed sends only the succeeded counts — don't overwrite the totals.
-                bp.completed_files = bp.total_files - bp.failed_files;
-                bp.is_running = false;
-                bp.active_config_id = None;
-            }
-            BackupResult::CleanupCompleted { files_deleted, .. } => {
-                if files_deleted > 0 {
-                    bp.phase = format!("Cleaned up {} local files", files_deleted);
-                }
-            }
-            BackupResult::Failed { ref reason, .. } => {
-                bp.phase = format!("Failed: {}", reason);
-                bp.is_running = false;
-                bp.active_config_id = None;
-            }
-        });
+        set_backup_progress.update(|bp| apply_backup_event(bp, event));
         // Update the tray "Last backup" status line after a successful backup.
         if is_completed {
             spawn_local(async move {
@@ -311,6 +244,9 @@ pub fn App() -> impl IntoView {
                 }
                 AppPhase::PolicyAcceptance => {
                     view! { <PolicyAcceptance /> }.into_any()
+                }
+                AppPhase::RecoveryKeyReminder => {
+                    view! { <RecoveryKeyReminder /> }.into_any()
                 }
                 AppPhase::Main(active_view) => {
                     view! { <MainLayout active_view=active_view /> }.into_any()

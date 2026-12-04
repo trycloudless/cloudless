@@ -11,6 +11,7 @@ import {
   waitForHeading,
   clickButton,
   acceptPendingPoliciesIfShown,
+  completeRecoveryKeyStep,
   uniqueEmail,
 } from "./selectors";
 
@@ -46,7 +47,10 @@ export async function completeSignupWizard(): Promise<{ email: string }> {
   await fillField(Selectors.encryptionConfirm, TEST_ENCRYPTION_PASSWORD);
   await submitForm();
 
-  // Step 2: Register Device
+  // Step 2: Save the recovery key (cannot be skipped; stored only after retyping)
+  await completeRecoveryKeyStep();
+
+  // Step 3: Register Device
   await waitForHeading(Headings.registerDevice);
   // Wait for hostname to be auto-filled before submitting (fetched asynchronously).
   await browser.waitUntil(
@@ -58,14 +62,14 @@ export async function completeSignupWizard(): Promise<{ email: string }> {
   );
   await submitForm();
 
-  // Step 3: Configure Storage — External Folder
+  // Step 4: Configure Storage — External Folder
   await waitForHeading(Headings.configureStorage);
   await clickButton("External Folder");
   await fillField("#local-storage-name", "E2E Test Storage");
   await fillField("#local-root-path", LOCAL_STORAGE_DIR);
   await submitForm();
 
-  // Step 4: Configure Backup
+  // Step 5: Configure Backup
   await waitForHeading(Headings.configureBackup);
   await fillField(Selectors.sourceDirectory, TEST_BACKUP_DIR);
   await submitForm();

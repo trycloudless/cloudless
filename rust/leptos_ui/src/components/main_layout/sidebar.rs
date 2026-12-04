@@ -108,7 +108,11 @@ pub fn Sidebar(active_view: MainView) -> impl IntoView {
                         ("bg-accent animate-pulse", "text-accent", "Restore running")
                     } else if !signed_in {
                         ("bg-warning", "text-warning", "Waiting for sign-in")
-                    } else if bp.phase.starts_with("Failed") || rp.phase.starts_with("Failed") {
+                    } else if matches!(
+                        bp.outcome,
+                        Some(BackupOutcome::Failed(_) | BackupOutcome::CompletedWithErrors { .. })
+                    ) || rp.phase.starts_with("Failed")
+                    {
                         ("bg-warning", "text-warning", "Action needed")
                     } else {
                         ("bg-text-secondary", "text-text-secondary", "Ready")

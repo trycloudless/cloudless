@@ -6,6 +6,7 @@ import {
   getPageHeading,
   waitForHeading,
   waitForHeadingChange,
+  completeRecoveryKeyStep,
   uniqueEmail,
 } from "../helpers/selectors";
 
@@ -45,6 +46,8 @@ async function createTestUser(): Promise<{ email: string; password: string }> {
   await fillField(Selectors.encryptionPassword, ENCRYPTION_PASSWORD);
   await fillField(Selectors.encryptionConfirm, ENCRYPTION_PASSWORD);
   await submitForm();
+  // The recovery key step follows encryption setup and cannot be skipped.
+  await completeRecoveryKeyStep();
   await waitForHeading(Headings.registerDevice);
 
   return { email, password };

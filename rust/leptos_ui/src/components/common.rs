@@ -11,10 +11,24 @@ use wasm_bindgen_futures::spawn_local;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum TauriClientError {
-    NotFound { message: String },
-    Unauthorized { message: String },
-    Validation { message: String },
-    Internal { message: String },
+    NotFound {
+        message: String,
+    },
+    Unauthorized {
+        message: String,
+    },
+    Validation {
+        message: String,
+    },
+    Internal {
+        message: String,
+    },
+    /// The request clashed with existing state, e.g. encryption is already set up or
+    /// a recovery key already exists. Callers usually route the user somewhere
+    /// else rather than showing a retry.
+    Conflict {
+        message: String,
+    },
 }
 
 impl fmt::Display for TauriClientError {
@@ -23,7 +37,8 @@ impl fmt::Display for TauriClientError {
             Self::NotFound { message }
             | Self::Unauthorized { message }
             | Self::Validation { message }
-            | Self::Internal { message } => message,
+            | Self::Internal { message }
+            | Self::Conflict { message } => message,
         };
         write!(f, "{}", msg)
     }
@@ -40,7 +55,8 @@ impl TauriClientError {
             }
             Self::NotFound { message }
             | Self::Unauthorized { message }
-            | Self::Validation { message } => message,
+            | Self::Validation { message }
+            | Self::Conflict { message } => message,
         }
     }
 }
@@ -374,5 +390,56 @@ pub fn file_type_icon(filename: &str) -> &'static str {
         _ => {
             r#"<svg class="w-4 h-4 text-text-secondary flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>"#
         }
+    }
+}
+
+#[cfg(test)]
+mod tauri_client_error_tests {
+    use super::*;
+    use serde::Deserialize;
+    use serde::de::value::{Error as ValueError, MapDeserializer};
+
+    /// Deserialize an error the same way `parse_tauri_error` does, from the
+    /// `{code, message}` object the Tauri side sends.
+    fn parse(code: &str, message: &str) -> Result<TauriClientError, ValueError> {
+        let pairs = vec![("code", code), ("message", message)];
+        TauriClientError::deserialize(MapDeserializer::new(pairs.into_iter()))
+    }
+
+    /// `{"code":"conflict"}` must become the Conflict variant. Before it existed,
+    /// conflicts fell back to Internal and showed "check your connection".
+    #[test]
+    fn conflict_code_parses_to_conflict_variant() {
+        let err = parse("conflict", "x");
+        assert!(matches!(err, Ok(TauriClientError::Conflict { ref message }) if message == "x"));
+    }
+
+    /// A conflict's message is meant for the user, so it is shown as-is.
+    #[test]
+    fn conflict_user_message_is_the_server_message() {
+        let err = TauriClientError::Conflict {
+            message: "Encryption is already set up for this account".to_string(),
+        };
+        assert_eq!(
+            err.user_message(),
+            "Encryption is already set up for this account"
+        );
+        assert_eq!(
+            err.to_string(),
+            "Encryption is already set up for this account"
+        );
+    }
+
+    /// The existing codes still parse (guards the shared serde tag layout).
+    #[test]
+    fn existing_codes_still_parse() {
+        assert!(matches!(
+            parse("validation", "v"),
+            Ok(TauriClientError::Validation { .. })
+        ));
+        assert!(matches!(
+            parse("not_found", "n"),
+            Ok(TauriClientError::NotFound { .. })
+        ));
     }
 }
