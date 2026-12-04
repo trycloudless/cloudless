@@ -1,18 +1,42 @@
 use crate::components::common::{tauri_invoke, tauri_invoke_no_args};
+use crate::components::main_layout::backup_outcome_panel::start_backup;
 use crate::state::*;
 use api_types::backup_config::{CreateBackupConfigResponse, CreateBackupConfigUiRequest};
 use leptos::prelude::*;
+use shared_ui::display::ErrorAlert;
+use uuid::Uuid;
 use wasm_bindgen_futures::spawn_local;
 
+/// Last setup step: choose the first folder to protect, then offer to start the
+/// first backup right away ("Start first backup now") or "Later" (D10). Before
+/// this, setup ended on the dashboard with no backup started and no prompt.
 #[component]
 pub fn BackupConfigSetup() -> impl IntoView {
-    let (session, set_session) = use_context::<SessionSignal>().unwrap();
-    let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
-    let is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
+    let Some((session, set_session)) = use_context::<SessionSignal>() else {
+        leptos::logging::error!("BackupConfigSetup: SessionSignal context missing");
+        return ().into_any();
+    };
+    let Some((_, set_phase)) = use_context::<PhaseSignal>() else {
+        leptos::logging::error!("BackupConfigSetup: PhaseSignal context missing");
+        return ().into_any();
+    };
+    let Some(is_unlocked) = use_context::<IsUnlockedSignal>() else {
+        leptos::logging::error!("BackupConfigSetup: IsUnlockedSignal context missing");
+        return ().into_any();
+    };
+    let Some((_, set_backup_progress)) = use_context::<BackupProgressSignal>() else {
+        leptos::logging::error!("BackupConfigSetup: BackupProgressSignal context missing");
+        return ().into_any();
+    };
 
     let (source_dir, set_source_dir) = signal(String::new());
     let (error, set_error) = signal(Option::<String>::None);
     let (loading, set_loading) = signal(false);
+    // Set once the backup config is created; switches the step to the
+    // "Start first backup now" / "Later" choice.
+    let created_config = RwSignal::new(None::<Uuid>);
+    let starting = RwSignal::new(false);
+    let start_error = RwSignal::new(None::<String>);
 
     let on_submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
@@ -57,16 +81,17 @@ pub fn BackupConfigSetup() -> impl IntoView {
             .await
             {
                 Ok(resp) => {
-                    set_session.update(|s| {
+                    let _ = set_session.try_update(|s| {
                         s.config_id = Some(resp.id);
                         s.storage_configured = true;
                     });
-                    is_unlocked.set(true);
-                    set_phase.set(AppPhase::Main(MainView::Dashboard));
-                    return;
+                    let _ = created_config.try_set(Some(resp.id));
                 }
                 Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
+                    let _ = set_error.try_set(Some(format!(
+                        "Couldn't save this folder. {}",
+                        e.user_message()
+                    )));
                 }
             }
             let _ = set_loading.try_set(false);
@@ -85,12 +110,82 @@ pub fn BackupConfigSetup() -> impl IntoView {
         spawn_local(async move {
             match tauri_invoke_no_args::<Option<String>>("pick_directory").await {
                 Ok(Some(path)) => set_source_dir.set(path),
-                _ => {}
+                // The user closed the picker without choosing a folder.
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = set_error.try_set(Some(format!(
+                        "Couldn't open the folder picker. {}",
+                        e.user_message()
+                    )));
+                }
             }
         });
     };
 
-    view! {
+    // "Start first backup now": start the backup, then go to the dashboard where
+    // its progress shows. On failure stay here and show why; "Later" still works.
+    let on_start_now = move |_: leptos::ev::MouseEvent| {
+        let Some(config_id) = created_config.get_untracked() else {
+            return;
+        };
+        starting.set(true);
+        start_error.set(None);
+        spawn_local(async move {
+            match start_backup(config_id, set_backup_progress).await {
+                Ok(()) => {
+                    is_unlocked.set(true);
+                    set_phase.set(AppPhase::Main(MainView::Dashboard));
+                }
+                Err(e) => {
+                    let _ = start_error.try_set(Some(format!(
+                        "Couldn't start the backup. {}",
+                        e.user_message()
+                    )));
+                    let _ = starting.try_set(false);
+                }
+            }
+        });
+    };
+
+    // "Later": finish setup without starting a backup; the dashboard then says
+    // the first backup is ready to start.
+    let on_later = move |_: leptos::ev::MouseEvent| {
+        is_unlocked.set(true);
+        set_phase.set(AppPhase::Main(MainView::Dashboard));
+    };
+
+    (move || {
+        if created_config.get().is_some() {
+            return view! {
+                <div data-testid="first-backup-choice">
+                    <h2 class="text-2xl md:text-3xl font-display font-bold gradient-text mb-2">"Your folder is ready to back up"</h2>
+                    <p class="text-text-secondary mb-6 text-sm md:text-base">
+                        "Start the first backup now, or later from the dashboard. Nothing is protected until the first backup finishes."
+                    </p>
+                    {move || start_error.get().map(|e| view! { <ErrorAlert message=e /> })}
+                    <button
+                        type="button"
+                        class="w-full btn-gradient text-white py-3 rounded-xl font-semibold text-lg shadow-lg shadow-primary-tint hover:shadow-xl hover:shadow-primary-glow transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                        disabled=move || starting.get()
+                        on:click=on_start_now
+                    >
+                        {move || if starting.get() { "Starting..." } else { "Start first backup now" }}
+                    </button>
+                    <div class="mt-4 text-center">
+                        <button
+                            type="button"
+                            class="text-sm text-text-secondary hover:text-text-primary transition-colors"
+                            disabled=move || starting.get()
+                            on:click=on_later
+                        >
+                            "Later"
+                        </button>
+                    </div>
+                </div>
+            }
+            .into_any();
+        }
+        view! {
         <div>
             <form on:submit=on_submit>
                 <h2 class="text-2xl md:text-3xl font-display font-bold gradient-text mb-2">"Choose what to protect"</h2>
@@ -126,9 +221,7 @@ pub fn BackupConfigSetup() -> impl IntoView {
                     </div>
                 </div>
 
-                {move || error.try_get().flatten().map(|e| view! {
-                    <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-5">{e}</div>
-                })}
+                {move || error.try_get().flatten().map(|e| view! { <ErrorAlert message=e /> })}
 
                 <button
                     type="submit"
@@ -153,4 +246,7 @@ pub fn BackupConfigSetup() -> impl IntoView {
             </div>
         </div>
     }
+        .into_any()
+    })
+    .into_any()
 }

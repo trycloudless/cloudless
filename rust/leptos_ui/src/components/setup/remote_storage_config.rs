@@ -1,10 +1,13 @@
 use crate::components::common::tauri_invoke;
+use crate::components::storage::connection_probe::ConnectionProbeResult;
 use crate::components::storage::sftp_storage_form::{
     CreateRemoteStorageResponse as SftpCreateRemoteStorageResponse, SftpStorageForm,
 };
 use crate::state::*;
+use api_types::remote_storage::ConnectionProbeReport;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
+use shared_ui::display::ErrorAlert;
 use uuid::Uuid;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
@@ -111,11 +114,13 @@ pub fn RemoteStorageConfig() -> impl IntoView {
     let (error, set_error) = signal(Option::<String>::None);
     let (loading, set_loading) = signal(false);
     let (test_status, set_test_status) = signal(Option::<Result<String, String>>::None);
+    // Step-by-step result of the S3 write/read/delete test (UX-SETUP-03).
+    let (s3_probe, set_s3_probe) = signal(Option::<Result<ConnectionProbeReport, String>>::None);
     let (testing, set_testing) = signal(false);
 
     let test_s3_connection = move |_: leptos::ev::MouseEvent| {
         set_testing.set(true);
-        set_test_status.set(None);
+        set_s3_probe.set(None);
 
         spawn_local(async move {
             let req = TestS3ConnectionRequest {
@@ -125,12 +130,14 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                 s3_bucket: bucket.get_untracked(),
             };
 
-            match tauri_invoke::<_, bool>("test_s3_connection", "request", req).await {
-                Ok(_) => {
-                    let _ = set_test_status.try_set(Some(Ok("s3".to_string())));
+            match tauri_invoke::<_, ConnectionProbeReport>("test_s3_connection", "request", req)
+                .await
+            {
+                Ok(report) => {
+                    let _ = set_s3_probe.try_set(Some(Ok(report)));
                 }
                 Err(e) => {
-                    let _ = set_test_status.try_set(Some(Err(map_storage_error(&e.to_string()))));
+                    let _ = set_s3_probe.try_set(Some(Err(map_storage_error(&e.to_string()))));
                 }
             }
             let _ = set_testing.try_set(false);
@@ -194,6 +201,8 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                 Ok(resp) => {
                     set_session.update(|s| {
                         s.storage_id = Some(resp.id);
+                        // SETUP-01: the dashboard's "not set up" banner reads this.
+                        s.storage_configured = true;
                     });
                     set_phase.set(AppPhase::Setup(SetupStep::BackupConfig));
                     return;
@@ -238,6 +247,8 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                 Ok(resp) => {
                     set_session.update(|s| {
                         s.storage_id = Some(resp.id);
+                        // SETUP-01: the dashboard's "not set up" banner reads this.
+                        s.storage_configured = true;
                     });
                     set_phase.set(AppPhase::Setup(SetupStep::BackupConfig));
                     return;
@@ -267,6 +278,8 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                 Ok(resp) => {
                     set_session.update(|s| {
                         s.storage_id = Some(resp.id);
+                        // SETUP-01: the dashboard's "not set up" banner reads this.
+                        s.storage_configured = true;
                     });
                     set_phase.set(AppPhase::Setup(SetupStep::BackupConfig));
                     return;
@@ -294,6 +307,8 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                 Ok(resp) => {
                     set_session.update(|s| {
                         s.storage_id = Some(resp.id);
+                        // SETUP-01: the dashboard's "not set up" banner reads this.
+                        s.storage_configured = true;
                     });
                     set_phase.set(AppPhase::Setup(SetupStep::BackupConfig));
                 }
@@ -335,6 +350,8 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                 Ok(resp) => {
                     set_session.update(|s| {
                         s.storage_id = Some(resp.id);
+                        // SETUP-01: the dashboard's "not set up" banner reads this.
+                        s.storage_configured = true;
                     });
                     set_phase.set(AppPhase::Setup(SetupStep::BackupConfig));
                     return;
@@ -371,35 +388,35 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                     <button
                         type="button"
                         class=move || if provider.get() == "s3" { active_class } else { inactive_class }
-                        on:click=move |_| { set_provider.set("s3".to_string()); set_error.set(None); set_test_status.set(None); }
+                        on:click=move |_| { set_provider.set("s3".to_string()); set_error.set(None); set_test_status.set(None); set_s3_probe.set(None); }
                     >
                         "Amazon S3"
                     </button>
                     <button
                         type="button"
                         class=move || if provider.get() == "gdrive" { active_class } else { inactive_class }
-                        on:click=move |_| { set_provider.set("gdrive".to_string()); set_error.set(None); set_test_status.set(None); }
+                        on:click=move |_| { set_provider.set("gdrive".to_string()); set_error.set(None); set_test_status.set(None); set_s3_probe.set(None); }
                     >
                         "Google Drive"
                     </button>
                     <button
                         type="button"
                         class=move || if provider.get() == "onedrive" { active_class } else { inactive_class }
-                        on:click=move |_| { set_provider.set("onedrive".to_string()); set_error.set(None); set_test_status.set(None); }
+                        on:click=move |_| { set_provider.set("onedrive".to_string()); set_error.set(None); set_test_status.set(None); set_s3_probe.set(None); }
                     >
                         "OneDrive"
                     </button>
                     <button
                         type="button"
                         class=move || if provider.get() == "sftp" { active_class } else { inactive_class }
-                        on:click=move |_| { set_provider.set("sftp".to_string()); set_error.set(None); set_test_status.set(None); }
+                        on:click=move |_| { set_provider.set("sftp".to_string()); set_error.set(None); set_test_status.set(None); set_s3_probe.set(None); }
                     >
                         "SFTP Server"
                     </button>
                     <button
                         type="button"
                         class=move || if provider.get() == "local" { active_class } else { inactive_class }
-                        on:click=move |_| { set_provider.set("local".to_string()); set_error.set(None); set_test_status.set(None); }
+                        on:click=move |_| { set_provider.set("local".to_string()); set_error.set(None); set_test_status.set(None); set_s3_probe.set(None); }
                     >
                         "External Folder"
                     </button>
@@ -433,8 +450,8 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                                     type="button"
                                     aria-label=move || if show_secret.get() { "Hide secret key" } else { "Show secret key" }
                                     class="absolute right-3 top-1/2 -translate-y-1/2 text-text-secondary hover:text-text-primary transition-colors"
+                                    aria-pressed=move || show_secret.get().to_string()
                                     on:click=move |_| set_show_secret.set(!show_secret.get_untracked())
-                                    tabindex=-1
                                 >
                                     {move || if show_secret.get() {
                                         view! {
@@ -487,22 +504,19 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                         >
                             {move || if testing.try_get().unwrap_or(false) { "Testing..." } else { "Test Connection" }}
                         </button>
-                        {move || test_status.try_get().flatten().map(|r| match r {
-                            Ok(_) => view! {
-                                <div class="mt-2 space-y-1">
-                                    <p class="text-xs text-accent">"✓ Connection verified"</p>
-                                    <p class="text-xs text-accent">"✓ Write access confirmed"</p>
-                                    <p class="text-xs text-accent">"✓ Bucket reachable"</p>
-                                </div>
-                            }.into_any(),
+                        {move || testing.try_get().unwrap_or(false).then(|| view! {
+                            <p class="mt-2 text-xs text-text-secondary" role="status">"Testing the connection..."</p>
+                        })}
+                        {move || s3_probe.try_get().flatten().map(|r| match r {
+                            Ok(report) => view! { <ConnectionProbeResult report=report /> }.into_any(),
                             Err(e) => view! {
-                                <p class="mt-2 text-sm text-error">{e}</p>
+                                <ErrorAlert message=e class="mt-2 mb-0" />
                             }.into_any(),
                         })}
                     </div>
 
                     {move || error.try_get().flatten().map(|e| view! {
-                        <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-5">{e}</div>
+                        <ErrorAlert message=e />
                     })}
 
                     <button
@@ -521,8 +535,11 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                     // OAuth handoff overlay — shown while waiting for the browser callback
                     view! {
                         <div class="space-y-5 text-center py-4">
-                            <div class="animate-spin w-10 h-10 border-2 border-primary border-t-transparent rounded-full mx-auto"></div>
+                            <div class="animate-spin w-10 h-10 border-2 border-primary border-t-transparent rounded-full mx-auto" aria-hidden="true"></div>
 
+                            // A11Y-01: announced when it appears and when it changes to
+                            // "still waiting", since the user is looking at the browser.
+                            <div role="status" aria-live="polite">
                             {move || if gdrive_timed_out.get() {
                                 view! {
                                     <div>
@@ -542,9 +559,10 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                                     </div>
                                 }.into_any()
                             }}
+                            </div>
 
                             {move || error.try_get().flatten().map(|e| view! {
-                                <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm text-left">{e}</div>
+                                <ErrorAlert message=e class="text-left" />
                             })}
 
                             <div class="flex flex-col gap-2">
@@ -581,7 +599,7 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                             </p>
 
                             {move || error.try_get().flatten().map(|e| view! {
-                                <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-5">{e}</div>
+                                <ErrorAlert message=e />
                             })}
 
                             <button
@@ -611,7 +629,7 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                     </p>
 
                     {move || error.try_get().flatten().map(|e| view! {
-                        <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-5">{e}</div>
+                        <ErrorAlert message=e />
                     })}
 
                     <button
@@ -633,6 +651,8 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                     on_success=Callback::new(move |resp: SftpCreateRemoteStorageResponse| {
                         set_session.update(|s| {
                             s.storage_id = Some(resp.id);
+                        // SETUP-01: the dashboard's "not set up" banner reads this.
+                        s.storage_configured = true;
                         });
                         set_phase.set(AppPhase::Setup(SetupStep::BackupConfig));
                     })
@@ -684,20 +704,20 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                         </button>
                         {move || test_status.try_get().flatten().map(|r| match r {
                             Ok(_) => view! {
-                                <div class="mt-2 space-y-1">
-                                    <p class="text-xs text-accent">"✓ Connection verified"</p>
-                                    <p class="text-xs text-accent">"✓ Path accessible"</p>
-                                    <p class="text-xs text-accent">"✓ Write access confirmed"</p>
+                                <div class="mt-2 space-y-1" role="status">
+                                    <p class="text-xs text-success">"✓ Connection verified"</p>
+                                    <p class="text-xs text-success">"✓ Path accessible"</p>
+                                    <p class="text-xs text-success">"✓ Write access confirmed"</p>
                                 </div>
                             }.into_any(),
                             Err(e) => view! {
-                                <p class="mt-2 text-sm text-error">{e}</p>
+                                <ErrorAlert message=e class="mt-2 mb-0" />
                             }.into_any(),
                         })}
                     </div>
 
                     {move || error.try_get().flatten().map(|e| view! {
-                        <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-5">{e}</div>
+                        <ErrorAlert message=e />
                     })}
 
                     <button

@@ -12,6 +12,7 @@ import {
   navigateTo,
   completeRecoveryKeyStep,
 } from "../helpers/selectors";
+import { finishFirstBackupStepLater } from "../helpers/setup-wizard";
 
 // This test runs the complete signup wizard using Local Filesystem instead of S3.
 // No cloud credentials needed — uses a temp directory on disk.
@@ -83,6 +84,8 @@ describe("Local Filesystem Storage Wizard", () => {
     // The source directory field is read-only; set its value programmatically.
     await fillReadonlyField(Selectors.sourceDirectory, LOCAL_BACKUP_DIR);
     await submitForm();
+    // "Start first backup now" / "Later": the next test starts the backup itself.
+    await finishFirstBackupStepLater();
 
     // ── Wizard complete — should land on the dashboard ──────────────
     await waitForHeading(Headings.dashboard, 30000);

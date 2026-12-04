@@ -38,9 +38,9 @@ impl From<AppError> for TauriError {
             AppError::AuthTokenExpired { storage_id } => Self::Unauthorized {
                 message: format!("Auth token expired for storage {}", storage_id),
             },
-            AppError::Network { message, .. } | AppError::Internal { message, .. } => {
-                Self::Internal { message }
-            }
+            AppError::Network { message, .. }
+            | AppError::Internal { message, .. }
+            | AppError::Integrity { message, .. } => Self::Internal { message },
         }
     }
 }

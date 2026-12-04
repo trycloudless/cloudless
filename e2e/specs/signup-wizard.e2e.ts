@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import {
   Selectors,
   Headings,
@@ -10,6 +11,7 @@ import {
   completeRecoveryKeyStep,
   uniqueEmail,
 } from "../helpers/selectors";
+import { finishFirstBackupStepLater } from "../helpers/setup-wizard";
 
 const TEST_PASSWORD = "SecurePassword123!";
 const TEST_ENCRYPTION_PASSWORD = "Encrypt1234!";
@@ -82,6 +84,13 @@ describe("Signup Wizard (full flow)", () => {
     // The source directory field is read-only; set its value programmatically.
     await fillReadonlyField(Selectors.sourceDirectory, LOCAL_BACKUP_DIR);
     await submitForm();
+
+    // ── Step 6: first backup choice (D10) ───────────────────────────
+    // Setup offers "Start first backup now" or "Later"; both must be there.
+    const choice = await $('[data-testid="first-backup-choice"]');
+    await choice.waitForDisplayed({ timeout: 60000 });
+    assert.ok((await choice.getText()).includes("Start first backup now"), "First-backup choice is missing Start now");
+    await finishFirstBackupStepLater();
 
     // ── Wizard complete — should land on the dashboard ──────────────
     // Client-side Argon2 (encryption setup) can take 30-60s in debug builds.

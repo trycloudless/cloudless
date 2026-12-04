@@ -6,6 +6,7 @@ use api_types::policy::{
     PolicyType, SkipPolicyRequest, SkipPolicyResponse,
 };
 use leptos::prelude::*;
+use shared_ui::display::ErrorAlert;
 use wasm_bindgen_futures::spawn_local;
 
 const WEBSITE_BASE_URL: &str = match option_env!("WEBSITE_BASE_URL") {
@@ -74,12 +75,8 @@ pub fn PolicyAcceptance() -> impl IntoView {
         leptos::logging::error!("PolicyAcceptance rendered without PhaseSignal context");
         return ().into_any();
     };
-    let Some((session, set_session)) = use_context::<SessionSignal>() else {
+    let Some((session, _)) = use_context::<SessionSignal>() else {
         leptos::logging::error!("PolicyAcceptance rendered without SessionSignal context");
-        return ().into_any();
-    };
-    let Some((_, set_auth_mode)) = use_context::<AuthModeSignal>() else {
-        leptos::logging::error!("PolicyAcceptance rendered without AuthModeSignal context");
         return ().into_any();
     };
 
@@ -122,19 +119,10 @@ pub fn PolicyAcceptance() -> impl IntoView {
     };
     load_policies();
 
-    // Sign out from the gate. Keeps the machine-level fields (device id, platform),
-    // which are read once at launch and are not user data.
-    let on_sign_out = move |_: leptos::ev::MouseEvent| {
-        set_session.update(|s| {
-            *s = SessionInfo {
-                physical_device_id: std::mem::take(&mut s.physical_device_id),
-                device_platform: std::mem::take(&mut s.device_platform),
-                ..SessionInfo::default()
-            };
-        });
-        set_auth_mode.set(AuthMode::Login);
-        set_phase.set(AppPhase::Auth);
-    };
+    // Sign out from the gate: same as everywhere else (D8), so the backend also
+    // forgets the login tokens. No confirmation: nothing is running yet.
+    let session_controls = SessionControls::from_context();
+    let on_sign_out = move |_: leptos::ev::MouseEvent| session_controls.sign_out();
 
     let on_accept = move |policy_version_id: uuid::Uuid| {
         set_processing.set(true);
@@ -217,9 +205,7 @@ pub fn PolicyAcceptance() -> impl IntoView {
                 </p>
 
                 {move || error.get().map(|e| view! {
-                    <div role="alert" class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-5">
-                        {e}
-                    </div>
+                    <ErrorAlert message=e />
                 })}
 
                 {move || load_failed.get().then(|| view! {

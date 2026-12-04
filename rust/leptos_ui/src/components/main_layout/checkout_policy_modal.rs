@@ -4,6 +4,8 @@ use crate::state::SessionSignal;
 use api_types::policy::{AcceptPolicyRequest, GetCheckoutPolicyResponse, PendingPolicyResponse};
 use leptos::portal::Portal;
 use leptos::prelude::*;
+use shared_ui::dialog::Modal;
+use shared_ui::display::ErrorAlert;
 use wasm_bindgen_futures::spawn_local;
 
 /// What the checkout policy modal shows.
@@ -32,22 +34,35 @@ pub(crate) fn checkout_modal_view<T>(result: Result<Option<T>, String>) -> Check
     }
 }
 
+/// Title of the modal while the policy loads (also its accessible name).
+const LOADING_TITLE: &str = "Refund & Cancellation policy";
+/// Title of the modal when the policy could not be loaded.
+const FAILED_TITLE: &str = "Couldn't open checkout";
+
 /// Shown before checkout opens. Fetches the Refund & Cancellation policy for the user:
 /// - If already accepted: calls `on_close(true)` immediately (no UI shown).
 /// - If pending: shows the policy with "I Accept" and "Cancel" buttons.
 /// - "I Accept" writes to user_policy_acceptances, then calls `on_close(true)`.
-/// - "Cancel" / backdrop click calls `on_close(false)`.
-/// - While loading, Cancel closes; on a load error, Retry and Close are shown.
+/// - "Cancel", the close button, Escape or a backdrop click call `on_close(false)`.
+/// - While loading, Cancel (or Escape) closes; on a load error, Retry and Close are shown.
+///
+/// Every state renders through [`Modal`] (UX-A11Y-01), so it has dialog semantics,
+/// a focus trap, Escape and focus return.
 #[component]
 pub fn CheckoutPolicyModal(
     /// `true` = accepted (proceed to checkout), `false` = cancelled.
     on_close: Callback<bool>,
 ) -> impl IntoView {
-    let (session, _) = use_context::<SessionSignal>().unwrap();
+    let Some((session, _)) = use_context::<SessionSignal>() else {
+        leptos::logging::error!("CheckoutPolicyModal rendered without SessionSignal context");
+        return ().into_any();
+    };
 
     let (state, set_state) = signal(CheckoutModalState::<PendingPolicyResponse>::Loading);
     let (accepting, set_accepting) = signal(false);
     let (error, set_error) = signal(Option::<String>::None);
+    // Close without accepting: what Cancel, Close, Escape and the backdrop do.
+    let dismiss = Callback::new(move |_: ()| on_close.run(false));
 
     // Fetch the policy (on mount and on Retry).
     let load_policy = move || {
@@ -89,11 +104,11 @@ pub fn CheckoutPolicyModal(
             {
                 Ok(_) => on_close.run(true),
                 Err(e) => {
-                    set_error.set(Some(format!(
+                    let _ = set_error.try_set(Some(format!(
                         "Couldn't save your acceptance. {}",
                         e.user_message()
                     )));
-                    set_accepting.set(false);
+                    let _ = set_accepting.try_set(false);
                 }
             }
         });
@@ -104,114 +119,65 @@ pub fn CheckoutPolicyModal(
     // the viewport, so an in-place overlay would be clipped and covered by later cards.
     view! {
         <Portal>
-        {move || {
-            let p = match state.get() {
-                CheckoutModalState::Loading | CheckoutModalState::Proceed => {
-                    return view! {
-                        <div class="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-                            <div role="status" class="glass bg-surface border border-border rounded-2xl p-5 flex items-center gap-4">
-                                <span class="text-text-secondary text-sm">"Loading…"</span>
-                                <button
-                                    type="button"
-                                    class="px-3 py-1.5 rounded-xl text-sm text-text-secondary border border-border hover:bg-bg transition-all"
-                                    on:click=move |_| on_close.run(false)
-                                >
-                                    "Cancel"
-                                </button>
-                            </div>
-                        </div>
-                    }.into_any();
-                }
-                CheckoutModalState::Failed(message) => {
-                    return view! {
-                        <div
-                            class="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4"
-                            on:click=move |_| on_close.run(false)
+        {move || match state.get() {
+            CheckoutModalState::Loading | CheckoutModalState::Proceed => view! {
+                <Modal on_close=dismiss title=LOADING_TITLE max_width="max-w-md">
+                    <div class="flex items-center justify-between gap-4">
+                        <span role="status" class="text-text-secondary text-sm">"Loading…"</span>
+                        <button
+                            type="button"
+                            class="px-3 py-1.5 rounded-xl text-sm text-text-secondary border border-border hover:bg-bg transition-all"
+                            on:click=move |_| dismiss.run(())
                         >
-                            <div
-                                role="alertdialog"
-                                aria-modal="true"
-                                aria-label="Couldn't open checkout"
-                                class="glass bg-surface border border-border rounded-2xl w-full max-w-md p-5 animate-slide-up"
-                                on:click=move |ev: leptos::ev::MouseEvent| ev.stop_propagation()
-                            >
-                                <h3 class="text-lg font-semibold mb-3">"Couldn't open checkout"</h3>
-                                <div role="alert" class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-4">
-                                    {message}
-                                </div>
-                                <div class="flex items-center justify-end gap-3">
-                                    <button
-                                        type="button"
-                                        class="px-4 py-2 rounded-xl text-sm text-text-secondary border border-border hover:bg-bg transition-all"
-                                        on:click=move |_| on_close.run(false)
-                                    >
-                                        "Close"
-                                    </button>
-                                    <button
-                                        type="button"
-                                        class="btn-gradient text-white px-6 py-2 rounded-xl font-semibold"
-                                        on:click=move |_| load_policy()
-                                    >
-                                        "Retry"
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
-                    }.into_any();
-                }
-                CheckoutModalState::Show(p) => p,
-            };
+                            "Cancel"
+                        </button>
+                    </div>
+                </Modal>
+            }.into_any(),
+            CheckoutModalState::Failed(message) => view! {
+                <Modal on_close=dismiss title=FAILED_TITLE close_on_backdrop=true max_width="max-w-md">
+                    <ErrorAlert message=message class="mb-4" />
+                    <div class="flex items-center justify-end gap-3">
+                        <button
+                            type="button"
+                            class="px-4 py-2 rounded-xl text-sm text-text-secondary border border-border hover:bg-bg transition-all"
+                            on:click=move |_| dismiss.run(())
+                        >
+                            "Close"
+                        </button>
+                        <button
+                            type="button"
+                            class="btn-gradient text-white px-6 py-2 rounded-xl font-semibold"
+                            on:click=move |_| load_policy()
+                        >
+                            "Retry"
+                        </button>
+                    </div>
+                </Modal>
+            }.into_any(),
+            CheckoutModalState::Show(p) => {
+                let version_id = p.policy_version_id;
+                view! {
+                    <Modal on_close=dismiss title=p.policy_title.clone() close_on_backdrop=true>
+                        <p class="text-sm text-text-secondary mb-4">
+                            "Please review our Refund & Cancellation policy before upgrading."
+                        </p>
 
-            let version_id = p.policy_version_id;
+                        {move || error.get().map(|e| view! { <ErrorAlert message=e class="mb-4" /> })}
 
-            view! {
-                <div
-                    class="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4"
-                    on:click=move |_| on_close.run(false)
-                >
-                    <div
-                        class="glass bg-surface border border-border rounded-2xl w-full max-w-lg animate-slide-up"
-                        on:click=move |ev: leptos::ev::MouseEvent| ev.stop_propagation()
-                    >
-                        // Header
-                        <div class="flex items-center justify-between p-5 border-b border-border">
-                            <h3 class="text-lg font-semibold">{p.policy_title.clone()}</h3>
+                        <PolicyContent content=p.content.clone() />
+
+                        <div class="flex items-center justify-end gap-3 pt-5">
                             <button
-                                class="text-text-secondary hover:text-text-primary transition-colors"
-                                aria-label="Close"
-                                on:click=move |_| on_close.run(false)
-                            >
-                                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
-                                    <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
-                                </svg>
-                            </button>
-                        </div>
-
-                        // Policy content
-                        <div class="p-5">
-                            <p class="text-sm text-text-secondary mb-4">
-                                "Please review our Refund & Cancellation policy before upgrading."
-                            </p>
-
-                            {error.get().map(|e| view! {
-                                <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-4">
-                                    {e}
-                                </div>
-                            })}
-
-                            <PolicyContent content=p.content.clone() />
-                        </div>
-
-                        // Footer
-                        <div class="flex items-center justify-end gap-3 p-5 border-t border-border">
-                            <button
+                                type="button"
                                 class="px-4 py-2 rounded-xl text-sm text-text-secondary border border-border hover:bg-bg transition-all disabled:opacity-50"
                                 disabled=move || accepting.get()
-                                on:click=move |_| on_close.run(false)
+                                on:click=move |_| dismiss.run(())
                             >
                                 "Cancel"
                             </button>
                             <button
+                                type="button"
                                 class="btn-gradient text-white px-6 py-2 rounded-xl font-semibold shadow-lg shadow-primary-tint hover:shadow-xl transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                                 disabled=move || accepting.get()
                                 on:click=move |_| on_accept(version_id)
@@ -219,12 +185,13 @@ pub fn CheckoutPolicyModal(
                                 {move || if accepting.get() { "Accepting…" } else { "I Accept" }}
                             </button>
                         </div>
-                    </div>
-                </div>
-            }.into_any()
+                    </Modal>
+                }.into_any()
+            }
         }}
         </Portal>
     }
+    .into_any()
 }
 
 #[cfg(test)]
@@ -257,5 +224,13 @@ mod tests {
             CheckoutModalState::Failed(m) => assert!(m.contains("Can't reach CloudLess")),
             other => panic!("expected Failed, got {other:?}"),
         }
+    }
+
+    /// UX-A11Y-01: every state has a non-empty dialog title, which `Modal` uses as
+    /// the accessible name.
+    #[test]
+    fn modal_titles_are_not_empty() {
+        assert!(!LOADING_TITLE.trim().is_empty());
+        assert!(!FAILED_TITLE.trim().is_empty());
     }
 }

@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import {
   Headings,
   waitForHeading,
@@ -76,6 +77,13 @@ describe("Restore", () => {
         (await hasText("Downloads folder")) ||
         (await hasText("Custom path"));
       expect(hasDestOpts).toBe(true);
+    });
+
+    it("should default to Keep both when the restore modal opens", async () => {
+      // D7a: restores never overwrite by default.
+      const keepBoth = await $('input[name="overwrite"][value="keep_both"]');
+      await keepBoth.waitForExist({ timeout: 5000 });
+      assert.ok(await keepBoth.isSelected(), "Keep both must be the default conflict option");
     });
 
     it("should proceed to review and confirm restore", async () => {

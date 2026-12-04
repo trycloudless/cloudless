@@ -7,6 +7,7 @@
 
 use api_types::encryption::RecoveryKeyMode;
 use leptos::prelude::*;
+use shared_ui::display::ErrorAlert;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::components::common::tauri_invoke_no_args;
@@ -101,9 +102,7 @@ pub fn RecoveryKeyReminder() -> impl IntoView {
                     RecoveryCheck::Failed(message) => view! {
                         <div>
                             <h2 class="text-3xl font-display font-bold gradient-text mb-2">"Unlocked"</h2>
-                            <div role="alert" class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-5">
-                                {format!("Couldn't check your recovery key. {message}")}
-                            </div>
+                            <ErrorAlert message=format!("Couldn't check your recovery key. {message}") />
                             <div class="flex gap-3">
                                 <button
                                     type="button"

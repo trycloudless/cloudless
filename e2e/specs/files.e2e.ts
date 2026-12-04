@@ -271,6 +271,13 @@ describe("Files — bulk selection", () => {
     await moveToBinBtn.waitForClickable({ timeout: 5000 });
     await moveToBinBtn.click();
 
+    // Moving to the Bin now asks for confirmation first (UX-SAFE-06b).
+    const confirmBtn = await $(
+      '//*[@role="dialog"]//button[normalize-space()="Move to Bin"]'
+    );
+    await confirmBtn.waitForClickable({ timeout: 5000 });
+    await confirmBtn.click();
+
     // Wait for the bulk action bar to disappear (selection cleared after success).
     await browser.waitUntil(
       async () => {

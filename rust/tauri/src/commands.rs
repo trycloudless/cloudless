@@ -34,11 +34,11 @@ use api_types::{
         MoveVersionToBinRequest, RestoreVersionFromBinRequest,
     },
     remote_storage::{
-        CreateRemoteStorageRequest, CreateRemoteStorageResponse, GetRemoteStorageRequest,
-        GoogleDriveCredentials, ListRemoteStoragesResponse, LocalFilesystemConfig,
-        OneDriveCredentials, ReauthRemoteStorageRequest, ReauthRemoteStorageResponse,
-        RemoteStorageConfig, RemoteStorageType, S3Credentials, SftpAuthConfig, SftpCredentials,
-        SftpHostKeyPolicy,
+        ConnectionProbeReport, CreateRemoteStorageRequest, CreateRemoteStorageResponse,
+        GetRemoteStorageRequest, GoogleDriveCredentials, ListRemoteStoragesResponse,
+        LocalFilesystemConfig, OneDriveCredentials, ReauthRemoteStorageRequest,
+        ReauthRemoteStorageResponse, RemoteStorageConfig, RemoteStorageType, S3Credentials,
+        SftpAuthConfig, SftpCredentials, SftpHostKeyPolicy,
     },
     restore_job::{
         DecryptedRestoreJobDetailResponse, GetLatestRestoreJobResponse, GetRestoreJobDetailRequest,
@@ -53,6 +53,7 @@ use cloudless_core::{
     adapters::onedrive_storage_adaptor::OneDriveStorageAdaptor,
     adapters::s3_storage_adaptor::S3StorageAdaptor,
     adapters::sftp_storage_adaptor::SftpStorageAdaptor,
+    applications::active_jobs::{ActiveJobGuard, ActiveJobs},
     applications::backup::backup_config::{
         decrypt_backup_config_with_storage, decrypt_backup_job_detail, decrypt_restore_job_detail,
         encrypt_create_config_request,
@@ -72,10 +73,11 @@ use cloudless_core::{
     ports::api::remote_file_version_api_port::RemoteFileVersionApiPort,
     ports::api::remote_storage_api_port::RemoteStorageApiPort,
     ports::api::restore_job_api_port::RestoreJobApiPort,
-    ports::storage::StoragePort,
     ports::Encryptor,
 };
 use tauri::{AppHandle, Emitter, State};
+use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 
 // ── Mobile device ID persistence (store-based) ────────────────────
 
@@ -838,7 +840,9 @@ pub async fn complete_storage_setup(
 
 #[tauri::command]
 #[tracing::instrument(skip(request), fields(bucket = %request.s3_bucket, region = %request.s3_region))]
-pub async fn test_s3_connection(request: TestS3ConnectionRequest) -> TauriResult<bool> {
+pub async fn test_s3_connection(
+    request: TestS3ConnectionRequest,
+) -> TauriResult<ConnectionProbeReport> {
     tracing::info!("Testing S3 connection");
     let creds = S3Credentials {
         access_key: request.s3_access_key,
@@ -848,11 +852,16 @@ pub async fn test_s3_connection(request: TestS3ConnectionRequest) -> TauriResult
     };
 
     let storage = S3StorageAdaptor::new(creds).await?;
-    storage
-        .exists(&ObjectKey::new(".mv-storage-connection-test".to_string()))
-        .await?;
-
-    Ok(true)
+    // Write, read back and delete a small test object, reporting each step, so the
+    // user learns before the first backup whether clean-up will be able to free space.
+    let report = cloudless_core::services::storage_probe::probe_storage_connection(&storage).await;
+    tracing::info!(
+        write = report.write.passed(),
+        read = report.read.passed(),
+        delete = report.delete.passed(),
+        "S3 connection probe finished"
+    );
+    Ok(report)
 }
 
 // ── Local filesystem storage ──────────────────────────────────────
@@ -1575,9 +1584,22 @@ pub async fn start_backup_command(
     ))?;
 
     let env_clone = (*state.env).clone();
-    let mut rx = start_backup(env_clone, dek, derived_keys, device_id, request.config_id);
+    let cancel = CancellationToken::new();
+    let guard = state
+        .active_backups
+        .register(request.config_id, cancel.clone());
+    let mut rx = start_backup(
+        env_clone,
+        dek,
+        derived_keys,
+        device_id,
+        request.config_id,
+        cancel,
+    );
 
     tokio::spawn(async move {
+        // Held until the backup's event stream ends, so Cancel can reach it.
+        let _guard = guard;
         while let Some(event) = rx.recv().await {
             if let Err(e) = app_handle.emit("backup-progress", &event) {
                 tracing::error!("Failed to emit backup event: {}", e);
@@ -1587,6 +1609,16 @@ pub async fn start_backup_command(
     });
 
     Ok(())
+}
+
+/// Cancels every running backup (manual, tray or scheduled). Returns whether one
+/// was running. The backup stops at the next file or chunk boundary and its job is
+/// recorded as failed with "Cancelled by user"; already-uploaded files stay backed up.
+#[tauri::command]
+pub async fn cancel_backup_command(state: State<'_, AppState>) -> TauriResult<bool> {
+    let cancelled = state.active_backups.cancel_all();
+    tracing::info!(cancelled, "Cancel backup requested");
+    Ok(cancelled)
 }
 
 // ── Backup job queries ─────────────────────────────────────────────
@@ -1698,6 +1730,10 @@ pub async fn start_restore_command(
 
     let device_id = require_device_id(&state).await?;
     let env_clone = (*state.env).clone();
+    let cancel = CancellationToken::new();
+    let guard = state
+        .active_restores
+        .register(request.config_id, cancel.clone());
     let rx = start_restore(
         env_clone,
         dek,
@@ -1706,10 +1742,21 @@ pub async fn start_restore_command(
         file_selections,
         request.destination,
         request.overwrite_behavior,
+        cancel,
     );
-    forward_restore_events(app_handle, rx);
+    forward_restore_events(app_handle, rx, guard);
 
     Ok(())
+}
+
+/// Cancels every running restore. Returns whether one was running. Files already
+/// restored stay; the half-written file is removed; the job is recorded as
+/// interrupted so the rest can be resumed later.
+#[tauri::command]
+pub async fn cancel_restore_command(state: State<'_, AppState>) -> TauriResult<bool> {
+    let cancelled = state.active_restores.cancel_all();
+    tracing::info!(cancelled, "Cancel restore requested");
+    Ok(cancelled)
 }
 
 /// The device this app runs as. Restores are recorded against it, so stale-job
@@ -1721,11 +1768,14 @@ async fn require_device_id(state: &State<'_, AppState>) -> TauriResult<uuid::Uui
 }
 
 /// Relays restore events to the UI as "restore-progress" until the restore ends.
+/// Keeps `guard` alive until then so the restore stays cancellable while it runs.
 fn forward_restore_events(
     app_handle: AppHandle,
     mut rx: tokio::sync::mpsc::Receiver<RestoreResultType>,
+    guard: ActiveJobGuard,
 ) {
     tokio::spawn(async move {
+        let _guard = guard;
         while let Some(event) = rx.recv().await {
             match &event {
                 cloudless_core::applications::restore::restore_job::RestoreResultType::Failed {
@@ -1797,8 +1847,10 @@ pub async fn resume_restore_command(
             "Encryption not unlocked. Please enter your encryption password first.",
         ))?;
     let device_id = require_device_id(&state).await?;
-    let rx = resume_restore((*state.env).clone(), dek, device_id, job_id);
-    forward_restore_events(app_handle, rx);
+    let cancel = CancellationToken::new();
+    let guard = state.active_restores.register(job_id, cancel.clone());
+    let rx = resume_restore((*state.env).clone(), dek, device_id, job_id, cancel);
+    forward_restore_events(app_handle, rx, guard);
     Ok(())
 }
 
@@ -2128,6 +2180,7 @@ pub(crate) async fn start_scheduler_internal(
         .await
         .ok_or(TauriError::from("Device not registered for scheduler."))?;
 
+    let active_backups = state.active_backups.clone();
     let join_handle = tokio::spawn(async move {
         scheduler::run_scheduler_loop(
             env_clone,
@@ -2138,6 +2191,7 @@ pub(crate) async fn start_scheduler_internal(
             config_rx,
             event_tx,
             cancel_clone,
+            active_backups,
         )
         .await;
     });
@@ -2170,9 +2224,78 @@ async fn stop_scheduler_internal(state: &AppState) {
     let handle = state.scheduler_handle.write().await.take();
     if let Some(h) = handle {
         h.cancel.cancel();
-        let _ = h.join_handle.await;
+        if let Err(e) = h.join_handle.await {
+            tracing::error!("Auto-backup scheduler task ended abnormally: {e}");
+        }
         tracing::info!("Auto-backup scheduler stopped");
     }
+}
+
+// ── Lock and sign out ──────────────────────────────────────────────
+
+/// The in-memory secrets and running work an unlocked session holds. Borrowed from
+/// [`AppState`] so the forgetting logic can be unit-tested without a full app.
+pub(crate) struct UnlockedSession<'a> {
+    pub dek_cache: &'a RwLock<Option<Dek>>,
+    pub derived_keys_cache: &'a RwLock<Option<DerivedKeys>>,
+    pub device_id_cache: &'a RwLock<Option<uuid::Uuid>>,
+    pub pending_recovery: &'a tokio::sync::Mutex<Option<PendingRecoveryKey>>,
+    pub active_backups: &'a ActiveJobs,
+    pub active_restores: &'a ActiveJobs,
+}
+
+impl<'a> UnlockedSession<'a> {
+    /// Borrows the session parts of the app state.
+    fn of(state: &'a AppState) -> Self {
+        Self {
+            dek_cache: &state.dek_cache,
+            derived_keys_cache: &state.derived_keys_cache,
+            device_id_cache: &state.device_id_cache,
+            pending_recovery: &state.pending_recovery,
+            active_backups: &state.active_backups,
+            active_restores: &state.active_restores,
+        }
+    }
+
+    /// Cancels running backups and restores, then drops the encryption key, the keys
+    /// derived from it, the cached device id and any unconfirmed recovery key from
+    /// memory. Nothing on disk or on the server is touched: the stored encryption key
+    /// and recovery key stay, so unlocking again works.
+    async fn forget(&self) {
+        let backups = self.active_backups.cancel_all();
+        let restores = self.active_restores.cancel_all();
+        *self.dek_cache.write().await = None;
+        *self.derived_keys_cache.write().await = None;
+        *self.device_id_cache.write().await = None;
+        *self.pending_recovery.lock().await = None;
+        tracing::info!(
+            cancelled_backups = backups,
+            cancelled_restores = restores,
+            "Session secrets cleared"
+        );
+    }
+}
+
+/// Locks the app: stops the scheduler, cancels running jobs and forgets the
+/// encryption keys. The user stays signed in and unlocks with their encryption
+/// password (or biometrics) to continue.
+#[tauri::command]
+pub async fn lock_app(state: State<'_, AppState>) -> TauriResult<()> {
+    stop_scheduler_internal(&state).await;
+    UnlockedSession::of(&state).forget().await;
+    tracing::info!("App locked");
+    Ok(())
+}
+
+/// Signs out: everything `lock_app` does, plus clearing the API access and refresh
+/// tokens so no further request is made as this user.
+#[tauri::command]
+pub async fn sign_out(state: State<'_, AppState>) -> TauriResult<()> {
+    stop_scheduler_internal(&state).await;
+    UnlockedSession::of(&state).forget().await;
+    state.env.clear_tokens().await;
+    tracing::info!("Signed out");
+    Ok(())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -3023,6 +3146,43 @@ mod tests {
     }
 
     use api_types::encryption::RecoveryKeyMode;
+
+    /// D8: after Lock / Sign out the DEK, derived keys, device id and any pending
+    /// recovery key are gone from memory, and running backups and restores have
+    /// been told to stop.
+    #[tokio::test]
+    async fn forgetting_session_clears_caches_and_cancels_jobs() {
+        let dek = Dek::generate().expect("dek");
+        let derived = DerivedKeys::derive(&dek).expect("derived keys");
+        let dek_cache = RwLock::new(Some(dek));
+        let derived_keys_cache = RwLock::new(Some(derived));
+        let device_id_cache = RwLock::new(Some(uuid::Uuid::now_v7()));
+        let pending_recovery = tokio::sync::Mutex::new(Some(pending(RecoveryKeyMode::Create)));
+        let active_backups = ActiveJobs::new();
+        let active_restores = ActiveJobs::new();
+        let backup_token = CancellationToken::new();
+        let restore_token = CancellationToken::new();
+        let _b = active_backups.register(uuid::Uuid::now_v7(), backup_token.clone());
+        let _r = active_restores.register(uuid::Uuid::now_v7(), restore_token.clone());
+
+        UnlockedSession {
+            dek_cache: &dek_cache,
+            derived_keys_cache: &derived_keys_cache,
+            device_id_cache: &device_id_cache,
+            pending_recovery: &pending_recovery,
+            active_backups: &active_backups,
+            active_restores: &active_restores,
+        }
+        .forget()
+        .await;
+
+        assert!(dek_cache.read().await.is_none(), "DEK must be dropped");
+        assert!(derived_keys_cache.read().await.is_none());
+        assert!(device_id_cache.read().await.is_none());
+        assert!(pending_recovery.lock().await.is_none());
+        assert!(backup_token.is_cancelled(), "running backup told to stop");
+        assert!(restore_token.is_cancelled(), "running restore told to stop");
+    }
 
     /// A pending key as `begin_recovery_key` would create it.
     fn pending(mode: RecoveryKeyMode) -> PendingRecoveryKey {

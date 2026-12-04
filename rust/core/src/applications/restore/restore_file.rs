@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use api_types::{chunk::ChunkStorageMeta, restore_file_info::RestoreChunkInfo};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
 
 use crate::{
@@ -39,13 +40,20 @@ pub struct RestoreChunkMeta {
 /// in the current metadata schema, so no file-level verification is performed.
 ///
 /// The function spawns a background tokio task and returns a receiver immediately.
-#[tracing::instrument(skip(storage, writer, dek, chunks_info), fields(dest = %dest_path.display(), num_chunks = chunks_info.len()))]
+///
+/// Cancelling `cancel` stops the download at the next chunk boundary (or abandons the
+/// chunk in flight) and hands the writer an error, so `<dest>.cloudless.tmp` is deleted
+/// and `dest` is left untouched. The returned stream then yields that error and closes
+/// only after the writer has finished, so a caller that drains it knows the temp file
+/// is already gone.
+#[tracing::instrument(skip(storage, writer, dek, chunks_info, cancel), fields(dest = %dest_path.display(), num_chunks = chunks_info.len()))]
 pub fn restore_file<S, W>(
     storage: S,
     writer: W,
     chunks_info: Vec<RestoreChunkInfo>,
     dest_path: PathBuf,
     dek: Dek,
+    cancel: CancellationToken,
 ) -> mpsc::Receiver<AppResult<RestoreChunkMeta>>
 where
     S: StoragePort + 'static,
@@ -79,7 +87,18 @@ where
             let data_tx = data_tx;
             for chunk_info in &chunks_info {
                 debug!(chunk_index = chunk_info.chunk_index, "Restoring chunk");
-                match restore_single_chunk(&storage, &encryptor, &compressor, chunk_info).await {
+                // Cooperative cancel: checked before each chunk and raced against the
+                // chunk in flight. `biased` makes an already-cancelled token win.
+                let restored = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        info!("Restore cancelled; discarding the partial file");
+                        let _ = data_tx.send(Err(cancelled_error())).await;
+                        return;
+                    }
+                    restored = restore_single_chunk(&storage, &encryptor, &compressor, chunk_info) => restored,
+                };
+                match restored {
                     Ok((data, meta)) => {
                         if data_tx.send(Ok(data)).await.is_err() {
                             // Writer already failed; its error is reported below.
@@ -113,6 +132,15 @@ where
     rx
 }
 
+/// Error handed to the writer when the user cancels, so it deletes the temp file.
+/// The restore job knows the cause from its own token; this text is only logged.
+fn cancelled_error() -> AppError {
+    AppError::Internal {
+        message: "Restore cancelled by user".to_string(),
+        source: None,
+    }
+}
+
 /// Sums the plaintext chunk sizes into the exact file length the writer must produce.
 ///
 /// Fails on a negative size rather than guessing: a negative size means corrupted
@@ -121,7 +149,7 @@ fn expected_file_len(chunks: &[RestoreChunkInfo]) -> AppResult<u64> {
     chunks.iter().try_fold(0_u64, |total, chunk| {
         u64::try_from(chunk.size)
             .map(|size| total + size)
-            .map_err(|_| AppError::Internal {
+            .map_err(|_| AppError::Integrity {
                 message: format!(
                     "Chunk {} has a negative size ({})",
                     chunk.chunk_index, chunk.size
@@ -152,7 +180,7 @@ pub(crate) async fn restore_single_chunk(
     // Retrieve the nonce and algorithm from the chunk's stored encryption metadata.
     let encryption_meta = match &chunk_info.storage_meta {
         ChunkStorageMeta::ObjectStore(s3_meta) => s3_meta.encryption.as_ref().ok_or_else(|| {
-            crate::model::app_error::AppError::Internal {
+            crate::model::app_error::AppError::Integrity {
                 message: format!(
                     "Chunk {} has no encryption metadata — cannot decrypt",
                     chunk_info.chunk_index
@@ -168,11 +196,17 @@ pub(crate) async fn restore_single_chunk(
         algorithm: encryption_meta.algorithm.clone(),
     };
 
-    // Decrypt
-    let compressed_data = encryptor.decrypt(&encrypted_data)?;
+    // Decrypt. AES-GCM authenticates the ciphertext, so a failure here means the
+    // stored chunk is corrupt or was tampered with: an integrity failure, not a
+    // transport one, and retrying will not fix it.
+    let compressed_data = encryptor
+        .decrypt(&encrypted_data)
+        .map_err(|e| integrity_error(chunk_info.chunk_index, "could not be decrypted", e))?;
 
-    // Decompress
-    let decompressed_data = compressor.decompress(&compressed_data)?;
+    // Decompress (same reasoning: the bytes passed authentication but are not valid zstd).
+    let decompressed_data = compressor
+        .decompress(&compressed_data)
+        .map_err(|e| integrity_error(chunk_info.chunk_index, "could not be decompressed", e))?;
 
     // Verify SHA-256 hash matches the original chunk hash.
     // This ensures data integrity: the chunk we downloaded is exactly what was originally backed up.
@@ -181,7 +215,7 @@ pub(crate) async fn restore_single_chunk(
     let computed_hash: [u8; 32] = hasher.finalize().into();
 
     if computed_hash[..] != chunk_info.hash[..] {
-        return Err(crate::model::app_error::AppError::Internal {
+        return Err(crate::model::app_error::AppError::Integrity {
             message: format!(
                 "Chunk {} hash mismatch: expected {}, got {}",
                 chunk_info.chunk_index,
@@ -198,6 +232,15 @@ pub(crate) async fn restore_single_chunk(
     };
 
     Ok((decompressed_data, meta))
+}
+
+/// Wraps a decrypt/decompress failure of one chunk as [`AppError::Integrity`],
+/// keeping the original error as the source for logs.
+fn integrity_error(chunk_index: i32, what: &str, source: AppError) -> AppError {
+    AppError::Integrity {
+        message: format!("Chunk {chunk_index} {what}"),
+        source: Some(Box::new(source)),
+    }
 }
 
 #[cfg(test)]
@@ -321,6 +364,7 @@ mod tests {
             vec![chunk_info],
             dest_path.clone(),
             dek,
+            CancellationToken::new(),
         );
 
         let mut received_metas = Vec::new();
@@ -393,6 +437,7 @@ mod tests {
             chunks_info,
             dest_path.clone(),
             dek,
+            CancellationToken::new(),
         );
 
         let mut count = 0;
@@ -439,6 +484,7 @@ mod tests {
             vec![chunk_info],
             dest_path.clone(),
             dek,
+            CancellationToken::new(),
         );
 
         let result = rx
@@ -483,6 +529,7 @@ mod tests {
             vec![chunk_info],
             dest_path.clone(),
             dek,
+            CancellationToken::new(),
         );
 
         let result = rx.recv().await.expect("should receive a message");
@@ -591,6 +638,7 @@ mod tests {
             chunks,
             dest_path.clone(),
             dek,
+            CancellationToken::new(),
         ))
         .await;
         assert!(err.is_none(), "unexpected error: {err:?}");
@@ -630,6 +678,7 @@ mod tests {
             chunks,
             dest_path.clone(),
             dek,
+            CancellationToken::new(),
         ))
         .await;
         assert_eq!(ok, 1, "first chunk should succeed before the failure");
@@ -662,6 +711,7 @@ mod tests {
             chunks,
             dest_path.clone(),
             dek,
+            CancellationToken::new(),
         ))
         .await;
         assert!(err.is_some());
@@ -691,6 +741,7 @@ mod tests {
             chunks,
             dest_path.clone(),
             dek,
+            CancellationToken::new(),
         ))
         .await;
         assert!(err.is_none(), "unexpected error: {err:?}");

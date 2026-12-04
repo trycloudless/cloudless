@@ -8,12 +8,13 @@ use api_types::dashboard::GetDashboardStatsResponse;
 use api_types::restore_job::{GetLatestRestoreJobResponse, RestoreJobSummary};
 use chrono::{DateTime, Utc};
 use leptos::prelude::*;
-use serde::Serialize;
-use shared_ui::display::LoadError;
+use shared_ui::display::{ErrorAlert, LoadError};
 use uuid::Uuid;
 use wasm_bindgen_futures::spawn_local;
 
-use super::backup_outcome_panel::{BackupOutcomePanel, PanelState, panel_state};
+use super::backup_outcome_panel::{
+    BackupOutcomePanel, CancelBackupButton, PanelState, panel_state, start_backup,
+};
 use super::interrupted_restore_banner::InterruptedRestoreBanner;
 use crate::components::common::{
     abbrev_home_path, file_basename, format_local_datetime, format_relative_time, tauri_invoke,
@@ -107,6 +108,10 @@ pub(crate) enum ProtectionStatus {
     },
     /// A backup is running now.
     Running { last_ok: Option<DateTime<Utc>> },
+    /// The latest backup of `unresolved` active folders was not found within the
+    /// job history the dashboard loaded (bounded paging), so it can't honestly
+    /// say "protected" or "never backed up" (UX-2 run 2, gap 1).
+    Unknown { unresolved: usize },
 }
 
 /// Jobs still in progress (the server uses both spellings).
@@ -119,29 +124,59 @@ fn job_finished_at(job: &BackupJobSummary) -> DateTime<Utc> {
     job.completed_at.unwrap_or(job.started_at)
 }
 
+/// Ids of the active backup configs of device `physical_device_id`: the folders
+/// whose state the dashboard must account for.
+pub(crate) fn active_config_ids(
+    configs: &[DecryptedBackupConfigWithRemoteStorage],
+    physical_device_id: &str,
+) -> Vec<Uuid> {
+    configs
+        .iter()
+        .filter(|c| c.is_active && c.physical_device_id.as_deref() == Some(physical_device_id))
+        .map(|c| c.config_id)
+        .collect()
+}
+
+/// Configs among `active_ids` whose latest job is not in `jobs_seen` yet.
+///
+/// The job list is paged newest first, so the first non-cancelled job seen for a
+/// config is its latest one; once seen, the config is resolved. Cancelled jobs
+/// say nothing about health (see [`protection_status`]), so they don't resolve a
+/// config. Used to decide whether the dashboard must load another page.
+pub(crate) fn unresolved_configs(active_ids: &[Uuid], jobs_seen: &[BackupJobSummary]) -> Vec<Uuid> {
+    let resolved: HashSet<Uuid> = jobs_seen
+        .iter()
+        .filter(|j| j.status != "cancelled")
+        .map(|j| j.backup_config_id)
+        .collect();
+    active_ids
+        .iter()
+        .filter(|id| !resolved.contains(id))
+        .copied()
+        .collect()
+}
+
 /// Work out the protection status of the device `physical_device_id` (UX-SAFE-03).
 ///
 /// Only this device's configs and jobs count: jobs of other devices are ignored.
 /// Each config is judged by its own latest finished job, so a later success on one
-/// folder can't hide a failure on another. `jobs` is one page of the job history
-/// (newest 50), in any order.
+/// folder can't hide a failure on another. `jobs` is the newest part of the job
+/// history, in any order. `history_complete` is true when `jobs` holds the whole
+/// history (the last page was reached); when it is false, a folder without a job
+/// in `jobs` may still have older jobs, so the result is `Unknown` instead of a
+/// guess of Healthy or NeverBackedUp. A running backup or a folder that needs
+/// attention is still reported: those are facts the loaded jobs prove.
 pub(crate) fn protection_status(
     configs: &[DecryptedBackupConfigWithRemoteStorage],
     physical_device_id: &str,
     jobs: &[BackupJobSummary],
+    history_complete: bool,
 ) -> ProtectionStatus {
-    let device_configs: Vec<_> = configs
-        .iter()
-        .filter(|c| c.physical_device_id.as_deref() == Some(physical_device_id))
-        .collect();
-    if !device_configs.iter().any(|c| c.is_active) {
+    let active_list = active_config_ids(configs, physical_device_id);
+    if active_list.is_empty() {
         return ProtectionStatus::NotSetUp;
     }
-    let active_ids: HashSet<Uuid> = device_configs
-        .iter()
-        .filter(|c| c.is_active)
-        .map(|c| c.config_id)
-        .collect();
+    let active_ids: HashSet<Uuid> = active_list.iter().copied().collect();
     let device_jobs: Vec<_> = jobs
         .iter()
         .filter(|j| active_ids.contains(&j.backup_config_id))
@@ -175,20 +210,81 @@ pub(crate) fn protection_status(
             latest_failed: any_failed,
         };
     }
+    if !history_complete {
+        let unresolved = unresolved_configs(&active_list, jobs).len();
+        if unresolved > 0 {
+            return ProtectionStatus::Unknown { unresolved };
+        }
+    }
     match last_ok {
         Some(last_ok) => ProtectionStatus::Healthy { last_ok },
         None => ProtectionStatus::NeverBackedUp,
     }
 }
 
-/// Configs and the first page of jobs, loaded together for the status bar.
+/// Configs, the jobs loaded for them, and whether those jobs are the whole
+/// history (see [`protection_status`]), loaded together for the status bar.
 type ProtectionInputs = (
     Vec<DecryptedBackupConfigWithRemoteStorage>,
     Vec<BackupJobSummary>,
+    bool,
 );
 
-/// Number of recent jobs the status bar looks at.
+/// Jobs per page when the status bar reads the job history.
 const PROTECTION_JOBS_PAGE_SIZE: i64 = 50;
+
+/// At most this many pages are read (500 jobs). Folders still without a job after
+/// that are shown as Unknown rather than guessed.
+const PROTECTION_MAX_PAGES: i64 = 10;
+
+/// True when the page just read was the last one: it was short, or all
+/// `total_count` jobs on the server have been read.
+fn history_exhausted(
+    last_page_len: usize,
+    page_size: i64,
+    jobs_seen: usize,
+    total_count: i64,
+) -> bool {
+    (last_page_len as i64) < page_size || jobs_seen as i64 >= total_count
+}
+
+/// Whether the status bar should read another page of jobs: some active folder
+/// is still unresolved, the history has more jobs, and fewer than
+/// [`PROTECTION_MAX_PAGES`] pages were read. Pure so the paging rule is tested.
+fn should_load_next_page(unresolved: usize, pages_read: i64, exhausted: bool) -> bool {
+    unresolved > 0 && !exhausted && pages_read < PROTECTION_MAX_PAGES
+}
+
+/// Load the job history newest first, page by page, until every active folder
+/// of this device has its latest job, the history ends, or the page bound is
+/// reached. Returns the jobs and whether they are the complete history.
+async fn load_protection_jobs(
+    active_ids: &[Uuid],
+) -> Result<(Vec<BackupJobSummary>, bool), crate::components::common::TauriClientError> {
+    let mut jobs: Vec<BackupJobSummary> = Vec::new();
+    let mut page = 1;
+    loop {
+        let req = ListBackupJobsRequest {
+            page,
+            page_size: PROTECTION_JOBS_PAGE_SIZE,
+        };
+        let resp =
+            tauri_invoke::<_, ListBackupJobsResponse>("list_backup_jobs", "request", req).await?;
+        let last_page_len = resp.jobs.len();
+        jobs.extend(resp.jobs);
+        let complete = history_exhausted(
+            last_page_len,
+            PROTECTION_JOBS_PAGE_SIZE,
+            jobs.len(),
+            resp.total_count,
+        );
+        let unresolved = unresolved_configs(active_ids, &jobs).len();
+        if !should_load_next_page(unresolved, page, complete) {
+            return Ok((jobs, complete));
+        }
+        page += 1;
+    }
+}
 
 /// "Last successful backup: 5 minutes ago" line, with the full date as a tooltip.
 fn last_ok_line(last_ok: Option<DateTime<Utc>>) -> impl IntoView {
@@ -200,6 +296,11 @@ fn last_ok_line(last_ok: Option<DateTime<Utc>>) -> impl IntoView {
         None => ("No successful backup yet".to_string(), String::new()),
     };
     view! { <span class="text-xs text-text-secondary" title=title>{text}</span> }
+}
+
+/// Headline of the Unknown state: how many folders the dashboard couldn't confirm.
+fn unknown_headline(unresolved: usize) -> String {
+    format!("Couldn't confirm the last backup for {unresolved} folder(s)")
 }
 
 #[component]
@@ -214,28 +315,24 @@ fn ProtectionStatusBar(session: ReadSignal<SessionInfo>) -> impl IntoView {
     };
     let inputs: RwSignal<LoadState<ProtectionInputs>> = RwSignal::new(LoadState::Loading);
 
-    // Load configs and the newest jobs. Either failing shows the error, never a
+    // Load configs, then as many pages of jobs as needed to find each active
+    // folder's latest job (bounded). Any failure shows the error, never a
     // made-up "protected" or "not set up" state.
     let load = move || {
         inputs.set(LoadState::Loading);
+        let device_id = session.get_untracked().physical_device_id;
         spawn_local(async move {
-            let configs = tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
-                "list_all_backup_configs",
-            )
-            .await;
-            let req = ListBackupJobsRequest {
-                page: 1,
-                page_size: PROTECTION_JOBS_PAGE_SIZE,
-            };
-            let jobs =
-                tauri_invoke::<_, ListBackupJobsResponse>("list_backup_jobs", "request", req).await;
-            let result = match (configs, jobs) {
-                (Ok(c), Ok(j)) => Ok((c, j.jobs)),
-                (Err(e), _) | (_, Err(e)) => Err(format!(
-                    "Couldn't check your backup status. {}",
-                    e.user_message()
-                )),
-            };
+            let result = async {
+                let configs = tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
+                    "list_all_backup_configs",
+                )
+                .await?;
+                let active = active_config_ids(&configs, &device_id);
+                let (jobs, complete) = load_protection_jobs(&active).await?;
+                Ok::<_, crate::components::common::TauriClientError>((configs, jobs, complete))
+            }
+            .await
+            .map_err(|e| format!("Couldn't check your backup status. {}", e.user_message()));
             let _ = inputs.try_set(LoadState::from_result(result));
         });
     };
@@ -266,7 +363,7 @@ fn ProtectionStatusBar(session: ReadSignal<SessionInfo>) -> impl IntoView {
     let shield_ok = r#"<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>"#;
 
     (move || {
-        let (configs, jobs) = match inputs.get() {
+        let (configs, jobs, history_complete) = match inputs.get() {
             LoadState::Loading => return ().into_any(),
             LoadState::Failed(message) => {
                 return view! {
@@ -280,7 +377,7 @@ fn ProtectionStatusBar(session: ReadSignal<SessionInfo>) -> impl IntoView {
         };
         let device_id = session.get().physical_device_id.clone();
 
-        match protection_status(&configs, &device_id, &jobs) {
+        match protection_status(&configs, &device_id, &jobs, history_complete) {
             ProtectionStatus::NotSetUp => view! {
                 <div class="flex items-start gap-3 px-4 py-3 rounded-xl border border-primary-glow bg-primary-tint mb-6">
                     <span class="text-primary mt-0.5 flex-shrink-0" inner_html=shield></span>
@@ -304,6 +401,22 @@ fn ProtectionStatusBar(session: ReadSignal<SessionInfo>) -> impl IntoView {
                         <p class="text-sm font-medium text-text-primary">"Your first backup is ready to start"</p>
                         <p class="text-xs text-text-secondary mt-0.5">"Setup is complete. Start your first backup to protect files on this device."</p>
                     </div>
+                </div>
+            }.into_any(),
+            ProtectionStatus::Unknown { unresolved } => view! {
+                <div role="status" class="flex items-start gap-3 px-4 py-3 rounded-xl border border-warning-border bg-warning-tint mb-6">
+                    <span class="text-warning mt-0.5 flex-shrink-0" inner_html=shield></span>
+                    <div class="flex-1">
+                        <p class="text-sm font-medium text-text-primary">{unknown_headline(unresolved)}</p>
+                        <p class="text-xs text-text-secondary mt-0.5">"Their latest backup is older than the history the dashboard checks. Open Backup History to see it."</p>
+                    </div>
+                    <button
+                        type="button"
+                        class="text-xs font-medium text-warning underline"
+                        on:click=move |_| set_phase.set(AppPhase::Main(MainView::BackupReports))
+                    >
+                        "Backup History"
+                    </button>
                 </div>
             }.into_any(),
             ProtectionStatus::Running { last_ok } => view! {
@@ -414,9 +527,9 @@ fn StatsRow() -> impl IntoView {
             None => view! {
                 <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
                     <StatCard icon=ICON_SHIELD label="Files Protected" value="--".to_string() color="text-primary" />
-                    <StatCard icon=ICON_DATABASE label="Storage Used" value="--".to_string() color="text-blue-400" />
-                    <StatCard icon=ICON_SAVINGS label="Space Saved" value="--".to_string() color="text-green-400" />
-                    <StatCard icon=ICON_CONFIGS label="Active Configs" value="--".to_string() color="text-purple-400" />
+                    <StatCard icon=ICON_DATABASE label="Storage Used" value="--".to_string() color="text-info" />
+                    <StatCard icon=ICON_SAVINGS label="Space Saved" value="--".to_string() color="text-success" />
+                    <StatCard icon=ICON_CONFIGS label="Active Configs" value="--".to_string() color="text-accent" />
                 </div>
             }.into_any(),
             Some(s) => {
@@ -443,9 +556,9 @@ fn StatsRow() -> impl IntoView {
                 view! {
                     <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
                         <StatCard icon=ICON_SHIELD label="Files Protected" value=files_val color="text-primary" />
-                        <StatCard icon=ICON_DATABASE label="Storage Used" value=storage_val color="text-blue-400" />
-                        <StatCard icon=ICON_SAVINGS label="Space Saved" value=savings_val color="text-green-400" />
-                        <StatCard icon=ICON_CONFIGS label="Active Configs" value=s.active_backup_configs.to_string() color="text-purple-400" />
+                        <StatCard icon=ICON_DATABASE label="Storage Used" value=storage_val color="text-info" />
+                        <StatCard icon=ICON_SAVINGS label="Space Saved" value=savings_val color="text-success" />
+                        <StatCard icon=ICON_CONFIGS label="Active Configs" value=s.active_backup_configs.to_string() color="text-accent" />
                     </div>
                 }.into_any()
             }
@@ -477,9 +590,12 @@ fn StatCard(
 
 #[component]
 fn BackupProgressWidget() -> impl IntoView {
-    let (backup_progress, _) = use_context::<BackupProgressSignal>().unwrap();
+    let Some((backup_progress, _)) = use_context::<BackupProgressSignal>() else {
+        leptos::logging::error!("BackupProgressWidget rendered without BackupProgressSignal");
+        return ().into_any();
+    };
 
-    move || {
+    (move || {
         let bp = backup_progress.get();
         // Finished (or idle): the shared result panel decides what to show.
         if panel_state(&bp) != PanelState::Running {
@@ -505,8 +621,9 @@ fn BackupProgressWidget() -> impl IntoView {
 
         view! {
             <div class=card_class>
-                <div class="flex items-center justify-between mb-3">
-                    <span class="font-semibold">{bp.phase.clone()}</span>
+                <div class="flex items-center justify-between gap-3 mb-3">
+                    <span role="status" class="font-semibold">{bp.phase.clone()}</span>
+                    <CancelBackupButton />
                 </div>
 
                 <div class="mb-4">
@@ -547,82 +664,157 @@ fn BackupProgressWidget() -> impl IntoView {
                 </div>
             </div>
         }.into_any()
-    }
+    })
+    .into_any()
 }
 
 // ── Restore Progress Widget ────────────────────────────────────────
 
+/// What the dashboard restore card shows, from the structured restore outcome
+/// (never from the phase text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RestoreCard {
+    /// Nothing to show: idle, or the result was dismissed.
+    Hidden,
+    /// A restore is running.
+    Running,
+    /// The last restore finished.
+    Succeeded,
+    /// Stopped by an integrity error; retrying won't help.
+    Failed { reason: String },
+    /// Cancelled or interrupted (network, storage, sign-in): the job can be
+    /// resumed from Files. `reason` is `None` for a cancel.
+    Resumable { reason: Option<String> },
+}
+
+/// Decide the restore card from the progress state. Pure so it is unit-tested.
+fn restore_card(rp: &RestoreProgress) -> RestoreCard {
+    if rp.is_running {
+        return RestoreCard::Running;
+    }
+    match &rp.outcome {
+        None => RestoreCard::Hidden,
+        Some(RestoreOutcome::Succeeded) => RestoreCard::Succeeded,
+        Some(RestoreOutcome::Failed(reason)) => RestoreCard::Failed {
+            reason: reason.clone(),
+        },
+        Some(outcome @ (RestoreOutcome::Interrupted(_) | RestoreOutcome::Cancelled)) => {
+            RestoreCard::Resumable {
+                reason: outcome.reason().map(str::to_string),
+            }
+        }
+    }
+}
+
+/// Whether a stop reason means the storage sign-in expired (the restore can
+/// resume once the storage is reconnected in Settings).
+fn is_auth_expired(reason: &str) -> bool {
+    reason.contains("Auth token expired")
+}
+
 #[component]
 fn RestoreProgressWidget() -> impl IntoView {
-    let (restore_progress, _) = use_context::<RestoreProgressSignal>().unwrap();
-    let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
-    let (_, set_settings_tab) = use_context::<SettingsTabSignal>().unwrap();
+    let Some((restore_progress, _)) = use_context::<RestoreProgressSignal>() else {
+        leptos::logging::error!("RestoreProgressWidget rendered without RestoreProgressSignal");
+        return ().into_any();
+    };
+    let Some((_, set_phase)) = use_context::<PhaseSignal>() else {
+        leptos::logging::error!("RestoreProgressWidget rendered without PhaseSignal");
+        return ().into_any();
+    };
+    let Some((_, set_settings_tab)) = use_context::<SettingsTabSignal>() else {
+        leptos::logging::error!("RestoreProgressWidget rendered without SettingsTabSignal");
+        return ().into_any();
+    };
+    let restore_icon = r#"<svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" /></svg>"#;
+    let reconnect = move |_| {
+        set_settings_tab.set("infrastructure");
+        set_phase.set(AppPhase::Main(MainView::Settings));
+    };
+    let go_to_files = move |_| set_phase.set(AppPhase::Main(MainView::Files));
+    let link_class = "text-sm font-medium text-primary-light hover:text-primary bg-primary-tint px-4 py-1.5 rounded-lg transition-colors";
 
-    move || {
+    (move || {
         let rp = restore_progress.get();
-        if !rp.is_running && rp.phase != "Completed" && !rp.phase.starts_with("Failed") {
-            return ().into_any();
-        }
-
-        let overall_pct = if rp.total_files > 0 {
-            (rp.completed_files as f64 / rp.total_files as f64 * 100.0).min(100.0)
-        } else {
-            0.0
-        };
-
-        let file_pct = if rp.current_file_size > 0 {
-            (rp.current_file_restored as f64 / rp.current_file_size as f64 * 100.0).min(100.0)
-        } else {
-            0.0
-        };
-
-        let is_failed = rp.phase.starts_with("Failed");
-        let is_auth_error = rp.phase.contains("Auth token expired");
-        let card_class = if is_failed {
-            "glass bg-error-tint border border-error-border shadow-elevation-1 rounded-2xl p-4 md:p-6 mb-6"
-        } else {
-            "glass bg-elevation-1 border border-elevation-1-border shadow-elevation-1 rounded-2xl p-4 md:p-6 mb-6"
-        };
-        let icon_class = if is_failed {
-            "w-5 h-5 text-error"
-        } else {
-            "w-5 h-5 text-accent"
-        };
-
-        view! {
-            <div class=card_class>
-                <div class="flex items-center justify-between mb-4">
-                    <div class="flex items-center gap-2">
-                        <svg class=icon_class fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
-                        </svg>
-                        <span class="font-semibold">{format!("Restore: {}", rp.phase)}</span>
+        let card = restore_card(&rp);
+        let neutral = "glass bg-elevation-1 border border-elevation-1-border shadow-elevation-1 rounded-2xl p-4 md:p-6 mb-6";
+        match card {
+            RestoreCard::Hidden => ().into_any(),
+            RestoreCard::Failed { reason } => view! {
+                <div role="alert" class="glass bg-error-tint border border-error-border shadow-elevation-1 rounded-2xl p-4 md:p-6 mb-6">
+                    <div class="flex items-center gap-2 mb-2">
+                        <span class="text-error" inner_html=restore_icon></span>
+                        <span class="font-semibold text-error">"Restore failed"</span>
                     </div>
-                    <span class="text-sm text-text-secondary">
-                        {format!("{} / {} files", rp.completed_files, rp.total_files)}
-                    </span>
+                    <p class="text-sm text-text-primary">{reason}</p>
+                    <p class="text-xs text-text-secondary mt-1">
+                        {format!("{} of {} files were restored before it stopped.", rp.completed_files, rp.total_files)}
+                    </p>
                 </div>
-
-                {if is_auth_error {
-                    view! {
-                        <div class="mt-1 mb-2">
-                            <p class="text-xs text-text-secondary mb-2">
-                                "Your storage authorization has expired. Reconnect it in Settings to resume restores."
-                            </p>
-                            <button
-                                class="text-sm font-medium text-primary-light hover:text-primary bg-primary-tint px-4 py-1.5 rounded-lg transition-colors"
-                                on:click=move |_| {
-                                    set_settings_tab.set("infrastructure");
-                                    set_phase.set(AppPhase::Main(MainView::Settings));
-                                }
-                            >
-                                "Reconnect Storage"
-                            </button>
+            }.into_any(),
+            RestoreCard::Resumable { reason } => {
+                let auth = reason.as_deref().is_some_and(is_auth_expired);
+                let headline = if reason.is_some() {
+                    "Restore interrupted — resume it from Files"
+                } else {
+                    "Restore cancelled — resume it from Files"
+                };
+                view! {
+                    <div role="status" class="glass bg-warning-tint border border-warning-border shadow-elevation-1 rounded-2xl p-4 md:p-6 mb-6">
+                        <div class="flex items-center gap-2 mb-2">
+                            <span class="text-warning" inner_html=restore_icon></span>
+                            <span class="font-semibold text-warning">{headline}</span>
                         </div>
-                    }.into_any()
-                } else if !is_failed {
-                    view! {
+                        {reason.map(|r| view! { <p class="text-sm text-text-primary">{r}</p> })}
+                        <p class="text-xs text-text-secondary mt-1">
+                            {format!("{} of {} files were restored. The rest are kept for Resume.", rp.completed_files, rp.total_files)}
+                        </p>
+                        <div class="flex flex-wrap gap-2 mt-3">
+                            {if auth {
+                                view! {
+                                    <button type="button" class=link_class on:click=reconnect>
+                                        "Reconnect Storage"
+                                    </button>
+                                }.into_any()
+                            } else {
+                                view! {
+                                    <button type="button" class=link_class on:click=go_to_files>
+                                        "Go to Files"
+                                    </button>
+                                }.into_any()
+                            }}
+                        </div>
+                    </div>
+                }.into_any()
+            }
+            RestoreCard::Running | RestoreCard::Succeeded => {
+                let running = card == RestoreCard::Running;
+                let overall_pct = if rp.total_files > 0 {
+                    (rp.completed_files as f64 / rp.total_files as f64 * 100.0).min(100.0)
+                } else {
+                    0.0
+                };
+                let file_pct = if rp.current_file_size > 0 {
+                    (rp.current_file_restored as f64 / rp.current_file_size as f64 * 100.0).min(100.0)
+                } else {
+                    0.0
+                };
+                let title = if running {
+                    format!("Restore: {}", rp.phase)
+                } else {
+                    "Restore completed".to_string()
+                };
+                view! {
+                    <div class=neutral>
+                        <div class="flex items-center justify-between mb-4">
+                            <div class="flex items-center gap-2">
+                                <span class="text-accent" inner_html=restore_icon></span>
+                                <span role="status" class="font-semibold">{title}</span>
+                            </div>
+                            <span class="text-sm text-text-secondary">
+                                {format!("{} / {} files", rp.completed_files, rp.total_files)}
+                            </span>
+                        </div>
                         <div class="mb-4">
                             <div class="text-xs text-text-secondary mb-1">"Overall"</div>
                             <div class="h-3 bg-input border border-border rounded-full overflow-hidden">
@@ -632,48 +824,30 @@ fn RestoreProgressWidget() -> impl IntoView {
                                 ></div>
                             </div>
                         </div>
-                    }.into_any()
-                } else {
-                    ().into_any()
-                }}
-
-                {if rp.is_running && !rp.current_file.is_empty() {
-                    view! {
-                        <div>
-                            <div class="text-xs text-text-secondary mb-1 truncate">{rp.current_file.clone()}</div>
-                            <div class="h-2 bg-input border border-border rounded-full overflow-hidden">
-                                <div
-                                    class="h-full bg-accent rounded-full transition-all duration-300"
-                                    style:width=format!("{}%", file_pct)
-                                ></div>
+                        {(running && !rp.current_file.is_empty()).then(|| view! {
+                            <div>
+                                <div class="text-xs text-text-secondary mb-1 truncate">{rp.current_file.clone()}</div>
+                                <div class="h-2 bg-input border border-border rounded-full overflow-hidden">
+                                    <div
+                                        class="h-full bg-accent rounded-full transition-all duration-300"
+                                        style:width=format!("{}%", file_pct)
+                                    ></div>
+                                </div>
                             </div>
-                        </div>
-                    }.into_any()
-                } else {
-                    ().into_any()
-                }}
-
-                {if !is_auth_error {
-                    view! {
+                        })}
                         <div class="flex flex-wrap gap-4 md:gap-6 mt-4 text-xs md:text-sm text-text-secondary">
                             <span>{format!("{} restored", format_bytes(rp.restored_bytes))}</span>
                             <span>{format!("{} total", format_bytes(rp.total_bytes))}</span>
                         </div>
-                    }.into_any()
-                } else {
-                    ().into_any()
-                }}
-            </div>
-        }.into_any()
-    }
+                    </div>
+                }.into_any()
+            }
+        }
+    })
+    .into_any()
 }
 
 // ── Quick Actions (Primary CTA) ────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize)]
-struct StartBackupRequest {
-    pub config_id: Uuid,
-}
 
 #[component]
 fn QuickActionsWidget(session: ReadSignal<SessionInfo>) -> impl IntoView {
@@ -787,7 +961,10 @@ fn QuickActionsWidget(session: ReadSignal<SessionInfo>) -> impl IntoView {
 
 #[component]
 fn QuickBackupButton(config: DecryptedBackupConfigWithRemoteStorage) -> impl IntoView {
-    let (backup_progress, set_backup_progress) = use_context::<BackupProgressSignal>().unwrap();
+    let Some((backup_progress, set_backup_progress)) = use_context::<BackupProgressSignal>() else {
+        leptos::logging::error!("QuickBackupButton rendered without BackupProgressSignal");
+        return ().into_any();
+    };
     let (error, set_error) = signal(Option::<String>::None);
     let (btn_loading, set_btn_loading) = signal(false);
 
@@ -799,23 +976,12 @@ fn QuickBackupButton(config: DecryptedBackupConfigWithRemoteStorage) -> impl Int
         ev.prevent_default();
         set_btn_loading.set(true);
         set_error.set(None);
-
-        let req = StartBackupRequest { config_id };
         spawn_local(async move {
-            match tauri_invoke::<_, ()>("start_backup_command", "request", req).await {
-                Ok(_) => {
-                    set_backup_progress.update(|bp| {
-                        bp.is_running = true;
-                        bp.active_config_id = Some(config_id);
-                        bp.phase = "Starting...".to_string();
-                        bp.completed_files = 0;
-                        bp.uploaded_bytes = 0;
-                        bp.completed_bytes = 0;
-                    });
-                }
-                Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
-                }
+            if let Err(e) = start_backup(config_id, set_backup_progress).await {
+                let _ = set_error.try_set(Some(format!(
+                    "Couldn't start the backup. {}",
+                    e.user_message()
+                )));
             }
             let _ = set_btn_loading.try_set(false);
         });
@@ -847,10 +1013,9 @@ fn QuickBackupButton(config: DecryptedBackupConfigWithRemoteStorage) -> impl Int
                 }}
             </button>
         </div>
-        {move || error.get().map(|e| view! {
-            <div class="bg-error-tint border border-error-border text-error rounded-xl px-3 py-1.5 text-xs mt-1">{e}</div>
-        })}
+        {move || error.get().map(|e| view! { <ErrorAlert message=e class="mt-1" /> })}
     }
+    .into_any()
 }
 
 // ── Recent Activity ────────────────────────────────────────────────
@@ -1119,7 +1284,7 @@ mod protection_status_tests {
     fn no_config_on_this_device_is_not_set_up() {
         let other = config(Uuid::now_v7(), "other-pc");
         assert_eq!(
-            protection_status(&[other], THIS_DEVICE, &[]),
+            protection_status(&[other], THIS_DEVICE, &[], true),
             ProtectionStatus::NotSetUp
         );
     }
@@ -1129,7 +1294,7 @@ mod protection_status_tests {
     fn config_without_success_is_never_backed_up() {
         let id = Uuid::now_v7();
         assert_eq!(
-            protection_status(&[config(id, THIS_DEVICE)], THIS_DEVICE, &[]),
+            protection_status(&[config(id, THIS_DEVICE)], THIS_DEVICE, &[], true),
             ProtectionStatus::NeverBackedUp
         );
     }
@@ -1141,7 +1306,7 @@ mod protection_status_tests {
         let id = Uuid::now_v7();
         let jobs = [job(id, "failed", 30), job(id, "completed", 10)];
         assert_eq!(
-            protection_status(&[config(id, THIS_DEVICE)], THIS_DEVICE, &jobs),
+            protection_status(&[config(id, THIS_DEVICE)], THIS_DEVICE, &jobs, true),
             ProtectionStatus::Attention {
                 last_ok: Some(at(11)),
                 latest_failed: true
@@ -1155,7 +1320,7 @@ mod protection_status_tests {
         let id = Uuid::now_v7();
         let jobs = [job(id, "completed_with_errors", 5)];
         assert_eq!(
-            protection_status(&[config(id, THIS_DEVICE)], THIS_DEVICE, &jobs),
+            protection_status(&[config(id, THIS_DEVICE)], THIS_DEVICE, &jobs, true),
             ProtectionStatus::Attention {
                 last_ok: None,
                 latest_failed: false
@@ -1172,12 +1337,12 @@ mod protection_status_tests {
         let configs = [config(mine, THIS_DEVICE), config(theirs, "other-pc")];
         let jobs = [job(theirs, "failed", 50), job(mine, "completed", 10)];
         assert_eq!(
-            protection_status(&configs, THIS_DEVICE, &jobs),
+            protection_status(&configs, THIS_DEVICE, &jobs, true),
             ProtectionStatus::Healthy { last_ok: at(11) }
         );
         let only_theirs = [job(theirs, "completed", 50)];
         assert_eq!(
-            protection_status(&configs, THIS_DEVICE, &only_theirs),
+            protection_status(&configs, THIS_DEVICE, &only_theirs, true),
             ProtectionStatus::NeverBackedUp
         );
     }
@@ -1191,7 +1356,7 @@ mod protection_status_tests {
         let configs = [config(a, THIS_DEVICE), config(b, THIS_DEVICE)];
         let jobs = [job(b, "completed", 40), job(a, "failed", 20)];
         assert_eq!(
-            protection_status(&configs, THIS_DEVICE, &jobs),
+            protection_status(&configs, THIS_DEVICE, &jobs, true),
             ProtectionStatus::Attention {
                 last_ok: Some(at(41)),
                 latest_failed: true
@@ -1206,15 +1371,200 @@ mod protection_status_tests {
         let cfg = [config(id, THIS_DEVICE)];
         let jobs = [job(id, "completed", 30), job(id, "failed", 10)];
         assert_eq!(
-            protection_status(&cfg, THIS_DEVICE, &jobs),
+            protection_status(&cfg, THIS_DEVICE, &jobs, true),
             ProtectionStatus::Healthy { last_ok: at(31) }
         );
         let running = [job(id, "running", 40), job(id, "completed", 30)];
         assert_eq!(
-            protection_status(&cfg, THIS_DEVICE, &running),
+            protection_status(&cfg, THIS_DEVICE, &running, true),
             ProtectionStatus::Running {
                 last_ok: Some(at(31))
             }
         );
+    }
+
+    /// Item 6 / D10: no folder on this device ⇒ NotSetUp, whatever the paging
+    /// state. The setup banner ("choose a folder") comes from this, never the
+    /// "first backup is ready" text.
+    #[test]
+    fn not_set_up_ignores_history_completeness() {
+        let inactive = DecryptedBackupConfigWithRemoteStorage {
+            is_active: false,
+            ..config(Uuid::now_v7(), THIS_DEVICE)
+        };
+        assert_eq!(
+            protection_status(&[inactive], THIS_DEVICE, &[], false),
+            ProtectionStatus::NotSetUp
+        );
+        assert_eq!(
+            protection_status(&[], THIS_DEVICE, &[], true),
+            ProtectionStatus::NotSetUp
+        );
+    }
+
+    /// Gap 1: a folder resolved within the first page gives a real answer even
+    /// if more history exists on the server.
+    #[test]
+    fn resolved_within_first_page_is_healthy() {
+        let id = Uuid::now_v7();
+        let jobs = [job(id, "completed", 10)];
+        assert!(unresolved_configs(&[id], &jobs).is_empty());
+        assert_eq!(
+            protection_status(&[config(id, THIS_DEVICE)], THIS_DEVICE, &jobs, false),
+            ProtectionStatus::Healthy { last_ok: at(11) }
+        );
+    }
+
+    /// Gap 1: folder B's latest job is only on page 2. After page 1 it is
+    /// unresolved (so the loader asks for another page); with page 2 added it
+    /// is resolved and judged by that job.
+    #[test]
+    fn folder_needing_second_page_is_resolved_after_it() {
+        let a = Uuid::now_v7();
+        let b = Uuid::now_v7();
+        let configs = [config(a, THIS_DEVICE), config(b, THIS_DEVICE)];
+        let page1 = vec![job(a, "completed", 50)];
+        assert_eq!(unresolved_configs(&[a, b], &page1), vec![b]);
+        assert!(
+            should_load_next_page(1, 1, false),
+            "more pages exist and B is unresolved"
+        );
+
+        let mut both = page1.clone();
+        both.push(job(b, "failed", 5));
+        assert!(unresolved_configs(&[a, b], &both).is_empty());
+        assert!(
+            !should_load_next_page(0, 2, false),
+            "everything resolved: stop paging"
+        );
+        assert_eq!(
+            protection_status(&configs, THIS_DEVICE, &both, false),
+            ProtectionStatus::Attention {
+                last_ok: Some(at(51)),
+                latest_failed: true
+            }
+        );
+    }
+
+    /// Gap 1: still unresolved after the page bound ⇒ Unknown with the count,
+    /// never "protected" (folder A is fine) or "never backed up".
+    #[test]
+    fn unresolved_after_bound_is_unknown() {
+        let a = Uuid::now_v7();
+        let b = Uuid::now_v7();
+        let configs = [config(a, THIS_DEVICE), config(b, THIS_DEVICE)];
+        let jobs = [job(a, "completed", 10)];
+        assert!(
+            !should_load_next_page(1, PROTECTION_MAX_PAGES, false),
+            "the bound stops paging"
+        );
+        assert_eq!(
+            protection_status(&configs, THIS_DEVICE, &jobs, false),
+            ProtectionStatus::Unknown { unresolved: 1 }
+        );
+        assert_eq!(
+            unknown_headline(1),
+            "Couldn't confirm the last backup for 1 folder(s)"
+        );
+        // With nothing loaded at all, the only folder is Unknown too.
+        assert_eq!(
+            protection_status(&[config(a, THIS_DEVICE)], THIS_DEVICE, &[], false),
+            ProtectionStatus::Unknown { unresolved: 1 }
+        );
+    }
+
+    /// When the whole history was read, a folder with no job really has never
+    /// been backed up: NeverBackedUp, not Unknown.
+    #[test]
+    fn complete_history_without_job_is_never_backed_up() {
+        let id = Uuid::now_v7();
+        assert!(history_exhausted(3, 50, 3, 3), "short page is the last one");
+        assert!(history_exhausted(50, 50, 50, 50), "all jobs read");
+        assert!(
+            !history_exhausted(50, 50, 50, 120),
+            "more jobs on the server"
+        );
+        assert!(!should_load_next_page(1, 1, true), "no more history: stop");
+        assert_eq!(
+            protection_status(&[config(id, THIS_DEVICE)], THIS_DEVICE, &[], true),
+            ProtectionStatus::NeverBackedUp
+        );
+    }
+
+    /// A cancelled job doesn't resolve a folder (it says nothing about health),
+    /// and inactive or other-device configs are not counted.
+    #[test]
+    fn cancelled_jobs_do_not_resolve_and_only_active_device_configs_count() {
+        let id = Uuid::now_v7();
+        assert_eq!(
+            unresolved_configs(&[id], &[job(id, "cancelled", 5)]),
+            vec![id]
+        );
+        let inactive = DecryptedBackupConfigWithRemoteStorage {
+            is_active: false,
+            ..config(Uuid::now_v7(), THIS_DEVICE)
+        };
+        let other = config(Uuid::now_v7(), "other-pc");
+        let mine = config(id, THIS_DEVICE);
+        assert_eq!(
+            active_config_ids(&[inactive, other, mine], THIS_DEVICE),
+            vec![id]
+        );
+    }
+}
+
+#[cfg(test)]
+mod restore_card_tests {
+    use super::*;
+
+    /// The card follows the structured outcome: failures, resumable stops and
+    /// success each get their own card; idle shows nothing.
+    #[test]
+    fn restore_card_follows_outcome() {
+        let with = |outcome: Option<RestoreOutcome>| RestoreProgress {
+            outcome,
+            ..RestoreProgress::default()
+        };
+        assert_eq!(restore_card(&with(None)), RestoreCard::Hidden);
+        assert_eq!(
+            restore_card(&with(Some(RestoreOutcome::Succeeded))),
+            RestoreCard::Succeeded
+        );
+        assert_eq!(
+            restore_card(&with(Some(RestoreOutcome::Failed("Hash mismatch".into())))),
+            RestoreCard::Failed {
+                reason: "Hash mismatch".into()
+            }
+        );
+        assert_eq!(
+            restore_card(&with(Some(RestoreOutcome::Interrupted(
+                "Network error".into()
+            )))),
+            RestoreCard::Resumable {
+                reason: Some("Network error".into())
+            }
+        );
+        assert_eq!(
+            restore_card(&with(Some(RestoreOutcome::Cancelled))),
+            RestoreCard::Resumable { reason: None }
+        );
+    }
+
+    /// The phase text no longer decides anything: "Failed: …" with no outcome
+    /// is hidden, and a running restore is shown as running.
+    #[test]
+    fn phase_text_is_ignored() {
+        let rp = RestoreProgress {
+            phase: "Failed: something".into(),
+            ..RestoreProgress::default()
+        };
+        assert_eq!(restore_card(&rp), RestoreCard::Hidden);
+        let running = RestoreProgress {
+            is_running: true,
+            ..RestoreProgress::default()
+        };
+        assert_eq!(restore_card(&running), RestoreCard::Running);
+        assert!(is_auth_expired("Auth token expired for storage x"));
+        assert!(!is_auth_expired("Network error"));
     }
 }

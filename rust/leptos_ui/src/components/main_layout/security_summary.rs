@@ -13,7 +13,10 @@ const ICON_ALERT_TRIANGLE: &str = r#"<svg class="w-4 h-4" fill="none" stroke="cu
 /// Uses hardcoded architecture facts and session signals for dynamic status.
 #[component]
 pub fn SecurityStatusSummary() -> impl IntoView {
-    let (session, _) = use_context::<SessionSignal>().unwrap();
+    let Some((session, _)) = use_context::<SessionSignal>() else {
+        leptos::logging::error!("SecurityStatusSummary rendered without SessionSignal context");
+        return ().into_any();
+    };
     let (expanded, set_expanded) = signal(false);
 
     let verified_count = move || {
@@ -89,6 +92,7 @@ pub fn SecurityStatusSummary() -> impl IntoView {
             </div>
         </div>
     }
+    .into_any()
 }
 
 /// A security row that is always green/verified (static architecture fact).

@@ -58,4 +58,15 @@ pub enum BackupResult {
         reason: String,
         file_path: Option<String>,
     },
+    /// The user cancelled the backup (D5). The job is stored as `failed` with
+    /// [`BACKUP_CANCELLED_MESSAGE`]; files finished before the cancel stay backed up.
+    Cancelled {
+        /// Files fully backed up before the cancel took effect.
+        files_completed: usize,
+    },
 }
+
+/// `error_message` stored on a backup job the user cancelled. There is no
+/// `cancelled` job status (that would need a migration, D9.12), so the UI matches
+/// this text to show "Cancelled" instead of "Failed".
+pub const BACKUP_CANCELLED_MESSAGE: &str = "Cancelled by user";

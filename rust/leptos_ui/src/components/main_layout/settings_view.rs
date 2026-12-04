@@ -1,9 +1,10 @@
 use crate::components::common::{
-    format_bytes, format_local_date, format_local_datetime, read_local_storage, tauri_invoke,
-    tauri_invoke_no_args, tauri_invoke_with_args, write_local_storage,
+    TauriClientError, format_bytes, format_local_date, format_local_datetime, read_local_storage,
+    tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args, write_local_storage,
 };
 use crate::components::main_layout::checkout_policy_modal::CheckoutPolicyModal;
 use crate::components::recovery_key_flow::RecoveryKeyFlow;
+use crate::components::storage::connection_probe::ConnectionProbeResult;
 use crate::components::storage::sftp_storage_form::{
     CreateRemoteStorageResponse as SftpCreateRemoteStorageResponse, SftpStorageForm,
 };
@@ -23,15 +24,15 @@ use api_types::local_device::{
     DeviceSummary, GetOrCreateLocalDeviceResponse, ListAllDevicesResponse,
 };
 use api_types::remote_storage::{
-    CreateRemoteStorageResponse, ListRemoteStoragesResponse, ReauthRemoteStorageResponse,
-    RemoteStorageStatus, RemoteStorageSummary, RemoteStorageType,
+    ConnectionProbeReport, CreateRemoteStorageResponse, ListRemoteStoragesResponse,
+    ReauthRemoteStorageResponse, RemoteStorageStatus, RemoteStorageSummary, RemoteStorageType,
 };
 use api_types::subscription::{SubscriptionResponse, SubscriptionStatus, SubscriptionTier};
 use leptos::portal::Portal;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use shared_ui::dialog::{ConfirmDialog, Modal};
-use shared_ui::display::LoadError;
+use shared_ui::display::{ErrorAlert, LoadError};
 use shared_ui::theme;
 use uuid::Uuid;
 use wasm_bindgen::JsCast;
@@ -57,6 +58,81 @@ fn masked_uuid(id: &Uuid) -> String {
     let prefix = &s[..8.min(s.len())];
     let suffix = s.rsplit('-').next().unwrap_or("");
     format!("{}-\u{2026}-{}", prefix, suffix)
+}
+
+/// Whether a plan-gated feature can be used, as far as the UI knows (UX-PAY-02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanGate {
+    /// The current plan includes the feature.
+    Allowed,
+    /// The plan was loaded and does not include the feature: offer an upgrade.
+    UpgradeRequired,
+    /// The plan couldn't be loaded. Don't block (the user may be paying) and don't
+    /// show the Free upsell; show "Couldn't check your plan" with Retry instead.
+    Unknown,
+}
+
+/// Maps "does the plan allow this?" to a gate. `None` means the subscription
+/// couldn't be loaded, which must never be treated as Free (UX-PAY-02).
+fn plan_gate(allowed: Option<bool>) -> PlanGate {
+    match allowed {
+        Some(true) => PlanGate::Allowed,
+        Some(false) => PlanGate::UpgradeRequired,
+        None => PlanGate::Unknown,
+    }
+}
+
+/// Whether another backup config fits the plan. `tier` is `None` when the plan
+/// is unknown; `max_configs` is `None` for unlimited plans.
+fn config_limit_allowed(
+    tier: Option<SubscriptionTier>,
+    max_configs: Option<u32>,
+    config_count: usize,
+) -> Option<bool> {
+    tier.map(|_| max_configs.is_none_or(|max| (config_count as u32) < max))
+}
+
+/// `aria-invalid` value for a field: "true" when it has an error.
+fn aria_invalid(has_error: bool) -> &'static str {
+    if has_error { "true" } else { "false" }
+}
+
+/// Element id of the inline cleanup-days error, for `aria-describedby`. Only
+/// one card's cleanup row can be edited at a time, so the id stays unique.
+const CLEANUP_EDIT_ERROR_ID: &str = "cleanup-edit-error";
+
+/// Element id of the backup-config wizard's error, for `aria-describedby`.
+const WIZARD_ERROR_ID: &str = "config-wizard-error";
+
+/// Confirm button text of the "Disable this backup?" dialog (e2e clicks it).
+const DISABLE_CONFIRM_LABEL: &str = "Disable backup";
+
+/// Body of the "Disable this backup?" dialog: says what stops and that nothing
+/// already backed up is deleted, so the user can decide calmly (UX-SAFE-06b).
+fn disable_confirm_body(name: &str) -> String {
+    format!(
+        "Scheduled backups of \u{201c}{name}\u{201d} will stop until you enable it again. \
+         Files already backed up are kept."
+    )
+}
+
+/// Start of the message shown when the plan couldn't be loaded; the shared
+/// `LoadError` adds the Retry button after it.
+const PLAN_UNKNOWN_MESSAGE: &str = "Couldn't check your plan \u{2014}";
+
+/// Message for a failed subscription load, with the user-safe reason.
+fn plan_unknown_message(e: &TauriClientError) -> String {
+    format!("{PLAN_UNKNOWN_MESSAGE} {}", e.user_message())
+}
+
+/// Shows a toast when an action worked but the list refresh afterwards failed,
+/// so the user knows the screen may be out of date (UX-FAIL-01).
+fn report_refresh_failure(what: &str, e: &TauriClientError) {
+    leptos::logging::warn!("Settings: refresh of {what} failed: {e}");
+    show_error_toast(format!(
+        "Couldn't refresh {what}. {} The list may be out of date.",
+        e.user_message()
+    ));
 }
 
 /// Shortens a path to show at most the last 2 components.
@@ -132,38 +208,45 @@ struct TestS3ConnectionRequest {
     pub s3_bucket: String,
 }
 
-/// Maps raw storage/network error messages to user-friendly, actionable text.
-fn map_storage_error(err: &str) -> String {
+/// Maps known storage/network failures to friendly, actionable text. Only
+/// fixed sentences come out of this; anything unrecognised falls back to the
+/// error's `user_message()`, so raw technical text never reaches the UI.
+fn storage_error_message(e: &TauriClientError) -> String {
+    known_storage_error(&e.to_string()).unwrap_or_else(|| e.user_message().to_string())
+}
+
+/// Recognises common storage failure messages; `None` when unknown.
+fn known_storage_error(err: &str) -> Option<String> {
     let lower = err.to_lowercase();
-    if lower.contains("nosuchbucket")
+    let msg = if lower.contains("nosuchbucket")
         || lower.contains("no such bucket")
         || lower.contains("bucket not found")
     {
-        "Bucket not found — check the bucket name and region.".to_string()
+        "Bucket not found \u{2014} check the bucket name and region."
     } else if lower.contains("invalidregion")
         || lower.contains("incorrect region")
         || lower.contains("redirect")
     {
-        "Region does not match bucket — check the bucket's actual region.".to_string()
+        "Region does not match bucket \u{2014} check the bucket's actual region."
     } else if lower.contains("accessdenied")
         || lower.contains("access denied")
         || lower.contains("forbidden")
     {
-        "Access denied — verify the access key has s3:GetObject and s3:PutObject permissions."
-            .to_string()
+        "Access denied \u{2014} verify the access key has s3:GetObject and s3:PutObject permissions."
     } else if lower.contains("invalidsignature")
         || lower.contains("invalid access key")
         || lower.contains("invalid secret")
     {
-        "Invalid credentials — check the access key and secret key.".to_string()
+        "Invalid credentials \u{2014} check the access key and secret key."
     } else if lower.contains("timeout")
         || lower.contains("timed out")
         || lower.contains("connection refused")
     {
-        "Connection timed out — check your network connectivity.".to_string()
+        "Connection timed out \u{2014} check your network connectivity."
     } else {
-        err.to_string()
-    }
+        return None;
+    };
+    Some(msg.to_string())
 }
 
 /// Mirrors the GcSummary from cloudless_core (not available in WASM).
@@ -293,36 +376,62 @@ fn SystemTab() -> impl IntoView {
     }
 }
 
-/// Polls `get_subscription` until `effective_tier` changes from `starting_tier`,
-/// then updates the backup-configs section signals and shows a banner.
-/// Errors from individual polls are silently skipped — only a tier change or
-/// timeout ends the loop.
+/// Polls `get_subscription` every 3 s until `effective_tier` differs from
+/// `starting_tier` or about 5 minutes pass. A failed poll is a retry, not the
+/// end: it is logged and the last reason is shown if the wait times out, so a
+/// broken connection is never reported as a plain "timed out" (UX-FAIL-01).
+/// Returns the new subscription, or `Err(banner text)` on timeout.
+async fn wait_for_tier_change(
+    starting_tier: SubscriptionTier,
+) -> Result<SubscriptionResponse, String> {
+    const MAX_POLLS: u32 = 100; // ~5 minutes at 3s intervals
+    let mut last_error: Option<String> = None;
+    for _ in 0..MAX_POLLS {
+        sleep_ms(3_000).await;
+        match tauri_invoke_no_args::<SubscriptionResponse>("get_subscription").await {
+            Ok(sub) if sub.effective_tier != starting_tier => return Ok(sub),
+            Ok(_) => last_error = None,
+            Err(e) => {
+                leptos::logging::warn!("Settings: subscription poll failed: {e}");
+                last_error = Some(e.user_message().to_string());
+            }
+        }
+    }
+    Err(payment_timeout_banner(last_error.as_deref()))
+}
+
+/// Banner text when the upgrade wasn't confirmed in time, with the last
+/// failure reason when the final polls were failing.
+fn payment_timeout_banner(last_error: Option<&str>) -> String {
+    let base = "Payment timed out \u{2014} please check your email or visit billing settings.";
+    match last_error {
+        Some(reason) => format!("{base} Last check failed: {reason}"),
+        None => base.to_string(),
+    }
+}
+
+/// Banner shown once the plan change is confirmed.
+const UPGRADE_SUCCESS_BANNER: &str = "Upgrade successful! Your plan limits have been updated.";
+
+/// Waits for the upgrade, then updates the backup-configs section signals and
+/// shows a banner.
 async fn poll_subscription_for_upgrade(
     starting_tier: SubscriptionTier,
     set_polling: WriteSignal<bool>,
     set_banner: WriteSignal<Option<String>>,
     set_max_configs_limit: WriteSignal<Option<u32>>,
-    set_current_tier: WriteSignal<SubscriptionTier>,
+    set_current_tier: WriteSignal<Option<SubscriptionTier>>,
 ) {
-    const MAX_POLLS: u32 = 100; // ~5 minutes at 3s intervals
-    for _ in 0..MAX_POLLS {
-        sleep_ms(3_000).await;
-        if let Ok(sub) = tauri_invoke_no_args::<SubscriptionResponse>("get_subscription").await {
-            if sub.effective_tier != starting_tier {
-                let _ = set_max_configs_limit.try_set(sub.limits.max_backup_configs);
-                let _ = set_current_tier.try_set(sub.effective_tier);
-                let _ = set_banner.try_set(Some(
-                    "Upgrade successful! Your plan limits have been updated.".to_string(),
-                ));
-                let _ = set_polling.try_set(false);
-                return;
-            }
+    match wait_for_tier_change(starting_tier).await {
+        Ok(sub) => {
+            let _ = set_max_configs_limit.try_set(sub.limits.max_backup_configs);
+            let _ = set_current_tier.try_set(Some(sub.effective_tier));
+            let _ = set_banner.try_set(Some(UPGRADE_SUCCESS_BANNER.to_string()));
         }
-        // No change yet (or transient error) — keep polling
+        Err(banner) => {
+            let _ = set_banner.try_set(Some(banner));
+        }
     }
-    let _ = set_banner.try_set(Some(
-        "Payment timed out — please check your email or visit billing settings.".to_string(),
-    ));
     let _ = set_polling.try_set(false);
 }
 
@@ -333,27 +442,47 @@ async fn poll_subscription_for_upgrade_auto_backup(
     set_banner: WriteSignal<Option<String>>,
     set_auto_backup_allowed: WriteSignal<Option<bool>>,
 ) {
-    const MAX_POLLS: u32 = 100;
-    for _ in 0..MAX_POLLS {
-        sleep_ms(3_000).await;
-        if let Ok(sub) = tauri_invoke_no_args::<SubscriptionResponse>("get_subscription").await {
-            if sub.effective_tier != starting_tier {
-                let _ = set_auto_backup_allowed.try_set(Some(sub.limits.auto_backup_enabled));
-                let _ = set_banner.try_set(Some(
-                    "Upgrade successful! Your plan limits have been updated.".to_string(),
-                ));
-                let _ = set_polling.try_set(false);
-                return;
-            }
+    match wait_for_tier_change(starting_tier).await {
+        Ok(sub) => {
+            let _ = set_auto_backup_allowed.try_set(Some(sub.limits.auto_backup_enabled));
+            let _ = set_banner.try_set(Some(UPGRADE_SUCCESS_BANNER.to_string()));
+        }
+        Err(banner) => {
+            let _ = set_banner.try_set(Some(banner));
         }
     }
-    let _ = set_banner.try_set(Some(
-        "Payment timed out — please check your email or visit billing settings.".to_string(),
-    ));
     let _ = set_polling.try_set(false);
 }
 
+/// Whether a checkout banner message reports a failure, in which case it is
+/// rendered as an `ErrorAlert` (role="alert") instead of an info banner.
+fn is_error_banner(msg: &str) -> bool {
+    msg.starts_with("Failed")
+        || msg.starts_with("Payment failed")
+        || msg.starts_with("Payment timed out")
+}
+
 // ── Auto-Backup Section ────────────────────────────────────────────
+
+/// Loads whether the plan includes auto-backup. On failure the plan is
+/// unknown (`None`) and the reason is stored for the "Couldn't check your plan"
+/// notice; it is never treated as Free (UX-PAY-02).
+async fn load_auto_backup_plan(
+    set_allowed: WriteSignal<Option<bool>>,
+    set_plan_error: WriteSignal<Option<String>>,
+) {
+    let _ = set_plan_error.try_set(None);
+    match tauri_invoke_no_args::<SubscriptionResponse>("get_subscription").await {
+        Ok(sub) => {
+            let _ = set_allowed.try_set(Some(sub.limits.auto_backup_enabled));
+        }
+        Err(e) => {
+            leptos::logging::warn!("Settings: failed to load subscription: {e}");
+            let _ = set_allowed.try_set(None);
+            let _ = set_plan_error.try_set(Some(plan_unknown_message(&e)));
+        }
+    }
+}
 
 #[component]
 fn AutoBackupSection() -> impl IntoView {
@@ -370,12 +499,17 @@ fn AutoBackupSection() -> impl IntoView {
     let (checkout_banner, set_checkout_banner) = signal(Option::<String>::None);
     let (show_checkout_modal, set_show_checkout_modal) = signal(false);
 
+    // Why the plan couldn't be loaded (UX-PAY-02); shown with Retry.
+    let (plan_error, set_plan_error) = signal(Option::<String>::None);
+    let retry_plan = Callback::new(move |_: ()| {
+        spawn_local(load_auto_backup_plan(
+            set_auto_backup_allowed,
+            set_plan_error,
+        ));
+    });
+
     spawn_local(async move {
-        let allowed = tauri_invoke_no_args::<SubscriptionResponse>("get_subscription")
-            .await
-            .map(|s| s.limits.auto_backup_enabled)
-            .unwrap_or(false);
-        let _ = set_auto_backup_allowed.try_set(Some(allowed));
+        load_auto_backup_plan(set_auto_backup_allowed, set_plan_error).await;
 
         match tauri_invoke_no_args::<AutoBackupSettings>("get_auto_backup_settings").await {
             Ok(settings) => {
@@ -387,7 +521,10 @@ fn AutoBackupSection() -> impl IntoView {
                 });
             }
             Err(e) => {
-                let _ = set_error.try_set(Some(e.to_string()));
+                let _ = set_error.try_set(Some(format!(
+                    "Couldn't load auto-backup settings. {}",
+                    e.user_message()
+                )));
             }
         }
         let _ = set_loading.try_set(false);
@@ -420,7 +557,7 @@ fn AutoBackupSection() -> impl IntoView {
                     });
                 }
                 Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
+                    let _ = set_error.try_set(Some(e.user_message().to_string()));
                 }
             }
             let _ = set_saving.try_set(false);
@@ -443,7 +580,7 @@ fn AutoBackupSection() -> impl IntoView {
                         });
                     }
                     Err(e) => {
-                        let _ = set_error.try_set(Some(e.to_string()));
+                        let _ = set_error.try_set(Some(e.user_message().to_string()));
                     }
                 }
                 let _ = set_saving.try_set(false);
@@ -463,26 +600,37 @@ fn AutoBackupSection() -> impl IntoView {
     view! {
         <div class="glass bg-elevation-1 border border-elevation-1-border shadow-elevation-1 rounded-2xl p-6">
             {move || checkout_banner.get().map(|msg| {
-                let is_success = msg.starts_with("Upgrade successful");
-                let is_error = msg.starts_with("Failed") || msg.starts_with("Payment failed");
-                let banner_class = if is_success {
+                if is_error_banner(&msg) {
+                    // Failures are announced (role="alert") via the shared ErrorAlert.
+                    return view! {
+                        <div class="mb-4">
+                            <ErrorAlert message=msg class="mb-2" />
+                            <button
+                                type="button"
+                                class="text-xs text-text-secondary hover:text-text-primary transition-colors"
+                                on:click=move |_| set_checkout_banner.set(None)
+                            >"Dismiss"</button>
+                        </div>
+                    }.into_any();
+                }
+                let banner_class = if msg.starts_with("Upgrade successful") {
                     "rounded-xl px-4 py-3 text-sm mb-4 bg-success-tint border border-success text-success"
-                } else if is_error {
-                    "rounded-xl px-4 py-3 text-sm mb-4 bg-error-tint border border-error-border text-error"
                 } else {
                     "rounded-xl px-4 py-3 text-sm mb-4 bg-primary-tint border border-primary-glow text-primary-light"
                 };
                 view! {
-                    <div class=banner_class>
+                    <div class=banner_class role="status">
                         {msg}
                         {(!checkout_polling.get()).then(|| view! {
                             <button
+                                type="button"
+                                aria-label="Dismiss"
                                 class="ml-3 text-xs opacity-60 hover:opacity-100 transition-opacity"
                                 on:click=move |_| set_checkout_banner.set(None)
                             >"✕"</button>
                         })}
                     </div>
-                }
+                }.into_any()
             })}
 
             <div class="flex items-center gap-3 mb-4">
@@ -505,14 +653,19 @@ fn AutoBackupSection() -> impl IntoView {
             {move || (!loading.get()).then(|| {
                 let is_enabled = enabled.get();
                 let is_saving = saving.get();
-                let is_allowed = auto_backup_allowed.get().unwrap_or(false);
+                let gate = plan_gate(auto_backup_allowed.get());
+                // Only a plan we actually loaded can block the toggle (UX-PAY-02).
+                let is_allowed = gate != PlanGate::UpgradeRequired;
                 view! {
                     <div class="space-y-4">
+                        {move || plan_error.get().map(|msg| view! {
+                            <LoadError message=msg on_retry=retry_plan />
+                        })}
                         // Toggle row
                         <div class="flex items-center justify-between">
                             <div>
                                 <p class="text-sm font-medium">"Enable automatic backups"</p>
-                                {(!is_allowed).then(|| view! {
+                                {(gate == PlanGate::UpgradeRequired).then(|| view! {
                                     <p class="text-xs text-text-secondary mt-0.5">
                                         "Available on Starter and above. "
                                         <button
@@ -547,7 +700,7 @@ fn AutoBackupSection() -> impl IntoView {
 
                                 <button
                                     class=move || {
-                                        let allowed = auto_backup_allowed.get().unwrap_or(false);
+                                        let allowed = plan_gate(auto_backup_allowed.get()) != PlanGate::UpgradeRequired;
                                         if !allowed {
                                             "relative inline-flex h-6 w-11 items-center rounded-full bg-border transition-colors opacity-40 cursor-not-allowed"
                                         } else if enabled.get() {
@@ -557,10 +710,10 @@ fn AutoBackupSection() -> impl IntoView {
                                         }
                                     }
                                     on:click=on_toggle
-                                    disabled=move || is_saving || !auto_backup_allowed.get().unwrap_or(false)
+                                    disabled=move || is_saving || plan_gate(auto_backup_allowed.get()) == PlanGate::UpgradeRequired
                                 >
                                     <span
-                                        class=move || if enabled.get() && auto_backup_allowed.get().unwrap_or(false) {
+                                        class=move || if enabled.get() && plan_gate(auto_backup_allowed.get()) != PlanGate::UpgradeRequired {
                                             "inline-block h-4 w-4 rounded-full bg-white transform transition-transform translate-x-6"
                                         } else {
                                             "inline-block h-4 w-4 rounded-full bg-white transform transition-transform translate-x-1"
@@ -607,11 +760,11 @@ fn AutoBackupSection() -> impl IntoView {
                         })}
 
                         {is_saving.then(|| view! {
-                            <p class="text-xs text-text-secondary">"Saving..."</p>
+                            <p class="text-xs text-text-secondary" role="status">"Saving..."</p>
                         })}
 
                         {move || error.get().map(|e| view! {
-                            <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                            <ErrorAlert message=e class="mb-0" />
                         })}
                     </div>
                 }
@@ -703,15 +856,23 @@ fn BackupConfigsSection() -> impl IntoView {
     let (loading, set_loading) = signal(true);
     // None = unlimited, Some(n) = capped at n configs
     let (max_configs_limit, set_max_configs_limit) = signal(Option::<u32>::None);
-    let (current_tier, set_current_tier) = signal(SubscriptionTier::Free);
-    let can_add_config = Signal::derive(move || match max_configs_limit.get() {
-        None => true,
-        Some(max) => (configs.get().len() as u32) < max,
+    // None = plan not loaded (still loading, or the load failed). Never assume
+    // Free: that would show upsells to paying users (UX-PAY-02).
+    let (current_tier, set_current_tier) = signal(Option::<SubscriptionTier>::None);
+    // Why the plan couldn't be loaded; shown as "Couldn't check your plan" + Retry.
+    let (plan_error, set_plan_error) = signal(Option::<String>::None);
+    let config_gate = Signal::derive(move || {
+        plan_gate(config_limit_allowed(
+            current_tier.get(),
+            max_configs_limit.get(),
+            configs.get().len(),
+        ))
     });
+    // An unknown plan never blocks adding a config; the server still enforces limits.
+    let can_add_config = Signal::derive(move || config_gate.get() != PlanGate::UpgradeRequired);
     let upgrade_tier = Signal::derive(move || match current_tier.get() {
-        SubscriptionTier::Free => SubscriptionTier::Starter,
-        SubscriptionTier::Starter => SubscriptionTier::Pro,
-        _ => SubscriptionTier::Pro,
+        Some(SubscriptionTier::Free) | None => SubscriptionTier::Starter,
+        Some(_) => SubscriptionTier::Pro,
     });
     let (checkout_polling, set_checkout_polling) = signal(false);
     let (checkout_banner, set_checkout_banner) = signal(Option::<String>::None);
@@ -722,7 +883,8 @@ fn BackupConfigsSection() -> impl IntoView {
     let (wizard_step, set_wizard_step) = signal(1u8); // 1=Source 2=Storage 3=Exclusions 4=Cleanup 5=Review
     let (form_error, set_form_error) = signal(Option::<String>::None);
     let (form_loading, set_form_loading) = signal(false);
-    let (confirming_id, set_confirming_id) = signal(Option::<Uuid>::None);
+    // Config waiting for the "Disable this backup?" confirmation: (id, name).
+    let (confirm_disable, set_confirm_disable) = signal(Option::<(Uuid, String)>::None);
     let (renaming_id, set_renaming_id) = signal(Option::<Uuid>::None);
     let (rename_value, set_rename_value) = signal(String::new());
     let (rename_loading, set_rename_loading) = signal(false);
@@ -805,14 +967,20 @@ fn BackupConfigsSection() -> impl IntoView {
                     });
                 }
             }
-            // Plan limits. A failure here keeps the defaults; the "couldn't check your
-            // plan" state is UX-PAY-02 (C2).
+            // Plan limits. A failure leaves the plan unknown (no upsell, no block)
+            // and shows "Couldn't check your plan" with Retry (UX-PAY-02).
             match tauri_invoke_no_args::<SubscriptionResponse>("get_subscription").await {
                 Ok(sub) => {
                     let _ = set_max_configs_limit.try_set(sub.limits.max_backup_configs);
-                    let _ = set_current_tier.try_set(sub.effective_tier);
+                    let _ = set_current_tier.try_set(Some(sub.effective_tier));
+                    let _ = set_plan_error.try_set(None);
                 }
-                Err(e) => leptos::logging::warn!("Settings: failed to load subscription: {}", e),
+                Err(e) => {
+                    leptos::logging::warn!("Settings: failed to load subscription: {}", e);
+                    let _ = set_current_tier.try_set(None);
+                    let _ = set_max_configs_limit.try_set(None);
+                    let _ = set_plan_error.try_set(Some(plan_unknown_message(&e)));
+                }
             }
             let _ = set_load_error.try_set(failure);
             let _ = set_loading.try_set(false);
@@ -992,12 +1160,15 @@ fn BackupConfigsSection() -> impl IntoView {
                         }
                     });
                     reset_wizard();
-                    if let Ok(resp) = tauri_invoke_no_args::<
-                        Vec<DecryptedBackupConfigWithRemoteStorage>,
-                    >("list_all_backup_configs")
+                    match tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
+                        "list_all_backup_configs",
+                    )
                     .await
                     {
-                        let _ = set_configs.try_set(resp);
+                        Ok(resp) => {
+                            let _ = set_configs.try_set(resp);
+                        }
+                        Err(e) => report_refresh_failure("your backups", &e),
                     }
                 }
                 Err(e) => {
@@ -1025,12 +1196,15 @@ fn BackupConfigsSection() -> impl IntoView {
             .await
             {
                 Ok(_) => {
-                    if let Ok(resp) = tauri_invoke_no_args::<
-                        Vec<DecryptedBackupConfigWithRemoteStorage>,
-                    >("list_all_backup_configs")
+                    match tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
+                        "list_all_backup_configs",
+                    )
                     .await
                     {
-                        let _ = set_configs.try_set(resp);
+                        Ok(resp) => {
+                            let _ = set_configs.try_set(resp);
+                        }
+                        Err(e) => report_refresh_failure("your backups", &e),
                     }
                     let _ = set_editing_cleanup_id.try_set(None);
                 }
@@ -1045,11 +1219,71 @@ fn BackupConfigsSection() -> impl IntoView {
         });
     };
 
+    // Turn a config on or off, then refresh the list. Failures are shown as a
+    // toast (UX-FAIL-01); the card keeps its old state because the list isn't changed.
+    let toggle_config = move |config_id: Uuid, is_active: bool| {
+        spawn_local(async move {
+            let req = ToggleBackupConfigRequest {
+                id: config_id,
+                is_active,
+            };
+            match tauri_invoke::<_, ToggleBackupConfigResponse>(
+                "toggle_backup_config",
+                "request",
+                req,
+            )
+            .await
+            {
+                Ok(_) => match tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
+                    "list_all_backup_configs",
+                )
+                .await
+                {
+                    Ok(resp) => {
+                        let _ = set_configs.try_set(resp);
+                    }
+                    Err(e) => report_refresh_failure("your backups", &e),
+                },
+                Err(e) => {
+                    let action = if is_active { "enable" } else { "disable" };
+                    show_error_toast(format!(
+                        "Couldn't {action} this backup. {}",
+                        e.user_message()
+                    ));
+                }
+            }
+        });
+    };
+
     let input_class = "w-full bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all";
     let label_class = "block text-sm font-medium text-text-secondary mb-1.5";
+    // The wizard error is about the fields on the visible step, so those fields
+    // point at it (UX-A11Y-05).
+    let wizard_invalid = move || aria_invalid(form_error.try_get().flatten().is_some());
+    let wizard_describedby = move || {
+        form_error
+            .try_get()
+            .flatten()
+            .is_some()
+            .then_some(WIZARD_ERROR_ID)
+    };
 
     view! {
         <div>
+            // UX-SAFE-06b: disabling stops scheduled backups for the folder, so confirm it.
+            {move || confirm_disable.get().map(|(config_id, name)| view! {
+                <ConfirmDialog
+                    title="Disable this backup?"
+                    body=disable_confirm_body(&name)
+                    confirm_label=DISABLE_CONFIRM_LABEL
+                    destructive=true
+                    on_confirm=Callback::new(move |_| {
+                        set_confirm_disable.set(None);
+                        toggle_config(config_id, false);
+                    })
+                    on_cancel=Callback::new(move |_| set_confirm_disable.set(None))
+                />
+            })}
             // Item 13: confirm before cleanup deletes local files sooner than before.
             {move || pending_cleanup.get().map(|(config_id, new_cleanup, folder)| {
                 let days = match new_cleanup {
@@ -1087,26 +1321,41 @@ fn BackupConfigsSection() -> impl IntoView {
                 }
             })}
             {move || checkout_banner.get().map(|msg| {
-                let is_success = msg.starts_with("Upgrade successful");
-                let is_error = msg.starts_with("Failed") || msg.starts_with("Payment failed");
-                let banner_class = if is_success {
+                if is_error_banner(&msg) {
+                    // Failures are announced (role="alert") via the shared ErrorAlert.
+                    return view! {
+                        <div class="mb-4">
+                            <ErrorAlert message=msg class="mb-2" />
+                            <button
+                                type="button"
+                                class="text-xs text-text-secondary hover:text-text-primary transition-colors"
+                                on:click=move |_| set_checkout_banner.set(None)
+                            >"Dismiss"</button>
+                        </div>
+                    }.into_any();
+                }
+                let banner_class = if msg.starts_with("Upgrade successful") {
                     "rounded-xl px-4 py-3 text-sm mb-4 bg-success-tint border border-success text-success"
-                } else if is_error {
-                    "rounded-xl px-4 py-3 text-sm mb-4 bg-error-tint border border-error-border text-error"
                 } else {
                     "rounded-xl px-4 py-3 text-sm mb-4 bg-primary-tint border border-primary-glow text-primary-light"
                 };
                 view! {
-                    <div class=banner_class>
+                    <div class=banner_class role="status">
                         {msg}
                         {(!checkout_polling.get()).then(|| view! {
                             <button
+                                type="button"
+                                aria-label="Dismiss"
                                 class="ml-3 text-xs opacity-60 hover:opacity-100 transition-opacity"
                                 on:click=move |_| set_checkout_banner.set(None)
                             >"✕"</button>
                         })}
                     </div>
-                }
+                }.into_any()
+            })}
+
+            {move || plan_error.get().map(|msg| view! {
+                <LoadError message=msg on_retry=Callback::new(move |_| load_section()) />
             })}
 
             <div class="flex items-center justify-between mb-4">
@@ -1128,8 +1377,11 @@ fn BackupConfigsSection() -> impl IntoView {
                                 set_show_wizard.set(true);
                                 set_wizard_step.set(1);
                                 spawn_local(async move {
-                                    if let Ok(resp) = tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await {
-                                        let _ = set_storages.try_set(resp.list);
+                                    match tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await {
+                                        Ok(resp) => {
+                                            let _ = set_storages.try_set(resp.list);
+                                        }
+                                        Err(e) => report_refresh_failure("your storage locations", &e),
                                     }
                                 });
                             }
@@ -1181,6 +1433,8 @@ fn BackupConfigsSection() -> impl IntoView {
                                         <div>
                                             <label class=label_class>"Config Name"</label>
                                             <input type="text" class=input_class placeholder="My Backup Config"
+                                                aria-invalid=wizard_invalid
+                                                aria-describedby=wizard_describedby
                                                 prop:value=move || config_name.get()
                                                 on:input=move |ev| set_config_name.set(event_target_value(&ev)) />
                                         </div>
@@ -1188,14 +1442,26 @@ fn BackupConfigsSection() -> impl IntoView {
                                             <label class=label_class>"Folder to protect"</label>
                                             <div class="flex gap-2">
                                                 <input type="text" class=input_class placeholder="/Users/you/Documents"
+                                                    aria-invalid=wizard_invalid
+                                                    aria-describedby=wizard_describedby
                                                     prop:value=move || source_dir.get()
                                                     on:input=move |ev| set_source_dir.set(event_target_value(&ev)) />
                                                 <button type="button"
                                                     class="flex-shrink-0 px-3 py-2 bg-primary-tint border border-primary-glow rounded-xl text-primary text-sm font-medium hover:bg-primary-tint transition-all"
                                                     on:click=move |_| {
                                                         spawn_local(async move {
-                                                            if let Ok(Some(path)) = tauri_invoke_no_args::<Option<String>>("pick_directory").await {
-                                                                set_source_dir.set(path);
+                                                            match tauri_invoke_no_args::<Option<String>>("pick_directory").await {
+                                                                Ok(Some(path)) => {
+                                                                    let _ = set_source_dir.try_set(path);
+                                                                }
+                                                                // The user closed the picker without choosing.
+                                                                Ok(None) => {}
+                                                                Err(e) => {
+                                                                    let _ = set_form_error.try_set(Some(format!(
+                                                                        "Couldn't open the folder picker. {}",
+                                                                        e.user_message()
+                                                                    )));
+                                                                }
                                                             }
                                                         });
                                                     }
@@ -1212,8 +1478,16 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                 let dir = lbl.to_string();
                                                                 spawn_local(async move {
                                                                     // Resolve to absolute path without opening any file picker
-                                                                    if let Ok(path) = tauri_invoke::<_, String>("resolve_standard_dir", "dir", dir).await {
-                                                                        set_source_dir.set(path);
+                                                                    match tauri_invoke::<_, String>("resolve_standard_dir", "dir", dir).await {
+                                                                        Ok(path) => {
+                                                                            let _ = set_source_dir.try_set(path);
+                                                                        }
+                                                                        Err(e) => {
+                                                                            let _ = set_form_error.try_set(Some(format!(
+                                                                                "Couldn't find that folder. {}",
+                                                                                e.user_message()
+                                                                            )));
+                                                                        }
                                                                     }
                                                                 });
                                                             }
@@ -1236,6 +1510,8 @@ fn BackupConfigsSection() -> impl IntoView {
                                         } else {
                                             view! {
                                                 <select class=input_class
+                                                    aria-invalid=wizard_invalid
+                                                    aria-describedby=wizard_describedby
                                                     on:change=move |ev| set_selected_storage_id.set(event_target_value(&ev))
                                                 >
                                                     <option value="" disabled selected>"Select a storage..."</option>
@@ -1467,6 +1743,8 @@ fn BackupConfigsSection() -> impl IntoView {
                                         {move || form_cleanup_enabled.get().then(|| view! {
                                             <div class="flex items-center gap-2">
                                                 <input type="number" min="1" max="3650" class=input_class placeholder="30"
+                                                    aria-invalid=wizard_invalid
+                                                    aria-describedby=wizard_describedby
                                                     prop:value=move || form_cleanup_days.get()
                                                     on:input=move |ev| set_form_cleanup_days.set(event_target_value(&ev)) />
                                                 <span class="text-sm text-text-secondary flex-shrink-0">"days after backup"</span>
@@ -1521,7 +1799,7 @@ fn BackupConfigsSection() -> impl IntoView {
 
                         // Error
                         {move || form_error.try_get().flatten().map(|e| view! {
-                            <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                            <ErrorAlert message=e class="mb-0" id=WIZARD_ERROR_ID />
                         })}
 
                         // Navigation
@@ -1638,6 +1916,7 @@ fn BackupConfigsSection() -> impl IntoView {
                             let config_id = c.config_id;
                             let display_name = c.display_name.clone();
                             let display_name2 = display_name.clone();
+                            let display_name_for_disable = display_name.clone();
                             let source_dir = c.source_directory.clone();
                             let storage_type = format!("{}", c.storage_type);
                             let icon = storage_type_icon(&c.storage_type);
@@ -1675,19 +1954,29 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                             id: config_id,
                                                                             display_name: new_name,
                                                                         };
-                                                                        if let Ok(_) = tauri_invoke::<_, RenameBackupConfigResponse>(
+                                                                        match tauri_invoke::<_, RenameBackupConfigResponse>(
                                                                             "rename_backup_config",
                                                                             "request",
                                                                             req,
                                                                         ).await {
-                                                                            if let Ok(resp) = tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
-                                                                                "list_all_backup_configs",
-                                                                            ).await {
-                                                                                let _ = set_configs.try_set(resp);
+                                                                            Ok(_) => {
+                                                                                match tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
+                                                                                    "list_all_backup_configs",
+                                                                                ).await {
+                                                                                    Ok(resp) => {
+                                                                                        let _ = set_configs.try_set(resp);
+                                                                                    }
+                                                                                    Err(e) => report_refresh_failure("your backups", &e),
+                                                                                }
+                                                                                let _ = set_renaming_id.try_set(None);
                                                                             }
+                                                                            // Keep the rename box open so the new name isn't lost.
+                                                                            Err(e) => show_error_toast(format!(
+                                                                                "Couldn't rename this backup. {}",
+                                                                                e.user_message()
+                                                                            )),
                                                                         }
                                                                         let _ = set_rename_loading.try_set(false);
-                                                                        let _ = set_renaming_id.try_set(None);
                                                                     });
                                                                 }
                                                             >
@@ -1717,15 +2006,19 @@ fn BackupConfigsSection() -> impl IntoView {
                                                     } else {
                                                         let dn2 = dn.clone();
                                                         view! {
-                                                            <h4
-                                                                class="text-sm md:text-base font-semibold truncate cursor-pointer hover:text-primary transition-colors"
-                                                                title="Click to rename"
-                                                                on:click=move |_| {
-                                                                    set_rename_value.set(dn2.clone());
-                                                                    set_renaming_id.set(Some(config_id));
-                                                                }
-                                                            >
-                                                                {dn}
+                                                            <h4 class="text-sm md:text-base font-semibold truncate min-w-0">
+                                                                // A real button so keyboard users can rename too (UX-A11Y-02).
+                                                                <button
+                                                                    type="button"
+                                                                    class="max-w-full truncate text-left font-semibold cursor-pointer hover:text-primary transition-colors"
+                                                                    title="Click to rename"
+                                                                    on:click=move |_| {
+                                                                        set_rename_value.set(dn2.clone());
+                                                                        set_renaming_id.set(Some(config_id));
+                                                                    }
+                                                                >
+                                                                    {dn}
+                                                                </button>
                                                             </h4>
                                                         }.into_any()
                                                     }
@@ -1787,6 +2080,9 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                 min="1"
                                                                 max="3650"
                                                                 class="w-16 bg-input border border-border rounded-lg px-2 py-0.5 text-xs focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary-tint"
+                                                                aria-label="Days after last backup"
+                                                                aria-invalid=move || aria_invalid(cleanup_edit_error.get().is_some())
+                                                                aria-describedby=move || cleanup_edit_error.get().is_some().then_some(CLEANUP_EDIT_ERROR_ID)
                                                                 prop:value=move || editing_cleanup_days.get()
                                                                 on:input=move |ev| set_editing_cleanup_days.set(event_target_value(&ev))
                                                             />
@@ -1830,7 +2126,7 @@ fn BackupConfigsSection() -> impl IntoView {
                                                             "Cancel"
                                                         </button>
                                                         {move || cleanup_edit_error.get().map(|e| view! {
-                                                            <p role="alert" class="w-full text-xs text-error">{e}</p>
+                                                            <p role="alert" id=CLEANUP_EDIT_ERROR_ID class="w-full text-xs text-error">{e}</p>
                                                         })}
                                                     </div>
                                                 }.into_any()
@@ -2012,7 +2308,7 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                 </div>
                                                                 // Error
                                                                 {move || edit_excl_error.get().map(|e| view! {
-                                                                    <p class="text-xs text-error">{e}</p>
+                                                                    <p role="alert" class="text-xs text-error">{e}</p>
                                                                 })}
                                                                 // Save / Cancel
                                                                 <div class="flex items-center gap-2">
@@ -2033,10 +2329,13 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                                     &args,
                                                                                 ).await {
                                                                                     Ok(_) => {
-                                                                                        if let Ok(resp) = tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
+                                                                                        match tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
                                                                                             "list_all_backup_configs",
                                                                                         ).await {
-                                                                                            let _ = set_configs.try_set(resp);
+                                                                                            Ok(resp) => {
+                                                                                                let _ = set_configs.try_set(resp);
+                                                                                            }
+                                                                                            Err(e) => report_refresh_failure("your backups", &e),
                                                                                         }
                                                                                         let _ = set_editing_exclusions_id.try_set(None);
                                                                                     }
@@ -2114,74 +2413,31 @@ fn BackupConfigsSection() -> impl IntoView {
                                         </div>
                                     </div>
 
-                                    // Actions row: Enable/Disable with inline confirm
+                                    // Actions row: Disable asks first (ConfirmDialog above); Enable is immediate.
                                     <div class="mt-4 pt-3 border-t border-elevation-1-border">
-                                        {move || {
-                                            let is_confirming = confirming_id.get() == Some(config_id);
-                                            if is_confirming {
-                                                let label = if is_active { "Confirm Disable?" } else { "Confirm Enable?" };
-                                                let btn_class = if is_active {
-                                                    "text-xs font-medium px-3 py-1.5 rounded-lg bg-error-tint text-error hover:bg-error-border transition-all"
-                                                } else {
-                                                    "text-xs font-medium px-3 py-1.5 rounded-lg bg-accent-tint text-accent hover:bg-accent-tint transition-all"
-                                                };
-                                                view! {
-                                                    <button
-                                                        class=btn_class
-                                                        on:click=move |_| {
-                                                            set_confirming_id.set(None);
-                                                            spawn_local(async move {
-                                                                let req = ToggleBackupConfigRequest {
-                                                                    id: config_id,
-                                                                    is_active: !is_active,
-                                                                };
-                                                                if let Ok(_) = tauri_invoke::<_, ToggleBackupConfigResponse>(
-                                                                    "toggle_backup_config",
-                                                                    "request",
-                                                                    req,
-                                                                ).await {
-                                                                    if let Ok(resp) = tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
-                                                                        "list_all_backup_configs",
-                                                                    ).await {
-                                                                        let _ = set_configs.try_set(resp);
-                                                                    }
-                                                                }
-                                                            });
-                                                        }
-                                                        on:focusout=move |_| set_confirming_id.set(None)
-                                                    >
-                                                        {label}
-                                                    </button>
-                                                }.into_any()
-                                            } else {
-                                                let label = if is_active { "Disable" } else { "Enable" };
-                                                let btn_class = if is_active {
-                                                    "text-xs font-medium px-3 py-1.5 rounded-lg text-text-secondary hover:bg-error-tint hover:text-error transition-all"
-                                                } else {
-                                                    "text-xs font-medium px-3 py-1.5 rounded-lg text-text-secondary hover:bg-accent-tint hover:text-accent transition-all"
-                                                };
-                                                view! {
-                                                    <button
-                                                        class=btn_class
-                                                        on:click=move |_| {
-                                                            set_confirming_id.set(Some(config_id));
-                                                            let window = web_sys::window().unwrap();
-                                                            let cb = wasm_bindgen::closure::Closure::once(move || {
-                                                                if confirming_id.get_untracked() == Some(config_id) {
-                                                                    set_confirming_id.set(None);
-                                                                }
-                                                            });
-                                                            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                                                                cb.as_ref().unchecked_ref(),
-                                                                3000,
-                                                            );
-                                                            cb.forget();
-                                                        }
-                                                    >
-                                                        {label}
-                                                    </button>
-                                                }.into_any()
-                                            }
+                                        {if is_active {
+                                            let name = display_name_for_disable.clone();
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    data-testid="config-disable-button"
+                                                    class="text-xs font-medium px-3 py-1.5 rounded-lg text-text-secondary hover:bg-error-tint hover:text-error transition-all"
+                                                    on:click=move |_| set_confirm_disable.set(Some((config_id, name.clone())))
+                                                >
+                                                    "Disable"
+                                                </button>
+                                            }.into_any()
+                                        } else {
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    data-testid="config-enable-button"
+                                                    class="text-xs font-medium px-3 py-1.5 rounded-lg text-text-secondary hover:bg-accent-tint hover:text-accent transition-all"
+                                                    on:click=move |_| toggle_config(config_id, true)
+                                                >
+                                                    "Enable"
+                                                </button>
+                                            }.into_any()
                                         }}
                                     </div>
                                 </div>
@@ -2191,10 +2447,14 @@ fn BackupConfigsSection() -> impl IntoView {
                 }.into_any()
             }}
 
-            {move || show_checkout_modal.get().then(|| {
+            {move || {
+                if !show_checkout_modal.get() {
+                    return None;
+                }
                 let tier = upgrade_tier.get();
-                let starting_tier = current_tier.get();
-                view! {
+                // The Upgrade button only appears once the plan is known.
+                let starting_tier = current_tier.get()?;
+                Some(view! {
                     <CheckoutPolicyModal
                         on_close=Callback::new(move |accepted: bool| {
                             set_show_checkout_modal.set(false);
@@ -2222,8 +2482,8 @@ fn BackupConfigsSection() -> impl IntoView {
                             }
                         })
                     />
-                }
-            })}
+                })
+            }}
         </div>
     }
 }
@@ -2249,13 +2509,30 @@ fn DevicesSection() -> impl IntoView {
     let (session, _) = use_context::<SessionSignal>().unwrap();
     let (devices, set_devices) = signal(Vec::<DeviceSummary>::new());
     let (loading, set_loading) = signal(true);
+    // Why the list failed to load; shown with Retry instead of "No devices
+    // registered yet", which would be wrong after an error (UX-FAIL-01).
+    let (load_error, set_load_error) = signal(Option::<String>::None);
 
-    spawn_local(async move {
-        if let Ok(resp) = tauri_invoke_no_args::<ListAllDevicesResponse>("list_all_devices").await {
-            let _ = set_devices.try_set(resp.devices);
-        }
-        let _ = set_loading.try_set(false);
-    });
+    let load_devices = move || {
+        let _ = set_loading.try_set(true);
+        let _ = set_load_error.try_set(None);
+        spawn_local(async move {
+            match tauri_invoke_no_args::<ListAllDevicesResponse>("list_all_devices").await {
+                Ok(resp) => {
+                    let _ = set_devices.try_set(resp.devices);
+                }
+                Err(e) => {
+                    leptos::logging::warn!("Settings: failed to load devices: {e}");
+                    let _ = set_load_error.try_set(Some(format!(
+                        "Couldn't load your devices. {}",
+                        e.user_message()
+                    )));
+                }
+            }
+            let _ = set_loading.try_set(false);
+        });
+    };
+    load_devices();
 
     view! {
         <div class="glass bg-elevation-2 border border-elevation-2-border shadow-elevation-2 rounded-2xl p-6">
@@ -2270,7 +2547,12 @@ fn DevicesSection() -> impl IntoView {
 
             {move || {
                 if loading.get() {
-                    return view! { <p class="text-text-secondary text-sm">"Loading..."</p> }.into_any();
+                    return view! { <p class="text-text-secondary text-sm" role="status">"Loading..."</p> }.into_any();
+                }
+                if let Some(msg) = load_error.get() {
+                    return view! {
+                        <LoadError message=msg on_retry=Callback::new(move |_| load_devices()) />
+                    }.into_any();
                 }
 
                 let physical_device_id = session.get().physical_device_id.clone();
@@ -2354,6 +2636,9 @@ fn StorageSection() -> impl IntoView {
     let (form_error, set_form_error) = signal(Option::<String>::None);
     let (form_loading, set_form_loading) = signal(false);
     let (test_status, set_test_status) = signal(Option::<Result<String, String>>::None);
+    // Step-by-step result of the S3 write/read/delete test (UX-SETUP-03). Kept
+    // apart from `test_status`, which the local-folder test still uses.
+    let (s3_probe, set_s3_probe) = signal(Option::<Result<ConnectionProbeReport, String>>::None);
     let (testing, set_testing) = signal(false);
 
     let (provider, set_provider) = signal("s3".to_string());
@@ -2427,15 +2712,11 @@ fn StorageSection() -> impl IntoView {
                     let _ = set_secret.try_set(String::new());
                     let _ = set_region.try_set("us-east-1".to_string());
                     let _ = set_bucket.try_set(String::new());
-                    if let Ok(resp) =
-                        tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages")
-                            .await
-                    {
-                        let _ = set_storages.try_set(resp.list);
-                    }
+                    // Shows LoadError with Retry if the refresh fails (UX-FAIL-01).
+                    refresh_storages();
                 }
                 Err(e) => {
-                    let _ = set_form_error.try_set(Some(e.to_string()));
+                    let _ = set_form_error.try_set(Some(e.user_message().to_string()));
                 }
             }
             let _ = set_form_loading.try_set(false);
@@ -2458,15 +2739,11 @@ fn StorageSection() -> impl IntoView {
                 Ok(_) => {
                     let _ = set_show_form.try_set(false);
                     let _ = set_gdrive_name.try_set(String::new());
-                    if let Ok(resp) =
-                        tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages")
-                            .await
-                    {
-                        let _ = set_storages.try_set(resp.list);
-                    }
+                    // Shows LoadError with Retry if the refresh fails (UX-FAIL-01).
+                    refresh_storages();
                 }
                 Err(e) => {
-                    let _ = set_form_error.try_set(Some(e.to_string()));
+                    let _ = set_form_error.try_set(Some(e.user_message().to_string()));
                 }
             }
             let _ = set_form_loading.try_set(false);
@@ -2489,15 +2766,11 @@ fn StorageSection() -> impl IntoView {
                 Ok(_) => {
                     let _ = set_show_form.try_set(false);
                     let _ = set_onedrive_name.try_set(String::new());
-                    if let Ok(resp) =
-                        tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages")
-                            .await
-                    {
-                        let _ = set_storages.try_set(resp.list);
-                    }
+                    // Shows LoadError with Retry if the refresh fails (UX-FAIL-01).
+                    refresh_storages();
                 }
                 Err(e) => {
-                    let _ = set_form_error.try_set(Some(e.to_string()));
+                    let _ = set_form_error.try_set(Some(e.user_message().to_string()));
                 }
             }
             let _ = set_form_loading.try_set(false);
@@ -2507,15 +2780,24 @@ fn StorageSection() -> impl IntoView {
     let browse_local_path = move |_| {
         spawn_local(async move {
             match tauri_invoke_no_args::<Option<String>>("pick_directory").await {
-                Ok(Some(path)) => set_local_path.set(path),
-                _ => {}
+                Ok(Some(path)) => {
+                    let _ = set_local_path.try_set(path);
+                }
+                // The user closed the picker without choosing.
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = set_form_error.try_set(Some(format!(
+                        "Couldn't open the folder picker. {}",
+                        e.user_message()
+                    )));
+                }
             }
         });
     };
 
     let test_s3_connection = move |_: leptos::ev::MouseEvent| {
         set_testing.set(true);
-        set_test_status.set(None);
+        set_s3_probe.set(None);
 
         spawn_local(async move {
             let req = TestS3ConnectionRequest {
@@ -2525,12 +2807,14 @@ fn StorageSection() -> impl IntoView {
                 s3_bucket: bucket.get_untracked(),
             };
 
-            match tauri_invoke::<_, bool>("test_s3_connection", "request", req).await {
-                Ok(_) => {
-                    let _ = set_test_status.try_set(Some(Ok("s3".to_string())));
+            match tauri_invoke::<_, ConnectionProbeReport>("test_s3_connection", "request", req)
+                .await
+            {
+                Ok(report) => {
+                    let _ = set_s3_probe.try_set(Some(Ok(report)));
                 }
                 Err(e) => {
-                    let _ = set_test_status.try_set(Some(Err(map_storage_error(&e.to_string()))));
+                    let _ = set_s3_probe.try_set(Some(Err(storage_error_message(&e))));
                 }
             }
             let _ = set_testing.try_set(false);
@@ -2551,7 +2835,7 @@ fn StorageSection() -> impl IntoView {
                     let _ = set_test_status.try_set(Some(Ok("local".to_string())));
                 }
                 Err(e) => {
-                    let _ = set_test_status.try_set(Some(Err(map_storage_error(&e.to_string()))));
+                    let _ = set_test_status.try_set(Some(Err(storage_error_message(&e))));
                 }
             }
             let _ = set_testing.try_set(false);
@@ -2580,15 +2864,11 @@ fn StorageSection() -> impl IntoView {
                     let _ = set_show_form.try_set(false);
                     let _ = set_local_name.try_set(String::new());
                     let _ = set_local_path.try_set(String::new());
-                    if let Ok(resp) =
-                        tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages")
-                            .await
-                    {
-                        let _ = set_storages.try_set(resp.list);
-                    }
+                    // Shows LoadError with Retry if the refresh fails (UX-FAIL-01).
+                    refresh_storages();
                 }
                 Err(e) => {
-                    let _ = set_form_error.try_set(Some(e.to_string()));
+                    let _ = set_form_error.try_set(Some(e.user_message().to_string()));
                 }
             }
             let _ = set_form_loading.try_set(false);
@@ -2640,6 +2920,7 @@ fn StorageSection() -> impl IntoView {
                                         set_provider.set("s3".to_string());
                                         set_form_error.set(None);
                                         set_test_status.set(None);
+                                        set_s3_probe.set(None);
                                     }
                                 >
                                     "Amazon S3"
@@ -2758,22 +3039,19 @@ fn StorageSection() -> impl IntoView {
                                     >
                                         {move || if testing.try_get().unwrap_or(false) { "Testing..." } else { "Test Connection" }}
                                     </button>
-                                    {move || test_status.try_get().flatten().map(|r| match r {
-                                        Ok(_) => view! {
-                                            <div class="mt-2 space-y-1">
-                                                <p class="text-xs text-accent">"✓ Connection verified"</p>
-                                                <p class="text-xs text-accent">"✓ Write access confirmed"</p>
-                                                <p class="text-xs text-accent">"✓ Bucket reachable"</p>
-                                            </div>
-                                        }.into_any(),
+                                    {move || testing.try_get().unwrap_or(false).then(|| view! {
+                                        <p class="mt-2 text-xs text-text-secondary" role="status">"Testing the connection..."</p>
+                                    })}
+                                    {move || s3_probe.try_get().flatten().map(|r| match r {
+                                        Ok(report) => view! { <ConnectionProbeResult report=report /> }.into_any(),
                                         Err(e) => view! {
-                                            <p class="mt-2 text-sm text-error">{e}</p>
+                                            <div class="mt-2"><ErrorAlert message=e class="mb-0" /></div>
                                         }.into_any(),
                                     })}
                                 </div>
 
                                 {move || form_error.try_get().flatten().map(|e| view! {
-                                    <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                                    <ErrorAlert message=e class="mb-0" />
                                 })}
 
                                 <button type="submit"
@@ -2800,7 +3078,7 @@ fn StorageSection() -> impl IntoView {
                                 </p>
 
                                 {move || form_error.try_get().flatten().map(|e| view! {
-                                    <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                                    <ErrorAlert message=e class="mb-0" />
                                 })}
 
                                 <button type="submit"
@@ -2827,7 +3105,7 @@ fn StorageSection() -> impl IntoView {
                                 </p>
 
                                 {move || form_error.try_get().flatten().map(|e| view! {
-                                    <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                                    <ErrorAlert message=e class="mb-0" />
                                 })}
 
                                 <button type="submit"
@@ -2847,14 +3125,8 @@ fn StorageSection() -> impl IntoView {
                                 loading_label="Adding..."
                                 on_success=Callback::new(move |_resp: SftpCreateRemoteStorageResponse| {
                                     let _ = set_show_form.try_set(false);
-                                    spawn_local(async move {
-                                        if let Ok(resp) =
-                                            tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages")
-                                                .await
-                                        {
-                                            let _ = set_storages.try_set(resp.list);
-                                        }
-                                    });
+                                    // Shows LoadError with Retry if the refresh fails (UX-FAIL-01).
+                                    refresh_storages();
                                 })
                             />
                         })}
@@ -2891,7 +3163,7 @@ fn StorageSection() -> impl IntoView {
                                 </p>
 
                                 {move || form_error.try_get().flatten().map(|e| view! {
-                                    <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                                    <ErrorAlert message=e class="mb-0" />
                                 })}
 
                                 <div>
@@ -2903,16 +3175,19 @@ fn StorageSection() -> impl IntoView {
                                     >
                                         {move || if testing.try_get().unwrap_or(false) { "Testing..." } else { "Test Connection" }}
                                     </button>
+                                    {move || testing.try_get().unwrap_or(false).then(|| view! {
+                                        <p class="mt-2 text-xs text-text-secondary" role="status">"Testing the connection..."</p>
+                                    })}
                                     {move || test_status.try_get().flatten().map(|r| match r {
                                         Ok(_) => view! {
-                                            <div class="mt-2 space-y-1">
+                                            <div class="mt-2 space-y-1" role="status">
                                                 <p class="text-xs text-accent">"✓ Connection verified"</p>
                                                 <p class="text-xs text-accent">"✓ Path accessible"</p>
                                                 <p class="text-xs text-accent">"✓ Write access confirmed"</p>
                                             </div>
                                         }.into_any(),
                                         Err(e) => view! {
-                                            <p class="mt-2 text-sm text-error">{e}</p>
+                                            <div class="mt-2"><ErrorAlert message=e class="mb-0" /></div>
                                         }.into_any(),
                                     })}
                                 </div>
@@ -2934,7 +3209,7 @@ fn StorageSection() -> impl IntoView {
             // Storage list
             {move || {
                 if loading.get() {
-                    view! { <p class="text-text-secondary text-sm">"Loading..."</p> }.into_any()
+                    view! { <p class="text-text-secondary text-sm" role="status">"Loading..."</p> }.into_any()
                 } else if let Some(message) = load_error.get() {
                     view! {
                         <LoadError message=message on_retry=Callback::new(move |_| refresh_storages()) />
@@ -3025,7 +3300,7 @@ fn StorageSection() -> impl IntoView {
                                                         </p>
 
                                                         {move || reauth_error.get().map(|e| view! {
-                                                            <div class="bg-error-tint border border-error-border text-error rounded-lg px-3 py-1.5 text-xs">{e}</div>
+                                                            <ErrorAlert message=e class="mb-0" />
                                                         })}
 
                                                         <button
@@ -3043,12 +3318,15 @@ fn StorageSection() -> impl IntoView {
                                                                     ).await {
                                                                         Ok(_) => {
                                                                             // Refresh the storage list to show updated status
-                                                                            if let Ok(resp) = tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await {
-                                                                                let _ = set_storages.try_set(resp.list);
+                                                                            match tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await {
+                                                                                Ok(resp) => {
+                                                                                    let _ = set_storages.try_set(resp.list);
+                                                                                }
+                                                                                Err(e) => report_refresh_failure("your storage locations", &e),
                                                                             }
                                                                         }
                                                                         Err(e) => {
-                                                                            let _ = set_reauth_error.try_set(Some(e.to_string()));
+                                                                            let _ = set_reauth_error.try_set(Some(e.user_message().to_string()));
                                                                         }
                                                                     }
                                                                     let _ = set_reauth_loading.try_set(false);
@@ -3173,17 +3451,32 @@ fn EncryptionSection() -> impl IntoView {
 
     // Check biometric availability + enabled state on load
     spawn_local(async move {
-        let available = tauri_invoke_no_args::<BiometricStatusResponse>("is_biometric_available")
-            .await
-            .map(|s| s.is_available)
-            .unwrap_or(false);
+        // A failed check hides the biometric controls but says why (UX-FAIL-01).
+        let available =
+            match tauri_invoke_no_args::<BiometricStatusResponse>("is_biometric_available").await {
+                Ok(status) => status.is_available,
+                Err(e) => {
+                    let _ = set_bio_error.try_set(Some(format!(
+                        "Couldn't check biometric unlock. {}",
+                        e.user_message()
+                    )));
+                    false
+                }
+            };
         let _ = set_bio_available.try_set(available);
 
         if available {
-            let enabled = tauri_invoke_no_args::<bool>("is_biometric_enabled")
-                .await
-                .unwrap_or(false);
-            let _ = set_bio_enabled.try_set(enabled);
+            match tauri_invoke_no_args::<bool>("is_biometric_enabled").await {
+                Ok(enabled) => {
+                    let _ = set_bio_enabled.try_set(enabled);
+                }
+                Err(e) => {
+                    let _ = set_bio_error.try_set(Some(format!(
+                        "Couldn't check whether biometric unlock is on. {}",
+                        e.user_message()
+                    )));
+                }
+            }
         }
 
         let _ = set_bio_loading.try_set(false);
@@ -3229,7 +3522,7 @@ fn EncryptionSection() -> impl IntoView {
                         view! {
                             <div class="flex items-center justify-between py-1.5">
                                 <span class="text-sm text-text-secondary">"Recovery Key"</span>
-                                <span class="text-sm text-text-secondary">"Checking..."</span>
+                                <span class="text-sm text-text-secondary" role="status">"Checking..."</span>
                             </div>
                         }.into_any()
                     } else if matches!(status, RecoveryKeyStatus::CheckFailed(_)) {
@@ -3277,7 +3570,7 @@ fn EncryptionSection() -> impl IntoView {
                         view! {
                             <div class="flex items-center justify-between py-1.5">
                                 <span class="text-sm text-text-secondary">"Biometric Unlock"</span>
-                                <span class="text-sm text-text-secondary">"Checking..."</span>
+                                <span class="text-sm text-text-secondary" role="status">"Checking..."</span>
                             </div>
                         }.into_any()
                     } else if bio_available.get() {
@@ -3349,7 +3642,7 @@ fn EncryptionSection() -> impl IntoView {
                                                     let _ = set_bio_enabled.try_set(false);
                                                 }
                                                 Err(e) => {
-                                                    let _ = set_bio_error.try_set(Some(format!("Failed to disable: {}", e)));
+                                                    let _ = set_bio_error.try_set(Some(format!("Failed to disable: {}", e.user_message())));
                                                 }
                                             }
                                             let _ = set_bio_action_loading.try_set(false);
@@ -3373,7 +3666,7 @@ fn EncryptionSection() -> impl IntoView {
                                                     let _ = set_bio_enabled.try_set(true);
                                                 }
                                                 Err(e) => {
-                                                    let _ = set_bio_error.try_set(Some(format!("Failed to enable: {}", e)));
+                                                    let _ = set_bio_error.try_set(Some(format!("Failed to enable: {}", e.user_message())));
                                                 }
                                             }
                                             let _ = set_bio_action_loading.try_set(false);
@@ -3390,22 +3683,17 @@ fn EncryptionSection() -> impl IntoView {
 
             // Biometric error
             {move || bio_error.get().map(|e| view! {
-                <div class="mt-3 flex items-center gap-2 p-3 bg-error-tint border border-error-border rounded-xl">
-                    <p class="text-xs text-error">{e}</p>
-                </div>
+                <ErrorAlert message=e class="mt-3 mb-0" />
             })}
 
             // Couldn't check the recovery key: say so and offer Retry.
             {move || match rk_status.get() {
                 RecoveryKeyStatus::CheckFailed(detail) => view! {
-                    <div role="alert" class="mt-4 flex items-center justify-between gap-3 p-3 bg-error-tint border border-error-border rounded-xl">
-                        <p class="text-xs text-error">{format!("Couldn't check your recovery key. {detail}")}</p>
-                        <button
-                            class="px-3 py-1.5 rounded-lg text-xs font-medium border border-error-border text-error hover:bg-error-tint transition-all"
-                            on:click=move |_| check_recovery_key()
-                        >
-                            "Retry"
-                        </button>
+                    <div class="mt-4">
+                        <LoadError
+                            message=format!("Couldn't check your recovery key. {detail}")
+                            on_retry=Callback::new(move |_| check_recovery_key())
+                        />
                     </div>
                 }.into_any(),
                 _ => ().into_any(),
@@ -3517,6 +3805,18 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
     let (success, set_success) = signal(false);
     let (show_current, set_show_current) = signal(false);
     let (show_new, set_show_new) = signal(false);
+    // Which fields the current error is about, for aria-invalid (UX-A11Y-05):
+    // true = the new-password fields (local checks), false = the current password
+    // (the desktop app rejected it).
+    let (error_on_new, set_error_on_new) = signal(true);
+
+    // Closing is ignored while the change is running, so the dialog can't vanish
+    // with the result unknown.
+    let close = Callback::new(move |_: ()| {
+        if !loading.get_untracked() {
+            on_close.run(());
+        }
+    });
 
     let on_submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
@@ -3525,6 +3825,7 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
         let new_pw = new_password.get_untracked();
         let confirm_pw = confirm_password.get_untracked();
 
+        set_error_on_new.set(true);
         if new_pw != confirm_pw {
             set_error.set(Some("New passwords do not match.".to_string()));
             return;
@@ -3550,7 +3851,8 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
                     let _ = set_success.try_set(true);
                 }
                 Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
+                    let _ = set_error_on_new.try_set(false);
+                    let _ = set_error.try_set(Some(e.user_message().to_string()));
                 }
             }
             let _ = set_loading.try_set(false);
@@ -3559,11 +3861,13 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
 
     let password_toggle_btn = move |show: ReadSignal<bool>, set_show: WriteSignal<bool>| {
         view! {
+            // Reachable by keyboard and announced as a toggle (UX-A11Y-02).
             <button
                 type="button"
                 class="absolute right-3 top-1/2 -translate-y-1/2 text-text-secondary hover:text-text-primary transition-colors"
                 on:click=move |_| set_show.set(!show.get_untracked())
-                tabindex=-1
+                aria-pressed=move || if show.get() { "true" } else { "false" }
+                aria-label=move || password_toggle_label(show.get())
             >
                 {move || if show.get() {
                     view! {
@@ -3586,28 +3890,20 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
 
     let input_class = "w-full bg-input border border-border rounded-xl px-4 py-2.5 pr-10 text-text-primary text-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all";
 
+    let current_invalid = move || aria_invalid(error.get().is_some() && !error_on_new.get());
+    let current_describedby =
+        move || (error.get().is_some() && !error_on_new.get()).then_some(CHANGE_PASSWORD_ERROR_ID);
+    let new_invalid = move || aria_invalid(error.get().is_some() && error_on_new.get());
+    let new_describedby =
+        move || (error.get().is_some() && error_on_new.get()).then_some(CHANGE_PASSWORD_ERROR_ID);
+
     view! {
         <Portal>
-        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
-            <div class="bg-surface border border-border rounded-2xl shadow-2xl w-full max-w-md">
-                // Header
-                <div class="flex items-center justify-between p-6 pb-0">
-                    <h3 class="text-lg font-semibold">"Change Encryption Password"</h3>
-                    <button
-                        class="w-8 h-8 rounded-lg flex items-center justify-center text-text-secondary hover:bg-bg hover:text-text-primary transition-all"
-                        on:click=move |_| on_close.run(())
-                    >
-                        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <line x1="18" y1="6" x2="6" y2="18"/>
-                            <line x1="6" y1="6" x2="18" y2="18"/>
-                        </svg>
-                    </button>
-                </div>
-
-                <div class="p-6">
+            <Modal on_close=close title="Change Encryption Password" max_width="max-w-md">
+                <div>
                     {move || if success.get() {
                         view! {
-                            <div class="space-y-4 text-center py-4">
+                            <div class="space-y-4 text-center py-4" role="status">
                                 <div class="w-16 h-16 rounded-full bg-success-tint flex items-center justify-center mx-auto">
                                     <svg class="w-8 h-8 text-success" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                         <path d="M22 11.08V12a10 10 0 11-5.93-9.14"/>
@@ -3619,6 +3915,7 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
                                     <p class="text-sm text-text-secondary mt-1">"Your encryption password has been updated successfully."</p>
                                 </div>
                                 <button
+                                    type="button"
                                     class="w-full btn-gradient text-white py-2.5 rounded-xl font-medium text-sm shadow-lg shadow-primary-tint"
                                     on:click=move |_| on_close.run(())
                                 >
@@ -3640,6 +3937,8 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
                                             type=move || if show_current.get() { "text" } else { "password" }
                                             class=input_class
                                             placeholder="Enter current password"
+                                            aria-invalid=current_invalid
+                                            aria-describedby=current_describedby
                                             prop:value=move || current_password.get()
                                             on:input=move |ev| set_current_password.set(event_target_value(&ev))
                                             required
@@ -3655,6 +3954,8 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
                                             type=move || if show_new.get() { "text" } else { "password" }
                                             class=input_class
                                             placeholder="Enter new password"
+                                            aria-invalid=new_invalid
+                                            aria-describedby=new_describedby
                                             prop:value=move || new_password.get()
                                             on:input=move |ev| set_new_password.set(event_target_value(&ev))
                                             required
@@ -3670,6 +3971,8 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
                                             type=move || if show_new.get() { "text" } else { "password" }
                                             class=input_class
                                             placeholder="Confirm new password"
+                                            aria-invalid=new_invalid
+                                            aria-describedby=new_describedby
                                             prop:value=move || confirm_password.get()
                                             on:input=move |ev| set_confirm_password.set(event_target_value(&ev))
                                             required
@@ -3678,14 +3981,15 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
                                 </div>
 
                                 {move || error.get().map(|e| view! {
-                                    <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                                    <ErrorAlert message=e class="mb-0" id=CHANGE_PASSWORD_ERROR_ID />
                                 })}
 
                                 <div class="flex gap-3 pt-2">
                                     <button
                                         type="button"
-                                        class="flex-1 py-2.5 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-bg transition-all"
-                                        on:click=move |_| on_close.run(())
+                                        class="flex-1 py-2.5 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-bg transition-all disabled:opacity-50"
+                                        disabled=move || loading.get()
+                                        on:click=move |_| close.run(())
                                     >
                                         "Cancel"
                                     </button>
@@ -3701,11 +4005,22 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
                         }.into_any()
                     }}
                 </div>
-            </div>
-        </div>
+            </Modal>
         </Portal>
     }
 }
+
+/// Accessible name of the show/hide password button for its current state.
+fn password_toggle_label(shown: bool) -> &'static str {
+    if shown {
+        "Hide password"
+    } else {
+        "Show password"
+    }
+}
+
+/// Element id of the change-password error, for `aria-describedby`.
+const CHANGE_PASSWORD_ERROR_ID: &str = "change-password-error";
 
 #[component]
 fn EncryptionRow(label: &'static str, value: &'static str) -> impl IntoView {
@@ -3725,14 +4040,27 @@ fn EncryptionRow(label: &'static str, value: &'static str) -> impl IntoView {
 #[component]
 fn BackupSecurityStats() -> impl IntoView {
     let (stats, set_stats) = signal(Option::<GetDashboardStatsResponse>::None);
+    // Why the stats failed to load; replaces the endless skeleton with Retry.
+    let (stats_error, set_stats_error) = signal(Option::<String>::None);
 
-    spawn_local(async move {
-        if let Ok(resp) =
-            tauri_invoke_no_args::<GetDashboardStatsResponse>("get_dashboard_stats").await
-        {
-            let _ = set_stats.try_set(Some(resp));
-        }
-    });
+    let load_stats = move || {
+        let _ = set_stats_error.try_set(None);
+        spawn_local(async move {
+            match tauri_invoke_no_args::<GetDashboardStatsResponse>("get_dashboard_stats").await {
+                Ok(resp) => {
+                    let _ = set_stats.try_set(Some(resp));
+                }
+                Err(e) => {
+                    leptos::logging::warn!("Settings: failed to load backup stats: {e}");
+                    let _ = set_stats_error.try_set(Some(format!(
+                        "Couldn't load backup security details. {}",
+                        e.user_message()
+                    )));
+                }
+            }
+        });
+    };
+    load_stats();
 
     view! {
         <div class="glass bg-elevation-2 border border-elevation-2-border shadow-elevation-2 rounded-2xl p-6">
@@ -3744,7 +4072,13 @@ fn BackupSecurityStats() -> impl IntoView {
                 </div>
                 <h3 class="text-lg font-semibold">"Backup Security"</h3>
             </div>
+            {move || stats_error.get().map(|msg| view! {
+                <LoadError message=msg on_retry=Callback::new(move |_| load_stats()) />
+            })}
             {move || {
+                if stats_error.get().is_some() {
+                    return ().into_any();
+                }
                 match stats.get() {
                     None => view! {
                         <div class="space-y-3 animate-pulse">
@@ -3852,29 +4186,39 @@ const WEBSITE_BASE_URL: &str = match option_env!("WEBSITE_BASE_URL") {
 
 #[component]
 fn AccountSection() -> impl IntoView {
-    let (session, set_session) = use_context::<SessionSignal>().unwrap();
-    let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
-    let (_, set_auth_mode) = use_context::<AuthModeSignal>().unwrap();
+    let Some((session, _)) = use_context::<SessionSignal>() else {
+        leptos::logging::error!("AccountSection rendered without SessionSignal context");
+        return ().into_any();
+    };
 
     let (subscription, set_subscription) = signal(Option::<SubscriptionResponse>::None);
+    // Why the plan couldn't be loaded (UX-PAY-02); the plan row offers Retry.
+    let (plan_error, set_plan_error) = signal(Option::<String>::None);
     let (portal_error, set_portal_error) = signal(Option::<String>::None);
+    let (confirm_sign_out, set_confirm_sign_out) = signal(false);
 
-    spawn_local(async move {
-        if let Ok(resp) = tauri_invoke_no_args::<SubscriptionResponse>("get_subscription").await {
-            let _ = set_subscription.try_set(Some(resp));
-        }
-    });
-
-    let on_lock = move |_: leptos::ev::MouseEvent| {
-        set_auth_mode.set(AuthMode::UnlockEncryption);
-        set_phase.set(AppPhase::Auth);
+    let load_plan = move || {
+        let _ = set_plan_error.try_set(None);
+        spawn_local(async move {
+            match tauri_invoke_no_args::<SubscriptionResponse>("get_subscription").await {
+                Ok(resp) => {
+                    let _ = set_subscription.try_set(Some(resp));
+                }
+                Err(e) => {
+                    leptos::logging::warn!("Settings: failed to load subscription: {e}");
+                    let _ = set_plan_error.try_set(Some(e.user_message().to_string()));
+                }
+            }
+        });
     };
+    load_plan();
 
-    let on_logout = move |_: leptos::ev::MouseEvent| {
-        set_session.set(SessionInfo::default());
-        set_auth_mode.set(AuthMode::Login);
-        set_phase.set(AppPhase::Auth);
-    };
+    // D8: locking only asks for the password again, so it needs no confirmation.
+    let session_controls = SessionControls::from_context();
+    let on_lock = move |_: leptos::ev::MouseEvent| session_controls.lock();
+
+    // D8: signing out stops scheduled backups, so ask first.
+    let on_logout = move |_: leptos::ev::MouseEvent| set_confirm_sign_out.set(true);
 
     view! {
         <div class="glass bg-elevation-2 border border-elevation-2-border shadow-elevation-2 rounded-2xl p-6">
@@ -3924,6 +4268,21 @@ fn AccountSection() -> impl IntoView {
                     <div class="flex items-center gap-2">
                         {move || {
                             let Some(sub) = subscription.get() else {
+                                // Unknown plan: never show Free or an upgrade link (UX-PAY-02).
+                                if let Some(detail) = plan_error.get() {
+                                    return view! {
+                                        <span class="text-sm text-warning" role="alert" title=detail>
+                                            {PLAN_UNKNOWN_MESSAGE}" "
+                                            <button
+                                                type="button"
+                                                class="text-sm text-primary-light hover:underline"
+                                                on:click=move |_| load_plan()
+                                            >
+                                                {shared_ui::display::LOAD_ERROR_RETRY_LABEL}
+                                            </button>
+                                        </span>
+                                    }.into_any();
+                                }
                                 return view! { <span class="text-sm text-text-secondary">"\u{2014}"</span> }.into_any();
                             };
                             // Show the effective tier as the plan name so expired/past-period
@@ -3988,7 +4347,10 @@ fn AccountSection() -> impl IntoView {
                                             set_portal_error.set(None);
                                             spawn_local(async move {
                                                 if let Err(e) = tauri_invoke_no_args::<()>("open_billing_portal").await {
-                                                    let _ = set_portal_error.try_set(Some(e.to_string()));
+                                                    let _ = set_portal_error.try_set(Some(format!(
+                                                        "Couldn't open billing. {}",
+                                                        e.user_message()
+                                                    )));
                                                 }
                                             });
                                         }
@@ -4002,7 +4364,19 @@ fn AccountSection() -> impl IntoView {
                 </div>
             </div>
             {move || portal_error.get().map(|e| view! {
-                <p class="mt-2 text-xs text-error">{e}</p>
+                <ErrorAlert message=e class="mt-2 mb-0" />
+            })}
+            {move || confirm_sign_out.get().then(|| view! {
+                <ConfirmDialog
+                    title="Sign out?"
+                    body=SIGN_OUT_CONFIRM_BODY
+                    confirm_label="Sign out"
+                    on_confirm=Callback::new(move |_| {
+                        session_controls.sign_out();
+                        set_confirm_sign_out.set(false);
+                    })
+                    on_cancel=Callback::new(move |_| set_confirm_sign_out.set(false))
+                />
             })}
 
             // Lock & Sign Out actions
@@ -4031,7 +4405,12 @@ fn AccountSection() -> impl IntoView {
             </div>
         </div>
     }
+    .into_any()
 }
+
+/// Body of the "Sign out?" dialog (D8).
+const SIGN_OUT_CONFIRM_BODY: &str =
+    "Scheduled backups stop until you sign in again on this device.";
 
 // ═══════════════════════════════════════════════════════════════════
 // PREFERENCES TAB — Appearance
@@ -4064,6 +4443,8 @@ enum UpdateStatus {
     UpToDate,
     Available(String, Option<String>), // (version, notes)
     Installing,
+    /// `install_update` returned without the app restarting.
+    Installed,
     Error(String),
 }
 
@@ -4082,7 +4463,10 @@ fn UpdateSection() -> impl IntoView {
                     set_status.set(UpdateStatus::UpToDate);
                 }
                 Err(e) => {
-                    set_status.set(UpdateStatus::Error(e.to_string()));
+                    let _ = set_status.try_set(UpdateStatus::Error(format!(
+                        "Couldn't check for updates. {}",
+                        e.user_message()
+                    )));
                 }
             }
         });
@@ -4092,9 +4476,15 @@ fn UpdateSection() -> impl IntoView {
         set_status.set(UpdateStatus::Installing);
         spawn_local(async move {
             match tauri_invoke_no_args::<()>("install_update").await {
-                Ok(_) => {}
+                // Normally the app restarts before this; say what to do if it didn't.
+                Ok(()) => {
+                    let _ = set_status.try_set(UpdateStatus::Installed);
+                }
                 Err(e) => {
-                    set_status.set(UpdateStatus::Error(e.to_string()));
+                    let _ = set_status.try_set(UpdateStatus::Error(format!(
+                        "Couldn't install the update. {}",
+                        e.user_message()
+                    )));
                 }
             }
         });
@@ -4127,7 +4517,7 @@ fn UpdateSection() -> impl IntoView {
                         <div class="flex items-center justify-between">
                             {if status.get() == UpdateStatus::UpToDate {
                                 view! {
-                                    <p class="text-sm text-green-400">"You're up to date."</p>
+                                    <p class="text-sm text-success" role="status">"You're up to date."</p>
                                 }.into_any()
                             } else {
                                 view! { <span /> }.into_any()
@@ -4142,7 +4532,7 @@ fn UpdateSection() -> impl IntoView {
                     }.into_any()
                 }
                 UpdateStatus::Checking => view! {
-                    <div class="flex items-center gap-2 text-sm text-text-secondary">
+                    <div class="flex items-center gap-2 text-sm text-text-secondary" role="status">
                         <span class="w-4 h-4 border-2 border-primary border-t-transparent rounded-full animate-spin inline-block"></span>
                         "Checking for updates..."
                     </div>
@@ -4172,14 +4562,19 @@ fn UpdateSection() -> impl IntoView {
                     </div>
                 }.into_any(),
                 UpdateStatus::Installing => view! {
-                    <div class="flex items-center gap-2 text-sm text-text-secondary">
+                    <div class="flex items-center gap-2 text-sm text-text-secondary" role="status">
                         <span class="w-4 h-4 border-2 border-primary border-t-transparent rounded-full animate-spin inline-block"></span>
                         "Downloading and installing update... The app will restart shortly."
                     </div>
                 }.into_any(),
+                UpdateStatus::Installed => view! {
+                    <p class="text-sm text-success" role="status">
+                        "Update installed. Quit and reopen CloudLess if it doesn't restart by itself."
+                    </p>
+                }.into_any(),
                 UpdateStatus::Error(msg) => view! {
                     <div class="flex items-center justify-between">
-                        <p class="text-sm text-red-400">{msg}</p>
+                        <p class="text-sm text-error" role="alert">{msg}</p>
                         <button
                             class="px-4 py-2 text-sm font-medium rounded-xl border border-border text-text-secondary hover:text-text-primary transition-colors"
                             on:click=move |_| set_status.set(UpdateStatus::Idle)
@@ -4372,7 +4767,7 @@ fn RetentionSettingsSection() -> impl IntoView {
                         </p>
 
                         {move || error.get().map(|e| view! {
-                            <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                            <ErrorAlert message=e class="" />
                         })}
                     </div>
                 }
@@ -4468,7 +4863,7 @@ fn GarbageCollectionSection() -> impl IntoView {
                 })}
 
                 {move || error.get().map(|e| view! {
-                    <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                    <ErrorAlert message=e class="" />
                 })}
             </div>
         </div>
@@ -4528,7 +4923,7 @@ fn GcHistorySection() -> impl IntoView {
 
                 if let Some(e) = error.get() {
                     return view! {
-                        <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                        <ErrorAlert message=e class="" />
                     }.into_any();
                 }
 

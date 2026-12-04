@@ -52,9 +52,22 @@ pub enum RestoreResult {
         total_files: usize,
         total_bytes: u64,
     },
-    /// An error occurred during restore.
+    /// An error occurred during restore that retrying cannot fix (for example an
+    /// integrity or verification failure). The job ends `failed`.
     Failed {
         reason: String,
         file_path: Option<String>,
+    },
+    /// A transport, storage or sign-in error stopped the restore (D6). The job ends
+    /// `interrupted`, so Resume retries the failed file and every file still pending.
+    Interrupted {
+        reason: String,
+        file_path: Option<String>,
+    },
+    /// The user cancelled the restore (D5). The job ends `interrupted` (Resume is
+    /// offered); the file being written is removed, files already restored stay.
+    Cancelled {
+        /// Files fully restored before the cancel took effect.
+        files_completed: usize,
     },
 }

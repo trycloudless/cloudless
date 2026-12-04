@@ -74,8 +74,23 @@ export async function completeSignupWizard(): Promise<{ email: string }> {
   await fillField(Selectors.sourceDirectory, TEST_BACKUP_DIR);
   await submitForm();
 
+  // Step 6: "Start first backup now" / "Later" (D10). Specs start backups
+  // themselves, so finish without one.
+  await finishFirstBackupStepLater();
+
   // Wait for dashboard to load
   await waitForHeading(Headings.dashboard);
 
   return { email };
+}
+
+/**
+ * On the last setup step, after the folder is saved, CloudLess offers
+ * "Start first backup now" or "Later" (D10). Choose "Later" so the spec
+ * decides when the first backup runs.
+ */
+export async function finishFirstBackupStepLater(): Promise<void> {
+  const choice = await $('[data-testid="first-backup-choice"]');
+  await choice.waitForDisplayed({ timeout: 60000 });
+  await clickButton("Later");
 }

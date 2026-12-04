@@ -401,3 +401,76 @@ export function uniqueEmail(): string {
   const rand = Math.random().toString(36).substring(2, 8);
   return `test-${ts}-${rand}@example.com`;
 }
+
+// ── Dialog accessibility helpers (a11y-modals.e2e.ts) ───────────────
+
+/** Selector of an open accessible dialog rendered by shared_ui `Modal`. */
+export const DialogSelector = '[role="dialog"]';
+
+/**
+ * Wait until exactly one accessible dialog is open and return it. Fails loudly
+ * (timeout) if none appears, so a modal that lost its role can't pass silently.
+ */
+export async function waitForDialog(timeout = 10000): Promise<WebdriverIO.Element> {
+  await browser.waitUntil(
+    async () => (await browser.execute((sel: string) => document.querySelectorAll(sel).length, DialogSelector)) === 1,
+    { timeout, timeoutMsg: `Expected exactly one ${DialogSelector} within ${timeout}ms` }
+  );
+  return await $(DialogSelector);
+}
+
+/** Wait until no accessible dialog is open (e.g. after Escape). */
+export async function waitForNoDialog(timeout = 10000): Promise<void> {
+  await browser.waitUntil(
+    async () => (await browser.execute((sel: string) => document.querySelectorAll(sel).length, DialogSelector)) === 0,
+    { timeout, timeoutMsg: `${DialogSelector} was still open after ${timeout}ms` }
+  );
+}
+
+/**
+ * Accessible name of the open dialog, resolved the way assistive technology
+ * does for these dialogs: the text of the `aria-labelledby` targets, else
+ * `aria-label`. Returns "" when neither resolves.
+ */
+export async function dialogAccessibleName(): Promise<string> {
+  return browser.execute((sel: string) => {
+    const dialog = document.querySelector(sel);
+    if (!dialog) return "";
+    const ids = (dialog.getAttribute("aria-labelledby") ?? "").split(/\s+/).filter(Boolean);
+    const fromIds = ids
+      .map((id) => (document.getElementById(id)?.textContent ?? "").trim())
+      .filter(Boolean)
+      .join(" ");
+    if (fromIds) return fromIds;
+    return (dialog.getAttribute("aria-label") ?? "").trim();
+  }, DialogSelector);
+}
+
+/** Whether keyboard focus is currently inside the open dialog. */
+export async function focusIsInsideDialog(): Promise<boolean> {
+  return browser.execute((sel: string) => {
+    const dialog = document.querySelector(sel);
+    const active = document.activeElement;
+    return !!dialog && !!active && dialog.contains(active);
+  }, DialogSelector);
+}
+
+/**
+ * Focus `el` and activate it, as a keyboard user would (focus, then Enter).
+ * Uses JS so it also works for buttons that are visually hidden until hover,
+ * and so the opener definitely holds focus before the dialog opens.
+ */
+export async function focusAndActivate(el: WebdriverIO.Element): Promise<void> {
+  await browser.execute((node: HTMLElement) => {
+    node.focus();
+    node.click();
+  }, el);
+}
+
+/** Whether `el` is the element that currently has keyboard focus. */
+export async function isFocused(el: WebdriverIO.Element): Promise<boolean> {
+  return browser.execute(
+    (node: HTMLElement) => document.activeElement === node,
+    el
+  );
+}

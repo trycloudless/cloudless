@@ -1,4 +1,5 @@
 use api_types::{
+    backup::BACKUP_CANCELLED_MESSAGE,
     backup_config::GetBackupConfigRequest,
     backup_job::{CompleteBackupJobFileRequest, CompleteBackupJobRequest, CreateBackupJobRequest},
     remote_storage::{
@@ -8,7 +9,8 @@ use api_types::{
 };
 use chrono::Utc;
 use tokio::sync::mpsc;
-use tracing::{error, info};
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::{
@@ -43,17 +45,32 @@ pub use api_types::backup::BackupResult;
 ///
 /// The caller receives `BackupResult` events as the backup progresses through
 /// filesystem scanning, candidate detection, and per-file chunk upload.
+///
+/// Cancelling `cancel` stops the backup between files or mid-file (the file in
+/// progress is abandoned and marked failed). Files finished before that stay backed
+/// up; the job is stored as `failed` with [`BACKUP_CANCELLED_MESSAGE`] (never left
+/// running) and the last event is `BackupResult::Cancelled`.
 pub fn start_backup<E: BackupEnv + Send + Sync + 'static>(
     env: E,
     dek: Dek,
     derived_keys: DerivedKeys,
     device_id: Uuid,
     config_id: Uuid,
+    cancel: CancellationToken,
 ) -> mpsc::Receiver<BackupResult> {
     let (tx, rx) = mpsc::channel(32);
 
     tokio::spawn(async move {
-        if let Err(reason) = run_backup(&tx, &env, &dek, &derived_keys, device_id, config_id).await
+        if let Err(reason) = run_backup(
+            &tx,
+            &env,
+            &dek,
+            &derived_keys,
+            device_id,
+            config_id,
+            &cancel,
+        )
+        .await
         {
             error!(config_id = %config_id, error = %reason, "Backup failed");
 
@@ -100,6 +117,7 @@ async fn run_backup<E: BackupEnv + Send + Sync + 'static>(
     derived_keys: &DerivedKeys,
     device_id: Uuid,
     config_id: Uuid,
+    cancel: &CancellationToken,
 ) -> AppResult<()> {
     // Fetch the backup config by ID and decrypt source directory
     let request = GetBackupConfigRequest { id: config_id };
@@ -174,6 +192,16 @@ async fn run_backup<E: BackupEnv + Send + Sync + 'static>(
         return Ok(());
     }
 
+    // Cancelled during the scan: no job has been created yet, so there is nothing
+    // to record on the server.
+    if cancel.is_cancelled() {
+        info!(config_id = %config_id, "Backup cancelled before any file was uploaded");
+        let _ = tx
+            .send(BackupResult::Cancelled { files_completed: 0 })
+            .await;
+        return Ok(());
+    }
+
     let job_response = env
         .backup_job_api()
         .create_job(CreateBackupJobRequest {
@@ -200,6 +228,7 @@ async fn run_backup<E: BackupEnv + Send + Sync + 'static>(
         candidates,
         storage_config,
         cleanup_type,
+        cancel,
     )
     .await
     {
@@ -235,6 +264,7 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
     candidates: Vec<crate::model::backup_candidate::ClientBackupCandidate>,
     storage_config: RemoteStorageConfig,
     cleanup_type: api_types::backup_config::CleanupType,
+    cancel: &CancellationToken,
 ) -> AppResult<()> {
     // Backup each candidate file, skipping already completed ones
     let mut completed_files: usize = 0;
@@ -244,6 +274,11 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
     let mut total_deduplicated_bytes: u64 = 0;
 
     for candidate in &candidates {
+        // Between files: stop before creating the next job file.
+        if cancel.is_cancelled() {
+            finish_cancelled_backup(tx, env, job_id, completed_files).await;
+            return Ok(());
+        }
         let file_size = candidate.size as u64;
 
         let _ = tx
@@ -330,7 +365,40 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
         // a placeholder.
         let mut version_info: Option<(Uuid, u32)> = None;
 
-        while let Some(result) = chunk_rx.recv().await {
+        loop {
+            // `biased`: an already-cancelled token wins over a ready chunk.
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                next = chunk_rx.recv() => Some(next),
+            };
+            let result = match next {
+                Some(Some(result)) => result,
+                Some(None) => break,
+                None => {
+                    // Mid-file cancel: dropping chunk_rx stops backup_file at its next
+                    // send. The partial version is never marked backed up locally, so
+                    // the next backup picks this file up again.
+                    drop(chunk_rx);
+                    if let Err(api_err) = env
+                        .backup_job_api()
+                        .complete_job_file(CompleteBackupJobFileRequest {
+                            id: job_file_id,
+                            uploaded_size: file_uploaded_bytes as i64,
+                            deduplicated_size: file_deduplicated_bytes as i64,
+                            total_chunks: total_chunks as i32,
+                            deduplicated_chunks: file_deduplicated_chunks,
+                            status: "failed".to_string(),
+                            error_message: Some(BACKUP_CANCELLED_MESSAGE.to_string()),
+                        })
+                        .await
+                    {
+                        error!(job_file_id = %job_file_id, error = %api_err, "Failed to mark cancelled job file as failed");
+                    }
+                    finish_cancelled_backup(tx, env, job_id, completed_files).await;
+                    return Ok(());
+                }
+            };
             match result {
                 Ok(BackupFileEvent::VersionCreated {
                     file_version_id,
@@ -500,6 +568,37 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
         .await;
 
     Ok(())
+}
+
+/// Ends a backup job the user cancelled: stores it as `failed` with
+/// [`BACKUP_CANCELLED_MESSAGE`] (there is no `cancelled` status; the UI matches the
+/// message) and sends the final `Cancelled` event. Local cleanup is skipped: it only
+/// runs after a backup that finished.
+async fn finish_cancelled_backup<E: BackupEnv>(
+    tx: &mpsc::Sender<BackupResult>,
+    env: &E,
+    job_id: Uuid,
+    files_completed: usize,
+) {
+    info!(job_id = %job_id, files_completed, "Backup cancelled by user");
+    if let Err(api_err) = env
+        .backup_job_api()
+        .complete_job(CompleteBackupJobRequest {
+            id: job_id,
+            status: "failed".to_string(),
+            error_message: Some(BACKUP_CANCELLED_MESSAGE.to_string()),
+        })
+        .await
+    {
+        error!(job_id = %job_id, error = %api_err, "Failed to mark cancelled backup job as failed");
+    }
+    if tx
+        .send(BackupResult::Cancelled { files_completed })
+        .await
+        .is_err()
+    {
+        warn!(job_id = %job_id, "Backup result channel closed before the cancel was reported");
+    }
 }
 
 #[cfg(test)]
@@ -955,6 +1054,7 @@ mod tests {
             vec![candidate],
             storage_config,
             api_types::backup_config::CleanupType::NoCleanup,
+            &CancellationToken::new(),
         )
         .await;
         drop(tx);
@@ -989,5 +1089,150 @@ mod tests {
             "local index must record the real server-assigned version"
         );
         assert!(entry.synced_at.is_some());
+    }
+
+    /// D5: the user presses Cancel while a backup is running.
+    ///
+    /// Two files are queued. The test plays the UI: as soon as it sees the first
+    /// `FileCompleted` it cancels. Expected:
+    /// - the event stream ends with `Cancelled { files_completed: 1 }`;
+    /// - the job is completed as `failed` with "Cancelled by user" (never left running);
+    /// - file 1 stays backed up in the local index, file 2 does not (so the next
+    ///   backup picks it up again).
+    #[tokio::test]
+    async fn backup_cancelled_after_first_file_ends_failed_with_cancelled_message() {
+        let storage_dir = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let config_id = Uuid::now_v7();
+        let dek = Dek::generate().unwrap();
+        let derived_keys = DerivedKeys::derive(&dek).unwrap();
+        let local_index = SqliteLocalIndex::open_in_memory().await.unwrap();
+
+        // Two source files, each with the local index row a scan would have created.
+        let mut candidates = Vec::new();
+        let mut paths = Vec::new();
+        for name in ["first.txt", "second.txt"] {
+            let path = source_dir.path().join(name);
+            let data = format!("content of {name}");
+            std::fs::write(&path, &data).unwrap();
+            let path_str = path.to_str().unwrap().to_string();
+            local_index
+                .upsert_file(&LocalIndexEntry {
+                    backup_config_id: config_id,
+                    path: path_str.clone(),
+                    size: data.len() as i64,
+                    mtime: Utc::now(),
+                    content_hash: None,
+                    encrypted_name: vec![1],
+                    encrypted_name_nonce: vec![2],
+                    blind_index: vec![3],
+                    remote_file_id: None,
+                    last_backed_up_version: None,
+                    synced_at: None,
+                })
+                .await
+                .unwrap();
+            candidates.push(crate::model::backup_candidate::ClientBackupCandidate {
+                path: path_str.clone(),
+                size: data.len() as i64,
+                mtime: Utc::now(),
+                base_version: None,
+                encrypted_name: vec![1],
+                encrypted_name_nonce: vec![2],
+                blind_index: vec![3],
+                remote_file_id: None,
+            });
+            paths.push(path_str);
+        }
+
+        let backup_job_api = MockBackupJobApi::new();
+        let env = TestEnv {
+            file_version_api: MockFileVersionApi::new(),
+            chunk_api: MockChunkApi,
+            backup_job_api: backup_job_api.clone(),
+            local_index,
+        };
+        let storage_config = RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+            root_path: storage_dir.path().to_str().unwrap().to_string(),
+        });
+
+        // Capacity 1 keeps the engine at most one event ahead of the "UI", so the
+        // cancel lands while file 2 is in progress, not after it finished.
+        let (tx, mut rx) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let ui_cancel = cancel.clone();
+        let ui = async move {
+            let mut events = Vec::new();
+            while let Some(event) = rx.recv().await {
+                if matches!(event, BackupResult::FileCompleted { .. }) {
+                    ui_cancel.cancel();
+                }
+                events.push(event);
+            }
+            events
+        };
+        let engine = async {
+            let result = run_backup_job(
+                &tx,
+                &env,
+                &dek,
+                &derived_keys,
+                Uuid::now_v7(),
+                config_id,
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                candidates,
+                storage_config,
+                api_types::backup_config::CleanupType::NoCleanup,
+                &cancel,
+            )
+            .await;
+            drop(tx);
+            result
+        };
+        let (result, events) = tokio::join!(engine, ui);
+        assert!(result.is_ok(), "a cancel is not an error: {result:?}");
+
+        // The last event is the Cancelled terminal event, counting file 1 only.
+        assert!(
+            matches!(
+                events.last(),
+                Some(BackupResult::Cancelled { files_completed: 1 })
+            ),
+            "expected Cancelled {{ files_completed: 1 }} last, got {:?}",
+            events.last()
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, BackupResult::Completed { .. })),
+            "a cancelled backup must not also report Completed"
+        );
+
+        // The job is ended exactly once, as failed with the cancel message.
+        let jobs = backup_job_api.completed_jobs.lock().unwrap().clone();
+        assert_eq!(jobs.len(), 1, "job must be completed exactly once");
+        assert_eq!(jobs[0].status, "failed");
+        assert_eq!(
+            jobs[0].error_message.as_deref(),
+            Some(BACKUP_CANCELLED_MESSAGE)
+        );
+
+        // File 1 is backed up; file 2 is not, so the next run retries it.
+        let first = env
+            .local_index
+            .get_by_path(config_id, &paths[0])
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first.last_backed_up_version.is_some());
+        let second = env
+            .local_index
+            .get_by_path(config_id, &paths[1])
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(second.last_backed_up_version.is_none());
     }
 }

@@ -22,6 +22,7 @@ use crate::components::common::{
     tauri_invoke_with_args,
 };
 use crate::state::*;
+use shared_ui::dialog::ConfirmDialog;
 use shared_ui::display::LoadError;
 
 /// Arguments for the paginated `list_backed_up_files` Tauri command.
@@ -47,6 +48,64 @@ struct MoveAllVersionsToBinArgs {
 /// Tooltip on the disabled Restore button of a version that isn't complete.
 const INCOMPLETE_VERSION_TITLE: &str =
     "This version isn't fully backed up yet, so it can't be restored";
+
+/// Body of the bulk "Move to Bin?" confirmation (UX-SAFE-06b): how many files
+/// move and that they can be brought back from the Bin.
+pub(crate) fn bulk_bin_confirm_message(count: usize) -> String {
+    let what = if count == 1 {
+        "this file".to_string()
+    } else {
+        format!("these {count} files")
+    };
+    format!(
+        "All versions of {what} will be moved to the Bin. You can restore them from the \
+         Bin until it is emptied."
+    )
+}
+
+/// Result of a bulk Move to Bin (UX-SAFE-06b): "Moved 3 files to the Bin" when
+/// everything moved, otherwise "Moved X of Y to the Bin; Z failed" so a partial
+/// failure is never reported as success.
+pub(crate) fn bulk_result_message(moved: usize, total: usize) -> String {
+    let moved = moved.min(total);
+    if moved == total {
+        let files = if total == 1 {
+            "1 file".to_string()
+        } else {
+            format!("{total} files")
+        };
+        format!("Moved {files} to the Bin")
+    } else {
+        format!(
+            "Moved {moved} of {total} to the Bin; {} failed",
+            total - moved
+        )
+    }
+}
+
+/// Reload the Bin list after a file or version was moved into it, so the count
+/// badge and the Bin view stay accurate. A failure is shown as a toast, because
+/// the action itself succeeded and only the refresh is missing (UX-FAIL-01).
+async fn refresh_bin(config_id: Uuid, bin_files: RwSignal<Vec<BackedUpFile>>) {
+    match tauri_invoke::<_, ListBinVersionsResponse>(
+        "list_bin_versions",
+        "backup_config_id",
+        config_id,
+    )
+    .await
+    {
+        Ok(resp) => {
+            let _ = bin_files.try_set(resp.files);
+        }
+        Err(e) => {
+            leptos::logging::error!("Failed to reload the bin: {}", e);
+            show_error_toast(format!(
+                "Moved to the Bin, but couldn't refresh the Bin list. {}",
+                e.user_message()
+            ));
+        }
+    }
+}
 
 fn format_size(bytes: i64) -> String {
     shared_ui::utils::format_bytes(bytes as u64)
@@ -148,35 +207,35 @@ fn file_type_icon(filename: &str) -> &'static str {
         .to_ascii_lowercase();
     match ext.as_str() {
         "pdf" => {
-            r#"<svg class="w-4 h-4 text-red-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>"#
+            r#"<svg class="w-4 h-4 text-error flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>"#
         }
         "jpg" | "jpeg" | "png" | "gif" | "svg" | "webp" | "bmp" | "ico" | "heic" => {
-            r#"<svg class="w-4 h-4 text-blue-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>"#
+            r#"<svg class="w-4 h-4 text-info flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>"#
         }
         "mp4" | "mov" | "avi" | "mkv" | "webm" => {
-            r#"<svg class="w-4 h-4 text-purple-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="2" y1="7" x2="7" y2="7"/><line x1="2" y1="17" x2="7" y2="17"/><line x1="17" y1="7" x2="22" y2="7"/><line x1="17" y1="17" x2="22" y2="17"/></svg>"#
+            r#"<svg class="w-4 h-4 text-primary-light flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="2" y1="7" x2="7" y2="7"/><line x1="2" y1="17" x2="7" y2="17"/><line x1="17" y1="7" x2="22" y2="7"/><line x1="17" y1="17" x2="22" y2="17"/></svg>"#
         }
         "mp3" | "wav" | "flac" | "aac" | "ogg" => {
-            r#"<svg class="w-4 h-4 text-pink-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>"#
+            r#"<svg class="w-4 h-4 text-primary flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>"#
         }
         "zip" | "tar" | "gz" | "rar" | "7z" | "bz2" | "xz" => {
-            r#"<svg class="w-4 h-4 text-yellow-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 00-1-1.73l-7-4a2 2 0 00-2 0l-7 4A2 2 0 003 8v8a2 2 0 001 1.73l7 4a2 2 0 002 0l7-4A2 2 0 0021 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>"#
+            r#"<svg class="w-4 h-4 text-warning flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 00-1-1.73l-7-4a2 2 0 00-2 0l-7 4A2 2 0 003 8v8a2 2 0 001 1.73l7 4a2 2 0 002 0l7-4A2 2 0 0021 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>"#
         }
         "rs" | "js" | "ts" | "tsx" | "jsx" | "py" | "go" | "java" | "c" | "cpp" | "h" | "hpp"
         | "html" | "css" | "scss" | "sh" | "rb" | "swift" | "kt" => {
-            r#"<svg class="w-4 h-4 text-green-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>"#
+            r#"<svg class="w-4 h-4 text-success flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>"#
         }
         "json" | "yaml" | "yml" | "toml" | "xml" | "csv" | "ini" | "env" => {
-            r#"<svg class="w-4 h-4 text-cyan-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><circle cx="10" cy="13" r="2"/><path d="M20 17l-2-2"/></svg>"#
+            r#"<svg class="w-4 h-4 text-info flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><circle cx="10" cy="13" r="2"/><path d="M20 17l-2-2"/></svg>"#
         }
         "doc" | "docx" | "txt" | "rtf" | "md" | "odt" => {
-            r#"<svg class="w-4 h-4 text-blue-300 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><line x1="10" y1="9" x2="8" y2="9"/></svg>"#
+            r#"<svg class="w-4 h-4 text-primary-light flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><line x1="10" y1="9" x2="8" y2="9"/></svg>"#
         }
         "xls" | "xlsx" | "ods" => {
-            r#"<svg class="w-4 h-4 text-emerald-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><rect x="8" y="12" width="8" height="6"/><line x1="12" y1="12" x2="12" y2="18"/><line x1="8" y1="15" x2="16" y2="15"/></svg>"#
+            r#"<svg class="w-4 h-4 text-accent flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><rect x="8" y="12" width="8" height="6"/><line x1="12" y1="12" x2="12" y2="18"/><line x1="8" y1="15" x2="16" y2="15"/></svg>"#
         }
         "ppt" | "pptx" | "odp" => {
-            r#"<svg class="w-4 h-4 text-orange-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><rect x="8" y="12" width="8" height="6" rx="1"/></svg>"#
+            r#"<svg class="w-4 h-4 text-warning flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><rect x="8" y="12" width="8" height="6" rx="1"/></svg>"#
         }
         _ => {
             r#"<svg class="w-4 h-4 text-text-secondary flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>"#
@@ -300,32 +359,130 @@ pub fn FilesView() -> impl IntoView {
 // RESTORE PROGRESS BANNER
 // ═══════════════════════════════════════════════════════════════════
 
+/// "1 file" / "N files", for restore messages.
+fn files_word(n: usize) -> String {
+    if n == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{n} files")
+    }
+}
+
+/// Text of the restore progress banner, from the progress state (UX-SAFE-04,
+/// D5, D6). Uses `RestoreProgress.outcome` instead of matching the phase string.
+/// Returns `None` when nothing should be shown (no restore running or finished).
+pub(crate) fn restore_progress_label(rp: &RestoreProgress) -> Option<String> {
+    if rp.is_running {
+        // Hide "0 / 0 files" until the engine has reported the total.
+        return Some(if rp.total_files > 0 {
+            format!(
+                "Restore: {} — {} / {} files",
+                rp.phase, rp.completed_files, rp.total_files
+            )
+        } else {
+            format!("Restore: {}", rp.phase)
+        });
+    }
+    match rp.outcome.as_ref()? {
+        RestoreOutcome::Succeeded => Some(format!(
+            "Restore completed — {}",
+            files_word(rp.total_files)
+        )),
+        RestoreOutcome::Cancelled => Some(format!(
+            "Restore cancelled. {} restored; you can resume it.",
+            files_word(rp.completed_files)
+        )),
+        RestoreOutcome::Interrupted(reason) => Some(format!(
+            "Restore stopped: {reason}. {} restored; you can resume it.",
+            files_word(rp.completed_files)
+        )),
+        RestoreOutcome::Failed(reason) => Some(format!("Restore failed: {reason}")),
+    }
+}
+
+/// Whether a stopped restore was caused by expired storage sign-in, so the banner
+/// offers "Reconnect Storage". Matches the engine's reason text for that error.
+fn restore_needs_reconnect(rp: &RestoreProgress) -> bool {
+    rp.outcome
+        .as_ref()
+        .and_then(RestoreOutcome::reason)
+        .is_some_and(|r| r.contains("Auth token expired"))
+}
+
+/// Progress and outcome of the current/last restore, with "Cancel restore" while
+/// it runs (D5). A cancelled or interrupted restore is shown as resumable, not as
+/// a failure; the interrupted-restore banner above it offers Resume.
 #[component]
 fn RestoreProgressBanner() -> impl IntoView {
-    let (restore_progress, set_restore_progress) = use_context::<RestoreProgressSignal>().unwrap();
-    let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
-    let (_, set_settings_tab) = use_context::<SettingsTabSignal>().unwrap();
-
-    move || {
-        let rp = restore_progress.get();
-        if !rp.is_running && rp.phase != "Completed" && !rp.phase.starts_with("Failed") {
-            return ().into_any();
+    let Some((restore_progress, set_restore_progress)) = use_context::<RestoreProgressSignal>()
+    else {
+        leptos::logging::error!("RestoreProgressBanner: RestoreProgressSignal context missing");
+        return ().into_any();
+    };
+    let Some((_, set_phase)) = use_context::<PhaseSignal>() else {
+        leptos::logging::error!("RestoreProgressBanner: PhaseSignal context missing");
+        return ().into_any();
+    };
+    let Some((_, set_settings_tab)) = use_context::<SettingsTabSignal>() else {
+        leptos::logging::error!("RestoreProgressBanner: SettingsTabSignal context missing");
+        return ().into_any();
+    };
+    // True from the Cancel click until the restore stops (or the call fails).
+    let cancelling = RwSignal::new(false);
+    Effect::new(move |_| {
+        if !restore_progress.with(|rp| rp.is_running) {
+            cancelling.set(false);
         }
+    });
 
-        let is_failed = rp.phase.starts_with("Failed");
-        let is_auth_error = rp.phase.contains("Auth token expired");
-        let is_completed = rp.phase == "Completed";
+    // Ask the engine to stop. The outcome arrives through the restore events
+    // (`RestoreResult::Cancelled`), so only failures are handled here.
+    let cancel_restore = move |_| {
+        cancelling.set(true);
+        spawn_local(async move {
+            match tauri_invoke_no_args::<bool>("cancel_restore_command").await {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = cancelling.try_set(false);
+                    show_toast(
+                        shared_ui::display::ToastTone::Info,
+                        "The restore had already finished.",
+                    );
+                }
+                Err(e) => {
+                    let _ = cancelling.try_set(false);
+                    show_error_toast(format!("Couldn't cancel the restore. {}", e.user_message()));
+                }
+            }
+        });
+    };
 
-        let banner_class = if is_failed {
+    (move || {
+        let rp = restore_progress.get();
+        let Some(label) = restore_progress_label(&rp) else {
+            return ().into_any();
+        };
+
+        let outcome = rp.outcome.clone();
+        let is_error = matches!(outcome, Some(RestoreOutcome::Failed(_)));
+        let is_resumable = outcome.as_ref().is_some_and(RestoreOutcome::is_resumable);
+        let is_completed = outcome == Some(RestoreOutcome::Succeeded);
+        let is_auth_error = restore_needs_reconnect(&rp);
+
+        let banner_class = if is_error {
             "flex flex-col gap-2 bg-error-tint border border-error-border rounded-xl p-3 mb-4"
+        } else if is_resumable {
+            "flex flex-col gap-2 bg-warning-tint border border-warning-border rounded-xl p-3 mb-4"
         } else if is_completed {
             "flex flex-col gap-2 bg-success-tint border border-success rounded-xl p-3 mb-4"
         } else {
             "flex flex-col gap-2 glass bg-elevation-1 border border-elevation-1-border rounded-xl p-3 mb-4"
         };
 
-        let icon_class = if is_failed {
+        let icon_class = if is_error {
             "w-4 h-4 text-error flex-shrink-0"
+        } else if is_resumable {
+            "w-4 h-4 text-warning flex-shrink-0"
         } else if is_completed {
             "w-4 h-4 text-success flex-shrink-0"
         } else {
@@ -338,38 +495,45 @@ fn RestoreProgressBanner() -> impl IntoView {
             0.0
         };
 
+        let label_title = label.clone();
         view! {
-            <div class=banner_class>
-                <div class="flex items-center justify-between">
+            <div class=banner_class data-testid="restore-progress-banner">
+                <div class="flex items-center justify-between gap-2">
                     <div class="flex items-center gap-2 min-w-0">
-                        <svg class=icon_class fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <svg class=icon_class fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                                 d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
                         </svg>
-                        <span class="text-sm font-medium truncate">
-                            {if is_completed {
-                                format!("Restore completed — {} files", rp.total_files)
-                            } else if is_failed {
-                                rp.phase.clone()
-                            } else {
-                                format!("Restore: {} — {} / {} files", rp.phase, rp.completed_files, rp.total_files)
-                            }}
+                        <span class="text-sm font-medium truncate" role="status" title=label_title>
+                            {label}
                         </span>
                     </div>
-                    {if is_completed || is_failed {
+                    {if rp.is_running {
                         view! {
                             <button
+                                type="button"
+                                class="ml-2 px-3 py-1 text-xs font-medium rounded-lg border border-border text-text-secondary hover:text-text-primary hover:bg-bg flex-shrink-0 disabled:opacity-50"
+                                data-testid="cancel-restore-button"
+                                disabled=move || cancelling.get()
+                                on:click=cancel_restore
+                            >
+                                {move || if cancelling.get() { "Cancelling..." } else { "Cancel restore" }}
+                            </button>
+                        }.into_any()
+                    } else {
+                        view! {
+                            <button
+                                type="button"
                                 class="ml-2 text-text-secondary hover:text-text-primary flex-shrink-0"
                                 title="Dismiss"
+                                aria-label="Dismiss"
                                 on:click=move |_| set_restore_progress.set(RestoreProgress::default())
                             >
-                                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
                                 </svg>
                             </button>
                         }.into_any()
-                    } else {
-                        ().into_any()
                     }}
                 </div>
 
@@ -380,6 +544,7 @@ fn RestoreProgressBanner() -> impl IntoView {
                                 "Storage authorization expired."
                             </p>
                             <button
+                                type="button"
                                 class="text-xs font-medium text-primary-light hover:text-primary bg-primary-tint px-3 py-1 rounded-lg transition-colors flex-shrink-0"
                                 on:click=move |_| {
                                     set_settings_tab.set("infrastructure");
@@ -416,7 +581,8 @@ fn RestoreProgressBanner() -> impl IntoView {
                 }}
             </div>
         }.into_any()
-    }
+    })
+    .into_any()
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -425,8 +591,14 @@ fn RestoreProgressBanner() -> impl IntoView {
 
 #[component]
 fn FileBrowser() -> impl IntoView {
-    let (session, _) = use_context::<SessionSignal>().unwrap();
-    let is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
+    let Some((session, _)) = use_context::<SessionSignal>() else {
+        leptos::logging::error!("FileBrowser: SessionSignal context missing");
+        return ().into_any();
+    };
+    let Some(is_unlocked) = use_context::<IsUnlockedSignal>() else {
+        leptos::logging::error!("FileBrowser: IsUnlockedSignal context missing");
+        return ().into_any();
+    };
     let configs: RwSignal<LoadState<Vec<DecryptedBackupConfigWithRemoteStorage>>> =
         RwSignal::new(LoadState::Loading);
     let selected_config: RwSignal<Option<DecryptedBackupConfigWithRemoteStorage>> =
@@ -437,6 +609,10 @@ fn FileBrowser() -> impl IntoView {
     // file list itself stays in `files` because later pages are appended to it.
     let files_load: RwSignal<LoadState<()>> = RwSignal::new(LoadState::Ready(()));
     let loading_more: RwSignal<bool> = RwSignal::new(false);
+    // Error from loading a later page ("Load More" or the folder-view auto-fetch).
+    // Shown in the pagination footer with Retry, so a cut-short list is never
+    // mistaken for the whole backup (GAP 2).
+    let page_error: RwSignal<Option<String>> = RwSignal::new(None);
     let next_cursor: RwSignal<Option<Vec<u8>>> = RwSignal::new(None);
     let has_more: RwSignal<bool> = RwSignal::new(false);
     let total_files: RwSignal<Option<i64>> = RwSignal::new(None);
@@ -462,7 +638,7 @@ fn FileBrowser() -> impl IntoView {
             )
             .await;
             if let Err(e) = &result {
-                leptos::logging::warn!("FileBrowser: failed to load configs: {}", e);
+                leptos::logging::error!("FileBrowser: failed to load configs: {}", e);
             }
             let _ =
                 configs.try_set(LoadState::from_result(result.map_err(|e| {
@@ -486,6 +662,7 @@ fn FileBrowser() -> impl IntoView {
         next_cursor.set(None);
         has_more.set(false);
         total_files.set(None);
+        page_error.set(None);
         search_query.set(String::new());
         selected_file_ids.set(BTreeSet::new());
 
@@ -508,7 +685,7 @@ fn FileBrowser() -> impl IntoView {
                     files.set(resp.files);
                 }
                 Err(e) => {
-                    leptos::logging::warn!("Failed to load files: {}", e);
+                    leptos::logging::error!("Failed to load files: {}", e);
                     files_load.set(LoadState::Failed(format!(
                         "Couldn't load the files in this backup. {}",
                         e.user_message()
@@ -528,7 +705,7 @@ fn FileBrowser() -> impl IntoView {
                     bin_files.set(resp.files);
                 }
                 Err(e) => {
-                    leptos::logging::warn!("Failed to load bin files: {}", e);
+                    leptos::logging::error!("Failed to load bin files: {}", e);
                     files_load.set(LoadState::Failed(format!(
                         "Couldn't load the bin for this backup. {}",
                         e.user_message()
@@ -543,7 +720,10 @@ fn FileBrowser() -> impl IntoView {
     // When the user clicks a config in the system tray, the navigate-to-config
     // event sets TrayNavSignal. This effect fires when configs loads and
     // auto-selects the target config, then clears the signal.
-    let tray_nav = use_context::<TrayNavSignal>().unwrap();
+    let Some(tray_nav) = use_context::<TrayNavSignal>() else {
+        leptos::logging::error!("FileBrowser: TrayNavSignal context missing");
+        return ().into_any();
+    };
     Effect::new(move || {
         let Some(current_configs) = configs.get().ready().cloned() else {
             return;
@@ -570,6 +750,7 @@ fn FileBrowser() -> impl IntoView {
         next_cursor.set(None);
         has_more.set(false);
         total_files.set(None);
+        page_error.set(None);
         search_query.set(String::new());
         view_mode.set(ViewMode::List);
         selected_file_ids.set(BTreeSet::new());
@@ -587,11 +768,9 @@ fn FileBrowser() -> impl IntoView {
     // Uses a larger page size (200) for efficiency.
     let auto_fetching: RwSignal<bool> = RwSignal::new(false);
 
-    Effect::new(move || {
-        let mode = view_mode.get();
-        if mode != ViewMode::Folder {
-            return;
-        }
+    // Fetch every remaining page (folder view needs the whole tree). A failure
+    // stops the loop and is shown in the footer with Retry, which calls this again.
+    let start_auto_fetch = Callback::new(move |()| {
         // Only trigger if there are more pages to load
         if !has_more.get_untracked() || auto_fetching.get_untracked() {
             return;
@@ -601,6 +780,7 @@ fn FileBrowser() -> impl IntoView {
             None => return,
         };
         auto_fetching.set(true);
+        page_error.set(None);
         spawn_local(async move {
             let mut current_cursor = next_cursor.get_untracked();
             loop {
@@ -616,24 +796,35 @@ fn FileBrowser() -> impl IntoView {
                 .await
                 {
                     Ok(resp) => {
-                        has_more.set(resp.has_more);
-                        next_cursor.set(resp.next_cursor.clone());
-                        files.update(|f| f.extend(resp.files));
+                        let _ = has_more.try_set(resp.has_more);
+                        let _ = next_cursor.try_set(resp.next_cursor.clone());
+                        let _ = files.try_update(|f| f.extend(resp.files));
                         if !resp.has_more {
                             break;
                         }
                         current_cursor = resp.next_cursor;
                     }
                     Err(e) => {
-                        leptos::logging::warn!("Auto-fetch failed: {}", e);
+                        leptos::logging::error!("Auto-fetch failed: {}", e);
+                        let _ = page_error.try_set(Some(format!(
+                            "Couldn't load the rest of the files, so the folder view is incomplete. {}",
+                            e.user_message()
+                        )));
                         break;
                     }
                 }
             }
-            auto_fetching.set(false);
+            let _ = auto_fetching.try_set(false);
         });
     });
 
+    Effect::new(move || {
+        if view_mode.get() == ViewMode::Folder {
+            start_auto_fetch.run(());
+        }
+    });
+
+    // Load the next page of the list ("Load More"); failures go to `page_error`.
     let on_load_more = Callback::new(move |()| {
         let cursor = next_cursor.get_untracked();
         if cursor.is_none() || loading_more.get_untracked() {
@@ -645,6 +836,7 @@ fn FileBrowser() -> impl IntoView {
         };
 
         loading_more.set(true);
+        page_error.set(None);
         spawn_local(async move {
             let args = ListFilesArgs {
                 backup_config_id: config_id,
@@ -658,17 +850,31 @@ fn FileBrowser() -> impl IntoView {
             .await
             {
                 Ok(resp) => {
-                    has_more.set(resp.has_more);
-                    next_cursor.set(resp.next_cursor);
+                    let _ = has_more.try_set(resp.has_more);
+                    let _ = next_cursor.try_set(resp.next_cursor);
                     // Append to existing files
-                    files.update(|f| f.extend(resp.files));
+                    let _ = files.try_update(|f| f.extend(resp.files));
                 }
                 Err(e) => {
-                    leptos::logging::warn!("Failed to load more files: {}", e);
+                    leptos::logging::error!("Failed to load more files: {}", e);
+                    let _ = page_error.try_set(Some(format!(
+                        "Couldn't load more files. {}",
+                        e.user_message()
+                    )));
                 }
             }
-            loading_more.set(false);
+            let _ = loading_more.try_set(false);
         });
+    });
+
+    // Retry for a failed page load: folder view re-runs the auto-fetch, the list
+    // view loads the next page again.
+    let on_retry_page = Callback::new(move |()| {
+        if view_mode.get_untracked() == ViewMode::Folder {
+            start_auto_fetch.run(());
+        } else {
+            on_load_more.run(());
+        }
     });
 
     view! {
@@ -752,6 +958,8 @@ fn FileBrowser() -> impl IntoView {
                             total_files=total_files
                             on_back=on_back
                             on_load_more=on_load_more
+                            page_error=page_error
+                            on_retry_page=on_retry_page
                             selected_file_ids=selected_file_ids
                             bulk_op_pending=bulk_op_pending
                         />
@@ -762,6 +970,7 @@ fn FileBrowser() -> impl IntoView {
             }}
         </div>
     }
+    .into_any()
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -776,9 +985,12 @@ fn ConfigGrid(
     /// Reload the configs after a failed load.
     on_retry: Callback<()>,
 ) -> impl IntoView {
-    let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
+    let Some((_, set_phase)) = use_context::<PhaseSignal>() else {
+        leptos::logging::error!("ConfigGrid: PhaseSignal context missing");
+        return ().into_any();
+    };
 
-    move || {
+    (move || {
         let physical_device_id = session.get().physical_device_id.clone();
         let all = match configs.get() {
             LoadState::Loading => return view! { <LoadingSkeleton /> }.into_any(),
@@ -854,7 +1066,8 @@ fn ConfigGrid(
                 }).collect_view()}
             </div>
         }.into_any()
-    }
+    })
+    .into_any()
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -898,6 +1111,8 @@ fn FileListView(
     total_files: RwSignal<Option<i64>>,
     on_back: Callback<()>,
     on_load_more: Callback<()>,
+    page_error: RwSignal<Option<String>>,
+    on_retry_page: Callback<()>,
     selected_file_ids: RwSignal<BTreeSet<Uuid>>,
     bulk_op_pending: RwSignal<bool>,
 ) -> impl IntoView {
@@ -1085,6 +1300,8 @@ fn FileListView(
             has_more=has_more
             total_files=total_files
             on_load_more=on_load_more
+            page_error=page_error
+            on_retry_page=on_retry_page
         />
     }
 }
@@ -1143,9 +1360,9 @@ fn FileListHeader(
                         class=move || {
                             let bin_count = bin_files.get().len();
                             let base = if view_mode.get() == ViewMode::Bin {
-                                "px-3 py-1 rounded-md text-sm font-medium bg-red-500/80 text-white transition-all"
+                                "px-3 py-1 rounded-md text-sm font-medium bg-error text-white transition-all"
                             } else if bin_count > 0 {
-                                "px-3 py-1 rounded-md text-sm font-medium text-red-400 hover:text-red-300 transition-all"
+                                "px-3 py-1 rounded-md text-sm font-medium text-error hover:opacity-80 transition-all"
                             } else {
                                 "px-3 py-1 rounded-md text-sm font-medium text-text-secondary hover:text-text-primary transition-all"
                             };
@@ -1314,11 +1531,16 @@ fn BulkActionBar(
         }
     };
 
-    // Calls `move_all_versions_to_bin` once per selected file sequentially.
-    // Files are removed from the main list and the bin is reloaded on success.
-    let on_move_to_bin = move |_| {
-        let ids: Vec<Uuid> = selected_file_ids.get().into_iter().collect();
-        let all_files = files.get();
+    // Whether the "Move N files to the Bin?" confirmation is open (UX-SAFE-06b).
+    let confirm_bin = RwSignal::new(false);
+
+    // After confirmation: calls `move_all_versions_to_bin` once per selected file,
+    // sequentially. Moved files leave the list and the selection; failed ones stay
+    // selected so the user can retry them. The result is reported in a toast.
+    let move_selected_to_bin = Callback::new(move |()| {
+        confirm_bin.set(false);
+        let ids: Vec<Uuid> = selected_file_ids.get_untracked().into_iter().collect();
+        let all_files = files.get_untracked();
         // Collect (file_id, blind_index) for each selected file that exists in the loaded list.
         let targets: Vec<(Uuid, Vec<u8>)> = ids
             .iter()
@@ -1336,7 +1558,9 @@ fn BulkActionBar(
 
         bulk_op_pending.set(true);
         spawn_local(async move {
-            let mut deleted_ids: Vec<Uuid> = Vec::new();
+            let total = targets.len();
+            let mut moved_ids: Vec<Uuid> = Vec::new();
+            let mut first_error: Option<String> = None;
             for (file_id, blind_index) in targets {
                 match tauri_invoke_with_args::<_, ()>(
                     "move_all_versions_to_bin",
@@ -1347,30 +1571,34 @@ fn BulkActionBar(
                 )
                 .await
                 {
-                    Ok(()) => deleted_ids.push(file_id),
+                    Ok(()) => moved_ids.push(file_id),
                     Err(e) => {
-                        leptos::logging::warn!("Bulk move to bin failed for {}: {}", file_id, e)
+                        leptos::logging::error!("Bulk move to bin failed for {}: {}", file_id, e);
+                        first_error.get_or_insert_with(|| e.user_message().to_string());
                     }
                 }
             }
 
-            if !deleted_ids.is_empty() {
-                files.update(|f| f.retain(|file| !deleted_ids.contains(&file.file_id)));
-                // Reload bin so the count badge and bin view stay accurate.
-                if let Ok(resp) = tauri_invoke::<_, ListBinVersionsResponse>(
-                    "list_bin_versions",
-                    "backup_config_id",
-                    config_id,
-                )
-                .await
-                {
-                    bin_files.set(resp.files);
-                }
+            let moved = moved_ids.len();
+            if moved > 0 {
+                let _ = files.try_update(|f| f.retain(|file| !moved_ids.contains(&file.file_id)));
+                // Deselect only what moved; failures stay selected for a retry.
+                let _ = selected_file_ids.try_update(|s| s.retain(|id| !moved_ids.contains(id)));
             }
-            selected_file_ids.set(BTreeSet::new());
-            bulk_op_pending.set(false);
+
+            let message = bulk_result_message(moved, total);
+            match first_error {
+                Some(reason) => show_error_toast(format!("{message}. {reason}")),
+                None => show_toast(shared_ui::display::ToastTone::Success, message),
+            }
+
+            if moved > 0 {
+                // Reload bin so the count badge and bin view stay accurate.
+                refresh_bin(config_id, bin_files).await;
+            }
+            let _ = bulk_op_pending.try_set(false);
         });
-    };
+    });
 
     view! {
         <div
@@ -1394,10 +1622,10 @@ fn BulkActionBar(
                 </button>
                 // Move all versions of each selected file to the bin
                 <button
-                    class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-red-400 hover:bg-red-500/10 transition-colors text-xs font-medium disabled:opacity-50 disabled:cursor-not-allowed"
+                    class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-error hover:bg-error-tint transition-colors text-xs font-medium disabled:opacity-50 disabled:cursor-not-allowed"
                     data-testid="bulk-move-to-bin-button"
                     disabled=move || bulk_op_pending.get()
-                    on:click=on_move_to_bin
+                    on:click=move |_| confirm_bin.set(true)
                 >
                     <svg class="w-3.5 h-3.5 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <polyline points="3 6 5 6 21 6"/>
@@ -1415,6 +1643,17 @@ fn BulkActionBar(
                     "Clear"
                 </button>
             </div>
+            {move || confirm_bin.get().then(|| view! {
+                <ConfirmDialog
+                    title="Move to Bin?"
+                    body=bulk_bin_confirm_message(selected_file_ids.get_untracked().len())
+                    confirm_label="Move to Bin"
+                    destructive=true
+                    busy=bulk_op_pending
+                    on_confirm=move_selected_to_bin
+                    on_cancel=Callback::new(move |()| confirm_bin.set(false))
+                />
+            })}
         </div>
     }
 }
@@ -1501,7 +1740,8 @@ fn FileListTableDesktop(
                                 }
                                 on:change=move |ev| {
                                     use wasm_bindgen::JsCast;
-                                    let checked = ev.target().unwrap()
+                                    let Some(target) = ev.target() else { return; };
+                                    let checked = target
                                         .unchecked_into::<web_sys::HtmlInputElement>()
                                         .checked();
                                     if checked {
@@ -1839,11 +2079,19 @@ fn PaginationFooter(
     has_more: RwSignal<bool>,
     total_files: RwSignal<Option<i64>>,
     on_load_more: Callback<()>,
+    /// Error from the last page load, shown with Retry.
+    page_error: RwSignal<Option<String>>,
+    on_retry_page: Callback<()>,
 ) -> impl IntoView {
     view! {
         <div class="mt-4 flex flex-col items-center gap-3">
+            {move || page_error.get().map(|message| view! {
+                <div class="w-full px-4">
+                    <LoadError message=message on_retry=on_retry_page />
+                </div>
+            })}
             // File count status
-            <div class="text-xs text-text-secondary">
+            <div class="text-xs text-text-secondary" role="status">
                 {move || {
                     let loaded = files.get().len();
                     let fetching = auto_fetching.get();
@@ -1861,7 +2109,7 @@ fn PaginationFooter(
 
             // Load more button (hidden during auto-fetch)
             {move || {
-                if has_more.get() && !auto_fetching.get() {
+                if has_more.get() && !auto_fetching.get() && page_error.get().is_none() {
                     view! {
                         <button
                             class="px-6 py-2.5 border border-border text-text-secondary rounded-xl text-sm font-medium hover:bg-surface hover:text-text-primary transition-all disabled:opacity-50"
@@ -1912,6 +2160,38 @@ fn VersionRow(
     }
 }
 
+/// Move one version to the Bin, then drop it from the file list and refresh the
+/// Bin. Shared by the desktop and mobile rows. Failures are shown as a toast
+/// (UX-FAIL-01); `deleting` drives the button's busy state.
+async fn move_version_to_bin(
+    version_id: Uuid,
+    config_id: Uuid,
+    files: RwSignal<Vec<BackedUpFile>>,
+    bin_files: RwSignal<Vec<BackedUpFile>>,
+    deleting: RwSignal<bool>,
+) {
+    match tauri_invoke::<_, ()>("move_version_to_bin", "version_id", version_id).await {
+        Ok(()) => {
+            // Remove the version; a file with no versions left leaves the list.
+            let _ = files.try_update(|f| {
+                for file in f.iter_mut() {
+                    file.versions.retain(|v| v.version_id != version_id);
+                }
+                f.retain(|file| !file.versions.is_empty());
+            });
+            refresh_bin(config_id, bin_files).await;
+        }
+        Err(e) => {
+            leptos::logging::error!("Failed to move to bin: {}", e);
+            show_error_toast(format!(
+                "Couldn't move this version to the Bin. {}",
+                e.user_message()
+            ));
+        }
+    }
+    let _ = deleting.try_set(false);
+}
+
 #[component]
 fn VersionRowDesktop(
     v: FileVersionSummary,
@@ -1940,7 +2220,7 @@ fn VersionRowDesktop(
             <span class="truncate flex-1">{v_status}</span>
             <span class="flex-shrink-0 w-36 text-right">{v_date}</span>
             <button
-                class="flex-shrink-0 flex items-center gap-1 px-2 py-1 rounded-lg text-accent opacity-0 group-hover:opacity-100 hover:bg-accent-tint transition-all text-xs font-medium disabled:cursor-not-allowed disabled:text-text-secondary disabled:hover:bg-transparent"
+                class="flex-shrink-0 flex items-center gap-1 px-2 py-1 rounded-lg text-accent opacity-0 group-hover:opacity-100 focus-visible:opacity-100 group-focus-within:opacity-100 hover:bg-accent-tint transition-all text-xs font-medium disabled:cursor-not-allowed disabled:text-text-secondary disabled:hover:bg-transparent"
                 style="min-height: 26px"
                 data-testid="version-restore-button"
                 disabled=!restorable
@@ -1962,33 +2242,14 @@ fn VersionRowDesktop(
                 "Restore"
             </button>
             <button
-                class="flex-shrink-0 flex items-center gap-1 px-2 py-1 rounded-lg text-red-400 opacity-0 group-hover:opacity-100 hover:bg-red-500/10 transition-all text-xs font-medium"
+                class="flex-shrink-0 flex items-center gap-1 px-2 py-1 rounded-lg text-error opacity-0 group-hover:opacity-100 focus-visible:opacity-100 group-focus-within:opacity-100 hover:bg-error-tint transition-all text-xs font-medium"
+                aria-label=format!("Move version {} to Bin", version)
                 style="min-height: 26px"
                 disabled=move || deleting.get()
                 on:click=move |ev: leptos::ev::MouseEvent| {
                     ev.stop_propagation();
                     deleting.set(true);
-                    spawn_local(async move {
-                        match tauri_invoke::<_, ()>("move_version_to_bin", "version_id", version_id).await {
-                            Ok(()) => {
-                                // Remove version from files signal
-                                files.update(|f| {
-                                    for file in f.iter_mut() {
-                                        file.versions.retain(|v| v.version_id != version_id);
-                                    }
-                                    f.retain(|file| !file.versions.is_empty());
-                                });
-                                // Reload bin count
-                                if let Ok(resp) = tauri_invoke::<_, ListBinVersionsResponse>("list_bin_versions", "backup_config_id", config_id).await {
-                                    bin_files.set(resp.files);
-                                }
-                            }
-                            Err(e) => {
-                                leptos::logging::warn!("Failed to move to bin: {}", e);
-                            }
-                        }
-                        deleting.set(false);
-                    });
+                    spawn_local(move_version_to_bin(version_id, config_id, files, bin_files, deleting));
                 }
             >
                 <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -2050,30 +2311,13 @@ fn VersionRowMobile(
                         </svg>
                     </button>
                     <button
-                        class="flex-shrink-0 w-10 h-10 flex items-center justify-center rounded-lg text-red-400 hover:bg-red-500/10 transition-colors"
+                        class="flex-shrink-0 w-10 h-10 flex items-center justify-center rounded-lg text-error hover:bg-error-tint transition-colors"
+                        aria-label=format!("Move version {} to Bin", version)
                         disabled=move || deleting.get()
                         on:click=move |ev: leptos::ev::MouseEvent| {
                             ev.stop_propagation();
                             deleting.set(true);
-                            spawn_local(async move {
-                                match tauri_invoke::<_, ()>("move_version_to_bin", "version_id", version_id).await {
-                                    Ok(()) => {
-                                        files.update(|f| {
-                                            for file in f.iter_mut() {
-                                                file.versions.retain(|v| v.version_id != version_id);
-                                            }
-                                            f.retain(|file| !file.versions.is_empty());
-                                        });
-                                        if let Ok(resp) = tauri_invoke::<_, ListBinVersionsResponse>("list_bin_versions", "backup_config_id", config_id).await {
-                                            bin_files.set(resp.files);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        leptos::logging::warn!("Failed to move to bin: {}", e);
-                                    }
-                                }
-                                deleting.set(false);
-                            });
+                            spawn_local(move_version_to_bin(version_id, config_id, files, bin_files, deleting));
                         }
                     >
                         {move || if deleting.get() {
@@ -2191,7 +2435,8 @@ fn TreeNodeView(
                                         }
                                         on:change=move |ev| {
                                             use wasm_bindgen::JsCast;
-                                            let checked = ev.target().unwrap()
+                                            let Some(target) = ev.target() else { return; };
+                                            let checked = target
                                                 .unchecked_into::<web_sys::HtmlInputElement>()
                                                 .checked();
                                             selected_file_ids.update(|s| {
@@ -2363,7 +2608,7 @@ fn BinFileList(
 
     view! {
         <div>
-            <div class="px-4 py-2 text-xs text-text-secondary border-b border-border bg-red-500/5">
+            <div class="px-4 py-2 text-xs text-text-secondary border-b border-border bg-error-tint">
                 "Items in the bin will be permanently deleted after the retention period expires."
             </div>
             {files.into_iter().map(|file| {
@@ -2394,7 +2639,7 @@ fn BinFileList(
                                 <div class="flex-shrink-0 opacity-50" inner_html=icon></div>
                                 <span class="text-sm truncate flex-1 text-text-secondary">{relative_path}</span>
                                 <span class="text-xs text-text-secondary">{size_str}</span>
-                                <span class="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-red-500/10 text-red-400 text-xs font-medium">
+                                <span class="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-error-tint text-error text-xs font-medium">
                                     {version_count}
                                 </span>
                             </div>
@@ -2434,8 +2679,8 @@ fn BinVersionRow(
     let restoring = RwSignal::new(false);
 
     view! {
-        <div class="animate-expand-in flex items-center gap-4 py-1 px-3 text-xs text-text-secondary border-l-2 border-red-400/50 bg-red-500/5 rounded-r-lg mb-0.5 group">
-            <span class="inline-flex items-center justify-center min-w-[28px] h-5 px-1.5 rounded-full bg-red-500/10 text-red-400 text-[10px] font-semibold">
+        <div class="animate-expand-in flex items-center gap-4 py-1 px-3 text-xs text-text-secondary border-l-2 border-error-border bg-error-tint rounded-r-lg mb-0.5 group">
+            <span class="inline-flex items-center justify-center min-w-[28px] h-5 px-1.5 rounded-full bg-error-tint text-error text-[10px] font-semibold">
                 {format!("v{}", version)}
             </span>
             <span class="w-16 text-right">{v_size}</span>
@@ -2458,15 +2703,28 @@ fn BinVersionRow(
                                     f.retain(|file| !file.versions.is_empty());
                                 });
                                 // Reload main files
-                                if let Ok(resp) = tauri_invoke::<_, ListBackedUpFilesResponse>("list_backed_up_files", "backup_config_id", config_id).await {
-                                    main_files.set(resp.files);
+                                match tauri_invoke::<_, ListBackedUpFilesResponse>("list_backed_up_files", "backup_config_id", config_id).await {
+                                    Ok(resp) => {
+                                        let _ = main_files.try_set(resp.files);
+                                    }
+                                    Err(e) => {
+                                        leptos::logging::error!("Failed to reload files after restoring from bin: {}", e);
+                                        show_error_toast(format!(
+                                            "Restored from the Bin, but couldn't refresh the file list. {}",
+                                            e.user_message()
+                                        ));
+                                    }
                                 }
                             }
                             Err(e) => {
-                                leptos::logging::warn!("Failed to restore from bin: {}", e);
+                                leptos::logging::error!("Failed to restore from bin: {}", e);
+                                show_error_toast(format!(
+                                    "Couldn't restore this version from the Bin. {}",
+                                    e.user_message()
+                                ));
                             }
                         }
-                        restoring.set(false);
+                        let _ = restoring.try_set(false);
                     });
                 }
             >
@@ -2477,5 +2735,144 @@ fn BinVersionRow(
                 {move || if restoring.get() { "Restoring..." } else { "Restore" }}
             </button>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every selected file moved: the toast just says how many, with the right
+    /// plural, and never mentions failures.
+    #[test]
+    fn bulk_result_all_moved_reports_count() {
+        assert_eq!(bulk_result_message(3, 3), "Moved 3 files to the Bin");
+        assert_eq!(bulk_result_message(1, 1), "Moved 1 file to the Bin");
+    }
+
+    /// Some files failed: the toast says how many moved, out of how many, and
+    /// how many failed, so the user knows the remaining selection is the failures.
+    #[test]
+    fn bulk_result_partial_reports_moved_of_total_and_failed() {
+        assert_eq!(
+            bulk_result_message(2, 5),
+            "Moved 2 of 5 to the Bin; 3 failed"
+        );
+    }
+
+    /// Nothing moved: still reported as "0 of N", not as success.
+    #[test]
+    fn bulk_result_none_moved_reports_all_failed() {
+        assert_eq!(
+            bulk_result_message(0, 4),
+            "Moved 0 of 4 to the Bin; 4 failed"
+        );
+    }
+
+    /// A miscount (moved > total) is clamped so we never print a negative or
+    /// impossible failure count.
+    #[test]
+    fn bulk_result_clamps_moved_to_total() {
+        assert_eq!(bulk_result_message(7, 2), "Moved 2 files to the Bin");
+    }
+
+    /// The confirmation names the number of files (singular for one) and says
+    /// they can be restored from the Bin.
+    #[test]
+    fn bulk_bin_confirm_message_names_count_and_recovery() {
+        let one = bulk_bin_confirm_message(1);
+        assert!(one.starts_with("All versions of this file"), "{one}");
+        let many = bulk_bin_confirm_message(4);
+        assert!(many.starts_with("All versions of these 4 files"), "{many}");
+        assert!(many.contains("restore them from the Bin"), "{many}");
+    }
+
+    /// Builds a progress value with only the fields a test cares about.
+    fn progress(
+        running: bool,
+        outcome: Option<RestoreOutcome>,
+        completed: usize,
+        total: usize,
+    ) -> RestoreProgress {
+        RestoreProgress {
+            is_running: running,
+            outcome,
+            phase: "Restoring".to_string(),
+            completed_files: completed,
+            total_files: total,
+            ..RestoreProgress::default()
+        }
+    }
+
+    /// While running, the label shows the phase and "c / t files" once the
+    /// total is known, and only the phase before that (no "0 / 0 files").
+    #[test]
+    fn restore_label_running_shows_phase_and_counts() {
+        assert_eq!(
+            restore_progress_label(&progress(true, None, 2, 10)).as_deref(),
+            Some("Restore: Restoring — 2 / 10 files")
+        );
+        assert_eq!(
+            restore_progress_label(&progress(true, None, 0, 0)).as_deref(),
+            Some("Restore: Restoring")
+        );
+    }
+
+    /// Success reports the total number of files restored.
+    #[test]
+    fn restore_label_succeeded_reports_total() {
+        assert_eq!(
+            restore_progress_label(&progress(false, Some(RestoreOutcome::Succeeded), 5, 5))
+                .as_deref(),
+            Some("Restore completed — 5 files")
+        );
+    }
+
+    /// Cancel (D5) uses the exact plan wording, counting files already restored
+    /// and saying it can be resumed.
+    #[test]
+    fn restore_label_cancelled_says_resumable() {
+        assert_eq!(
+            restore_progress_label(&progress(false, Some(RestoreOutcome::Cancelled), 3, 9))
+                .as_deref(),
+            Some("Restore cancelled. 3 files restored; you can resume it.")
+        );
+        assert_eq!(
+            restore_progress_label(&progress(false, Some(RestoreOutcome::Cancelled), 1, 9))
+                .as_deref(),
+            Some("Restore cancelled. 1 file restored; you can resume it.")
+        );
+    }
+
+    /// Interrupted (D6) shows the reason and that it can be resumed; Failed shows
+    /// the reason and does not promise a resume.
+    #[test]
+    fn restore_label_interrupted_and_failed_show_reason() {
+        let interrupted = restore_progress_label(&progress(
+            false,
+            Some(RestoreOutcome::Interrupted("network lost".into())),
+            4,
+            9,
+        ))
+        .unwrap_or_default();
+        assert_eq!(
+            interrupted,
+            "Restore stopped: network lost. 4 files restored; you can resume it."
+        );
+        let failed = restore_progress_label(&progress(
+            false,
+            Some(RestoreOutcome::Failed("checksum mismatch".into())),
+            4,
+            9,
+        ))
+        .unwrap_or_default();
+        assert_eq!(failed, "Restore failed: checksum mismatch");
+        assert!(!failed.contains("resume"));
+    }
+
+    /// No restore running and no outcome: no banner at all.
+    #[test]
+    fn restore_label_idle_is_none() {
+        assert_eq!(restore_progress_label(&progress(false, None, 0, 0)), None);
     }
 }

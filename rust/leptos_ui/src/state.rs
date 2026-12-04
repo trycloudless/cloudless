@@ -1,4 +1,5 @@
 use api_types::backup::BackupResult;
+use api_types::restore::RestoreResult;
 use leptos::prelude::*;
 use uuid::Uuid;
 
@@ -80,6 +81,8 @@ pub enum BackupOutcome {
     CompletedWithErrors { failed: usize, total: usize },
     /// The job stopped; the message is the reason from the backup engine.
     Failed(String),
+    /// The user cancelled the backup (D5). Files finished before stay backed up.
+    Cancelled,
 }
 
 impl BackupOutcome {
@@ -179,6 +182,12 @@ pub fn apply_backup_event(bp: &mut BackupProgress, event: BackupResult) {
         BackupResult::Failed { reason, .. } => {
             bp.phase = format!("Failed: {}", reason);
             bp.outcome = Some(BackupOutcome::Failed(reason));
+            bp.is_running = false;
+            bp.active_config_id = None;
+        }
+        BackupResult::Cancelled { .. } => {
+            bp.phase = "Cancelled".to_string();
+            bp.outcome = Some(BackupOutcome::Cancelled);
             bp.is_running = false;
             bp.active_config_id = None;
         }
@@ -331,6 +340,120 @@ pub struct RestoreProgress {
     pub current_file_size: u64,
     pub current_file_restored: u64,
     pub is_running: bool,
+    /// How the last restore ended. `None` while running, before the first
+    /// restore, and after the user dismisses it. Replaces matching on
+    /// `phase.starts_with("Failed")`.
+    pub outcome: Option<RestoreOutcome>,
+}
+
+/// How a finished restore ended (UX-SAFE-04, D5, D6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    /// Every selected file was restored (or skipped because it already existed).
+    Succeeded,
+    /// Stopped by an error retrying cannot fix (integrity). Job is `failed`.
+    Failed(String),
+    /// Stopped by a network, storage or sign-in error. Job is `interrupted`,
+    /// so Resume retries the failed file and the pending ones.
+    Interrupted(String),
+    /// The user cancelled. Job is `interrupted`, so Resume is offered.
+    Cancelled,
+}
+
+impl RestoreOutcome {
+    /// Whether the job can be resumed from the interrupted-restore banner.
+    pub fn is_resumable(&self) -> bool {
+        matches!(
+            self,
+            RestoreOutcome::Interrupted(_) | RestoreOutcome::Cancelled
+        )
+    }
+
+    /// Whether this outcome needs the user's attention (sidebar badge, red/amber).
+    pub fn needs_attention(&self) -> bool {
+        !matches!(self, RestoreOutcome::Succeeded)
+    }
+
+    /// Reason text for failures, `None` for success and cancel.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            RestoreOutcome::Failed(r) | RestoreOutcome::Interrupted(r) => Some(r),
+            RestoreOutcome::Succeeded | RestoreOutcome::Cancelled => None,
+        }
+    }
+}
+
+/// Apply one restore engine event to the shared progress state. Pure, so the
+/// outcome rules are unit-tested.
+pub fn apply_restore_event(rp: &mut RestoreProgress, event: RestoreResult) {
+    match event {
+        RestoreResult::ConfigLoaded { .. } => {
+            rp.phase = "Config loaded".to_string();
+            rp.outcome = None;
+        }
+        RestoreResult::VerifyingChunks {
+            total_files,
+            total_chunks,
+        } => {
+            rp.phase = format!("Verifying {} chunks", total_chunks);
+            rp.total_files = total_files;
+        }
+        RestoreResult::ChunkVerified { .. } => {}
+        RestoreResult::IntegrityCheckComplete { .. } => {
+            rp.phase = "Downloading".to_string();
+        }
+        RestoreResult::FileStarted {
+            file_path,
+            file_size,
+            ..
+        } => {
+            rp.current_file = file_path;
+            rp.current_file_size = file_size;
+            rp.current_file_restored = 0;
+        }
+        RestoreResult::ChunkDownloaded {
+            file_path,
+            bytes_restored,
+            ..
+        } => {
+            rp.current_file = file_path;
+            rp.current_file_restored = bytes_restored;
+        }
+        RestoreResult::FileCompleted { restored_bytes, .. } => {
+            rp.completed_files += 1;
+            rp.restored_bytes += restored_bytes;
+            rp.current_file_restored = rp.current_file_size;
+        }
+        RestoreResult::FileSkipped { .. } => {
+            rp.completed_files += 1;
+        }
+        RestoreResult::Completed {
+            total_files,
+            total_bytes,
+        } => {
+            rp.phase = "Completed".to_string();
+            rp.total_files = total_files;
+            rp.total_bytes = total_bytes;
+            rp.completed_files = total_files;
+            rp.is_running = false;
+            rp.outcome = Some(RestoreOutcome::Succeeded);
+        }
+        RestoreResult::Failed { reason, .. } => {
+            rp.phase = format!("Failed: {}", reason);
+            rp.is_running = false;
+            rp.outcome = Some(RestoreOutcome::Failed(reason));
+        }
+        RestoreResult::Interrupted { reason, .. } => {
+            rp.phase = format!("Interrupted: {}", reason);
+            rp.is_running = false;
+            rp.outcome = Some(RestoreOutcome::Interrupted(reason));
+        }
+        RestoreResult::Cancelled { .. } => {
+            rp.phase = "Cancelled".to_string();
+            rp.is_running = false;
+            rp.outcome = Some(RestoreOutcome::Cancelled);
+        }
+    }
 }
 
 impl Default for RestoreProgress {
@@ -345,6 +468,7 @@ impl Default for RestoreProgress {
             current_file_size: 0,
             current_file_restored: 0,
             is_running: false,
+            outcome: None,
         }
     }
 }
@@ -381,9 +505,259 @@ pub type TrayNavSignal = RwSignal<Option<Uuid>>;
 /// All data-fetching Effects gate on this to avoid firing before the DEK is available.
 pub type IsUnlockedSignal = RwSignal<bool>;
 
+/// Toasts on screen (UX-FAIL-01). Push through [`show_toast`], not directly.
+pub type ToastSignal = RwSignal<Vec<shared_ui::display::ToastItem>>;
+
+thread_local! {
+    /// The app's toast signal, so [`show_toast`] works in async code that has
+    /// lost its reactive owner. WASM is single-threaded, so one slot is enough.
+    static GLOBAL_TOASTS: std::cell::Cell<Option<ToastSignal>> = const { std::cell::Cell::new(None) };
+}
+
+/// Register the app-wide toast signal. Called once by `App` next to `provide_context`.
+pub fn register_toasts(toasts: ToastSignal) {
+    GLOBAL_TOASTS.with(|t| t.set(Some(toasts)));
+}
+
+/// How long a non-error toast stays before it is removed automatically. Error
+/// toasts stay until dismissed, so a failure is never missed.
+pub const TOAST_TIMEOUT_MS: u32 = 6000;
+
+/// Add a toast to `toasts`, giving it the next free id, and return that id.
+/// Pure (no timers), so it can be unit tested; [`show_toast`] adds the timer.
+pub fn push_toast(
+    toasts: &mut Vec<shared_ui::display::ToastItem>,
+    tone: shared_ui::display::ToastTone,
+    message: impl Into<String>,
+) -> u64 {
+    let id = toasts.iter().map(|t| t.id).max().map_or(1, |max| max + 1);
+    toasts.push(shared_ui::display::ToastItem {
+        id,
+        tone,
+        message: message.into(),
+    });
+    id
+}
+
+/// Show a toast from anywhere under `App`. Logs an error (and shows nothing) if
+/// the context is missing, so a wiring mistake is visible in the console.
+pub fn show_toast(tone: shared_ui::display::ToastTone, message: impl Into<String>) {
+    let message = message.into();
+    // After an `.await` inside `spawn_local` the reactive owner may be gone, so
+    // `use_context` can miss. Fall back to the signal `App` registered.
+    let Some(toasts) = use_context::<ToastSignal>().or_else(|| GLOBAL_TOASTS.with(|t| t.get()))
+    else {
+        leptos::logging::error!("show_toast without ToastSignal context: {message}");
+        return;
+    };
+    let mut id = 0;
+    toasts.update(|list| id = push_toast(list, tone, message));
+    if tone != shared_ui::display::ToastTone::Error {
+        leptos::prelude::set_timeout(
+            move || {
+                let _ = toasts.try_update(|list| list.retain(|t| t.id != id));
+            },
+            std::time::Duration::from_millis(u64::from(TOAST_TIMEOUT_MS)),
+        );
+    }
+}
+
+/// Shorthand for an error toast (UX-FAIL-01): use it in every `Err` branch of an
+/// action that has no inline place for the message.
+pub fn show_error_toast(message: impl Into<String>) {
+    show_toast(shared_ui::display::ToastTone::Error, message);
+}
+
+/// The session after sign out (D8): everything about the user is cleared, but
+/// the facts about this machine (`physical_device_id`, `device_platform`) are
+/// kept, because they are read once at start-up and the next login needs them.
+pub fn signed_out_session(current: &SessionInfo) -> SessionInfo {
+    SessionInfo {
+        physical_device_id: current.physical_device_id.clone(),
+        device_platform: current.device_platform.clone(),
+        ..SessionInfo::default()
+    }
+}
+
+/// The signals Lock and Sign out change, captured once while a component is
+/// being created. Event handlers run outside the reactive owner, where
+/// `use_context` can't be relied on, so callers take this up front
+/// (`let session_controls = SessionControls::from_context();`) and call
+/// [`SessionControls::lock`] / [`SessionControls::sign_out`] from the handler.
+#[derive(Clone, Copy)]
+pub struct SessionControls {
+    phase: Option<PhaseSignal>,
+    auth_mode: Option<AuthModeSignal>,
+    session: Option<SessionSignal>,
+    is_unlocked: Option<IsUnlockedSignal>,
+}
+
+impl SessionControls {
+    /// Reads the app contexts. Missing ones are logged and then skipped when used.
+    pub fn from_context() -> Self {
+        let controls = Self {
+            phase: use_context::<PhaseSignal>(),
+            auth_mode: use_context::<AuthModeSignal>(),
+            session: use_context::<SessionSignal>(),
+            is_unlocked: use_context::<IsUnlockedSignal>(),
+        };
+        if controls.phase.is_none() || controls.auth_mode.is_none() || controls.session.is_none() {
+            leptos::logging::error!("SessionControls: app contexts missing");
+        }
+        controls
+    }
+
+    /// Lock the app (D8): the backend stops the scheduler and forgets the keys
+    /// (`lock_app`), then the UI goes to the unlock screen. If the backend call
+    /// fails the UI stays where it is and shows the error, so it never claims to
+    /// be locked while keys are still cached.
+    pub fn lock(self) {
+        leptos::task::spawn_local(async move {
+            match crate::components::common::tauri_invoke_no_args::<()>("lock_app").await {
+                Ok(()) => {
+                    if let Some(is_unlocked) = self.is_unlocked {
+                        is_unlocked.set(false);
+                    }
+                    if let Some((_, set_auth_mode)) = self.auth_mode {
+                        set_auth_mode.set(AuthMode::UnlockEncryption);
+                    }
+                    if let Some((_, set_phase)) = self.phase {
+                        set_phase.set(AppPhase::Auth);
+                    }
+                }
+                Err(e) => show_error_toast(format!("Couldn't lock the app: {}", e.user_message())),
+            }
+        });
+    }
+
+    /// Sign out (D8): the backend stops the scheduler, forgets the keys and the
+    /// login tokens (`sign_out`), then the UI resets the session (keeping the
+    /// device fields, see [`signed_out_session`]) and shows Login. On failure the
+    /// UI stays signed in and shows the error.
+    pub fn sign_out(self) {
+        leptos::task::spawn_local(async move {
+            match crate::components::common::tauri_invoke_no_args::<()>("sign_out").await {
+                Ok(()) => {
+                    if let Some((get_session, set_session)) = self.session {
+                        let next = signed_out_session(&get_session.get_untracked());
+                        set_session.set(next);
+                    }
+                    if let Some(is_unlocked) = self.is_unlocked {
+                        is_unlocked.set(false);
+                    }
+                    if let Some((_, set_auth_mode)) = self.auth_mode {
+                        set_auth_mode.set(AuthMode::Login);
+                    }
+                    if let Some((_, set_phase)) = self.phase {
+                        set_phase.set(AppPhase::Auth);
+                    }
+                }
+                Err(e) => show_error_toast(format!("Couldn't sign out: {}", e.user_message())),
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D8: sign out clears the user but keeps the machine's identity, which the
+    /// next login needs and which is only read at start-up.
+    #[test]
+    fn signed_out_session_keeps_device_fields() {
+        let current = SessionInfo {
+            user_id: Some(Uuid::now_v7()),
+            user_email: "a@b.c".into(),
+            physical_device_id: "machine-1".into(),
+            device_platform: "macos".into(),
+            storage_configured: true,
+            ..SessionInfo::default()
+        };
+        let next = signed_out_session(&current);
+        assert_eq!(next.physical_device_id, "machine-1");
+        assert_eq!(next.device_platform, "macos");
+        assert_eq!(next.user_id, None);
+        assert!(next.user_email.is_empty());
+        assert!(!next.storage_configured);
+    }
+
+    /// D5/D6: a cancel and a resumable failure both offer Resume; an integrity
+    /// failure does not; a new run clears the previous outcome.
+    #[test]
+    fn restore_outcomes_follow_engine_events() {
+        let mut rp = RestoreProgress::default();
+        apply_restore_event(
+            &mut rp,
+            RestoreResult::Interrupted {
+                reason: "Network error".into(),
+                file_path: None,
+            },
+        );
+        assert_eq!(
+            rp.outcome,
+            Some(RestoreOutcome::Interrupted("Network error".into()))
+        );
+        assert!(
+            rp.outcome
+                .as_ref()
+                .is_some_and(RestoreOutcome::is_resumable)
+        );
+        assert!(!rp.is_running);
+
+        apply_restore_event(
+            &mut rp,
+            RestoreResult::ConfigLoaded {
+                storage_id: uuid::Uuid::now_v7(),
+            },
+        );
+        assert_eq!(rp.outcome, None, "a new run clears the old outcome");
+
+        apply_restore_event(&mut rp, RestoreResult::Cancelled { files_completed: 1 });
+        assert_eq!(rp.outcome, Some(RestoreOutcome::Cancelled));
+        assert!(RestoreOutcome::Cancelled.is_resumable());
+
+        apply_restore_event(
+            &mut rp,
+            RestoreResult::Failed {
+                reason: "Hash mismatch".into(),
+                file_path: None,
+            },
+        );
+        let failed = rp.outcome.clone().expect("outcome set");
+        assert!(!failed.is_resumable(), "integrity failures are not retried");
+        assert!(failed.needs_attention());
+        assert_eq!(failed.reason(), Some("Hash mismatch"));
+        assert!(!RestoreOutcome::Succeeded.needs_attention());
+    }
+
+    /// D5: a cancelled backup ends with the Cancelled outcome and stops running.
+    #[test]
+    fn cancelled_backup_has_cancelled_outcome() {
+        let mut bp = BackupProgress {
+            is_running: true,
+            ..BackupProgress::default()
+        };
+        apply_backup_event(&mut bp, BackupResult::Cancelled { files_completed: 2 });
+        assert_eq!(bp.outcome, Some(BackupOutcome::Cancelled));
+        assert!(!bp.is_running);
+    }
+
+    /// UX-FAIL-01: toasts get increasing ids, even after one was dismissed, so the
+    /// Dismiss button and the expiry timer always remove the right toast.
+    #[test]
+    fn push_toast_assigns_unique_ids() {
+        use shared_ui::display::ToastTone;
+        let mut toasts = Vec::new();
+        let a = push_toast(&mut toasts, ToastTone::Error, "a");
+        let b = push_toast(&mut toasts, ToastTone::Info, "b");
+        assert_eq!((a, b), (1, 2));
+        toasts.retain(|t| t.id != a);
+        let c = push_toast(&mut toasts, ToastTone::Success, "c");
+        assert_eq!(c, 3);
+        assert_eq!(toasts.len(), 2);
+        assert_eq!(toasts[1].message, "c");
+    }
 
     /// A failed load is never "empty": the empty-state message must not appear.
     #[test]

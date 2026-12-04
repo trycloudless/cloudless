@@ -15,9 +15,16 @@ use api_types::encryption::{
 };
 use leptos::prelude::*;
 use leptos::wasm_bindgen::{JsCast, JsValue};
+use shared_ui::display::ErrorAlert;
+use shared_ui::forms::{aria_describedby, aria_invalid};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::components::common::{download_text_file, tauri_invoke, tauri_invoke_no_args};
+use crate::state::show_error_toast;
+
+/// Id of the "typed key doesn't match" message, referenced by the textarea's
+/// `aria-describedby` while the message is shown (UX-A11Y-05).
+const CONFIRM_ERROR_ID: &str = "recovery-key-confirm-error";
 
 /// Steps of the flow, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +147,12 @@ pub fn RecoveryKeyFlow(
             spawn_local(async move {
                 if let Err(e) = tauri_invoke_no_args::<()>("cancel_recovery_key").await {
                     leptos::logging::warn!("cancel_recovery_key failed: {e}");
+                    // Nothing was stored (only confirm stores), but say so rather
+                    // than fail silently (UX-FAIL-01).
+                    show_error_toast(format!(
+                        "Couldn't discard the unsaved recovery key. Nothing was saved. {}",
+                        e.user_message()
+                    ));
                 }
             });
             cb.run(());
@@ -185,7 +198,7 @@ pub fn RecoveryKeyFlow(
         <div class="space-y-4">
             {move || error.get().map(|e| view! {
                 <div class="space-y-3">
-                    <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                    <ErrorAlert message=e class="" />
                     <div class="flex gap-3">
                         {cancel_button()}
                         <button
@@ -203,7 +216,7 @@ pub fn RecoveryKeyFlow(
                 <div class="flex items-center justify-center py-8">
                     <div class="text-center">
                         <div class="animate-spin w-8 h-8 border-2 border-primary border-t-transparent rounded-full mx-auto mb-3"></div>
-                        <p class="text-sm text-text-secondary">"Generating recovery key..."</p>
+                        <p role="status" class="text-sm text-text-secondary">"Generating recovery key..."</p>
                     </div>
                 </div>
             })}
@@ -255,7 +268,7 @@ pub fn RecoveryKeyFlow(
                                 <p role="alert" class="text-xs text-error">"Couldn't copy to the clipboard. Select the key and copy it by hand, or download it."</p>
                             }.into_any(),
                         }}
-                        <div class="flex items-start gap-2 p-3 bg-warning-tint border border-warning-tint rounded-xl">
+                        <div class="flex items-start gap-2 p-3 bg-warning-tint border border-warning-border rounded-xl">
                             <p class="text-xs text-warning">
                                 "If you forget your encryption password and lose this recovery key, nobody can decrypt your backup. Not even CloudLess."
                             </p>
@@ -315,6 +328,8 @@ pub fn RecoveryKeyFlow(
                     <textarea
                         id="recovery-key-confirm"
                         aria-label="Confirm recovery key"
+                        aria-invalid=move || aria_invalid(confirm_error.get().is_some())
+                        aria-describedby=move || aria_describedby(confirm_error.get().is_some(), CONFIRM_ERROR_ID)
                         class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary text-sm font-mono focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all resize-none"
                         rows=3
                         placeholder="CLRK-XXXX-XXXX-..."
@@ -325,7 +340,7 @@ pub fn RecoveryKeyFlow(
                         }
                     ></textarea>
                     {move || confirm_error.get().map(|e| view! {
-                        <div role="alert" class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                        <ErrorAlert message=e id=CONFIRM_ERROR_ID class="" />
                     })}
                     <div class="flex gap-3">
                         <button

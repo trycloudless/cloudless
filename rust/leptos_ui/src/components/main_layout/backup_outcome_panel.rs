@@ -6,8 +6,78 @@
 //! the user dismisses it.
 
 use leptos::prelude::*;
+use serde::Serialize;
+use shared_ui::display::ToastTone;
+use uuid::Uuid;
+use wasm_bindgen_futures::spawn_local;
 
+use crate::components::common::{TauriClientError, tauri_invoke, tauri_invoke_no_args};
 use crate::state::*;
+
+/// Argument of the `start_backup_command` Tauri command.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct StartBackupRequest {
+    pub config_id: Uuid,
+}
+
+/// Start a backup of `config_id` and mark it running in the shared progress.
+///
+/// Shared by the dashboard quick actions, the backup cards and the last setup
+/// step ("Start first backup now"), so they all reset the progress the same
+/// way. The caller shows the error (inline or as a toast).
+pub(crate) async fn start_backup(
+    config_id: Uuid,
+    set_backup_progress: WriteSignal<BackupProgress>,
+) -> Result<(), TauriClientError> {
+    tauri_invoke::<_, ()>(
+        "start_backup_command",
+        "request",
+        StartBackupRequest { config_id },
+    )
+    .await?;
+    let _ = set_backup_progress.try_update(|bp| {
+        *bp = BackupProgress {
+            is_running: true,
+            active_config_id: Some(config_id),
+            phase: "Starting...".to_string(),
+            ..BackupProgress::default()
+        };
+    });
+    Ok(())
+}
+
+/// "Cancel backup" button for the live progress card (D5). Asks the backend to
+/// stop the running backup; the engine then ends with `BackupResult::Cancelled`,
+/// which the result panel shows. If no backup was running (it may just have
+/// finished) an info toast says so; errors are shown as an error toast.
+#[component]
+pub(crate) fn CancelBackupButton() -> impl IntoView {
+    let busy = RwSignal::new(false);
+    let on_cancel = move |_| {
+        busy.set(true);
+        spawn_local(async move {
+            match tauri_invoke_no_args::<bool>("cancel_backup_command").await {
+                Ok(true) => {}
+                Ok(false) => show_toast(ToastTone::Info, "No backup is running"),
+                Err(e) => {
+                    show_error_toast(format!("Couldn't cancel the backup: {}", e.user_message()))
+                }
+            }
+            let _ = busy.try_set(false);
+        });
+    };
+    view! {
+        <button
+            type="button"
+            data-testid="cancel-backup-button"
+            class="px-3 py-1.5 rounded-lg text-xs font-medium border border-border text-text-secondary hover:bg-error-tint hover:text-error hover:border-error-border transition-all disabled:opacity-50"
+            disabled=move || busy.get()
+            on:click=on_cancel
+        >
+            {move || if busy.get() { "Cancelling..." } else { "Cancel backup" }}
+        </button>
+    }
+}
 
 /// Colour and urgency of the result panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +145,17 @@ pub(crate) fn panel_state(bp: &BackupProgress) -> PanelState {
             title: "Backup failed".to_string(),
             detail: reason.clone(),
             auth_expired: reason.contains("Auth token expired"),
+        },
+        // D5: a cancel is the user's choice, so it is shown neutrally (warning
+        // tone), with how much was saved before it stopped.
+        Some(BackupOutcome::Cancelled) => PanelState::Outcome {
+            tone: PanelTone::Warning,
+            title: "Cancelled".to_string(),
+            detail: format!(
+                "Backup cancelled. {} of {} files were backed up before it stopped; the rest will be backed up next time.",
+                bp.completed_files, bp.total_files
+            ),
+            auth_expired: false,
         },
     }
 }
@@ -186,6 +267,31 @@ pub fn BackupOutcomePanel() -> impl IntoView {
 mod tests {
     use super::*;
     use api_types::backup::BackupResult;
+
+    /// D5: a cancelled backup shows "Cancelled" with the files saved so far,
+    /// never "Backup failed".
+    #[test]
+    fn cancelled_backup_is_not_shown_as_failure() {
+        let bp = BackupProgress {
+            outcome: Some(BackupOutcome::Cancelled),
+            completed_files: 3,
+            total_files: 10,
+            ..BackupProgress::default()
+        };
+        match panel_state(&bp) {
+            PanelState::Outcome {
+                tone,
+                title,
+                detail,
+                ..
+            } => {
+                assert_eq!(tone, PanelTone::Warning);
+                assert_eq!(title, "Cancelled");
+                assert!(detail.contains("3 of 10"));
+            }
+            other => panic!("expected an outcome, got {other:?}"),
+        }
+    }
 
     /// Progress after a run of `total` candidates where `failed` files failed.
     fn finished(total: usize, failed: usize) -> BackupProgress {

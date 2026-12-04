@@ -105,6 +105,10 @@ pub fn run() {
             add_onedrive_storage,
             reauth_onedrive_storage,
             start_backup_command,
+            cancel_backup_command,
+            cancel_restore_command,
+            lock_app,
+            sign_out,
             list_backed_up_files,
             move_version_to_bin,
             move_all_versions_to_bin,
@@ -202,6 +206,8 @@ pub fn run() {
                 scheduler_handle: Arc::new(RwLock::new(None)),
                 restore_stale_jobs_abandoned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 pending_recovery: Arc::new(tokio::sync::Mutex::new(None)),
+                active_backups: Default::default(),
+                active_restores: Default::default(),
             });
 
             // System tray: full menu built at startup with current autostart state.
@@ -267,6 +273,8 @@ pub fn run() {
                                         device_id,
                                         &physical_device_id,
                                         &event_tx,
+                                        &tokio_util::sync::CancellationToken::new(),
+                                        &state.active_backups,
                                     )
                                     .await;
                                 });

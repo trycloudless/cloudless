@@ -65,10 +65,26 @@ pub fn EmptyState(
     }
 }
 
+/// Classes of the standard error box. Only [`ErrorAlert`] and [`LoadError`] use it;
+/// everything else renders `ErrorAlert` (UX-A11Y-05) so screen readers announce it.
+pub const ERROR_BOX_CLASS: &str = "bg-error-tint border border-error-border text-error rounded-[var(--radius-base)] px-4 py-3 text-sm";
+
+/// Error message box, announced to screen readers (`role="alert"`). `class` adds
+/// layout classes such as a margin (default `mb-5`, the historical spacing).
 #[component]
-pub fn ErrorAlert(message: String) -> impl IntoView {
+pub fn ErrorAlert(
+    #[prop(into)] message: String,
+    #[prop(optional, into)] class: Option<String>,
+    /// Optional id, so a form field can point at this message with `aria-describedby`.
+    #[prop(optional, into)]
+    id: Option<String>,
+) -> impl IntoView {
+    let class = format!(
+        "{ERROR_BOX_CLASS} {}",
+        class.unwrap_or_else(|| "mb-5".to_string())
+    );
     view! {
-        <div class="bg-error-tint border border-error-border text-error rounded-[var(--radius-base)] px-4 py-3 text-sm mb-5">
+        <div role="alert" id=id class=class>
             {message}
         </div>
     }
@@ -87,7 +103,7 @@ pub fn LoadError(message: String, on_retry: Callback<()>) -> impl IntoView {
     view! {
         <div
             role="alert"
-            class="bg-error-tint border border-error-border text-error rounded-[var(--radius-base)] px-4 py-3 text-sm mb-5 flex items-center justify-between gap-4"
+            class=format!("{ERROR_BOX_CLASS} mb-5 flex items-center justify-between gap-4")
         >
             <span>{message}</span>
             <button
@@ -101,11 +117,99 @@ pub fn LoadError(message: String, on_retry: Callback<()>) -> impl IntoView {
     }
 }
 
+/// Success message box, announced politely (`role="status"`). Uses the success
+/// tokens (the old accent-light text was about 1.9:1 on its tint, UX-A11Y-03).
 #[component]
-pub fn SuccessAlert(message: String) -> impl IntoView {
+pub fn SuccessAlert(
+    #[prop(into)] message: String,
+    #[prop(optional, into)] class: Option<String>,
+) -> impl IntoView {
+    let class = format!(
+        "bg-success-tint border border-success text-success rounded-[var(--radius-base)] px-4 py-3 text-sm {}",
+        class.unwrap_or_else(|| "mb-5".to_string())
+    );
     view! {
-        <div class="bg-accent-tint border border-accent-light text-accent-light rounded-[var(--radius-base)] px-4 py-3 text-sm mb-5">
+        <div role="status" class=class>
             {message}
         </div>
+    }
+}
+
+/// How a toast looks: errors are announced as alerts, the rest politely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastTone {
+    Error,
+    Success,
+    Info,
+}
+
+/// One toast message (UX-FAIL-01). `id` lets the stack dismiss the right one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastItem {
+    pub id: u64,
+    pub tone: ToastTone,
+    pub message: String,
+}
+
+/// ARIA role for a toast: errors interrupt (`alert`), others wait (`status`).
+pub fn toast_role(tone: ToastTone) -> &'static str {
+    match tone {
+        ToastTone::Error => "alert",
+        ToastTone::Success | ToastTone::Info => "status",
+    }
+}
+
+/// Stack of toasts in the bottom-right corner, used for errors from actions that
+/// have no inline place to show them (a failed open, refresh or delete). Each toast
+/// has a labelled Dismiss button; the app decides when toasts expire.
+#[component]
+pub fn ToastStack(
+    #[prop(into)] toasts: Signal<Vec<ToastItem>>,
+    on_dismiss: Callback<u64>,
+) -> impl IntoView {
+    view! {
+        <div class="fixed bottom-4 right-4 z-[60] flex flex-col gap-2 max-w-sm w-[calc(100%-2rem)] pointer-events-none">
+            <For
+                each=move || toasts.get()
+                key=|t| t.id
+                children=move |t: ToastItem| {
+                    let tone_class = match t.tone {
+                        ToastTone::Error => "bg-error-tint border-error-border text-error",
+                        ToastTone::Success => "bg-success-tint border-success text-success",
+                        ToastTone::Info => "bg-surface border-border text-text-primary",
+                    };
+                    let id = t.id;
+                    view! {
+                        <div
+                            role=toast_role(t.tone)
+                            class=format!("pointer-events-auto border rounded-[var(--radius-base)] px-4 py-3 text-sm shadow-lg flex items-start gap-3 bg-surface {tone_class}")
+                        >
+                            <span class="flex-1">{t.message}</span>
+                            <button
+                                type="button"
+                                aria-label="Dismiss"
+                                class="opacity-70 hover:opacity-100"
+                                on:click=move |_| on_dismiss.run(id)
+                            >
+                                "✕"
+                            </button>
+                        </div>
+                    }
+                }
+            />
+        </div>
+    }
+}
+
+#[cfg(test)]
+mod toast_tests {
+    use super::*;
+
+    /// Errors interrupt screen readers; success and info wait their turn.
+    #[test]
+    fn toast_roles_follow_tone() {
+        assert_eq!(toast_role(ToastTone::Error), "alert");
+        assert_eq!(toast_role(ToastTone::Success), "status");
+        assert_eq!(toast_role(ToastTone::Info), "status");
     }
 }

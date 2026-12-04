@@ -95,7 +95,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let device_id = config
         .local_device_id
         .expect("backup config has no local_device_id");
-    let mut rx = start_backup(env, dek, derived_keys, device_id, config.config_id);
+    let mut rx = start_backup(
+        env,
+        dek,
+        derived_keys,
+        device_id,
+        config.config_id,
+        cloudless_core::applications::active_jobs::CancellationToken::new(),
+    );
 
     while let Some(event) = rx.recv().await {
         match event {
@@ -197,6 +204,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     eprintln!("[error] Backup failed: {reason}");
                 }
+            }
+            BackupResult::Cancelled { files_completed } => {
+                println!("[cancel] Cancelled after {files_completed} file(s)");
             }
         }
     }

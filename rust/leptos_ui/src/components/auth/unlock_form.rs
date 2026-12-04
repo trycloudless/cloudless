@@ -8,6 +8,8 @@ use api_types::encryption::validate_new_encryption_password;
 use api_types::local_device::GetOrCreateLocalDeviceResponse;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
+use shared_ui::display::ErrorAlert;
+use shared_ui::forms::password_toggle_label;
 use wasm_bindgen_futures::spawn_local;
 
 /// Mirrors the Tauri BiometricStatusResponse for deserialization.
@@ -90,13 +92,17 @@ async fn load_configs_and_navigate(
             name: c.display_name.clone(),
         })
         .collect();
-    let _ = tauri_invoke_with_args::<_, ()>(
+    if let Err(e) = tauri_invoke_with_args::<_, ()>(
         "set_tray_configs",
         &SetTrayConfigsArgs {
             configs: tray_items,
         },
     )
-    .await;
+    .await
+    {
+        // Only the tray menu lacks the folder names; the app itself is unaffected.
+        leptos::logging::warn!("Couldn't update the tray menu: {e:?}");
+    }
 
     if let Some(first) = configs.first() {
         set_session.update(|s| {
@@ -181,10 +187,14 @@ pub fn UnlockForm() -> impl IntoView {
     ) {
         // Fire-and-forget: mark any orphaned running jobs as interrupted.
         spawn_local(async move {
-            let _ = tauri_invoke_no_args::<api_types::backup_job::AbandonStaleJobsResponse>(
+            if let Err(e) = tauri_invoke_no_args::<api_types::backup_job::AbandonStaleJobsResponse>(
                 "abandon_stale_backup_jobs",
             )
-            .await;
+            .await
+            {
+                // Leftover jobs stay 'running' until the next unlock tries again.
+                leptos::logging::warn!("Couldn't close leftover backup jobs: {e:?}");
+            }
         });
 
         let platform = session.get_untracked().device_platform.clone();
@@ -372,7 +382,7 @@ pub fn UnlockForm() -> impl IntoView {
     let error_view = move || {
         error.try_get().flatten().map(|e| {
             view! {
-                <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-5">{e}</div>
+                <ErrorAlert message=e />
             }
         })
     };
@@ -381,9 +391,9 @@ pub fn UnlockForm() -> impl IntoView {
         view! {
             <button
                 type="button"
-                tabindex=-1
                 class="absolute right-3 top-1/2 -translate-y-1/2 text-text-secondary hover:text-text-primary transition-colors"
-                aria-label="Toggle password visibility"
+                aria-label=move || password_toggle_label(show_password.get())
+                aria-pressed=move || show_password.get().to_string()
                 on:click=move |ev: leptos::ev::MouseEvent| {
                     ev.prevent_default();
                     set_show_password.update(|v| *v = !*v);

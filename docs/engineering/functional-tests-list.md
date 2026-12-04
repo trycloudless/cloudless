@@ -1,6 +1,6 @@
 # Functional Test Cases
 
-> Last updated: 2026-12-04 (UX-2 run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
+> Last updated: 2026-12-04 (UX-2 run 3: accessible dialogs on shared `Modal` with a11y-modals e2e, disable/bin/discard/sign-out confirmations, Lock and Sign out clear the session, cancel backup and restore, resumable restore failures, Keep both by default, first-backup choice after setup, storage probe steps, forgot-password errors, plan check errors, UX lints and token contrast; run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
 > All test suites listed by layer and file. Update this file whenever tests are added or removed.
 
 ---
@@ -86,7 +86,7 @@ This section maps supported product features to the tests that currently protect
 - **should successfully sign up and reach encryption setup**: full signup routes to Set Encryption Password
 
 ### Signup Wizard (`signup-wizard.e2e.ts`)
-- **should complete the entire signup wizard end to end**: 6-step flow: account creation → encryption setup → recovery key (shown, both acknowledgements ticked, confirmed by retyping, stored only after confirmation) → device registration → storage configuration → backup setup; lands on Dashboard
+- **should complete the entire signup wizard end to end**: 6-step flow: account creation → encryption setup → recovery key (shown, both acknowledgements ticked, confirmed by retyping, stored only after confirmation) → device registration → storage configuration → backup setup → first-backup choice ("Start first backup now" is offered; the spec picks "Later"); lands on Dashboard
 
 ### Local Filesystem Storage Wizard (`local-storage-wizard.e2e.ts`)
 - **should complete the full signup wizard with local storage**: same 6-step flow (including the recovery key step) using Local Filesystem storage instead of S3
@@ -142,7 +142,7 @@ This section maps supported product features to the tests that currently protect
 - **should clear selection when Clear is clicked**: bar disappears after Clear
 - **should select all loaded files when the header checkbox is clicked**: all visible checkboxes become checked
 - **should not show system artifacts (.DS_Store, Thumbs.db) in the file list**: artifact filenames absent from body
-- **should move selected files to bin when Move to Bin is clicked**: bulk action bar disappears after move-to-bin
+- **should move selected files to bin when Move to Bin is clicked**: Move to Bin opens a confirmation dialog; after confirming, the bulk action bar disappears
 
 #### Files: Search
 - **should filter file list by search query**: typing in "Search files..." input narrows list to matching file; non-matching files absent
@@ -155,6 +155,7 @@ This section maps supported product features to the tests that currently protect
 - **should expand a file to show version details**: version (v1 / Verified) shown
 - **should click Restore on a file version and open the modal**: Restore Files modal opens
 - **should show destination options in the restore modal**: Original location / Downloads folder / Custom path options present
+- **should default to Keep both when the restore modal opens**: the "Keep both" conflict option is selected by default (restores never overwrite unless chosen)
 - **should proceed to review and confirm restore**: navigates to Confirm Restore; modal closes on success
 
 #### Restore Reports
@@ -195,8 +196,15 @@ This section maps supported product features to the tests that currently protect
 
 ### Backup Config Management (`backup-config-management.e2e.ts`)
 - **should rename a backup config**: clicks config name, enters new name, saves, verifies new name appears
-- **should toggle a backup config off then back on**: two-step confirm flow to disable then re-enable; verifies "Disabled" badge
+- **should ask before disabling, and do nothing on Cancel**: Disable opens the "Disable this backup?" dialog; Cancel closes it and the config stays enabled
+- **should disable after confirming, then re-enable**: "Disable backup" in the dialog shows the "Disabled" badge; Enable (no confirmation) turns it back on
 - **should update the cleanup policy on a backup config**: opens Edit inline form, checks "Delete after" checkbox, enters 7 days, saves, accepts the "Confirm cleanup" dialog when it appears (turning cleanup on or shortening it), verifies persisted
+
+### Accessible Dialogs (`a11y-modals.e2e.ts`)
+Runs after Backup Config Management in the same session; uses the "Disable this backup?" dialog and cancels it, so no data changes.
+- **opens with role=dialog, a name, and focus inside**: opening by keyboard gives exactly one `role="dialog"` named by its title, with focus inside
+- **keeps focus inside the dialog on Tab and Shift+Tab**: focus never leaves the dialog
+- **closes on Escape, changes nothing, and returns focus to the opener**: Escape cancels, the config stays enabled and focus goes back to the Disable button
 
 ### Navigation (`navigation.e2e.ts`)
 - **should navigate to Files**: Files heading appears after sidebar click
@@ -247,6 +255,8 @@ This section maps supported product features to the tests that currently protect
   - size and budget tunable with `CLOUDLESS_LARGE_FILE_MIB` and `CLOUDLESS_LARGE_FILE_RSS_BUDGET_MIB`
 
 ### Network-Drop Recovery (`e2e_backup_restore.rs`)
+
+A restore that loses the network now ends `Interrupted` (resumable) instead of failing.
 - **e2e_network_drop_backup_rerun_and_restore_resume**: all API traffic goes through an in-process `CuttableProxy` that drops every open connection and refuses new ones on demand; storage is the local filesystem; 4 random files of 5 MiB + 17 bytes (two chunks each)
   - backup with the network cut after the first `FileCompleted`: a failure is reported and not every file completes
   - backup re-run after the network returns: no failures; each of the 4 files exists exactly once at version 1 (an interrupted run leaves no extra versions)
@@ -331,6 +341,8 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **concurrent_requests_share_one_proactive_refresh**: 10 concurrent requests with an access token about to expire cause exactly one refresh, and all succeed
 - **concurrent_401s_share_one_refresh_and_retry**: 10 concurrent requests rejected with 401 share one refresh, and all succeed on retry
 - **revoked_refresh_token_fails_loudly**: a refresh token the server rejects surfaces as `Unauthorized` (the user must sign in again), never a silent success
+
+- **clear_tokens_clears_every_shared_clone**: Sign out clears the tokens in every clone of the HTTP client
 
 #### Transient Retry (`rust/core/src/adapters/transient_retry.rs`)
 - **backoff_doubles_then_caps**: delay doubles per retry and is capped at `max_delay`
@@ -470,6 +482,19 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **test_scan_removes_deleted_files**: files deleted from disk are removed from index
 - **test_scan_nonexistent_directory**: error returned for missing source dir
 
+#### Active Jobs (`rust/core/src/applications/active_jobs.rs`)
+- **cancel_all_signals_registered_tokens_once / cancel_all_on_empty_registry_returns_false**: cancel reaches every running job once
+- **dropping_guard_unregisters_only_its_job**: a finished job leaves the registry without touching others
+
+#### Backup Cancel (`rust/core/src/applications/backup/backup_job.rs`)
+- **backup_cancelled_after_first_file_ends_failed_with_cancelled_message**: cancelling after the first file stops the job and records it as cancelled
+
+#### Storage Probe (`rust/core/src/services/storage_probe.rs`, `rust/api_types/src/remote_storage.rs`)
+- **all_steps_pass_and_object_is_removed**: the connection test writes, reads back and deletes a test object
+- **read_mismatch_fails_read_and_still_deletes / write_failure_skips_read_and_delete**: each failing step is reported, and cleanup still runs where possible
+- **delete_failure_still_allows_backups_with_safe_message**: a failed delete is a warning, not a failure
+- **probe_keys_are_unique_and_prefixed / probe_report_rules**: test object keys and report rules
+
 ### Restore Module
 
 #### Restore Job (`rust/core/src/applications/restore/restore_job.rs`)
@@ -488,6 +513,10 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **test_skip_existing_local_file_never_for_overwrite_or_keep_both**: Overwrite and KeepBoth never skip, whether or not the destination exists
 - **version_chunks_cover_size_requires_exact_sum**: a version's chunks must add up exactly to its size
 - **size_mismatch_fails_file_without_touching_destination**: an incomplete version fails with "Backup of this version is incomplete" and writes nothing
+- **restore_cancelled_after_first_file_is_interrupted_and_resumable**: cancelling after the first file ends the job Interrupted with the cancel message; the other files stay resumable and no temp files are left
+- **storage_error_on_second_file_interrupts_job_for_resume**: a storage read error interrupts the job (resumable) instead of failing it
+- **integrity_failure_fails_job**: a chunk with the wrong hash fails the job loudly
+- **restore_failure_classification**: integrity and validation errors are not resumable; network, expired login and internal errors are
 - **matching_size_restores_file**: a complete version still restores
 
 #### Restore Resume (`rust/core/src/applications/restore/resume.rs`)
@@ -644,6 +673,7 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **confirm_with_wrong_key_is_validation_error**: a wrong retyped key is a validation error (nothing is stored)
 - **confirm_with_right_key_returns_entry**: the right key returns the pending entry to store
 - **recovery_store_mode_mapping**: UI Create/Replace map to core CreateOnly/Replace
+- **forgetting_session_clears_caches_and_cancels_jobs**: Lock and Sign out cancel running backups and restores and clear the cached key, derived keys, device id and pending recovery key
 
 #### Command Argument Lint (`rust/tauri/src/command_args_lint.rs`)
 - **all_commands_with_multi_word_args_use_snake_case**: every command with a multi-word argument has `rename_all = "snake_case"`
@@ -714,6 +744,48 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 #### Interrupted Restore Banner (`rust/leptos_ui/src/components/main_layout/interrupted_restore_banner.rs`)
 - **message_lists_files_and_size**: the banner names the number of pending files (plural) and their formatted size
 - **message_uses_singular_for_one_file**: one pending file reads "1 file", not "1 files"
+- **ended_resumable_only_for_cancelled_or_interrupted_and_not_running**: the banner offers Resume and View report only for a cancelled or interrupted restore that is not running
+- **discard_message_names_pending_files_and_what_is_kept / discard_message_uses_singular_for_one_file**: the Discard confirmation names the pending files and says restored files are kept
+
+#### Restore Defaults and Outcome (`main_layout/restore_modal.rs`, `main_layout/files_view.rs`, `state.rs`)
+- **current_device_defaults_to_original_location_and_keep_both / other_device_defaults_to_downloads_and_keep_both / default_policy_is_never_overwrite**: restores default to Keep both, never Overwrite
+- **restore_outcomes_follow_engine_events**: the restore outcome is a typed value from engine events, not parsed from the phase text
+- **restore_label_running_shows_phase_and_counts / restore_label_succeeded_reports_total / restore_label_cancelled_says_resumable / restore_label_interrupted_and_failed_show_reason / restore_label_idle_is_none**: the Files restore status line for each outcome
+- **restore_card_follows_outcome / phase_text_is_ignored** (`dashboard.rs`): the dashboard restore card follows the typed outcome
+
+#### Files Bulk Bin (`main_layout/files_view.rs`)
+- **bulk_bin_confirm_message_names_count_and_recovery**: the Move to Bin confirmation names the count and says files can be restored from the Bin
+- **bulk_result_all_moved_reports_count / bulk_result_partial_reports_moved_of_total_and_failed / bulk_result_none_moved_reports_all_failed / bulk_result_clamps_moved_to_total**: the result names how many moved and how many failed
+
+#### Cancel Backup and Session (`state.rs`, `main_layout/backup_outcome_panel.rs`, `main_layout/sidebar.rs`)
+- **cancelled_backup_has_cancelled_outcome / cancelled_backup_is_not_shown_as_failure**: a cancelled backup is shown as cancelled, not failed
+- **signed_out_session_keeps_device_fields**: signing out clears the account but keeps this device's fields
+- **push_toast_assigns_unique_ids**: each toast gets its own id
+- **running_backup_or_restore_is_shown_first / restore_outcome_drives_action_needed / signed_out_and_failed_backup**: the sidebar status follows running jobs and outcomes
+
+#### Auth and Setup (`auth/email_verification.rs`, `auth/forgot_password_form.rs`, `setup/encryption_setup.rs`)
+- **verified_and_signed_in_continues / verified_but_sign_in_failed_goes_to_login_with_notice**: a verified email whose automatic sign-in fails goes to Login with a notice, not a dead end
+- **accepted_request_shows_neutral_success / failed_request_shows_error**: forgot password shows the neutral message on success and an error when the request fails (the server answers the same for every email, so this reveals nothing)
+- **character_classes_are_only_recommended**: character classes are listed as "Recommended", never required
+
+#### Storage Probe and SFTP (`storage/connection_probe.rs`, `storage/sftp_storage_form.rs`)
+- **step_labels_and_tones / delete_warning_mentions_clean_up**: write, read and delete steps are shown with their result; a failed delete warns that a test file may need cleaning up
+- **known_errors_are_mapped / unknown_error_uses_fallback_not_raw_text**: SFTP errors are explained in plain words
+
+#### Dashboard Paging (`main_layout/dashboard.rs`)
+- **resolved_within_first_page_is_healthy / folder_needing_second_page_is_resolved_after_it**: older pages are loaded until every active folder is resolved
+- **unresolved_after_bound_is_unknown / complete_history_without_job_is_never_backed_up**: still unresolved after the page bound shows Unknown, never a guess
+- **not_set_up_ignores_history_completeness / cancelled_jobs_do_not_resolve_and_only_active_device_configs_count**: edge cases
+
+#### Checkout Modal (`main_layout/checkout_policy_modal.rs`)
+- **modal_titles_are_not_empty**: every checkout modal state has a dialog title
+
+#### UX Lints (`rust/leptos_ui/src/ux_lint_tests.rs`)
+- **fixed_inset_0_only_in_dialog**: overlays are only built by shared `Modal`
+- **no_discarded_invoke_results / no_empty_err_arms / no_dropped_invoke_errors_in_match_or_if_let**: Tauri command errors are never dropped silently
+- **no_clickable_tr_or_h4**: clickable rows and headings use buttons
+- **no_raw_palette_classes / error_box_class_only_in_display**: colours come from theme tokens; error boxes use the shared alert
+- **scanner_finds_both_crates / strip_comments_keeps_strings_and_lines / blank_test_modules_only_blanks_test_mods / palette_matcher_follows_the_regex / clickable_tag_matcher / invoke_matchers**: the scanner itself
 
 #### Policy Markdown Renderer (`rust/leptos_ui/src/markdown.rs`)
 - **renders_headings_paragraphs_and_lists**: policy markdown renders headings, paragraphs (soft-wrapped lines joined) and lists
@@ -782,6 +854,16 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **file_status_display_labels**: raw file status tokens map to display-friendly labels
 
 ### Shared UI
+
+#### Token Contrast (`rust/shared_ui/src/token_contrast_tests.rs`)
+- **text_tokens_meet_wcag_aa**: text colour tokens meet WCAG AA on their backgrounds in both themes
+- **light_theme_uses_d11_values / known_exceptions_are_still_needed**: the light theme values, and listed exceptions are still needed
+- **contrast_formula_reference_points / parse_and_composite_colours**: the contrast maths
+
+#### Forms and Toasts (`rust/shared_ui/src/forms.rs`, `rust/shared_ui/src/display.rs`)
+- **aria_invalid_only_when_invalid / aria_describedby_only_when_invalid / signup_error_ids_are_distinct**: fields point at their error only when invalid
+- **password_toggle_label_names_the_next_action**: the show/hide password button is named by what it will do
+- **toast_roles_follow_tone**: error toasts are alerts, others are status
 
 #### Dialog (`rust/shared_ui/src/dialog.rs`)
 - **tab_on_last_wraps_to_first / shift_tab_on_first_wraps_to_last**: Tab stays inside an open dialog

@@ -4,6 +4,7 @@ use crate::components::common::{
 use crate::state::*;
 use api_types::local_device::{DeviceSummary, GetOrCreateLocalDeviceResponse};
 use leptos::prelude::*;
+use shared_ui::display::ErrorAlert;
 use wasm_bindgen_futures::spawn_local;
 
 /// Represents the resolution state for mobile device registration.
@@ -83,8 +84,12 @@ fn DesktopDeviceRegistration() -> impl IntoView {
     spawn_local({
         let set_display_name = set_display_name.clone();
         async move {
-            if let Ok(name) = tauri_invoke_no_args::<String>("get_hostname").await {
-                let _ = set_display_name.try_set(name);
+            match tauri_invoke_no_args::<String>("get_hostname").await {
+                Ok(name) => {
+                    let _ = set_display_name.try_set(name);
+                }
+                // The field just stays empty for the user to fill in.
+                Err(e) => leptos::logging::warn!("Couldn't read the computer name: {e:?}"),
             }
         }
     });
@@ -139,7 +144,7 @@ fn DesktopDeviceRegistration() -> impl IntoView {
             </div>
 
             {move || error.try_get().flatten().map(|e| view! {
-                <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-5">{e}</div>
+                <ErrorAlert message=e />
             })}
 
             <button
@@ -194,7 +199,7 @@ fn MobileDeviceRegistration() -> impl IntoView {
 
     view! {
         {move || error.try_get().flatten().map(|e| view! {
-            <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-5">{e}</div>
+            <ErrorAlert message=e />
         })}
 
         {move || match state.get() {
@@ -314,7 +319,7 @@ fn MobileDevicePicker(
             </div>
 
             {move || error.try_get().flatten().map(|e| view! {
-                <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-5">{e}</div>
+                <ErrorAlert message=e />
             })}
 
             <button
@@ -389,7 +394,7 @@ fn MobileNewDeviceForm() -> impl IntoView {
             </div>
 
             {move || error.try_get().flatten().map(|e| view! {
-                <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-5">{e}</div>
+                <ErrorAlert message=e />
             })}
 
             <button

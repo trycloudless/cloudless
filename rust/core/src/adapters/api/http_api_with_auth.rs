@@ -64,6 +64,14 @@ impl HttpApi {
         .await;
     }
 
+    /// Forgets the access and refresh tokens (sign out). Every clone shares the
+    /// same store, so all API adapters built from this client become
+    /// unauthenticated at once. Tokens live only in memory, so this is the whole of
+    /// sign-out on the client side.
+    pub async fn clear_tokens(&self) {
+        *self.inner.write().await = None;
+    }
+
     /// Creates a new `HttpApi` that shares the same HTTP client and base URL
     /// but has its own isolated token store. Use this in multi-user SSR contexts
     /// to avoid cross-request token leakage.
@@ -498,6 +506,30 @@ mod tests {
         assert!(
             matches!(err, ApiClientError::Api(ApiError::Unauthorized)),
             "got: {err:?}"
+        );
+    }
+
+    /// Sign out: clearing tokens on one handle clears them for every clone (each
+    /// API adapter holds a clone), and leaves isolated `with_tokens` stores alone.
+    #[tokio::test]
+    async fn clear_tokens_clears_every_shared_clone() {
+        let api = HttpApi::new(reqwest::Url::parse("http://localhost:1/").unwrap());
+        api.set_tokens("access".to_string(), "refresh".to_string())
+            .await;
+        let adapter_copy = api.clone();
+        let isolated = api.with_tokens("other".to_string(), "other-refresh".to_string());
+        assert!(adapter_copy.get_tokens().await.is_some());
+
+        api.clear_tokens().await;
+
+        assert!(api.get_tokens().await.is_none());
+        assert!(
+            adapter_copy.get_tokens().await.is_none(),
+            "clones share the token store, so they are signed out too"
+        );
+        assert!(
+            isolated.get_tokens().await.is_some(),
+            "a separate token store is not affected"
         );
     }
 }

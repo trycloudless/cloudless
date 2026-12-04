@@ -6,5 +6,7 @@ pub mod state;
 
 #[cfg(test)]
 mod load_error_lint_tests;
+#[cfg(test)]
+mod ux_lint_tests;
 
 pub use components::app::App;

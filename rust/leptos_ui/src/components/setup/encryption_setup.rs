@@ -3,6 +3,8 @@ use crate::state::*;
 use api_types::encryption::{MIN_ENCRYPTION_PASSWORD_CHARS, validate_new_encryption_password};
 use leptos::prelude::*;
 use serde::Serialize;
+use shared_ui::display::ErrorAlert;
+use shared_ui::forms::password_toggle_label;
 use wasm_bindgen_futures::spawn_local;
 
 /// Shared minimum (characters, not bytes) for a new encryption password.
@@ -105,7 +107,7 @@ pub fn EncryptionSetup() -> impl IntoView {
     let req_row = move |label: &'static str, met: bool, nonempty: bool| {
         if met {
             view! {
-                <p class="text-xs flex items-center gap-1.5 text-accent">
+                <p class="text-xs flex items-center gap-1.5 text-success">
                     <svg class="w-3 h-3 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="3">
                         <polyline points="20 6 9 17 4 12"/>
                     </svg>
@@ -174,9 +176,9 @@ pub fn EncryptionSetup() -> impl IntoView {
                             />
                             <button
                                 type="button"
-                                tabindex=-1
                                 class="absolute right-3 top-1/2 -translate-y-1/2 text-text-secondary hover:text-text-primary transition-colors"
-                                aria-label="Toggle password visibility"
+                                aria-label=move || password_toggle_label(show_password.get())
+                                aria-pressed=move || show_password.get().to_string()
                                 on:click=move |ev: leptos::ev::MouseEvent| {
                                     ev.prevent_default();
                                     set_show_password.update(|v| *v = !*v);
@@ -196,10 +198,14 @@ pub fn EncryptionSetup() -> impl IntoView {
                             view! {
                                 <div class="mt-2 space-y-1 pl-1">
                                     {req_row(MIN_LEN_LABEL, pw_long_enough(), ne)}
-                                    {req_row("One upper-case letter",  pw_has_upper(),   ne)}
-                                    {req_row("One lower-case letter",  pw_has_lower(),   ne)}
-                                    {req_row("One number",             pw_has_digit(),   ne)}
-                                    {req_row("One symbol",             pw_has_symbol(),  ne)}
+                                    // SETUP-02 / D4: only the length is enforced; the
+                                    // character classes are advice, so label them so.
+                                    <p class="text-xs font-medium text-text-secondary pt-1">{RECOMMENDED_LABEL}</p>
+                                    // Unmet advice shows a neutral dot, never a red X.
+                                    {req_row("One upper-case letter",  pw_has_upper(),   false)}
+                                    {req_row("One lower-case letter",  pw_has_lower(),   false)}
+                                    {req_row("One number",             pw_has_digit(),   false)}
+                                    {req_row("One symbol",             pw_has_symbol(),  false)}
                                 </div>
                             }
                         })}
@@ -220,9 +226,9 @@ pub fn EncryptionSetup() -> impl IntoView {
                             />
                             <button
                                 type="button"
-                                tabindex=-1
                                 class="absolute right-3 top-1/2 -translate-y-1/2 text-text-secondary hover:text-text-primary transition-colors"
-                                aria-label="Toggle password visibility"
+                                aria-label=move || password_toggle_label(show_confirm.get())
+                                aria-pressed=move || show_confirm.get().to_string()
                                 on:click=move |ev: leptos::ev::MouseEvent| {
                                     ev.prevent_default();
                                     set_show_confirm.update(|v| *v = !*v);
@@ -244,7 +250,7 @@ pub fn EncryptionSetup() -> impl IntoView {
                     </div>
 
                     {move || error.try_get().flatten().map(|e| view! {
-                        <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-5">{e}</div>
+                        <ErrorAlert message=e />
                     })}
 
                     <button
@@ -260,6 +266,10 @@ pub fn EncryptionSetup() -> impl IntoView {
 
 /// Label for the length requirement row, kept in step with the shared minimum.
 const MIN_LEN_LABEL: &str = "At least 12 characters";
+
+/// Heading over the character-class rows: they make a password stronger but are
+/// not required (only the length is, D4), so they must not read as rules.
+const RECOMMENDED_LABEL: &str = "Recommended";
 
 /// Whether a `setup_encryption` error means "already set up": the desktop app returns
 /// Conflict when the account already has a password key, and the UI must then route
@@ -286,6 +296,14 @@ mod tests {
                 message: "short".into()
             }
         ));
+    }
+
+    /// D4: a 12-character password with no upper-case, digit or symbol is accepted
+    /// by the shared validator, which is why those rows are only "Recommended".
+    #[test]
+    fn character_classes_are_only_recommended() {
+        assert!(validate_new_encryption_password("aaaaaaaaaaaa").is_ok());
+        assert_eq!(RECOMMENDED_LABEL, "Recommended");
     }
 
     /// The checklist label must name the shared minimum, so changing the constant

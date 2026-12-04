@@ -7,6 +7,8 @@ use api_types::restore_job::{OverwriteBehavior, RestoreDestination};
 use leptos::portal::Portal;
 use leptos::prelude::*;
 use serde::Serialize;
+use shared_ui::dialog::Modal;
+use shared_ui::display::ErrorAlert;
 use uuid::Uuid;
 use wasm_bindgen_futures::spawn_local;
 
@@ -35,6 +37,29 @@ pub struct RestoreSelection {
     pub version: u32,
 }
 
+/// Default (destination, "if file exists") choices when the restore modal opens
+/// (UX-SAFE-08 / D7a).
+///
+/// The conflict policy is always "keep_both": restoring must never silently replace
+/// a file the user has now. On this device the destination stays the original
+/// location; for another device's backup "Original location" is not offered (the
+/// paths belong to that machine), so the Downloads folder is the default.
+pub(crate) fn default_restore_options(is_current_device: bool) -> (&'static str, &'static str) {
+    let destination = if is_current_device {
+        "original"
+    } else {
+        "download"
+    };
+    (destination, "keep_both")
+}
+
+/// DOM id of the modal's error message, referenced by `aria-describedby` on the
+/// custom-path field when that field is the cause of the error.
+const RESTORE_ERROR_ID: &str = "restore-modal-error";
+
+/// Two-step restore dialog: choose destination and conflict policy, then confirm.
+/// Built on the shared accessible `Modal` (UX-A11Y-01). Closing (X, Escape,
+/// backdrop or Cancel) calls `on_close(false)`; a started restore calls `on_close(true)`.
 #[component]
 pub fn RestoreModal(
     config_id: Uuid,
@@ -43,20 +68,22 @@ pub fn RestoreModal(
     /// Called with `true` when the restore job successfully starts, `false` when dismissed.
     on_close: Callback<bool>,
 ) -> impl IntoView {
-    let (_, set_restore_progress) = use_context::<RestoreProgressSignal>().unwrap();
+    let Some((_, set_restore_progress)) = use_context::<RestoreProgressSignal>() else {
+        leptos::logging::error!("RestoreModal: RestoreProgressSignal context missing");
+        return ().into_any();
+    };
     let (error, set_error) = signal(Option::<String>::None);
     let (submitting, set_submitting) = signal(false);
     let (confirming, set_confirming) = signal(false);
-    let default_dest = if is_current_device {
-        "original"
-    } else {
-        "download"
-    };
+    let (default_dest, default_overwrite) = default_restore_options(is_current_device);
     let (destination, set_destination) = signal(default_dest.to_string());
     let (custom_path, set_custom_path) = signal(String::new());
     let (remote_storages, set_remote_storages) = signal(Vec::<RemoteStorageSummary>::new());
     let (selected_storage_id, set_selected_storage_id) = signal(String::new());
-    let (overwrite, set_overwrite) = signal("overwrite".to_string());
+    let (overwrite, set_overwrite) = signal(default_overwrite.to_string());
+    // Failure to list storages only matters for the "Configured storage" choice,
+    // so it is shown there (UX-FAIL-01) instead of blocking the whole dialog.
+    let (storages_error, set_storages_error) = signal(Option::<String>::None);
 
     let total_files = selections.len();
     let total_size: i64 = selections.iter().map(|s| s.size).sum();
@@ -77,23 +104,38 @@ pub fn RestoreModal(
 
     Effect::new(move |_| {
         spawn_local(async move {
-            if let Ok(resp) =
-                tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await
-            {
-                let active = resp
-                    .list
-                    .into_iter()
-                    .filter(|s| s.status == RemoteStorageStatus::Active)
-                    .collect::<Vec<_>>();
-                if selected_storage_id.get_untracked().is_empty() {
-                    if let Some(first) = active.first() {
-                        set_selected_storage_id.set(first.id.to_string());
+            match tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await {
+                Ok(resp) => {
+                    let active = resp
+                        .list
+                        .into_iter()
+                        .filter(|s| s.status == RemoteStorageStatus::Active)
+                        .collect::<Vec<_>>();
+                    if selected_storage_id.get_untracked().is_empty()
+                        && let Some(first) = active.first()
+                    {
+                        let _ = set_selected_storage_id.try_set(first.id.to_string());
                     }
+                    let _ = set_storages_error.try_set(None);
+                    let _ = set_remote_storages.try_set(active);
                 }
-                set_remote_storages.set(active);
+                Err(e) => {
+                    leptos::logging::error!("RestoreModal: list_remote_storages failed: {}", e);
+                    let _ = set_storages_error.try_set(Some(format!(
+                        "Couldn't load your storages. {}",
+                        e.user_message()
+                    )));
+                }
             }
         });
     });
+
+    // The custom-path field is the cause of the current error (it was left empty).
+    let custom_path_invalid = move || {
+        error.get().is_some()
+            && destination.get() == "custom"
+            && custom_path.get().trim().is_empty()
+    };
 
     let do_restore = move || {
         set_submitting.set(true);
@@ -102,11 +144,16 @@ pub fn RestoreModal(
         let dest = match destination.get_untracked().as_str() {
             "download" => RestoreDestination::DownloadFolder,
             "custom" => RestoreDestination::CustomPath(custom_path.get_untracked()),
-            "configured_storage" => {
-                let storage_id = Uuid::parse_str(&selected_storage_id.get_untracked())
-                    .expect("validated configured storage id");
-                RestoreDestination::RemoteStorage { storage_id }
-            }
+            "configured_storage" => match Uuid::parse_str(&selected_storage_id.get_untracked()) {
+                Ok(storage_id) => RestoreDestination::RemoteStorage { storage_id },
+                Err(_) => {
+                    set_error.set(Some(
+                        "Please select a configured storage destination.".to_string(),
+                    ));
+                    set_submitting.set(false);
+                    return;
+                }
+            },
             _ => RestoreDestination::OriginalPath,
         };
 
@@ -124,21 +171,27 @@ pub fn RestoreModal(
         };
 
         let set_rp = set_restore_progress;
-        let on_close = on_close.clone();
 
         spawn_local(async move {
             match tauri_invoke::<_, ()>("start_restore_command", "request", req).await {
                 Ok(_) => {
+                    // Start from a clean slate so the previous outcome and counts
+                    // don't show while the new restore runs.
                     set_rp.update(|rp| {
-                        rp.is_running = true;
-                        rp.phase = "Starting...".to_string();
-                        rp.completed_files = 0;
-                        rp.restored_bytes = 0;
+                        *rp = RestoreProgress {
+                            is_running: true,
+                            phase: "Starting...".to_string(),
+                            total_files,
+                            ..RestoreProgress::default()
+                        };
                     });
                     on_close.run(true);
                 }
                 Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
+                    let _ = set_error.try_set(Some(format!(
+                        "Couldn't start the restore. {}",
+                        e.user_message()
+                    )));
                 }
             }
             let _ = set_submitting.try_set(false);
@@ -147,30 +200,12 @@ pub fn RestoreModal(
 
     view! {
         <Portal>
-        // Backdrop
-        <div
-            class="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4"
-            on:click=move |_| on_close.run(false)
+        <Modal
+            on_close=Callback::new(move |()| on_close.run(false))
+            title="Restore Files"
+            close_on_backdrop=true
+            max_width="max-w-md"
         >
-            // Modal
-            <div
-                class="glass bg-surface border border-border rounded-2xl w-full max-w-md animate-slide-up"
-                on:click=move |ev: leptos::ev::MouseEvent| ev.stop_propagation()
-            >
-                // Header
-                <div class="flex items-center justify-between p-5 border-b border-border">
-                    <h3 class="text-lg font-semibold">
-                        {move || if confirming.get() { "Confirm Restore" } else { "Restore Files" }}
-                    </h3>
-                    <button
-                        class="text-text-secondary hover:text-text-primary transition-colors"
-                        on:click=move |_| on_close.run(false)
-                    >
-                        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
-                        </svg>
-                    </button>
-                </div>
 
                 {move || {
                     if confirming.get() {
@@ -206,7 +241,8 @@ pub fn RestoreModal(
                                 ev.prevent_default();
                                 do_restore();
                             }>
-                                <div class="p-5 space-y-4">
+                                <div class="space-y-4">
+                                    <p class="text-base font-semibold">"Confirm Restore"</p>
                                     // Summary rows
                                     <div class="space-y-3">
                                         <div class="flex justify-between py-2 border-b border-border">
@@ -257,12 +293,12 @@ pub fn RestoreModal(
 
                                     // Error
                                     {move || error.get().map(|e| view! {
-                                        <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                                        <ErrorAlert message=e class="mb-0" id=RESTORE_ERROR_ID />
                                     })}
                                 </div>
 
                                 // Footer
-                                <div class="flex justify-end gap-3 p-5 border-t border-border">
+                                <div class="flex justify-end gap-3 pt-5 mt-5 border-t border-border">
                                     <button
                                         type="button"
                                         class="px-4 py-2 rounded-xl text-sm font-medium border border-border hover:bg-bg transition-all"
@@ -300,7 +336,7 @@ pub fn RestoreModal(
                                 set_error.set(None);
                                 set_confirming.set(true);
                             }>
-                                <div class="p-5 space-y-5">
+                                <div class="space-y-5">
                                     // Summary
                                     <div class="bg-bg/50 rounded-xl p-3">
                                         <div class="text-sm text-text-secondary mb-1">"Selected"</div>
@@ -370,6 +406,9 @@ pub fn RestoreModal(
                                                             <input
                                                                 type="text"
                                                                 placeholder="/path/to/restore"
+                                                                aria-label="Custom restore path"
+                                                                aria-invalid=move || custom_path_invalid().then_some("true")
+                                                                aria-describedby=move || custom_path_invalid().then_some(RESTORE_ERROR_ID)
                                                                 class="flex-1 px-3 py-2 bg-input border border-border rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary-tint"
                                                                 prop:value=move || custom_path.get()
                                                                 on:input=move |ev| set_custom_path.set(event_target_value(&ev))
@@ -380,8 +419,17 @@ pub fn RestoreModal(
                                                                 on:click=move |_| {
                                                                     spawn_local(async move {
                                                                         match tauri_invoke_no_args::<Option<String>>("pick_directory").await {
-                                                                            Ok(Some(path)) => set_custom_path.set(path),
-                                                                            _ => {}
+                                                                            Ok(Some(path)) => {
+                                                                                let _ = set_custom_path.try_set(path);
+                                                                            }
+                                                                            // The user closed the picker without choosing.
+                                                                            Ok(None) => {}
+                                                                            Err(e) => {
+                                                                                let _ = set_error.try_set(Some(format!(
+                                                                                    "Couldn't open the folder picker. {}",
+                                                                                    e.user_message()
+                                                                                )));
+                                                                            }
                                                                         }
                                                                     });
                                                                 }
@@ -399,7 +447,11 @@ pub fn RestoreModal(
                                                     let storages = remote_storages.get();
                                                     view! {
                                                         <div class="space-y-2 mt-1">
+                                                            {move || storages_error.get().map(|e| view! {
+                                                                <ErrorAlert message=e class="mb-0" />
+                                                            })}
                                                             <select
+                                                                aria-label="Storage to restore to"
                                                                 class="w-full px-3 py-2 bg-input border border-border rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary-tint"
                                                                 prop:value=move || selected_storage_id.get()
                                                                 on:change=move |ev| set_selected_storage_id.set(event_target_value(&ev))
@@ -477,12 +529,12 @@ pub fn RestoreModal(
 
                                     // Error
                                     {move || error.get().map(|e| view! {
-                                        <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                                        <ErrorAlert message=e class="mb-0" id=RESTORE_ERROR_ID />
                                     })}
                                 </div>
 
                                 // Footer
-                                <div class="flex justify-end gap-3 p-5 border-t border-border">
+                                <div class="flex justify-end gap-3 pt-5 mt-5 border-t border-border">
                                     <button
                                         type="button"
                                         class="px-4 py-2 rounded-xl text-sm font-medium border border-border hover:bg-bg transition-all"
@@ -502,12 +554,40 @@ pub fn RestoreModal(
                         }.into_any()
                     }
                 }}
-            </div>
-        </div>
+        </Modal>
         </Portal>
     }
+    .into_any()
 }
 
 fn format_bytes(bytes: u64) -> String {
     shared_ui::utils::format_bytes(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On this device the restore goes back to where the file came from, but an
+    /// existing file there is kept and the restored copy is renamed (D7a): the old
+    /// default "overwrite" could silently destroy the user's current file.
+    #[test]
+    fn current_device_defaults_to_original_location_and_keep_both() {
+        assert_eq!(default_restore_options(true), ("original", "keep_both"));
+    }
+
+    /// Another device's paths don't exist here, so "Original location" is not even
+    /// offered; the default is the Downloads folder, still with Keep both.
+    #[test]
+    fn other_device_defaults_to_downloads_and_keep_both() {
+        assert_eq!(default_restore_options(false), ("download", "keep_both"));
+    }
+
+    /// Whatever the device, the conflict policy never defaults to overwrite.
+    #[test]
+    fn default_policy_is_never_overwrite() {
+        for current in [true, false] {
+            assert_ne!(default_restore_options(current).1, "overwrite");
+        }
+    }
 }

@@ -6,3 +6,6 @@ pub mod styles;
 #[cfg(feature = "theme")]
 pub mod theme;
 pub mod utils;
+
+#[cfg(test)]
+mod token_contrast_tests;

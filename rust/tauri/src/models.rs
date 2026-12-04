@@ -1,7 +1,7 @@
 use api_types::local_device::DeviceSummary;
 use cloudless_core::{
     app_env::AppEnv,
-    applications::backup::scheduler::SchedulerConfig,
+    applications::{active_jobs::ActiveJobs, backup::scheduler::SchedulerConfig},
     domain::{dek::Dek, derived_keys::DerivedKeys},
 };
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,11 @@ pub struct AppState {
     /// and is stored on the server only by `confirm_recovery_key`, after the user has
     /// typed it back correctly. Until then the account's existing key is untouched.
     pub pending_recovery: Arc<tokio::sync::Mutex<Option<PendingRecoveryKey>>>,
+    /// Backups running right now (manual, tray and scheduled), so the user can
+    /// cancel them and Lock / Sign out can stop them.
+    pub active_backups: ActiveJobs,
+    /// Restores running right now (new and resumed), for the same reasons.
+    pub active_restores: ActiveJobs,
 }
 
 /// A generated recovery secret waiting for the user to confirm they saved it.
