@@ -3206,6 +3206,19 @@ fn assert_restore_completed(
     );
 }
 
+/// Default API server for the concurrent-jobs test (billing disabled).
+const CONCURRENT_DEFAULT_API: &str = "http://localhost:9097";
+
+/// The concurrent-jobs test needs its own server, started with
+/// `BILLING_MODE=disabled`, because it creates two backup configs for a free user.
+/// The main server keeps billing enforced for `e2e_tier_gate_enforcement`.
+/// Read from `CONCURRENT_API_BASE_URL`, default `localhost:9097`.
+fn concurrent_api_base_url() -> url::Url {
+    let base = std::env::var("CONCURRENT_API_BASE_URL")
+        .unwrap_or_else(|_| CONCURRENT_DEFAULT_API.to_string());
+    url::Url::parse(&base).expect("Invalid CONCURRENT_API_BASE_URL")
+}
+
 /// Two backup configs on one device, sharing one storage, back up at the same
 /// time; then both are restored at the same time.
 ///
@@ -3222,7 +3235,17 @@ fn assert_restore_completed(
 ///
 /// Phase 3 repeats the race with fresh chunks, so a race that loses only some of
 /// the time gets a second chance to show up.
+///
+/// Needs two backup configs for one fresh user, which the free tier does not allow
+/// when billing is enforced. So it runs against its own server with billing off:
+///
+/// ```text
+/// BILLING_MODE=disabled PORT=9097 cargo run -p api_server
+/// CONCURRENT_API_BASE_URL=http://localhost:9097 \
+///   cargo test -p cloudless_core --test e2e_backup_restore -- --ignored e2e_concurrent
+/// ```
 #[tokio::test]
+#[ignore = "needs an API server with BILLING_MODE=disabled; see doc comment"]
 async fn e2e_concurrent_backup_jobs_share_storage_then_restore_both() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -3239,7 +3262,7 @@ async fn e2e_concurrent_backup_jobs_share_storage_then_restore_both() {
     let local_index = SqliteLocalIndex::open(&index_dir.path().join(".cloudless_index.db"))
         .await
         .expect("SQLite index creation failed");
-    let env = AppEnv::new(api_base_url(), local_index);
+    let env = AppEnv::new(concurrent_api_base_url(), local_index);
     let (dek, derived_keys, device_id) = setup_e2e_user_dek_and_device(&env, "concurrent").await;
 
     let storage_id = register_storage(

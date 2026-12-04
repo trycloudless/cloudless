@@ -1,6 +1,6 @@
 # Functional Test Cases
 
-> Last updated: 2026-05-16 (added get_checkout_policy unit tests for checkout policy gate; updated coverage matrix for policy consent and checkout rows)
+> Last updated: 2026-12-04 (e2e_concurrent_backup_jobs_share_storage_then_restore_both is now `#[ignore]` and runs in CI against a third API server with `BILLING_MODE=disabled`)
 > All test suites listed by layer and file. Update this file whenever tests are added or removed.
 
 ---
@@ -266,7 +266,7 @@ This section maps supported product features to the tests that currently protect
 - **count_occurrences_counts_whole_matches**: the proxy's refresh counter matches whole request lines only
 
 ### Concurrent Jobs (`e2e_backup_restore.rs`)
-- **e2e_concurrent_backup_jobs_share_storage_then_restore_both**: one device, two backup configs (two folders) on one local-filesystem storage. Both folders hold the same 6 two-chunk files (same bytes, same relative path), so the two jobs upload identical chunks to the same storage at the same moment. Each folder also has its own `notes.txt` (same path, different content) and 3 files only it has
+- **e2e_concurrent_backup_jobs_share_storage_then_restore_both** (`#[ignore]`; needs two backup configs for one free user, which `BILLING_MODE=enforce` forbids, so CI starts a third API server with `BILLING_MODE=disabled` on port 9097 and runs it with `--ignored`, URL from `CONCURRENT_API_BASE_URL`): one device, two backup configs (two folders) on one local-filesystem storage. Both folders hold the same 6 two-chunk files (same bytes, same relative path), so the two jobs upload identical chunks to the same storage at the same moment. Each folder also has its own `notes.txt` (same path, different content) and 3 files only it has
   - both configs back up at the same time: no failures, `Completed` for each; each config lists exactly its own files, all at version 1 (configs are never merged)
   - both configs restore at the same time, each to its own folder: no failures, byte-identical files including the shared ones and each `notes.txt`, no `.cloudless.tmp`
   - the shared files change in both folders and both back up at the same time again, then both restore: only the changed files are backed up, and every file restores to its new content

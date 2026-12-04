@@ -50,7 +50,10 @@ the storage adapter code path. Google Drive uses the same `StoragePort` trait.
 
 Covered by `e2e_concurrent_backup_jobs_share_storage_then_restore_both`. Two configs on
 one device share one storage and hold identical files. They back up at the same time,
-then restore at the same time, twice.
+then restore at the same time, twice. It creates two backup configs for one free user,
+which the tier limits forbid, so it runs against its own API server started with
+`BILLING_MODE=disabled` (`CONCURRENT_API_BASE_URL`). CI runs it in
+`unit-integration-tests.yml`.
 
 **Concurrent uploads of the same chunk made it unrestorable (fixed for one app).**
 Chunks are deduplicated per storage, and each upload is encrypted with a fresh random
