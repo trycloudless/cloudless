@@ -19,7 +19,10 @@ bandwidth savings.
 ## DEK Rotation and Deduplication
 
 **File:** `rust/core/src/applications/backup/backup_file.rs`
-**Severity:** Medium
+**Severity:** Medium if DEK rotation is ever added. **Unreachable today:** there is no DEK
+rotation. Password and recovery-key changes re-wrap the same DEK
+(`test_key_rotation_preserves_dek`), and `rotate_dek` has been removed from the
+`KeyManager` port so it can't be wired up by accident without this fix.
 
 If the DEK is rotated between backups, deduplicated chunks will be re-encrypted with the new
 DEK (since we always encrypt now). However, the DB's `ON CONFLICT DO NOTHING` preserves the
@@ -45,26 +48,126 @@ the storage adapter code path. Google Drive uses the same `StoragePort` trait.
 
 ### Concurrent Backup Jobs
 
-**Reason:** Out of scope for initial E2E tests. Sequential correctness is validated first.
-Concurrent access may surface race conditions in job creation/resumption.
+Covered by `e2e_concurrent_backup_jobs_share_storage_then_restore_both`. Two configs on
+one device share one storage and hold identical files. They back up at the same time,
+then restore at the same time, twice. It creates two backup configs for one free user,
+which the tier limits forbid, so it runs against its own API server started with
+`BILLING_MODE=disabled` (`CONCURRENT_API_BASE_URL`). CI runs it in
+`unit-integration-tests.yml`.
+
+**Concurrent uploads of the same chunk made it unrestorable (fixed for one app).**
+Chunks are deduplicated per storage, and each upload is encrypted with a fresh random
+nonce. Two jobs uploading the same chunk to the same storage could both find it missing
+and both upload it. Storage kept the upload that finished last; the database kept the
+nonce of the job that registered first. When those differed, restore failed with
+"Encryption failed", although both backups had reported success. In the app this
+happens when "Back up now" runs while the scheduler backs up another folder on the
+same storage. `backup_file` now holds a per-chunk lock (`chunk_lock.rs`) from the
+existence check until the chunk is registered, so the second job waits and then
+deduplicates.
+
+Not covered:
+
+- **Two devices, same storage, same chunk, same moment.** The lock is per app process.
+  Two devices of one user backing up the same file to the same storage at the same
+  moment can still hit the race above. Rare: it needs the same file on two devices
+  backed up within the same few seconds. Planned fix: store the nonce at the start of
+  each uploaded object, so whichever upload survives can be decrypted. Restore keeps
+  reading the database nonce for older chunks.
+- **Two jobs on the same config at once.** Not tested. The scheduler skips a config
+  with a running job, but the manual "Back up now" does not check.
 
 ### DEK Rotation During Active Backup
 
-**Reason:** Known issue (see deduplication bug above). Testing this would confirm the bug
-but not add value until the fix is implemented.
+**Reason:** DEK rotation does not exist (see above). Add this test together with the
+upsert fix if rotation is ever implemented.
 
 ### Token Expiry and Auto-Refresh
 
-**Reason:** E2E tests run fast enough that the JWT access token (120s TTL) never expires.
-A dedicated test with shortened TTL would be needed.
+Covered by `e2e_token_expiry_backup_and_restore_span_refreshes`. It runs against a second
+API server started with `JWT_ACCESS_TTL_SECS=5`. Both a backup and a restore span dozens
+of token refreshes. A restore after the token expired while the app was idle also
+succeeds. CI runs it in `unit-integration-tests.yml`.
+
+**Concurrent refreshes failed a backup (fixed).** Refresh tokens are single-use, because
+the server revokes each one when it issues the next. The desktop app shares one token
+store between background jobs and UI calls. If a UI call refreshed at the same moment as
+a running backup, both sent the same refresh token. The loser got "Your session has
+expired. Please sign in again." and the backup failed. This was reproduced by the test
+above, with a dashboard-like poller running during the backup. In production it can
+happen only in the last 60 s of each 30-minute token. `HttpApi` now lets only one refresh
+run at a time. A request that waited reuses the new token instead of sending the revoked
+one.
+
+Not covered:
+
+- **The 401 retry path end to end.** The server accepts tokens for 60 s past expiry (the
+  `jsonwebtoken` default leeway), and the client refreshes any token within 60 s of
+  expiry. A token therefore never actually expires in the E2E test. The 401 path is
+  covered by `http_api_with_auth.rs` unit tests against a fake server.
+- **Server-side refresh race.** `auth::refresh` reads the refresh token and revokes it in
+  two separate queries, not one atomic step. Two refreshes arriving at the same instant
+  with the same token could, rarely, both succeed and leave two valid refresh tokens. The
+  client fix stops our own app from doing this. Making it atomic would need an
+  `UPDATE ... WHERE revoked = false RETURNING` query.
 
 ### Network Failure Recovery
 
-**Reason:** Requires fault injection (e.g., toxiproxy) to simulate dropped connections
-mid-upload. Out of scope for the current integration test harness.
+Covered by `e2e_network_drop_backup_rerun_and_restore_resume`. The test cuts the
+client-to-API connection with an in-process TCP proxy, once mid-backup and once
+mid-restore. Both fail loudly and leave no partial or temp files. A backup recovers
+when it is re-run. An interrupted restore is resumed from its stored job record.
 
-### Very Large Files (>100 MB)
+Fixed (December 2026):
 
-**Reason:** Slow to upload/download in CI. The 1 MB test file is sufficient to validate
-multi-chunk backup and restore logic (4 MiB chunk size means even 1 MB is single-chunk,
-but the test includes a file large enough to trigger multiple chunks).
+- **Restore jobs stayed `running` after a drop (fixed).** The client cannot reach the
+  server to mark a job failed while the network is down. The job is now marked
+  `interrupted` the next time the app starts. Tauri's `check_interrupted_restore`
+  calls `abandon_stale_jobs` once per process, scoped to this device; the new
+  `restore_jobs.device_id` column provides that scope. The migration is
+  `20261203000000_restore_job_interrupted_and_device.sql`.
+- **No automatic restore resumption (fixed).** Every job file is registered as
+  `pending` before any file is restored. Recording `completed` or `skipped` on the
+  server is now fatal if it fails. This means the server always knows which files are
+  left. On start, the dashboard and the files view show a banner for an interrupted
+  restore, with Resume and Discard buttons. Resume (`resume_restore`) claims the job
+  atomically with `interrupted` → `running`, so it cannot be resumed twice. It then
+  restores only the pending files, to the original destination and with the original
+  overwrite mode. Discard marks the job `failed`.
+- **Restore-job file writes did not check ownership (fixed).** `create_job_file`,
+  `complete_job_file` and `complete_job` now require the job to belong to the calling
+  user, and return Not Found otherwise.
+
+Remaining gaps:
+
+- **KeepBoth can duplicate one file on resume.** A file may be written to disk just
+  before the drop, while its `completed` record never reaches the server. On resume
+  it is restored again. With KeepBoth, this produces a second copy with a suffixed
+  name. SkipIfExists skips the file and Overwrite rewrites it, so only KeepBoth is
+  affected.
+- **No drop inside a chunk transfer.** Storage in this test is the local filesystem;
+  a drop mid-chunk against S3/SFTP is covered only by the restore-writer unit tests
+  (a failed or truncated stream never replaces the destination).
+
+### Local Restore With "Skip If Exists" Overwrote Files (fixed)
+
+Local restores ignored `SkipIfExists` and overwrote existing files; only restores to
+remote storage skipped. Fixed in `restore_job.rs` (`skip_existing_local_file`): the
+file is skipped, marked `skipped` on the server, and reported as `FileSkipped`.
+
+### Very Large Files on Remote Storage
+
+Covered for local-filesystem storage by the nightly
+`e2e_large_file_backup_restore_streams_within_memory_budget` (1 GiB, peak-RSS check).
+Restore streams each verified chunk to `<dest>.cloudless.tmp` through the
+`RestoreFileWriter` port, so memory stays at a few chunks regardless of file size.
+
+Not covered: a 1 GiB run against S3 or Google Drive (cost and time), and restoring
+*to configured remote storage* (`restore_file_to_configured_storage`), which still
+buffers the whole file because `StoragePort::put` takes a `Vec<u8>`.
+
+### Cloud-Drive Rate Limits
+
+Google Drive and OneDrive 429/5xx responses and dropped connections are now retried with
+exponential backoff and full jitter (`adapters/transient_retry.rs`, up to 6 attempts,
+~15 s worst case) before a file is failed. `Retry-After` headers are not read yet.

@@ -15,6 +15,7 @@ use serde::Serialize;
 use uuid::Uuid;
 use wasm_bindgen_futures::spawn_local;
 
+use super::interrupted_restore_banner::InterruptedRestoreBanner;
 use super::restore_modal::{RestoreModal, RestoreSelection};
 use crate::components::common::{
     abbrev_home_path, format_local_datetime, tauri_invoke, tauri_invoke_no_args,
@@ -668,6 +669,7 @@ fn FileBrowser() -> impl IntoView {
             })
         }}
 
+        <InterruptedRestoreBanner />
         <RestoreProgressBanner />
 
         // State router: ConfigGrid | LoadingSkeleton | FileListView

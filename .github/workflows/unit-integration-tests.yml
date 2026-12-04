@@ -108,10 +108,12 @@ jobs:
         run: cargo install sqlx-cli --no-default-features --features postgres
 
       - name: Run database migrations
+        id: migrate
         working-directory: rust/api_server
         run: sqlx migrate run --source migrations
 
       - name: Build API server
+        id: build
         working-directory: rust
         run: cargo build -p api_server
 
@@ -120,6 +122,7 @@ jobs:
         run: cargo run -p api_server &
 
       - name: Wait for API server
+        id: main_server
         run: |
           for i in $(seq 1 30); do
             if curl -sf http://localhost:9099/health > /dev/null 2>&1; then
@@ -186,9 +189,67 @@ jobs:
         working-directory: rust
         run: RUST_LOG=error cargo test -p cloudless_core --test sftp_storage_adaptor -- --ignored --nocapture
 
+      # From here on, each step runs even if an earlier test step failed, so one
+      # failing suite does not hide the results of the others. They still skip if
+      # the run was cancelled, or if migrations, the build or their own server
+      # failed.
       - name: Run integration tests
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' && steps.build.outcome == 'success' && steps.main_server.outcome == 'success' }}
         working-directory: rust
         run: RUST_LOG=error cargo test -p cloudless_core --test e2e_backup_restore -- --nocapture
+
+      # A second API server with a 5 s access-token lifetime, so a backup and a
+      # restore each span many token refreshes (e2e_token_expiry_*).
+      - name: Start short-token API server
+        id: short_token_server
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' && steps.build.outcome == 'success' }}
+        working-directory: rust
+        run: |
+          PORT=9098 API_BASE_URL=http://localhost:9098 JWT_ACCESS_TTL_SECS=5 \
+            cargo run -p api_server &
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:9098/health > /dev/null 2>&1; then
+              echo "Short-token API server is ready (took ${i}s)"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Short-token API server failed to start within 30s"
+          exit 1
+
+      - name: Run token-expiry integration test
+        if: ${{ !cancelled() && steps.short_token_server.outcome == 'success' }}
+        working-directory: rust
+        env:
+          TOKEN_EXPIRY_API_BASE_URL: "http://localhost:9098"
+        run: RUST_LOG=error cargo test -p cloudless_core --test e2e_backup_restore -- --ignored e2e_token_expiry --nocapture
+
+      # A third API server with billing disabled. The concurrent-jobs test creates
+      # two backup configs for one free user, which the main (enforce) server
+      # rejects by design (see e2e_tier_gate_enforcement).
+      - name: Start billing-disabled API server
+        id: billing_disabled_server
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' && steps.build.outcome == 'success' }}
+        working-directory: rust
+        run: |
+          PORT=9097 API_BASE_URL=http://localhost:9097 BILLING_MODE=disabled \
+            cargo run -p api_server &
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:9097/health > /dev/null 2>&1; then
+              echo "Billing-disabled API server is ready (took ${i}s)"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Billing-disabled API server failed to start within 30s"
+          exit 1
+
+      - name: Run concurrent-jobs integration test
+        if: ${{ !cancelled() && steps.billing_disabled_server.outcome == 'success' }}
+        working-directory: rust
+        env:
+          CONCURRENT_API_BASE_URL: "http://localhost:9097"
+        run: RUST_LOG=error cargo test -p cloudless_core --test e2e_backup_restore -- --ignored e2e_concurrent --nocapture
 
       - name: Stop SFTP server
         if: always()

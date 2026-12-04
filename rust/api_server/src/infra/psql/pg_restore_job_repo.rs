@@ -1,9 +1,11 @@
 use api_types::restore_job::{
-    CompleteRestoreJobFileRequest, CompleteRestoreJobRequest, CreateRestoreJobFileRequest,
-    CreateRestoreJobFileResponse, CreateRestoreJobRequest, CreateRestoreJobResponse,
-    GetLatestRestoreJobResponse, GetRestoreJobDetailResponse, GetResumableRestoreJobResponse,
+    AbandonStaleRestoreJobsRequest, AbandonStaleRestoreJobsResponse, CompleteRestoreJobFileRequest,
+    CompleteRestoreJobRequest, CreateRestoreJobFileRequest, CreateRestoreJobFileResponse,
+    CreateRestoreJobRequest, CreateRestoreJobResponse, GetLatestRestoreJobResponse,
+    GetRestoreJobDetailResponse, GetResumableRestoreJobRequest, GetResumableRestoreJobResponse,
     ListRestoreJobsRequest, ListRestoreJobsResponse, RestoreJobDetail, RestoreJobFileSummary,
-    RestoreJobSummary, ResumableRestoreJob,
+    RestoreJobSummary, ResumableRestoreJob, ResumableRestoreJobFile, ResumeRestoreJobRequest,
+    ResumeRestoreJobResponse,
 };
 use async_trait::async_trait;
 use sqlx::PgPool;
@@ -22,6 +24,50 @@ pub struct PgRestoreJobRepo {
 impl PgRestoreJobRepo {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// Loads the files of a restore job that still need restoring (not completed and
+    /// not skipped), with the file version id and number needed to restore them.
+    async fn pending_files(&self, job_id: Uuid) -> CoreResult<Vec<ResumableRestoreJobFile>> {
+        let rows = sqlx::query!(
+            r#"
+            SELECT f.id, f.remote_file_version_id, v.version, f.encrypted_name, f.name_nonce,
+                   f.original_size
+            FROM restore_job_files f
+            JOIN remote_file_versions v ON v.id = f.remote_file_version_id
+            WHERE f.job_id = $1 AND f.status NOT IN ('completed', 'skipped')
+            ORDER BY f.blind_index ASC
+            "#,
+            job_id,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+
+        Ok(rows
+            .into_iter()
+            .map(|f| ResumableRestoreJobFile {
+                id: f.id,
+                remote_file_version_id: f.remote_file_version_id,
+                version: f.version,
+                encrypted_name: f.encrypted_name,
+                name_nonce: f.name_nonce,
+                original_size: f.original_size,
+            })
+            .collect())
+    }
+}
+
+/// Turns "the UPDATE/INSERT matched no row" into NotFound.
+///
+/// Why: restore job and job-file writes are filtered by the authenticated user, so a
+/// zero row count means the id doesn't exist *or belongs to someone else*. Both must
+/// fail loudly; silently succeeding would hide lost progress or an ownership attack.
+fn require_affected(rows_affected: u64, what: &str) -> CoreResult<()> {
+    if rows_affected == 0 {
+        Err(CoreError::not_found(format!("{what} not found")))
+    } else {
+        Ok(())
     }
 }
 
@@ -61,9 +107,9 @@ impl RestoreJobRepo for PgRestoreJobRepo {
             INSERT INTO restore_jobs (
                 id, user_id, backup_config_id, overwrite_behavior,
                 destination_type, destination_storage_id, destination_prefix,
-                status, started_at
+                status, started_at, device_id
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, 'running', $8)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, 'running', $8, $9)
             "#,
             id,
             user_id,
@@ -73,6 +119,7 @@ impl RestoreJobRepo for PgRestoreJobRepo {
             req.destination_storage_id,
             req.destination_prefix,
             req.started_at,
+            req.device_id,
         )
         .execute(&self.pool)
         .await
@@ -87,12 +134,14 @@ impl RestoreJobRepo for PgRestoreJobRepo {
         req: CreateRestoreJobFileRequest,
     ) -> CoreResult<CreateRestoreJobFileResponse> {
         let id = Uuid::now_v7();
-        let _ = user_id;
 
-        sqlx::query!(
+        // Insert only if the job belongs to the caller (previously any user could add
+        // files to any job id).
+        let result = sqlx::query!(
             r#"
             INSERT INTO restore_job_files (id, job_id, remote_file_version_id, encrypted_name, name_nonce, blind_index, original_size, status)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending')
+            SELECT $1, $2, $3, $4, $5, $6, $7, 'pending'
+            WHERE EXISTS (SELECT 1 FROM restore_jobs WHERE id = $2 AND user_id = $8)
             "#,
             id,
             req.job_id,
@@ -101,10 +150,12 @@ impl RestoreJobRepo for PgRestoreJobRepo {
             req.name_nonce,
             req.blind_index,
             req.original_size,
+            user_id,
         )
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_error)?;
+        require_affected(result.rows_affected(), "restore job")?;
 
         Ok(CreateRestoreJobFileResponse { id })
     }
@@ -114,9 +165,7 @@ impl RestoreJobRepo for PgRestoreJobRepo {
         user_id: Uuid,
         req: CompleteRestoreJobFileRequest,
     ) -> CoreResult<()> {
-        let _ = user_id;
-
-        sqlx::query!(
+        let result = sqlx::query!(
             r#"
             UPDATE restore_job_files
             SET restored_size = $2,
@@ -126,6 +175,7 @@ impl RestoreJobRepo for PgRestoreJobRepo {
                 destination_path = $5,
                 error_message = $6
             WHERE id = $1
+              AND job_id IN (SELECT id FROM restore_jobs WHERE user_id = $7)
             "#,
             req.id,
             req.restored_size,
@@ -133,18 +183,18 @@ impl RestoreJobRepo for PgRestoreJobRepo {
             req.status,
             req.destination_path,
             req.error_message,
+            user_id,
         )
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_error)?;
+        require_affected(result.rows_affected(), "restore job file")?;
 
         Ok(())
     }
 
     async fn complete_job(&self, user_id: Uuid, req: CompleteRestoreJobRequest) -> CoreResult<()> {
-        let _ = user_id;
-
-        sqlx::query!(
+        let result = sqlx::query!(
             r#"
             UPDATE restore_jobs
             SET status = $2,
@@ -155,15 +205,17 @@ impl RestoreJobRepo for PgRestoreJobRepo {
                 total_files_failed = (SELECT COUNT(*) FROM restore_job_files WHERE job_id = $1 AND status = 'failed')::INTEGER,
                 original_bytes = (SELECT COALESCE(SUM(original_size), 0) FROM restore_job_files WHERE job_id = $1),
                 restored_bytes = (SELECT COALESCE(SUM(restored_size), 0) FROM restore_job_files WHERE job_id = $1)
-            WHERE id = $1
+            WHERE id = $1 AND user_id = $4
             "#,
             req.id,
             req.status,
             req.error_message,
+            user_id,
         )
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_error)?;
+        require_affected(result.rows_affected(), "restore job")?;
 
         Ok(())
     }
@@ -334,9 +386,13 @@ impl RestoreJobRepo for PgRestoreJobRepo {
         Ok(GetLatestRestoreJobResponse { job })
     }
 
-    /// Finds a restore job with status 'running' and its non-completed file entries.
-    /// Returns None if no running restore job exists.
-    async fn get_resumable_job(&self, user_id: Uuid) -> CoreResult<GetResumableRestoreJobResponse> {
+    /// Finds this device's most recent interrupted restore job and its pending files.
+    /// Legacy jobs without a device (created before device scoping) also match.
+    async fn get_resumable_job(
+        &self,
+        user_id: Uuid,
+        req: GetResumableRestoreJobRequest,
+    ) -> CoreResult<GetResumableRestoreJobResponse> {
         let job_row = sqlx::query!(
             r#"
             SELECT id, backup_config_id, overwrite_behavior,
@@ -344,11 +400,13 @@ impl RestoreJobRepo for PgRestoreJobRepo {
                    status,
                    total_files, original_bytes, restored_bytes, started_at, completed_at
             FROM restore_jobs
-            WHERE user_id = $1 AND status = 'running'
+            WHERE user_id = $1 AND status = 'interrupted'
+              AND (device_id = $2 OR device_id IS NULL)
             ORDER BY started_at DESC
             LIMIT 1
             "#,
             user_id,
+            req.device_id,
         )
         .fetch_optional(&self.pool)
         .await
@@ -358,8 +416,7 @@ impl RestoreJobRepo for PgRestoreJobRepo {
             return Ok(GetResumableRestoreJobResponse { job: None });
         };
 
-        let job_id = r.id;
-        let job_summary = RestoreJobSummary {
+        let job = RestoreJobSummary {
             id: r.id,
             backup_config_id: r.backup_config_id,
             overwrite_behavior: r.overwrite_behavior,
@@ -373,43 +430,113 @@ impl RestoreJobRepo for PgRestoreJobRepo {
             started_at: r.started_at,
             completed_at: r.completed_at,
         };
+        let pending_files = self.pending_files(job.id).await?;
 
-        let pending_rows = sqlx::query!(
+        Ok(GetResumableRestoreJobResponse {
+            job: Some(ResumableRestoreJob { job, pending_files }),
+        })
+    }
+
+    /// Moves this device's 'running' restore jobs to 'interrupted'. Only safe at app
+    /// start, when no restore can be live in this device's process.
+    async fn abandon_stale_jobs(
+        &self,
+        user_id: Uuid,
+        req: AbandonStaleRestoreJobsRequest,
+    ) -> CoreResult<AbandonStaleRestoreJobsResponse> {
+        let result = sqlx::query!(
             r#"
-            SELECT id, encrypted_name, name_nonce, blind_index, destination_path, original_size, restored_size,
-                   total_chunks, chunks_completed, status, error_message
-            FROM restore_job_files
-            WHERE job_id = $1 AND status NOT IN ('completed', 'skipped')
-            ORDER BY blind_index ASC
+            UPDATE restore_jobs
+            SET status = 'interrupted',
+                error_message = 'Restore was interrupted (app closed or connection lost)'
+            WHERE user_id = $1 AND status = 'running'
+              AND (device_id = $2 OR device_id IS NULL)
             "#,
-            job_id,
+            user_id,
+            req.device_id,
         )
-        .fetch_all(&self.pool)
+        .execute(&self.pool)
         .await
         .map_err(map_sqlx_error)?;
 
-        let pending_files = pending_rows
-            .into_iter()
-            .map(|f| RestoreJobFileSummary {
-                id: f.id,
-                encrypted_name: f.encrypted_name,
-                name_nonce: f.name_nonce,
-                blind_index: f.blind_index,
-                destination_path: f.destination_path,
-                original_size: f.original_size,
-                restored_size: f.restored_size,
-                total_chunks: f.total_chunks,
-                chunks_completed: f.chunks_completed,
-                status: f.status,
-                error_message: f.error_message,
-            })
-            .collect();
-
-        Ok(GetResumableRestoreJobResponse {
-            job: Some(ResumableRestoreJob {
-                job: job_summary,
-                pending_files,
-            }),
+        Ok(AbandonStaleRestoreJobsResponse {
+            count: u32::try_from(result.rows_affected()).unwrap_or(u32::MAX),
         })
+    }
+
+    /// Claims an interrupted job: interrupted → running in one UPDATE, so two resume
+    /// attempts can't both win. A legacy job without a device is adopted by the
+    /// resuming device (the composite FK checks the device is the user's).
+    async fn resume_job(
+        &self,
+        user_id: Uuid,
+        req: ResumeRestoreJobRequest,
+    ) -> CoreResult<ResumeRestoreJobResponse> {
+        let row = sqlx::query!(
+            r#"
+            UPDATE restore_jobs
+            SET status = 'running',
+                error_message = NULL,
+                completed_at = NULL,
+                device_id = COALESCE(device_id, $3)
+            WHERE id = $1 AND user_id = $2 AND status = 'interrupted'
+              AND (device_id = $3 OR device_id IS NULL)
+            RETURNING id, backup_config_id, overwrite_behavior,
+                      destination_type, destination_storage_id, destination_prefix,
+                      status,
+                      total_files, original_bytes, restored_bytes, started_at, completed_at
+            "#,
+            req.id,
+            user_id,
+            req.device_id,
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?
+        .ok_or_else(|| {
+            CoreError::conflict(
+                "restore job is not interrupted on this device (already resumed, finished or not found)",
+            )
+        })?;
+
+        let job = RestoreJobSummary {
+            id: row.id,
+            backup_config_id: row.backup_config_id,
+            overwrite_behavior: row.overwrite_behavior,
+            destination_type: row.destination_type,
+            destination_storage_id: row.destination_storage_id,
+            destination_prefix: row.destination_prefix,
+            status: row.status,
+            total_files: row.total_files,
+            original_bytes: row.original_bytes,
+            restored_bytes: row.restored_bytes,
+            started_at: row.started_at,
+            completed_at: row.completed_at,
+        };
+        let pending_files = self.pending_files(job.id).await?;
+
+        Ok(ResumeRestoreJobResponse {
+            job: ResumableRestoreJob { job, pending_files },
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A write that matched a row succeeds.
+    #[test]
+    fn require_affected_ok_when_a_row_matched() {
+        assert!(require_affected(1, "restore job").is_ok());
+    }
+
+    /// A write that matched nothing (unknown id, or another user's job) is NotFound,
+    /// never a silent success.
+    #[test]
+    fn require_affected_not_found_when_nothing_matched() {
+        let err = require_affected(0, "restore job file").expect_err("must fail");
+        assert!(matches!(err, CoreError::NotFound { .. }), "got {err:?}");
+        assert!(err.to_string().contains("restore job file not found"));
     }
 }

@@ -1,6 +1,6 @@
 # Functional Test Cases
 
-> Last updated: 2026-12-04 (added waitlist signup tests: validation in `api_types`, application, route body limit, and DB-backed repo tests; added waitlist row to coverage matrix)
+> Last updated: 2026-12-04 (merged main: e2e_concurrent_backup_jobs_share_storage_then_restore_both is now `#[ignore]` and runs in CI against a third API server with `BILLING_MODE=disabled`; added waitlist signup tests: validation in `api_types`, application, route body limit, and DB-backed repo tests; added waitlist row to coverage matrix)
 > All test suites listed by layer and file. Update this file whenever tests are added or removed.
 
 ---
@@ -237,6 +237,42 @@ This section maps supported product features to the tests that currently protect
   - second backup run: verifies file-a and file-b in FileCompleted events; file-c chunks are deduplicated (ChunkUploaded deduplicated=true)
   - browse confirms file-a and file-b at version ≥2; file-c still at version 1
 
+### Large-File Streaming (`e2e_backup_restore.rs`, nightly: `nightly-large-file.yml`)
+- **e2e_large_file_backup_restore_streams_within_memory_budget** (`#[ignore]`, run with `--ignored --release`):
+  - 1 GiB + 123 bytes of random (incompressible) data, so the last 4 MiB chunk is partial; local-filesystem storage
+  - backup then restore to a custom path; server-recorded size equals the source size
+  - restored file matches length and SHA-256 (both sides hashed by streaming, never loaded into memory)
+  - no `.cloudless.tmp` file left after restore
+  - process peak RSS under 512 MiB, proving backup and restore both stream (a buffering pipeline needs at least 1 GiB)
+  - size and budget tunable with `CLOUDLESS_LARGE_FILE_MIB` and `CLOUDLESS_LARGE_FILE_RSS_BUDGET_MIB`
+
+### Network-Drop Recovery (`e2e_backup_restore.rs`)
+- **e2e_network_drop_backup_rerun_and_restore_resume**: all API traffic goes through an in-process `CuttableProxy` that drops every open connection and refuses new ones on demand; storage is the local filesystem; 4 random files of 5 MiB + 17 bytes (two chunks each)
+  - backup with the network cut after the first `FileCompleted`: a failure is reported and not every file completes
+  - backup re-run after the network returns: no failures; each of the 4 files exists exactly once at version 1 (an interrupted run leaves no extra versions)
+  - restore with the network cut after the first `FileCompleted`: `Failed` reported, no `Completed`; every file on disk is complete and byte-for-byte correct; no `.cloudless.tmp` left
+  - resume after the network returns:
+    - `find_interrupted_restore` (abandoning stale jobs) finds the job marked `interrupted`, and its pending count equals 4 minus the files recorded before the drop
+    - `resume_restore` reports no failures, and `Completed` counts exactly the pending files
+    - all files match byte for byte and no `.cloudless.tmp` file is left
+    - the same job ends up `completed`, and no interrupted job remains
+    - a second `resume_restore` of the same job fails with `Failed` (conflict)
+  - a restore re-run with `SkipIfExists` skips all 4 files, and the contents still match
+
+### Token Expiry (`e2e_backup_restore.rs`)
+- **e2e_token_expiry_backup_and_restore_span_refreshes** (`#[ignore]`; CI starts a second API server with `JWT_ACCESS_TTL_SECS=5` on port 9098 and runs it with `--ignored`): API traffic goes through a `RefreshCountingProxy` that adds 60 ms per client→server read and counts `POST /auth/refresh` requests on the wire; storage is the local filesystem; 6 random files of 5 MiB + 17 bytes
+  - backup, with a second task polling `list_backed_up_files` like the dashboard: no failures in either; at least 2 token refreshes during the backup (regression check for concurrent refreshes with single-use refresh tokens)
+  - restore with Overwrite: no failures, `Completed`, at least 2 refreshes, byte-identical files, no `.cloudless.tmp`
+  - idle 7 s (past the 5 s token lifetime), then restore again: no failures, byte-identical files
+- **count_occurrences_counts_whole_matches**: the proxy's refresh counter matches whole request lines only
+
+### Concurrent Jobs (`e2e_backup_restore.rs`)
+- **e2e_concurrent_backup_jobs_share_storage_then_restore_both** (`#[ignore]`; needs two backup configs for one free user, which `BILLING_MODE=enforce` forbids, so CI starts a third API server with `BILLING_MODE=disabled` on port 9097 and runs it with `--ignored`, URL from `CONCURRENT_API_BASE_URL`): one device, two backup configs (two folders) on one local-filesystem storage. Both folders hold the same 6 two-chunk files (same bytes, same relative path), so the two jobs upload identical chunks to the same storage at the same moment. Each folder also has its own `notes.txt` (same path, different content) and 3 files only it has
+  - both configs back up at the same time: no failures, `Completed` for each; each config lists exactly its own files, all at version 1 (configs are never merged)
+  - both configs restore at the same time, each to its own folder: no failures, byte-identical files including the shared ones and each `notes.txt`, no `.cloudless.tmp`
+  - the shared files change in both folders and both back up at the same time again, then both restore: only the changed files are backed up, and every file restores to its new content
+  - Regression check: without the per-chunk lock this failed every run, because restoring a shared file gave "Encryption failed"
+
 ### Subscription Tier Enforcement (`e2e_backup_restore.rs`)
 - **e2e_tier_gate_enforcement**: validates server-side Free tier limits end to end:
   - registering the first device succeeds
@@ -278,6 +314,36 @@ This section maps supported product features to the tests that currently protect
 - **test_list_with_prefix**: prefix filter on object listing
 - **test_new_nonexistent_dir_returns_error**: error if root dir does not exist
 - **test_large_data_roundtrip**: large buffer round-trips without corruption
+
+#### Local Filesystem Restore Writer (`rust/core/src/adapters/local_fs_restore_file_writer.rs`)
+- **temp_path_appends_suffix**: temp path is `<dest>.cloudless.tmp`, keeping multi-part extensions
+- **verify_length_exact_match_only**: commit allowed only when bytes written equal the expected length
+- **writes_chunks_in_order_and_removes_temp**: chunks concatenated in order, parent dirs created, temp file renamed away
+- **writes_empty_file**: zero chunks with expected length 0 produce an empty file
+- **producer_error_aborts_and_cleans_up**: an error item mid-stream is returned unchanged; no destination file, no temp file
+- **truncated_stream_is_rejected**: a stream that ends early is a length-mismatch error, never a short file
+- **failure_keeps_existing_file**: a failed write leaves an existing destination file untouched
+- **success_replaces_existing_file**: a successful write fully replaces a longer existing file
+
+#### HTTP API Auth (`rust/core/src/adapters/api/http_api_with_auth.rs`)
+Run against a small fake HTTP server on a local port. Like the real API, it rotates refresh tokens: each works once, and a reused one gets 401.
+- **refresh_still_needed_only_for_unchanged_token**: a refresh runs only while the stored refresh token is the one the caller saw
+- **concurrent_requests_share_one_proactive_refresh**: 10 concurrent requests with an access token about to expire cause exactly one refresh, and all succeed
+- **concurrent_401s_share_one_refresh_and_retry**: 10 concurrent requests rejected with 401 share one refresh, and all succeed on retry
+- **revoked_refresh_token_fails_loudly**: a refresh token the server rejects surfaces as `Unauthorized` (the user must sign in again), never a silent success
+
+#### Transient Retry (`rust/core/src/adapters/transient_retry.rs`)
+- **backoff_doubles_then_caps**: delay doubles per retry and is capped at `max_delay`
+- **backoff_applies_and_clamps_jitter**: full jitter scales the delay; out-of-range jitter clamped
+- **first_try_success_does_not_sleep**: success on the first attempt never sleeps
+- **transient_errors_are_retried_until_success**: transient errors retried with growing delays until success
+- **non_transient_error_fails_immediately**: non-transient errors fail on the first attempt
+- **gives_up_after_max_attempts**: returns the last error after exactly `max_attempts` tries
+- **cloud_drive_policy_total_wait_is_bounded**: production policy worst-case total wait stays at or under ~16 s
+
+#### Cloud-Drive Error Classification
+- **google_drive_is_transient_classifies_errors** (`google_drive_storage_adaptor.rs`): only 429/5xx and network errors are retried
+- **onedrive_is_transient_classifies_errors** (`onedrive_storage_adaptor.rs`): only 429/5xx and network errors are retried
 
 #### Byte Stream Model (`rust/core/src/model/storage.rs`)
 - **test_byte_stream_from_bytes**: ByteStream wraps &[u8]
@@ -358,6 +424,12 @@ This section maps supported product features to the tests that currently protect
 - **test_file_version_created_with_correct_metadata**: version record has correct size, mtime
 - **test_chunk_entries_have_correct_metadata**: chunk records have correct hash and index
 
+#### Chunk Locks (`rust/core/src/applications/backup/chunk_lock.rs`)
+- **same_chunk_same_storage_is_exclusive**: 8 tasks locking the same chunk on the same storage take turns; at most one is ever inside
+- **different_chunk_or_storage_does_not_block**: a different chunk, or the same chunk key on another storage, gets its lock while the first is held
+- **waiter_gets_lock_after_release**: a second caller waits while the chunk is locked and gets the lock once it is released
+- **released_locks_are_freed**: released locks are dropped from the map, so a long backup does not grow it without bound
+
 #### Backup Candidates (`rust/core/src/applications/backup/backup_candidates.rs`)
 - **test_no_candidates_when_all_backed_up**: no files returned when all hashes match S3
 - **test_new_files_are_candidates**: new files (no S3 record) are backup candidates
@@ -390,6 +462,22 @@ This section maps supported product features to the tests that currently protect
 - **test_resolve_file_destination_keep_both_no_conflict**: no conflict → path unchanged
 - **test_resolve_file_destination_file_outside_source**: file path outside source dir handled correctly
 - **test_restore_file_selection_construction**: RestoreFileSelection built with correct fields
+- **test_skip_existing_local_file_only_for_skip_if_exists_and_existing**: a local restore with SkipIfExists skips only when the destination already exists
+- **test_skip_existing_local_file_never_for_overwrite_or_keep_both**: Overwrite and KeepBoth never skip, whether or not the destination exists
+
+#### Restore Resume (`rust/core/src/applications/restore/resume.rs`)
+- **destination_round_trips_every_variant**: every destination stored on a job maps back to the same `RestoreDestination`
+- **destination_rejects_incomplete_or_unknown_metadata**: an unknown type or missing path/storage id fails instead of guessing a location
+- **overwrite_behavior_parses_stored_strings_only**: the three stored overwrite strings parse; anything else is an error
+- **resume_plan_decrypts_paths_and_keeps_ids**: the plan decrypts file paths and carries job-file ids, sizes and versions through unchanged
+- **resume_plan_fails_with_wrong_key**: a path that does not decrypt fails the whole plan (never restore under a garbled name)
+- **resume_plan_rejects_negative_version**: a negative stored version is rejected rather than wrapped
+- **summary_counts_pending_files_and_bytes**: the interrupted-restore summary counts pending files and bytes
+
+#### Interrupted Restore (`rust/core/src/applications/restore/interrupted.rs`)
+- **first_check_abandons_stale_jobs_then_looks_up**: on the first check of the process, stale `running` jobs are marked interrupted before the lookup
+- **later_checks_do_not_abandon**: later checks never abandon jobs (a restore may be live)
+- **discard_marks_job_failed_with_reason**: discarding closes the job as `failed` with a reason shown in history
 
 #### Restore File (`rust/core/src/applications/restore/restore_file.rs`)
 - **test_restore_file_single_chunk_success**: single-chunk file restored correctly
@@ -397,6 +485,12 @@ This section maps supported product features to the tests that currently protect
 - **test_restore_file_storage_error**: storage download error propagated
 - **test_restore_file_hash_mismatch**: chunk integrity failure detected and reported
 - **test_restore_chunk_meta_construction**: chunk metadata struct built correctly
+- **test_expected_file_len_sums_sizes**: expected file length is the sum of plaintext chunk sizes (0 for an empty file)
+- **test_expected_file_len_rejects_negative_size**: a negative chunk size fails loudly instead of being guessed
+- **test_restore_file_streams_many_chunks_and_cleans_temp**: 20-chunk file streamed to disk byte for byte, no temp file left
+- **test_restore_file_mid_file_failure_removes_temp**: failure on a later chunk removes the temp file and writes no destination
+- **test_restore_file_failure_keeps_existing_destination**: a failed restore over an existing file leaves it untouched
+- **test_restore_file_success_replaces_existing_destination**: a successful restore fully replaces an existing file
 
 ### Domain: Cryptography
 
@@ -478,6 +572,10 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **test_get_or_create_new_device_at_limit_is_rejected**: get-or-create rejects new devices at tier limit
 - **test_get_or_create_pro_tier_no_limit**: Pro tier get-or-create allows additional devices
 
+#### Restore Job Repository (`rust/api_server/src/infra/psql/pg_restore_job_repo.rs`)
+- **require_affected_ok_when_a_row_matched**: a write that matched a row succeeds
+- **require_affected_not_found_when_nothing_matched**: a write that matched nothing (unknown id, or another user's job) is NotFound, never a silent success
+
 #### Policy Repository (`rust/api_server/src/infra/psql/pg_policy_repo.rs`)
 - **skip_blocked_when_max_skips_zero**: cannot skip when max_skips is 0
 - **skip_blocked_when_exhausted**: skip blocked after exhausting skip budget
@@ -540,6 +638,10 @@ DB-backed; `#[ignore]`d by default. Run with `WAITLIST_TEST_DATABASE_URL=<dispos
 - **drive_scope_absent_field_is_not_missing**: a token response with no `scope` field is not blocked
 
 ### Desktop UI (Leptos)
+
+#### Interrupted Restore Banner (`rust/leptos_ui/src/components/main_layout/interrupted_restore_banner.rs`)
+- **message_lists_files_and_size**: the banner names the number of pending files (plural) and their formatted size
+- **message_uses_singular_for_one_file**: one pending file reads "1 file", not "1 files"
 
 #### Policy Markdown Renderer (`rust/leptos_ui/src/markdown.rs`)
 - **renders_headings_paragraphs_and_lists**: policy markdown renders headings, paragraphs (soft-wrapped lines joined) and lists
@@ -619,7 +721,8 @@ DB-backed; `#[ignore]`d by default. Run with `WAITLIST_TEST_DATABASE_URL=<dispos
 The following flows have no automated test coverage. Candidates for a future sprint:
 
 - **Multi-device dedup**: two devices sharing same S3 bucket, verify shared chunk references across devices
-- **Restore job resumption**: interrupt mid-restore, resume, verify files restored correctly
+- **Interrupted-restore banner UI**: the Resume/Discard banner is covered only by its message unit tests; no WebDriver E2E clicks it
+- **Network drop inside one chunk download**: the network-drop E2E uses local storage, so a drop mid-chunk is covered only by the restore-writer unit tests
 - **Google Drive OAuth flow**: requires real OAuth credentials; not testable in CI
 - **Storage reauth**: Google Drive token refresh + identity verification flow
 - **Password reset via email**: requires email delivery; server auto-verifies in test environment

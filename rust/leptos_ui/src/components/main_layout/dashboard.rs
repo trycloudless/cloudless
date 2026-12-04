@@ -7,6 +7,7 @@ use serde::Serialize;
 use uuid::Uuid;
 use wasm_bindgen_futures::spawn_local;
 
+use super::interrupted_restore_banner::InterruptedRestoreBanner;
 use crate::components::common::{
     abbrev_home_path, file_basename, format_local_datetime, format_relative_time, tauri_invoke,
     tauri_invoke_no_args,
@@ -53,6 +54,7 @@ pub fn Dashboard() -> impl IntoView {
 
             // 3. Live progress panels (shown only when running)
             <BackupProgressWidget />
+            <InterruptedRestoreBanner />
             <RestoreProgressWidget />
 
             // 4. Primary CTA — Quick Actions (Level 1)

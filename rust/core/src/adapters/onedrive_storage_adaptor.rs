@@ -7,6 +7,7 @@ use serde::Deserialize;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+use crate::adapters::transient_retry::retry_cloud_drive;
 use crate::model::app_error::AppError;
 use crate::model::base::AppResult;
 use crate::model::file::ObjectKey;
@@ -87,6 +88,14 @@ impl From<OneDriveBackendError> for AppError {
                 AppError::Internal { message, source }
             }
         }
+    }
+}
+
+impl OneDriveBackendError {
+    /// Errors worth retrying: rate limits and 5xx (`UserFacing`) and dropped or
+    /// timed-out connections (`Network`). Auth, not-found and other errors fail at once.
+    fn is_transient(&self) -> bool {
+        matches!(self, Self::Network { .. } | Self::UserFacing { .. })
     }
 }
 
@@ -320,8 +329,20 @@ impl OneDriveStorageAdaptor {
         self.access_token.read().await.clone()
     }
 
-    /// Executes an operation with one token-refresh retry on auth failure.
+    /// Executes an operation with refresh-on-401 plus exponential backoff for
+    /// transient failures (429 rate limits, 5xx, dropped connections).
     async fn with_retry<F, Fut, T>(&self, f: F) -> Result<T, OneDriveBackendError>
+    where
+        F: Fn(String) -> Fut,
+        Fut: std::future::Future<Output = Result<T, OneDriveBackendError>>,
+    {
+        retry_cloud_drive(OneDriveBackendError::is_transient, || self.with_auth_refresh(&f)).await
+    }
+
+    /// One attempt of an operation, refreshing the access token once on 401.
+    /// Kept separate from the backoff loop so token refresh and transient retry
+    /// compose: each backoff attempt gets its own refresh-on-401 chance.
+    async fn with_auth_refresh<F, Fut, T>(&self, f: &F) -> Result<T, OneDriveBackendError>
     where
         F: Fn(String) -> Fut,
         Fut: std::future::Future<Output = Result<T, OneDriveBackendError>>,
@@ -675,6 +696,18 @@ fn sanitized_error_detail(body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// Only rate limits / 5xx (`UserFacing`) and dropped connections (`Network`) are
+    /// retried with backoff; auth, not-found and other errors must fail immediately so
+    /// reauth prompts and real errors surface without a 15s delay.
+    #[test]
+    fn onedrive_is_transient_classifies_errors() {
+        assert!(super::OneDriveBackendError::UserFacing { message: "rate limited".into() }.is_transient());
+        assert!(super::OneDriveBackendError::Network { source: None }.is_transient());
+        assert!(!super::OneDriveBackendError::Auth { source: None }.is_transient());
+        assert!(!super::OneDriveBackendError::NotFound { source: None }.is_transient());
+        assert!(!super::OneDriveBackendError::Other { source: None }.is_transient());
+    }
     use super::*;
 
     /// Builds an adapter without token refresh so URL helpers can be unit tested.

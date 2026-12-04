@@ -2,6 +2,7 @@ pub mod backup_candidates;
 pub mod backup_config;
 pub mod backup_file;
 pub mod backup_job;
+pub mod chunk_lock;
 pub mod browse;
 pub mod cleanup;
 pub mod env;

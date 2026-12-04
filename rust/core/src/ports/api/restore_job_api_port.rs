@@ -1,8 +1,10 @@
 use api_types::restore_job::{
-    CompleteRestoreJobFileRequest, CompleteRestoreJobRequest, CreateRestoreJobFileRequest,
-    CreateRestoreJobFileResponse, CreateRestoreJobRequest, CreateRestoreJobResponse,
-    GetLatestRestoreJobResponse, GetRestoreJobDetailRequest, GetRestoreJobDetailResponse,
+    AbandonStaleRestoreJobsRequest, AbandonStaleRestoreJobsResponse, CompleteRestoreJobFileRequest,
+    CompleteRestoreJobRequest, CreateRestoreJobFileRequest, CreateRestoreJobFileResponse,
+    CreateRestoreJobRequest, CreateRestoreJobResponse, GetLatestRestoreJobResponse,
+    GetRestoreJobDetailRequest, GetRestoreJobDetailResponse, GetResumableRestoreJobRequest,
     GetResumableRestoreJobResponse, ListRestoreJobsRequest, ListRestoreJobsResponse,
+    ResumeRestoreJobRequest, ResumeRestoreJobResponse,
 };
 use async_trait::async_trait;
 
@@ -24,5 +26,17 @@ pub trait RestoreJobApiPort: Send + Sync {
         req: GetRestoreJobDetailRequest,
     ) -> ApiResult<GetRestoreJobDetailResponse>;
     async fn get_latest_job(&self) -> ApiResult<GetLatestRestoreJobResponse>;
-    async fn get_resumable_job(&self) -> ApiResult<GetResumableRestoreJobResponse>;
+    /// This device's most recent interrupted restore job, if any (for the resume prompt).
+    async fn get_resumable_job(
+        &self,
+        req: GetResumableRestoreJobRequest,
+    ) -> ApiResult<GetResumableRestoreJobResponse>;
+    /// Marks this device's leftover 'running' jobs 'interrupted'. Once per app start.
+    async fn abandon_stale_jobs(
+        &self,
+        req: AbandonStaleRestoreJobsRequest,
+    ) -> ApiResult<AbandonStaleRestoreJobsResponse>;
+    /// Claims an interrupted job for resuming (409 if it isn't interrupted).
+    async fn resume_job(&self, req: ResumeRestoreJobRequest)
+    -> ApiResult<ResumeRestoreJobResponse>;
 }

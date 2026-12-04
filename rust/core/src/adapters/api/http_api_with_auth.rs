@@ -6,13 +6,21 @@ use base64::Engine as _;
 use reqwest::RequestBuilder;
 use serde::de::DeserializeOwned;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::ports::api::{ApiClientError, ApiResult};
 
 #[derive(Clone)]
 pub struct HttpApi {
     inner: Arc<RwLock<Option<Tokens>>>,
+    /// Lets only one token refresh run at a time. Every clone that shares `inner`
+    /// shares this lock as well.
+    ///
+    /// Why: refresh tokens are single-use, because the server revokes each one when it
+    /// issues the next. A background backup and a UI call, sharing one token store,
+    /// could both decide to refresh with the same refresh token. The loser got
+    /// "session expired" and failed its request, which failed the whole backup.
+    refresh_lock: Arc<Mutex<()>>,
     base_url: reqwest::Url,
     pub client: reqwest::Client,
 }
@@ -21,6 +29,7 @@ impl HttpApi {
     pub fn new(base_url: reqwest::Url) -> Self {
         Self {
             inner: Arc::new(RwLock::new(None)),
+            refresh_lock: Arc::new(Mutex::new(())),
             base_url,
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
@@ -36,12 +45,10 @@ impl HttpApi {
             .map_err(|e| ApiClientError::InvalidUrl(e.to_string()))?)
     }
 
-    async fn get_access_token(&self) -> Option<String> {
-        self.inner
-            .read()
-            .await
-            .as_ref()
-            .map(|t| t.access_token.clone())
+    /// Reads the access and refresh token together, so a caller always holds a
+    /// matching pair even while another task replaces them.
+    async fn get_tokens(&self) -> Option<Tokens> {
+        self.inner.read().await.clone()
     }
 
     async fn update_token(&self, tokens: Tokens) {
@@ -66,6 +73,7 @@ impl HttpApi {
                 access_token,
                 refresh_token,
             }))),
+            refresh_lock: Arc::new(Mutex::new(())),
             base_url: self.base_url.clone(),
             client: self.client.clone(),
         }
@@ -76,6 +84,7 @@ impl HttpApi {
     pub fn with_empty_tokens(&self) -> Self {
         Self {
             inner: Arc::new(RwLock::new(None)),
+            refresh_lock: Arc::new(Mutex::new(())),
             base_url: self.base_url.clone(),
             client: self.client.clone(),
         }
@@ -89,11 +98,23 @@ impl HttpApi {
             .map(|t| t.refresh_token.clone())
     }
 
-    async fn refresh_access_token(&self) -> ApiResult<()> {
+    /// Exchanges the refresh token for a new token pair. Only one refresh runs at a
+    /// time.
+    ///
+    /// `seen_refresh_token` is the refresh token the caller held when it decided a
+    /// refresh was needed. Once the lock is held, a different stored token means
+    /// another task already refreshed while this one waited. The new pair is then
+    /// used as it is, and the old token, which the server has revoked, is never sent.
+    async fn refresh_access_token(&self, seen_refresh_token: &str) -> ApiResult<()> {
+        let _guard = self.refresh_lock.lock().await;
         let refresh_token = self
             .get_refresh_token()
             .await
             .ok_or_else(|| ApiClientError::InvalidUrl("Not authenticated".to_string()))?;
+        if !refresh_still_needed(seen_refresh_token, &refresh_token) {
+            tracing::debug!("Token already refreshed by a concurrent request");
+            return Ok(());
+        }
 
         let url = self.get_url("auth/refresh")?;
         let res = self
@@ -175,11 +196,11 @@ impl HttpApi {
     /// (large file uploads, restores, multi-chunk backups) never hit a
     /// mid-operation 401 due to token expiry.
     async fn refresh_if_expiring_soon(&self) -> ApiResult<()> {
-        let token = match self.get_access_token().await {
+        let tokens = match self.get_tokens().await {
             Some(t) => t,
             None => return Ok(()),
         };
-        if let Some(exp) = Self::jwt_exp(&token) {
+        if let Some(exp) = Self::jwt_exp(&tokens.access_token) {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -189,7 +210,7 @@ impl HttpApi {
                     expires_in = exp.saturating_sub(now),
                     "Proactively refreshing token before it expires"
                 );
-                self.refresh_access_token().await?;
+                self.refresh_access_token(&tokens.refresh_token).await?;
             }
         }
         Ok(())
@@ -201,15 +222,15 @@ impl HttpApi {
     ) -> ApiResult<T> {
         self.refresh_if_expiring_soon().await?;
 
-        let access_token = self
-            .get_access_token()
+        let tokens = self
+            .get_tokens()
             .await
             .ok_or_else(|| ApiClientError::InvalidUrl("Not authenticated".to_string()))?;
 
         // Clone the request for a potential retry after token refresh
         let retry_request = request.try_clone();
 
-        let res = request.bearer_auth(&access_token).send().await?;
+        let res = request.bearer_auth(&tokens.access_token).send().await?;
         if res.status().is_success() {
             return Self::parse_response(res).await;
         }
@@ -218,12 +239,12 @@ impl HttpApi {
         if res.status() == reqwest::StatusCode::UNAUTHORIZED {
             if let Some(retry) = retry_request {
                 tracing::debug!("Got 401, attempting token refresh");
-                self.refresh_access_token().await?;
-                let new_token = self
-                    .get_access_token()
+                self.refresh_access_token(&tokens.refresh_token).await?;
+                let new_tokens = self
+                    .get_tokens()
                     .await
                     .ok_or_else(|| ApiClientError::InvalidUrl("Not authenticated".to_string()))?;
-                let res = retry.bearer_auth(&new_token).send().await?;
+                let res = retry.bearer_auth(&new_tokens.access_token).send().await?;
                 if res.status().is_success() {
                     return Self::parse_response(res).await;
                 }
@@ -249,5 +270,234 @@ impl HttpApi {
         }
         serde_json::from_slice(&body)
             .map_err(|e| ApiClientError::InvalidUrl(format!("Failed to parse response: {e}")))
+    }
+}
+
+/// A refresh is still needed only if the stored refresh token is the one the caller
+/// saw. If it changed, a concurrent request has already refreshed.
+fn refresh_still_needed(seen_refresh_token: &str, current_refresh_token: &str) -> bool {
+    seen_refresh_token == current_refresh_token
+}
+
+#[cfg(test)]
+mod tests {
+    //! The concurrency tests run against a tiny fake HTTP server on a local port.
+    //! Like the real API, it rotates refresh tokens: each one works once, and a
+    //! reused one gets 401. That makes a lost refresh race show up as a failed call.
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    /// Builds an unsigned JWT-shaped token whose payload carries `exp`. The client
+    /// only decodes `exp`, so no signature is needed.
+    fn fake_jwt(exp: u64, tag: &str) -> String {
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(format!(r#"{{"exp":{exp},"tag":"{tag}"}}"#));
+        format!("e30.{payload}.sig")
+    }
+
+    /// Seconds since the Unix epoch.
+    fn now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    }
+
+    /// State of the fake server: the one valid token pair, and how many refreshes
+    /// it served.
+    struct FakeAuthServer {
+        current: Mutex<Tokens>,
+        refreshes: AtomicUsize,
+    }
+
+    /// Reads one HTTP/1.1 request (headers plus `Content-Length` body) and returns
+    /// (request line, headers, body).
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> Option<(String, String, String)> {
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&buf).to_string();
+            if let Some(end) = text.find("\r\n\r\n") {
+                let head = text[..end].to_string();
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        let lower = l.to_ascii_lowercase();
+                        lower
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + len {
+                    let body = String::from_utf8_lossy(&buf[end + 4..end + 4 + len]).to_string();
+                    let line = head.lines().next().unwrap_or_default().to_string();
+                    return Some((line, head, body));
+                }
+            }
+        }
+    }
+
+    /// Writes a JSON response with the given status line.
+    async fn respond(stream: &mut tokio::net::TcpStream, status: &str, body: &str) {
+        let msg = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(msg.as_bytes()).await;
+    }
+
+    /// Serves `POST /auth/refresh` (rotating, single-use refresh tokens, with a short
+    /// delay to widen any race) and `GET /ping` (200 only for the current access
+    /// token, else 401). Returns the base URL and the shared state.
+    async fn start_fake_server(initial: Tokens) -> (reqwest::Url, Arc<FakeAuthServer>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let state = Arc::new(FakeAuthServer {
+            current: Mutex::new(initial),
+            refreshes: AtomicUsize::new(0),
+        });
+        let server = state.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let server = server.clone();
+                tokio::spawn(async move {
+                    while let Some((line, head, body)) = read_request(&mut stream).await {
+                        let unauthorized =
+                            serde_json::to_string(&ApiError::Unauthorized).unwrap_or_default();
+                        if line.starts_with("POST /auth/refresh") {
+                            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                            let req: RefreshRequest =
+                                serde_json::from_str(&body).expect("refresh body");
+                            let mut current = server.current.lock().await;
+                            if req.refresh_token != current.refresh_token {
+                                respond(&mut stream, "401 Unauthorized", &unauthorized).await;
+                                continue;
+                            }
+                            let n = server.refreshes.fetch_add(1, Ordering::SeqCst) + 1;
+                            *current = Tokens {
+                                access_token: fake_jwt(now() + 3600, &format!("a{n}")),
+                                refresh_token: format!("r{n}"),
+                            };
+                            let json = serde_json::to_string(&*current).unwrap_or_default();
+                            respond(&mut stream, "200 OK", &json).await;
+                        } else {
+                            let current = server.current.lock().await.access_token.clone();
+                            let authorized = head.lines().any(|l| {
+                                l.eq_ignore_ascii_case(&format!("authorization: Bearer {current}"))
+                            });
+                            if authorized {
+                                respond(&mut stream, "200 OK", "{}").await;
+                            } else {
+                                respond(&mut stream, "401 Unauthorized", &unauthorized).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let url = reqwest::Url::parse(&format!("http://{addr}/")).expect("url");
+        (url, state)
+    }
+
+    /// Sends one authenticated `GET /ping` and discards the body.
+    async fn ping(api: &HttpApi) -> ApiResult<serde_json::Value> {
+        let url = api.get_url("ping")?;
+        api.send_with_auth(api.client.get(url)).await
+    }
+
+    /// The pure check: refresh only while the stored token is the one we saw.
+    #[test]
+    fn refresh_still_needed_only_for_unchanged_token() {
+        assert!(refresh_still_needed("r0", "r0"));
+        assert!(!refresh_still_needed("r0", "r1"));
+    }
+
+    /// Ten concurrent requests all see an access token about to expire. Exactly one
+    /// refresh goes to the server, the other nine reuse its result, and every request
+    /// succeeds. Before the refresh lock, each request refreshed with the same
+    /// single-use token, and all but one failed with 401 ("session expired").
+    #[tokio::test]
+    async fn concurrent_requests_share_one_proactive_refresh() {
+        let initial = Tokens {
+            access_token: fake_jwt(now() + 5, "a0"),
+            refresh_token: "r0".into(),
+        };
+        let (url, server) = start_fake_server(initial.clone()).await;
+        let api = HttpApi::new(url);
+        api.set_tokens(initial.access_token, initial.refresh_token)
+            .await;
+
+        let calls: Vec<_> = (0..10)
+            .map(|_| {
+                let api = api.clone();
+                tokio::spawn(async move { ping(&api).await })
+            })
+            .collect();
+        for call in calls {
+            let result = call.await.expect("task panicked");
+            assert!(result.is_ok(), "request failed: {:?}", result.err());
+        }
+        assert_eq!(server.refreshes.load(Ordering::SeqCst), 1);
+    }
+
+    /// The access token is rejected (401) although it does not look expired, e.g.
+    /// the server restarted with a new secret. Concurrent requests share one refresh
+    /// and then all succeed on retry.
+    #[tokio::test]
+    async fn concurrent_401s_share_one_refresh_and_retry() {
+        let (url, server) = start_fake_server(Tokens {
+            access_token: "server-only".into(),
+            refresh_token: "r0".into(),
+        })
+        .await;
+        let api = HttpApi::new(url);
+        // Far from expiry, so the client won't refresh before sending, but the
+        // server doesn't recognise it.
+        api.set_tokens(fake_jwt(now() + 3600, "stale"), "r0".into())
+            .await;
+
+        let calls: Vec<_> = (0..10)
+            .map(|_| {
+                let api = api.clone();
+                tokio::spawn(async move { ping(&api).await })
+            })
+            .collect();
+        for call in calls {
+            let result = call.await.expect("task panicked");
+            assert!(result.is_ok(), "request failed: {:?}", result.err());
+        }
+        assert_eq!(server.refreshes.load(Ordering::SeqCst), 1);
+    }
+
+    /// A refresh token the server no longer accepts still fails loudly, so the user is
+    /// asked to sign in again instead of the request silently succeeding.
+    #[tokio::test]
+    async fn revoked_refresh_token_fails_loudly() {
+        let (url, _server) = start_fake_server(Tokens {
+            access_token: "server-only".into(),
+            refresh_token: "r-server".into(),
+        })
+        .await;
+        let api = HttpApi::new(url);
+        api.set_tokens(fake_jwt(now() + 5, "a0"), "r-revoked".into())
+            .await;
+
+        let err = ping(&api).await.expect_err("must fail");
+        assert!(
+            matches!(err, ApiClientError::Api(ApiError::Unauthorized)),
+            "got: {err:?}"
+        );
     }
 }

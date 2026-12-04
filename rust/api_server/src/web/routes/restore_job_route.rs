@@ -4,10 +4,12 @@ use crate::{
     web::{routes::AuthContext, web_app_error::WebAppResult},
 };
 use api_types::restore_job::{
-    CompleteRestoreJobFileRequest, CompleteRestoreJobRequest, CreateRestoreJobFileRequest,
-    CreateRestoreJobFileResponse, CreateRestoreJobRequest, CreateRestoreJobResponse,
-    GetLatestRestoreJobResponse, GetRestoreJobDetailRequest, GetRestoreJobDetailResponse,
+    AbandonStaleRestoreJobsRequest, AbandonStaleRestoreJobsResponse, CompleteRestoreJobFileRequest,
+    CompleteRestoreJobRequest, CreateRestoreJobFileRequest, CreateRestoreJobFileResponse,
+    CreateRestoreJobRequest, CreateRestoreJobResponse, GetLatestRestoreJobResponse,
+    GetRestoreJobDetailRequest, GetRestoreJobDetailResponse, GetResumableRestoreJobRequest,
     GetResumableRestoreJobResponse, ListRestoreJobsRequest, ListRestoreJobsResponse,
+    ResumeRestoreJobRequest, ResumeRestoreJobResponse,
 };
 use axum::{
     Extension, Json, Router,
@@ -24,7 +26,9 @@ pub fn create_router() -> Router<AppEnv> {
         .route("/list", post(list_jobs))
         .route("/detail", post(get_job_detail))
         .route("/latest", get(get_latest_job))
-        .route("/resumable", get(get_resumable_job))
+        .route("/resumable", post(get_resumable_job))
+        .route("/abandon_stale", post(abandon_stale_jobs))
+        .route("/resume", post(resume_job))
 }
 
 async fn create_job(
@@ -92,7 +96,26 @@ async fn get_latest_job(
 async fn get_resumable_job(
     State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
+    Json(payload): Json<GetResumableRestoreJobRequest>,
 ) -> WebAppResult<Json<GetResumableRestoreJobResponse>> {
-    let response = application::get_resumable_job(env, ctx.user_id).await?;
+    let response = application::get_resumable_job(env, ctx.user_id, payload).await?;
+    Ok(Json(response))
+}
+
+async fn abandon_stale_jobs(
+    State(env): State<AppEnv>,
+    Extension(ctx): Extension<AuthContext>,
+    Json(payload): Json<AbandonStaleRestoreJobsRequest>,
+) -> WebAppResult<Json<AbandonStaleRestoreJobsResponse>> {
+    let response = application::abandon_stale_jobs(env, ctx.user_id, payload).await?;
+    Ok(Json(response))
+}
+
+async fn resume_job(
+    State(env): State<AppEnv>,
+    Extension(ctx): Extension<AuthContext>,
+    Json(payload): Json<ResumeRestoreJobRequest>,
+) -> WebAppResult<Json<ResumeRestoreJobResponse>> {
+    let response = application::resume_job(env, ctx.user_id, payload).await?;
     Ok(Json(response))
 }

@@ -421,7 +421,9 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
         // first event before any `Chunk`/error, and this point is only reached
         // when the stream ran to completion without taking the `Err` branch above.
         let Some((file_version_id, version)) = version_info else {
-            error!("Backup stream completed without a VersionCreated event — treating file as failed");
+            error!(
+                "Backup stream completed without a VersionCreated event — treating file as failed"
+            );
             failed_files += 1;
             continue;
         };
@@ -629,7 +631,10 @@ mod tests {
     }
     #[async_trait]
     impl BackupJobApiPort for MockBackupJobApi {
-        async fn create_job(&self, _: CreateBackupJobRequest) -> ApiResult<CreateBackupJobResponse> {
+        async fn create_job(
+            &self,
+            _: CreateBackupJobRequest,
+        ) -> ApiResult<CreateBackupJobResponse> {
             unimplemented!()
         }
         async fn create_job_file(
@@ -734,7 +739,10 @@ mod tests {
         ) -> ApiResult<ToggleBackupConfigResponse> {
             unimplemented!()
         }
-        async fn rename(&self, _: RenameBackupConfigRequest) -> ApiResult<RenameBackupConfigResponse> {
+        async fn rename(
+            &self,
+            _: RenameBackupConfigRequest,
+        ) -> ApiResult<RenameBackupConfigResponse> {
             unimplemented!()
         }
         async fn update_cleanup_type(
@@ -754,7 +762,10 @@ mod tests {
     struct StubLocalDeviceApi;
     #[async_trait]
     impl LocalDeviceApiPort for StubLocalDeviceApi {
-        async fn create(&self, _: CreateLocalDeviceRequest) -> ApiResult<CreateLocalDeviceResponse> {
+        async fn create(
+            &self,
+            _: CreateLocalDeviceRequest,
+        ) -> ApiResult<CreateLocalDeviceResponse> {
             unimplemented!()
         }
         async fn get_by_physical_id(
@@ -783,10 +794,16 @@ mod tests {
     struct StubRemoteStorageApi;
     #[async_trait]
     impl RemoteStorageApiPort for StubRemoteStorageApi {
-        async fn create(&self, _: CreateRemoteStorageRequest) -> ApiResult<CreateRemoteStorageResponse> {
+        async fn create(
+            &self,
+            _: CreateRemoteStorageRequest,
+        ) -> ApiResult<CreateRemoteStorageResponse> {
             unimplemented!()
         }
-        async fn get_by_id(&self, _: GetRemoteStorageRequest) -> ApiResult<GetRemoteStorageResponse> {
+        async fn get_by_id(
+            &self,
+            _: GetRemoteStorageRequest,
+        ) -> ApiResult<GetRemoteStorageResponse> {
             unimplemented!()
         }
         async fn list(&self) -> ApiResult<ListRemoteStoragesResponse> {
@@ -798,7 +815,10 @@ mod tests {
         ) -> ApiResult<UpdateRemoteStorageStatusResponse> {
             unimplemented!()
         }
-        async fn reauth(&self, _: ReauthRemoteStorageRequest) -> ApiResult<ReauthRemoteStorageResponse> {
+        async fn reauth(
+            &self,
+            _: ReauthRemoteStorageRequest,
+        ) -> ApiResult<ReauthRemoteStorageResponse> {
             unimplemented!()
         }
     }
