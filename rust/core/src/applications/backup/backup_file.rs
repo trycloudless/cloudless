@@ -19,7 +19,7 @@ use crate::{
         aes_gcm_encryptor::AesGcmEncryptor, fixed_size_chunker::FixedSizeChunker,
         zstd_compressor::ZstdCompressor,
     },
-    applications::backup::env::BackupEnv,
+    applications::backup::{chunk_lock::chunk_locks, env::BackupEnv},
     domain::dek::Dek,
     model::backup_candidate::ClientBackupCandidate,
     model::base::{AppResult, BackupFileEvent, ChunkMeta},
@@ -297,6 +297,12 @@ where
                 let chunk = chunk_result?;
                 let hash_key = ObjectKey::new(format!("{}/{}", user_id, chunk.hash_string()));
 
+                // Another job in this app may be uploading the same chunk to the same
+                // storage right now. Hold the chunk's lock from the existence check
+                // until it is registered, so the two never both upload it with
+                // different nonces (see `chunk_lock`).
+                let _chunk_guard = chunk_locks().lock(storage_id, hash_key.as_str()).await;
+
                 let (uploaded_size, deduplicated, encryption) = upload_or_deduplicate_chunk(
                     &storage,
                     &compressor,
@@ -417,6 +423,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use crate::adapters::sqlite_local_index::SqliteLocalIndex;
+    use crate::model::app_error::AppError;
     use crate::ports::api::{
         ApiClientError, ApiResult, backup_config_api_port::BackupConfigApiPort,
         backup_job_api_port::BackupJobApiPort, chunk_api_port::ChunkApiPort,
@@ -425,7 +432,6 @@ mod tests {
         remote_storage_api_port::RemoteStorageApiPort, user_api_port::UserApiPort,
     };
     use api_types::error::ApiError;
-    use crate::model::app_error::AppError;
 
     #[derive(Clone)]
     struct MockStorage {
@@ -1332,7 +1338,8 @@ mod tests {
             file_version_idempotency_key(Uuid::now_v7(), &blind_index, Some(2));
         assert_ne!(key_a, key_different_config);
 
-        let key_none_base_version = file_version_idempotency_key(backup_config_id, &blind_index, None);
+        let key_none_base_version =
+            file_version_idempotency_key(backup_config_id, &blind_index, None);
         assert_ne!(key_a, key_none_base_version);
     }
 

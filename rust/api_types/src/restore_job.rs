@@ -36,6 +36,10 @@ pub struct CreateRestoreJobRequest {
     pub destination_storage_id: Option<Uuid>,
     pub destination_prefix: Option<String>,
     pub started_at: DateTime<Utc>,
+    /// The device running the restore (files are written to its disk). Optional so
+    /// older clients keep working; scoping of stale-job cleanup and resume uses it.
+    #[serde(default)]
+    pub device_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,7 +164,68 @@ pub struct GetLatestRestoreJobResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResumableRestoreJob {
     pub job: RestoreJobSummary,
-    pub pending_files: Vec<RestoreJobFileSummary>,
+    pub pending_files: Vec<ResumableRestoreJobFile>,
+}
+
+/// A file of an interrupted restore job that is not yet completed or skipped,
+/// with everything needed to restore it again.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResumableRestoreJobFile {
+    /// The restore_job_files row to update when this file finishes.
+    pub id: Uuid,
+    pub remote_file_version_id: Uuid,
+    /// Version number of the file version, for progress display and naming.
+    pub version: i32,
+    pub encrypted_name: Vec<u8>,
+    pub name_nonce: Vec<u8>,
+    pub original_size: i64,
+}
+
+/// Marks this device's restore jobs still 'running' as 'interrupted'. Call once per
+/// app start: a job can only still be running from a previous process if that
+/// process died (app closed, crash, lost connection).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AbandonStaleRestoreJobsRequest {
+    pub device_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AbandonStaleRestoreJobsResponse {
+    /// Number of jobs moved from 'running' to 'interrupted'.
+    pub count: u32,
+}
+
+/// Finds this device's most recent interrupted restore job, if any.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GetResumableRestoreJobRequest {
+    pub device_id: Uuid,
+}
+
+/// Claims an interrupted restore job for resuming: atomically moves it from
+/// 'interrupted' back to 'running' and returns its pending files. Fails with 409
+/// if the job is not interrupted (e.g. already resumed), so a job never runs twice.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResumeRestoreJobRequest {
+    pub id: Uuid,
+    pub device_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResumeRestoreJobResponse {
+    pub job: ResumableRestoreJob,
+}
+
+/// What the UI shows about an interrupted restore before the user resumes or
+/// discards it. Paths are not included; counts are enough for the prompt.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InterruptedRestoreSummary {
+    pub job_id: Uuid,
+    pub backup_config_id: Uuid,
+    pub destination_type: String,
+    pub destination_prefix: Option<String>,
+    pub pending_files: usize,
+    pub pending_bytes: i64,
+    pub started_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

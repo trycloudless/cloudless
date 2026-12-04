@@ -73,7 +73,9 @@ use cloudless_core::{
         config::application as config_app,
         dashboard::application as dashboard_app,
         gc::application as gc_app,
-        restore::application::{RestoreFileSelection, start_restore},
+        restore::application::{
+            RestoreFileSelection, find_interrupted_restore, resume_restore, start_restore,
+        },
         user::application as user_app,
     },
     domain::{
@@ -82,7 +84,11 @@ use cloudless_core::{
         metadata_crypto::{EncryptedMetadata, decrypt_file_path},
     },
     ports::{
-        Encryptor, api::remote_file_version_api_port::RemoteFileVersionApiPort,
+        Encryptor,
+        api::{
+            remote_file_version_api_port::RemoteFileVersionApiPort,
+            restore_job_api_port::RestoreJobApiPort,
+        },
         local_index::LocalIndexPort,
     },
 };
@@ -294,12 +300,35 @@ async fn setup_e2e_user_dek_and_device(env: &AppEnv, label: &str) -> (Dek, Deriv
     (dek, derived_keys, device.id)
 }
 
+/// Registers a storage (config encrypted with the DEK, as the app does) and creates
+/// one backup config on it. Returns the backup config id.
 async fn register_storage_and_create_backup_config(
     env: &AppEnv,
     dek: &Dek,
     derived_keys: &DerivedKeys,
     device_id: Uuid,
     source_path: &str,
+    storage_name: &str,
+    storage_type: RemoteStorageType,
+    storage_config: RemoteStorageConfig,
+) -> Uuid {
+    let storage_id = register_storage(env, dek, storage_name, storage_type, storage_config).await;
+    create_backup_config_on_storage(
+        env,
+        derived_keys,
+        device_id,
+        source_path,
+        storage_id,
+        &format!("{storage_name} Backup"),
+    )
+    .await
+}
+
+/// Registers a remote storage with its config encrypted under the DEK and returns
+/// the storage id.
+async fn register_storage(
+    env: &AppEnv,
+    dek: &Dek,
     storage_name: &str,
     storage_type: RemoteStorageType,
     storage_config: RemoteStorageConfig,
@@ -311,7 +340,7 @@ async fn register_storage_and_create_backup_config(
         .encrypt(&config_json)
         .expect("Failed to encrypt storage config");
 
-    let storage = config_app::register_remote_storage(
+    config_app::register_remote_storage(
         env,
         CreateRemoteStorageRequest {
             name: storage_name.to_string(),
@@ -320,12 +349,25 @@ async fn register_storage_and_create_backup_config(
         },
     )
     .await
-    .expect("Storage registration failed");
+    .expect("Storage registration failed")
+    .id
+}
 
+/// Creates a backup config for `source_path` on an already registered storage and
+/// returns its id. Several configs can share one storage this way, like a user who
+/// backs up two folders to the same Google Drive.
+async fn create_backup_config_on_storage(
+    env: &AppEnv,
+    derived_keys: &DerivedKeys,
+    device_id: Uuid,
+    source_path: &str,
+    storage_id: Uuid,
+    config_name: &str,
+) -> Uuid {
     let backup_config_request = encrypt_create_config_request(
         source_path,
-        storage.id,
-        format!("{storage_name} Backup"),
+        storage_id,
+        config_name.to_string(),
         device_id,
         Default::default(),
         &BackupExclusionConfig::default(),
@@ -1148,6 +1190,7 @@ async fn e2e_full_backup_and_restore_flow() {
     let rx = start_restore(
         env.clone(),
         dek.clone(),
+        device.id,
         config_id,
         selections,
         RestoreDestination::CustomPath(restore_dir_single.path().to_string_lossy().to_string()),
@@ -1233,6 +1276,7 @@ async fn e2e_full_backup_and_restore_flow() {
     let rx = start_restore(
         env.clone(),
         dek.clone(),
+        device.id,
         config_id,
         docs_selections.clone(),
         RestoreDestination::CustomPath(restore_dir_folder.path().to_string_lossy().to_string()),
@@ -1334,6 +1378,7 @@ async fn e2e_full_backup_and_restore_flow() {
     let rx = start_restore(
         env.clone(),
         dek.clone(),
+        device.id,
         config_id,
         selections_v1,
         RestoreDestination::CustomPath(restore_dir_original.path().to_string_lossy().to_string()),
@@ -1382,6 +1427,7 @@ async fn e2e_full_backup_and_restore_flow() {
     let rx = start_restore(
         env.clone(),
         dek.clone(),
+        device.id,
         config_id,
         new_file_selections,
         RestoreDestination::CustomPath(restore_dir_new.path().to_string_lossy().to_string()),
@@ -2019,4 +2065,1339 @@ async fn e2e_tier_gate_enforcement() {
     println!("  Second backup config correctly rejected: {config_2_err}");
 
     println!("Tier gate enforcement test PASSED ✓");
+}
+
+// ─── Large-File Integration Test (nightly) ───────────────────────────────────
+
+/// Default size of the large test file: 1 GiB plus a 123-byte tail, so the last
+/// chunk is a partial one (4 MiB chunk boundary).
+const LARGE_FILE_DEFAULT_MIB: u64 = 1024;
+
+/// Default peak-RSS budget for the whole test process. A pipeline that buffered the
+/// file in memory would need at least the file size (1 GiB), so 512 MiB proves that
+/// backup and restore both stream.
+const LARGE_FILE_DEFAULT_RSS_BUDGET_MIB: u64 = 512;
+
+/// Reads a `u64` from an env var, falling back to `default` when unset or invalid.
+/// Lets developers run the large-file test at a smaller size locally.
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Returns the process's peak resident set size (high-water mark) in bytes.
+///
+/// `getrusage` reports `ru_maxrss` in bytes on macOS and in KiB on Linux. The value
+/// only ever grows, so it captures the worst moment of backup *and* restore.
+fn peak_rss_bytes() -> u64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: getrusage only writes into the provided, correctly sized struct.
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+    assert_eq!(rc, 0, "getrusage failed");
+    // SAFETY: rc == 0 means the kernel filled the struct.
+    let max_rss = u64::try_from(unsafe { usage.assume_init() }.ru_maxrss).unwrap_or(0);
+    if cfg!(target_os = "macos") {
+        max_rss
+    } else {
+        max_rss * 1024
+    }
+}
+
+/// Writes `len` random bytes to `path` in 1 MiB blocks and returns their SHA-256.
+///
+/// Streaming keeps the generator out of the memory measurement. Random data is
+/// incompressible, so zstd can't shrink it and every chunk is full-size on storage.
+fn write_random_file_streaming(path: &Path, len: u64) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    let file = std::fs::File::create(path).expect("Failed to create large file");
+    let mut out = std::io::BufWriter::new(file);
+    let mut hasher = Sha256::new();
+    let mut block = vec![0_u8; 1024 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let n = usize::try_from(remaining.min(block.len() as u64)).expect("block fits usize");
+        rand::rng().fill_bytes(&mut block[..n]);
+        out.write_all(&block[..n])
+            .expect("Failed to write large file");
+        hasher.update(&block[..n]);
+        remaining -= n as u64;
+    }
+    out.flush().expect("Failed to flush large file");
+    hasher.finalize().into()
+}
+
+/// Streams a file through SHA-256 and returns (length, digest), without loading it.
+fn hash_file_streaming(path: &Path) -> (u64, [u8; 32]) {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)
+        .unwrap_or_else(|e| panic!("Failed to open {}: {e}", path.display()));
+    let mut hasher = Sha256::new();
+    let mut block = vec![0_u8; 1024 * 1024];
+    let mut len = 0_u64;
+    loop {
+        let n = file.read(&mut block).expect("Failed to read restored file");
+        if n == 0 {
+            break;
+        }
+        hasher.update(&block[..n]);
+        len += n as u64;
+    }
+    (len, hasher.finalize().into())
+}
+
+/// Converts bytes to MiB for readable assertion messages and logs.
+fn mib(bytes: u64) -> u64 {
+    bytes / (1024 * 1024)
+}
+
+/// Backs up and restores one large file (1 GiB by default) and checks that:
+///
+/// 1. The restored file is byte-for-byte identical (length + SHA-256, both streamed).
+/// 2. The restore leaves no `.cloudless.tmp` file behind.
+/// 3. The process's peak memory stays under a budget well below the file size, which
+///    proves both pipelines stream instead of holding the file in RAM. Before the
+///    `RestoreFileWriter` port, restore needed ~2x the file size.
+///
+/// Uses local-filesystem storage: the code under test (chunking, hashing, compression,
+/// encryption, API calls, restore assembly) is the same as for S3, without the S3 bill
+/// or network flakiness. Needs the API server, but no S3 credentials.
+///
+/// Ignored by default (slow, ~3 GiB of disk). The nightly workflow runs it with:
+/// `cargo test --release -p cloudless_core --test e2e_backup_restore -- --ignored e2e_large_file`
+///
+/// Tunables: `CLOUDLESS_LARGE_FILE_MIB` (default 1024) and
+/// `CLOUDLESS_LARGE_FILE_RSS_BUDGET_MIB` (default 512).
+#[tokio::test]
+#[ignore = "nightly: 1 GiB backup+restore; run with --ignored and --release"]
+async fn e2e_large_file_backup_restore_streams_within_memory_budget() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    let file_len = env_u64("CLOUDLESS_LARGE_FILE_MIB", LARGE_FILE_DEFAULT_MIB) * 1024 * 1024 + 123;
+    let rss_budget = env_u64(
+        "CLOUDLESS_LARGE_FILE_RSS_BUDGET_MIB",
+        LARGE_FILE_DEFAULT_RSS_BUDGET_MIB,
+    ) * 1024
+        * 1024;
+
+    // ── Setup: user, DEK, device, local-filesystem storage, config ──
+    let source_dir = TempDir::new().expect("Failed to create temp source dir");
+    let source_path = source_dir.path().to_string_lossy().to_string();
+    let storage_dir = TempDir::new().expect("Failed to create temp storage dir");
+    let index_dir = TempDir::new().expect("Failed to create temp index dir");
+    let restore_dir = TempDir::new().expect("Failed to create temp restore dir");
+    let local_index = SqliteLocalIndex::open(&index_dir.path().join(".cloudless_index.db"))
+        .await
+        .expect("SQLite index creation failed");
+    let env = AppEnv::new(api_base_url(), local_index);
+
+    let (dek, derived_keys, device_id) = setup_e2e_user_dek_and_device(&env, "large_file").await;
+
+    let large_path = source_dir.path().join("videos/large.bin");
+    std::fs::create_dir_all(large_path.parent().expect("has parent")).expect("mkdir");
+    let expected_hash = write_random_file_streaming(&large_path, file_len);
+    println!("Generated {} MiB test file", mib(file_len));
+
+    let config_id = register_storage_and_create_backup_config(
+        &env,
+        &dek,
+        &derived_keys,
+        device_id,
+        &source_path,
+        "E2E Large File Storage",
+        RemoteStorageType::LocalFilesystem,
+        RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+            root_path: storage_dir.path().to_string_lossy().to_string(),
+        }),
+    )
+    .await;
+
+    // ── Backup ──
+    let backup_start = std::time::Instant::now();
+    let rx = start_backup(
+        env.clone(),
+        dek.clone(),
+        derived_keys.clone(),
+        device_id,
+        config_id,
+    );
+    let backup_results = drain_backup_results(rx).await;
+    assert_no_backup_failures(&backup_results);
+    let peak_after_backup = peak_rss_bytes();
+    println!(
+        "Backup took {:?}, peak RSS so far {} MiB",
+        backup_start.elapsed(),
+        mib(peak_after_backup)
+    );
+
+    // ── Restore ──
+    let browse = list_backed_up_files(&env, config_id, None, 10, &derived_keys)
+        .await
+        .expect("list_backed_up_files failed");
+    assert_eq!(browse.files.len(), 1, "Expected exactly the large file");
+    let file = &browse.files[0];
+    let file_path = decrypt_backed_up_path(file, &derived_keys);
+    let version = file
+        .versions
+        .iter()
+        .max_by_key(|v| v.version)
+        .expect("has a version");
+    assert_eq!(
+        u64::try_from(version.size).expect("non-negative size"),
+        file_len,
+        "Server-recorded size must match the source file"
+    );
+
+    let restore_start = std::time::Instant::now();
+    let rx = start_restore(
+        env.clone(),
+        dek.clone(),
+        device_id,
+        config_id,
+        vec![RestoreFileSelection {
+            version_id: version.version_id,
+            file_path: file_path.clone(),
+            size: version.size,
+            version: version.version,
+        }],
+        RestoreDestination::CustomPath(restore_dir.path().to_string_lossy().to_string()),
+        OverwriteBehavior::Overwrite,
+    );
+    let restore_results = drain_restore_results(rx).await;
+    assert_no_restore_failures(&restore_results);
+    let peak_after_restore = peak_rss_bytes();
+    println!(
+        "Restore took {:?}, peak RSS {} MiB (budget {} MiB, file {} MiB)",
+        restore_start.elapsed(),
+        mib(peak_after_restore),
+        mib(rss_budget),
+        mib(file_len)
+    );
+
+    // ── Verify content, temp cleanup and memory ──
+    let relative = file_path
+        .strip_prefix(&source_path)
+        .unwrap_or(&file_path)
+        .trim_start_matches('/');
+    let restored = restore_dir.path().join(relative);
+    let (restored_len, restored_hash) = hash_file_streaming(&restored);
+    assert_eq!(restored_len, file_len, "Restored length mismatch");
+    assert_eq!(
+        hex::encode(restored_hash),
+        hex::encode(expected_hash),
+        "Restored SHA-256 mismatch"
+    );
+
+    let mut tmp_name = restored.as_os_str().to_os_string();
+    tmp_name.push(".cloudless.tmp");
+    assert!(
+        !Path::new(&tmp_name).exists(),
+        "Restore left a temp file behind"
+    );
+
+    assert!(
+        peak_after_restore < rss_budget,
+        "Peak RSS {} MiB exceeded the {} MiB budget for a {} MiB file: backup or restore \
+         is buffering the file in memory (peak after backup was {} MiB)",
+        mib(peak_after_restore),
+        mib(rss_budget),
+        mib(file_len),
+        mib(peak_after_backup)
+    );
+
+    println!("Large-file backup/restore test PASSED ✓");
+}
+
+// ─── Network-Drop Integration Test ───────────────────────────────────────────
+
+/// An in-process TCP proxy between the client and the API server that the test can
+/// cut and heal at exact moments.
+///
+/// - `cut()` drops every open connection (including reqwest's pooled keep-alive ones)
+///   and closes each new connection as soon as it's accepted, like a dead network.
+/// - `heal()` forwards new connections again, like the network coming back.
+///
+/// Chosen over toxiproxy so the test needs no extra container, runs the same on a
+/// laptop and in CI, and can cut at an exact pipeline event rather than after a timer.
+struct CuttableProxy {
+    url: url::Url,
+    cut_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl CuttableProxy {
+    /// Starts the proxy on a random local port, forwarding to the host and port of
+    /// `upstream`. Prefers an IPv4 address because the API server binds `0.0.0.0`.
+    async fn start(upstream: &url::Url) -> Self {
+        let host = upstream
+            .host_str()
+            .expect("upstream URL has a host")
+            .to_string();
+        let port = upstream
+            .port_or_known_default()
+            .expect("upstream URL has a port");
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .expect("Failed to resolve API host")
+            .collect();
+        let upstream_addr = addrs
+            .iter()
+            .find(|a| a.is_ipv4())
+            .or_else(|| addrs.first())
+            .copied()
+            .expect("API host resolved to no addresses");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Failed to bind proxy");
+        let local = listener.local_addr().expect("proxy has a local addr");
+        let (cut_tx, cut_rx) = tokio::sync::watch::channel(false);
+
+        tokio::spawn(async move {
+            while let Ok((inbound, _)) = listener.accept().await {
+                if *cut_rx.borrow() {
+                    // Network is "down": close the connection immediately.
+                    drop(inbound);
+                    continue;
+                }
+                let mut cut_rx = cut_rx.clone();
+                tokio::spawn(async move {
+                    let mut inbound = inbound;
+                    let Ok(mut outbound) = tokio::net::TcpStream::connect(upstream_addr).await
+                    else {
+                        return;
+                    };
+                    // Forward until either side closes or the proxy is cut; on cut both
+                    // sockets are dropped mid-stream.
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                        _ = cut_rx.wait_for(|cut| *cut) => {}
+                    }
+                });
+            }
+        });
+
+        let mut url = upstream.clone();
+        url.set_host(Some("127.0.0.1")).expect("valid host");
+        url.set_port(Some(local.port())).expect("valid port");
+        Self { url, cut_tx }
+    }
+
+    /// Simulates the network going down: drops all connections, refuses new ones.
+    fn cut(&self) {
+        self.cut_tx.send_replace(true);
+    }
+
+    /// Simulates the network coming back.
+    fn heal(&self) {
+        self.cut_tx.send_replace(false);
+    }
+}
+
+/// Drains a result channel, cutting the proxy the first time `is_trigger` matches an
+/// event. The pipeline keeps running after the cut, so this shows what a real
+/// connection drop at that moment does: every later API call fails.
+async fn drain_cutting_when<T>(
+    mut rx: mpsc::Receiver<T>,
+    proxy: &CuttableProxy,
+    is_trigger: impl Fn(&T) -> bool,
+) -> Vec<T> {
+    let mut events = Vec::new();
+    let mut cut = false;
+    while let Some(event) = rx.recv().await {
+        if !cut && is_trigger(&event) {
+            proxy.cut();
+            cut = true;
+        }
+        events.push(event);
+    }
+    assert!(
+        cut,
+        "The trigger event never arrived, so the network was never cut"
+    );
+    events
+}
+
+/// Lists every `*.cloudless.tmp` file under `dir`; a restore must never leave one.
+fn leftover_temp_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".cloudless.tmp"))
+        .map(|e| e.into_path())
+        .collect()
+}
+
+/// Drops the network in the middle of a backup and in the middle of a restore, then
+/// checks that both fail loudly, leave nothing corrupt, and recover by re-running.
+///
+/// All API traffic goes through a [`CuttableProxy`]; storage is the local filesystem.
+/// Four 5 MiB random files (two chunks each) make each file take long enough that the
+/// cut lands while the pipeline is working, not after it has finished.
+///
+/// | Phase | What | Expected |
+/// |---|---|---|
+/// | 1 | Backup, network cut after the first file completes | Failure reported, not every file completes |
+/// | 2 | Network back, backup re-run | No failures; each of the 4 files exactly once at version 1 |
+/// | 3 | Restore, network cut after the first file completes | Failure reported; every restored file intact; no temp files |
+/// | 4 | Network back, "app restart": stale jobs marked interrupted, job resumed | Only the pending files restored; job completed; nothing left to resume; a second resume is refused |
+/// | 5 | Restore re-run with SkipIfExists | All files skipped, nothing rewritten |
+///
+/// Not covered here: a drop *inside* a file's chunk download (local storage has no
+/// network). The adapter unit tests cover that: a failed or truncated chunk stream
+/// never replaces the destination.
+#[tokio::test]
+async fn e2e_network_drop_backup_rerun_and_restore_resume() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    const FILE_COUNT: usize = 4;
+    const FILE_SIZE: usize = 5 * 1024 * 1024 + 17; // two chunks, partial last chunk
+
+    let proxy = CuttableProxy::start(&api_base_url()).await;
+    let source_dir = TempDir::new().expect("Failed to create temp source dir");
+    let source_path = source_dir.path().to_string_lossy().to_string();
+    let storage_dir = TempDir::new().expect("Failed to create temp storage dir");
+    let index_dir = TempDir::new().expect("Failed to create temp index dir");
+    let local_index = SqliteLocalIndex::open(&index_dir.path().join(".cloudless_index.db"))
+        .await
+        .expect("SQLite index creation failed");
+    let env = AppEnv::new(proxy.url.clone(), local_index);
+
+    let (dek, derived_keys, device_id) = setup_e2e_user_dek_and_device(&env, "network_drop").await;
+
+    let originals: HashMap<String, Vec<u8>> = (0..FILE_COUNT)
+        .map(|i| {
+            let rel = format!("photos/img-{i}.raw");
+            let content = random_bytes(FILE_SIZE);
+            write_file(source_dir.path(), &rel, &content);
+            (rel, content)
+        })
+        .collect();
+
+    let config_id = register_storage_and_create_backup_config(
+        &env,
+        &dek,
+        &derived_keys,
+        device_id,
+        &source_path,
+        "E2E Network Drop Storage",
+        RemoteStorageType::LocalFilesystem,
+        RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+            root_path: storage_dir.path().to_string_lossy().to_string(),
+        }),
+    )
+    .await;
+
+    // ── Phase 1: backup, cut the network after the first file completes ──
+    println!("\n=== Phase 1: backup with network drop ===");
+    let rx = start_backup(
+        env.clone(),
+        dek.clone(),
+        derived_keys.clone(),
+        device_id,
+        config_id,
+    );
+    let results = drain_cutting_when(rx, &proxy, |r| {
+        matches!(r, BackupResult::FileCompleted { .. })
+    })
+    .await;
+    let completed = results
+        .iter()
+        .filter(|r| matches!(r, BackupResult::FileCompleted { .. }))
+        .count();
+    let failures: Vec<_> = results
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                BackupResult::Failed { .. } | BackupResult::FileFailed { .. }
+            )
+        })
+        .collect();
+    println!("  completed {completed} file(s), failures: {failures:?}");
+    assert!(
+        !failures.is_empty(),
+        "A network drop mid-backup must be reported, never silently ignored"
+    );
+    assert!(
+        completed < FILE_COUNT,
+        "Expected the drop to stop some files, but all {FILE_COUNT} completed"
+    );
+
+    // ── Phase 2: network back, re-run backup ──
+    println!("\n=== Phase 2: backup re-run after network returns ===");
+    proxy.heal();
+    let rx = start_backup(
+        env.clone(),
+        dek.clone(),
+        derived_keys.clone(),
+        device_id,
+        config_id,
+    );
+    let results = drain_backup_results(rx).await;
+    assert_no_backup_failures(&results);
+
+    let browse = list_backed_up_files(&env, config_id, None, 50, &derived_keys)
+        .await
+        .expect("list_backed_up_files failed");
+    assert_eq!(
+        browse.files.len(),
+        FILE_COUNT,
+        "Every file must be backed up exactly once after the re-run"
+    );
+    for file in &browse.files {
+        let path = decrypt_backed_up_path(file, &derived_keys);
+        let versions: Vec<u32> = file.versions.iter().map(|v| v.version).collect();
+        assert_eq!(
+            versions,
+            vec![1],
+            "{path}: an interrupted backup must not leave extra versions behind"
+        );
+    }
+
+    let selections: Vec<RestoreFileSelection> = browse
+        .files
+        .iter()
+        .map(|file| {
+            let v = &file.versions[0];
+            RestoreFileSelection {
+                version_id: v.version_id,
+                file_path: decrypt_backed_up_path(file, &derived_keys),
+                size: v.size,
+                version: v.version,
+            }
+        })
+        .collect();
+    let restore_dir = TempDir::new().expect("Failed to create temp restore dir");
+    let destination =
+        RestoreDestination::CustomPath(restore_dir.path().to_string_lossy().to_string());
+
+    /// Relative path of a restored file under the restore dir, e.g. `photos/img-0.raw`.
+    fn relative<'a>(file_path: &'a str, source_path: &str) -> &'a str {
+        file_path
+            .strip_prefix(source_path)
+            .unwrap_or(file_path)
+            .trim_start_matches('/')
+    }
+
+    // ── Phase 3: restore, cut the network after the first file completes ──
+    println!("\n=== Phase 3: restore with network drop ===");
+    let rx = start_restore(
+        env.clone(),
+        dek.clone(),
+        device_id,
+        config_id,
+        selections.clone(),
+        destination.clone(),
+        OverwriteBehavior::SkipIfExists,
+    );
+    let results = drain_cutting_when(rx, &proxy, |r| {
+        matches!(r, RestoreResult::FileCompleted { .. })
+    })
+    .await;
+    assert!(
+        results
+            .iter()
+            .any(|r| matches!(r, RestoreResult::Failed { .. })),
+        "A network drop mid-restore must be reported: {results:?}"
+    );
+    assert!(
+        !results
+            .iter()
+            .any(|r| matches!(r, RestoreResult::Completed { .. })),
+        "An interrupted restore must not report Completed"
+    );
+
+    let present: Vec<&str> = originals
+        .keys()
+        .map(String::as_str)
+        .filter(|rel| restore_dir.path().join(rel).exists())
+        .collect();
+    println!(
+        "  {} of {FILE_COUNT} file(s) present after the drop",
+        present.len()
+    );
+    assert!(
+        !present.is_empty() && present.len() < FILE_COUNT,
+        "Expected a partial restore, got {} of {FILE_COUNT} files",
+        present.len()
+    );
+    // Whatever made it to disk must be complete and correct: no half-written files.
+    for rel in &present {
+        assert_file_content(&restore_dir.path().join(rel), &originals[*rel]);
+    }
+    assert_eq!(
+        leftover_temp_files(restore_dir.path()),
+        Vec::<std::path::PathBuf>::new(),
+        "An interrupted restore must not leave temp files"
+    );
+
+    // Each FileCompleted is sent only after the server recorded the file, so this is
+    // exactly how many files the job knows are done.
+    let recorded_before_drop = results
+        .iter()
+        .filter(|r| matches!(r, RestoreResult::FileCompleted { .. }))
+        .count();
+
+    // ── Phase 4: network back, app "restarts", interrupted job is resumed ──
+    println!("\n=== Phase 4: resume the interrupted restore job ===");
+    proxy.heal();
+    // Fully qualified: AppEnv implements both BackupEnv and RestoreEnv.
+    let job_api = cloudless_core::applications::restore::env::RestoreEnv::restore_job_api(&env);
+
+    // The drop left the job 'running' (marking it failed needed the network). The
+    // first check after restart marks it interrupted and offers it for resume.
+    let summary = find_interrupted_restore(job_api, device_id, true)
+        .await
+        .expect("find_interrupted_restore failed")
+        .expect("The interrupted restore must be offered for resume");
+    println!(
+        "  interrupted job {} with {} pending file(s)",
+        summary.job_id, summary.pending_files
+    );
+    assert_eq!(
+        summary.pending_files,
+        FILE_COUNT - recorded_before_drop,
+        "Pending files must be exactly those the job had not recorded as done"
+    );
+
+    let rx = resume_restore(env.clone(), dek.clone(), device_id, summary.job_id);
+    let results = drain_restore_results(rx).await;
+    assert_no_restore_failures(&results);
+    let total = results
+        .iter()
+        .find_map(|r| match r {
+            RestoreResult::Completed { total_files, .. } => Some(*total_files),
+            _ => None,
+        })
+        .expect("Expected Completed event on resume");
+    assert_eq!(
+        total, summary.pending_files,
+        "Resume must process exactly the pending files"
+    );
+
+    for (rel, content) in &originals {
+        assert_file_content(&restore_dir.path().join(rel), content);
+    }
+    assert!(leftover_temp_files(restore_dir.path()).is_empty());
+
+    // The job record is closed and nothing is left to offer.
+    let latest = job_api
+        .get_latest_job()
+        .await
+        .expect("get_latest_job failed")
+        .job
+        .expect("Expected a latest restore job");
+    assert_eq!(
+        latest.id, summary.job_id,
+        "The resumed job must be the same job"
+    );
+    assert_eq!(latest.status, "completed");
+    assert!(
+        find_interrupted_restore(job_api, device_id, false)
+            .await
+            .expect("find_interrupted_restore failed")
+            .is_none(),
+        "A finished job must not be offered for resume again"
+    );
+
+    // Claiming is atomic: resuming the same job again is refused, not run twice.
+    let rx = resume_restore(env.clone(), dek.clone(), device_id, summary.job_id);
+    let results = drain_restore_results(rx).await;
+    assert!(
+        results
+            .iter()
+            .any(|r| matches!(r, RestoreResult::Failed { .. })),
+        "Resuming a job that is no longer interrupted must fail: {results:?}"
+    );
+
+    // ── Phase 5: a plain re-run with SkipIfExists skips everything ──
+    println!("\n=== Phase 5: restore re-run with SkipIfExists ===");
+    let rx = start_restore(
+        env.clone(),
+        dek.clone(),
+        device_id,
+        config_id,
+        selections.clone(),
+        destination,
+        OverwriteBehavior::SkipIfExists,
+    );
+    let results = drain_restore_results(rx).await;
+    assert_no_restore_failures(&results);
+    let skipped: Vec<&str> = results
+        .iter()
+        .filter_map(|r| match r {
+            RestoreResult::FileSkipped { file_path } => Some(relative(file_path, &source_path)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        skipped.len(),
+        FILE_COUNT,
+        "Every already-restored file must be skipped: {skipped:?}"
+    );
+    for (rel, content) in &originals {
+        assert_file_content(&restore_dir.path().join(rel), content);
+    }
+
+    println!("Network-drop backup/restore recovery test PASSED ✓");
+}
+
+// ─── Token-Expiry Integration Test ───────────────────────────────────────────
+
+/// Default address of the short-TTL API server used by the token-expiry test.
+const TOKEN_EXPIRY_DEFAULT_API: &str = "http://localhost:9098";
+
+/// Delay added to every client→server read in the [`RefreshCountingProxy`], so a
+/// small backup or restore runs for several access-token lifetimes.
+const TOKEN_EXPIRY_PROXY_LATENCY: std::time::Duration = std::time::Duration::from_millis(60);
+
+/// The token-expiry test needs its own server, started with a short access-token
+/// lifetime. Read from `TOKEN_EXPIRY_API_BASE_URL`, default `localhost:9098`.
+fn token_expiry_api_base_url() -> url::Url {
+    let base = std::env::var("TOKEN_EXPIRY_API_BASE_URL")
+        .unwrap_or_else(|_| TOKEN_EXPIRY_DEFAULT_API.to_string());
+    url::Url::parse(&base).expect("Invalid TOKEN_EXPIRY_API_BASE_URL")
+}
+
+/// Counts occurrences of `needle` in `haystack`. Used to spot refresh requests in
+/// the raw HTTP/1.1 bytes the proxy forwards.
+fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
+    haystack
+        .windows(needle.len())
+        .filter(|w| *w == needle)
+        .count()
+}
+
+/// An in-process TCP proxy that slows every client→server read down by a fixed
+/// latency and counts the `POST /auth/refresh` requests that pass through it.
+///
+/// Why a proxy and not a counter in the client: the test checks what actually went
+/// over the wire, so it proves the server issued new tokens mid-job, whatever the
+/// client thinks it did. The latency stretches a small job across several token
+/// lifetimes without needing gigabytes of test data.
+struct RefreshCountingProxy {
+    url: url::Url,
+    refreshes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl RefreshCountingProxy {
+    /// Starts the proxy on a random local port, forwarding to `upstream`.
+    async fn start(upstream: &url::Url, latency: std::time::Duration) -> Self {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let host = upstream
+            .host_str()
+            .expect("upstream URL has a host")
+            .to_string();
+        let port = upstream
+            .port_or_known_default()
+            .expect("upstream URL has a port");
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .expect("Failed to resolve API host")
+            .collect();
+        let upstream_addr = addrs
+            .iter()
+            .find(|a| a.is_ipv4())
+            .or_else(|| addrs.first())
+            .copied()
+            .expect("API host resolved to no addresses");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Failed to bind proxy");
+        let local = listener.local_addr().expect("proxy has a local addr");
+        let refreshes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = refreshes.clone();
+
+        tokio::spawn(async move {
+            while let Ok((inbound, _)) = listener.accept().await {
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let Ok(outbound) = tokio::net::TcpStream::connect(upstream_addr).await else {
+                        return;
+                    };
+                    let (mut in_read, mut in_write) = inbound.into_split();
+                    let (mut out_read, mut out_write) = outbound.into_split();
+
+                    // Server → client: forwarded untouched.
+                    let down = tokio::spawn(async move {
+                        let _ = tokio::io::copy(&mut out_read, &mut in_write).await;
+                    });
+
+                    // Client → server: delayed and inspected. The last few bytes of
+                    // each read are kept so a request line split across two reads
+                    // is still counted exactly once.
+                    const NEEDLE: &[u8] = b"POST /auth/refresh ";
+                    let mut buf = vec![0_u8; 64 * 1024];
+                    let mut tail: Vec<u8> = Vec::new();
+                    loop {
+                        let n = match in_read.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        let mut window = std::mem::take(&mut tail);
+                        let before = count_occurrences(&window, NEEDLE);
+                        window.extend_from_slice(&buf[..n]);
+                        let found = count_occurrences(&window, NEEDLE) - before;
+                        counter.fetch_add(found, Ordering::SeqCst);
+                        let keep = window.len().min(NEEDLE.len() - 1);
+                        tail = window[window.len() - keep..].to_vec();
+
+                        tokio::time::sleep(latency).await;
+                        if out_write.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = out_write.shutdown().await;
+                    let _ = down.await;
+                });
+            }
+        });
+
+        let mut url = upstream.clone();
+        url.set_host(Some("127.0.0.1")).expect("valid host");
+        url.set_port(Some(local.port())).expect("valid port");
+        Self { url, refreshes }
+    }
+
+    /// Number of refresh requests seen so far.
+    fn refreshes(&self) -> usize {
+        self.refreshes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Runs a backup and a restore that each span several access-token refreshes, and
+/// one restore that starts after the app sat idle past the token's expiry.
+///
+/// Needs an API server started with a short token lifetime:
+///
+/// ```text
+/// JWT_ACCESS_TTL_SECS=5 PORT=9098 cargo run -p api_server
+/// TOKEN_EXPIRY_API_BASE_URL=http://localhost:9098 \
+///   cargo test -p cloudless_core --test e2e_backup_restore -- --ignored e2e_token_expiry
+/// ```
+///
+/// | Phase | What | Expected |
+/// |---|---|---|
+/// | 1 | Backup of 6 two-chunk files through a slow proxy, while a second task polls the API like the dashboard | No failures in the backup or the poller; at least 2 refreshes during the backup |
+/// | 2 | Restore of all files | No failures; at least 2 refreshes; byte-identical files |
+/// | 3 | Idle longer than the token lifetime, then restore again (Overwrite) | No failures; byte-identical files |
+///
+/// The poller is the regression check for a bug this test found. The app shares one
+/// token store between background jobs and UI calls, and refresh tokens are
+/// single-use. Two concurrent refreshes used the same token, the loser got "session
+/// expired", and the backup failed. Refreshes are now serialised in `HttpApi`.
+///
+/// Note: the client refreshes any token within 60 s of expiry, so with a 5 s
+/// lifetime nearly every request refreshes. That makes refreshes very frequent here,
+/// which is the point.
+#[tokio::test]
+#[ignore = "needs an API server with JWT_ACCESS_TTL_SECS=5; see doc comment"]
+async fn e2e_token_expiry_backup_and_restore_span_refreshes() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    const FILE_COUNT: usize = 6;
+    const FILE_SIZE: usize = 5 * 1024 * 1024 + 17; // two chunks, partial last chunk
+    const MIN_REFRESHES_PER_JOB: usize = 2;
+    /// Longer than the 5 s token lifetime the server is started with.
+    const IDLE: std::time::Duration = std::time::Duration::from_secs(7);
+
+    let proxy =
+        RefreshCountingProxy::start(&token_expiry_api_base_url(), TOKEN_EXPIRY_PROXY_LATENCY).await;
+    let source_dir = TempDir::new().expect("Failed to create temp source dir");
+    let source_path = source_dir.path().to_string_lossy().to_string();
+    let storage_dir = TempDir::new().expect("Failed to create temp storage dir");
+    let index_dir = TempDir::new().expect("Failed to create temp index dir");
+    let local_index = SqliteLocalIndex::open(&index_dir.path().join(".cloudless_index.db"))
+        .await
+        .expect("SQLite index creation failed");
+    let env = AppEnv::new(proxy.url.clone(), local_index);
+
+    let (dek, derived_keys, device_id) = setup_e2e_user_dek_and_device(&env, "token_expiry").await;
+
+    let originals: HashMap<String, Vec<u8>> = (0..FILE_COUNT)
+        .map(|i| {
+            let rel = format!("videos/clip-{i}.mov");
+            let content = random_bytes(FILE_SIZE);
+            write_file(source_dir.path(), &rel, &content);
+            (rel, content)
+        })
+        .collect();
+
+    let config_id = register_storage_and_create_backup_config(
+        &env,
+        &dek,
+        &derived_keys,
+        device_id,
+        &source_path,
+        "E2E Token Expiry Storage",
+        RemoteStorageType::LocalFilesystem,
+        RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+            root_path: storage_dir.path().to_string_lossy().to_string(),
+        }),
+    )
+    .await;
+
+    // ── Phase 1: backup spanning several refreshes ──
+    println!("\n=== Phase 1: backup across token refreshes ===");
+    let before = proxy.refreshes();
+    let started = std::time::Instant::now();
+    let rx = start_backup(
+        env.clone(),
+        dek.clone(),
+        derived_keys.clone(),
+        device_id,
+        config_id,
+    );
+    // While the backup runs, a second task polls the API like the dashboard does.
+    // Both share one token store, so their refreshes can collide.
+    let poller = {
+        let env = env.clone();
+        let derived_keys = derived_keys.clone();
+        tokio::spawn(async move {
+            let mut errors = Vec::new();
+            for _ in 0..60 {
+                if let Err(e) = list_backed_up_files(&env, config_id, None, 50, &derived_keys).await
+                {
+                    errors.push(e.to_string());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            errors
+        })
+    };
+    let results = drain_backup_results(rx).await;
+    let poll_errors = poller.await.expect("poller task panicked");
+    assert!(
+        poll_errors.is_empty(),
+        "API calls made during the backup must survive token refreshes: {poll_errors:?}"
+    );
+    let backup_refreshes = proxy.refreshes() - before;
+    println!(
+        "  backup took {:?} with {backup_refreshes} token refresh(es)",
+        started.elapsed()
+    );
+    assert_no_backup_failures(&results);
+    assert!(
+        backup_refreshes >= MIN_REFRESHES_PER_JOB,
+        "The backup saw {backup_refreshes} token refresh(es), fewer than \
+         {MIN_REFRESHES_PER_JOB}. Is the server running with JWT_ACCESS_TTL_SECS=5?"
+    );
+
+    let browse = list_backed_up_files(&env, config_id, None, 50, &derived_keys)
+        .await
+        .expect("list_backed_up_files failed");
+    assert_eq!(
+        browse.files.len(),
+        FILE_COUNT,
+        "Every file must be backed up"
+    );
+    let selections: Vec<RestoreFileSelection> = browse
+        .files
+        .iter()
+        .map(|file| {
+            let v = &file.versions[0];
+            RestoreFileSelection {
+                version_id: v.version_id,
+                file_path: decrypt_backed_up_path(file, &derived_keys),
+                size: v.size,
+                version: v.version,
+            }
+        })
+        .collect();
+
+    let restore_dir = TempDir::new().expect("Failed to create temp restore dir");
+    let destination =
+        RestoreDestination::CustomPath(restore_dir.path().to_string_lossy().to_string());
+    let assert_restored = || {
+        for (rel, content) in &originals {
+            assert_file_content(&restore_dir.path().join(rel), content);
+        }
+        assert!(
+            leftover_temp_files(restore_dir.path()).is_empty(),
+            "A restore must not leave temp files behind"
+        );
+    };
+
+    // ── Phase 2: restore spanning several refreshes ──
+    println!("\n=== Phase 2: restore across token refreshes ===");
+    let before = proxy.refreshes();
+    let started = std::time::Instant::now();
+    let rx = start_restore(
+        env.clone(),
+        dek.clone(),
+        device_id,
+        config_id,
+        selections.clone(),
+        destination.clone(),
+        OverwriteBehavior::Overwrite,
+    );
+    let results = drain_restore_results(rx).await;
+    let restore_refreshes = proxy.refreshes() - before;
+    println!(
+        "  restore took {:?} with {restore_refreshes} token refresh(es)",
+        started.elapsed()
+    );
+    assert_no_restore_failures(&results);
+    assert!(
+        results
+            .iter()
+            .any(|r| matches!(r, RestoreResult::Completed { .. })),
+        "The restore must finish with Completed"
+    );
+    assert!(
+        restore_refreshes >= MIN_REFRESHES_PER_JOB,
+        "The restore saw {restore_refreshes} token refresh(es), fewer than \
+         {MIN_REFRESHES_PER_JOB}"
+    );
+    assert_restored();
+
+    // ── Phase 3: the app sat idle past expiry, then the user restores ──
+    println!("\n=== Phase 3: restore after the token expired while idle ===");
+    tokio::time::sleep(IDLE).await;
+    let rx = start_restore(
+        env.clone(),
+        dek.clone(),
+        device_id,
+        config_id,
+        selections,
+        destination,
+        OverwriteBehavior::Overwrite,
+    );
+    let results = drain_restore_results(rx).await;
+    assert_no_restore_failures(&results);
+    assert_restored();
+
+    println!("Token-expiry backup/restore test PASSED ✓");
+}
+
+/// The refresh counter finds the request line once, and only as a whole match.
+#[test]
+fn count_occurrences_counts_whole_matches() {
+    let needle = b"POST /auth/refresh ";
+    assert_eq!(count_occurrences(b"POST /auth/refresh HTTP/1.1", needle), 1);
+    assert_eq!(count_occurrences(b"POST /auth/login HTTP/1.1", needle), 0);
+    assert_eq!(
+        count_occurrences(b"POST /auth/refresh x POST /auth/refresh y", needle),
+        2
+    );
+    assert_eq!(count_occurrences(b"POST", needle), 0);
+}
+
+// ─── Concurrent jobs ─────────────────────────────────────────────
+
+/// Lists every backed-up file of `config_id` and returns a restore selection of
+/// each file's latest version, sorted by path so two lists can be compared.
+async fn latest_version_selections(
+    env: &AppEnv,
+    config_id: Uuid,
+    derived_keys: &DerivedKeys,
+) -> Vec<RestoreFileSelection> {
+    let browse = list_backed_up_files(env, config_id, None, 200, derived_keys)
+        .await
+        .expect("list_backed_up_files failed");
+    let mut selections: Vec<RestoreFileSelection> = browse
+        .files
+        .iter()
+        .map(|file| {
+            let v = &file.versions[0];
+            RestoreFileSelection {
+                version_id: v.version_id,
+                file_path: decrypt_backed_up_path(file, derived_keys),
+                size: v.size,
+                version: v.version,
+            }
+        })
+        .collect();
+    selections.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+    selections
+}
+
+/// Writes one backup source for the concurrent-jobs test and returns its files
+/// (relative path → content).
+///
+/// Every source gets the same `shared` files (same bytes and same relative path),
+/// so two jobs upload identical chunks to the same storage at the same moment. It
+/// also gets `notes.txt` with content unique to this source (same path, different
+/// bytes: the two configs must never be merged), and `unique_count` files that only
+/// this source has.
+fn write_concurrent_source(
+    dir: &Path,
+    label: &str,
+    shared: &HashMap<String, Vec<u8>>,
+    unique_count: usize,
+) -> HashMap<String, Vec<u8>> {
+    let mut files = shared.clone();
+    files.insert(
+        "notes.txt".to_string(),
+        format!("notes for {label} {}", Uuid::now_v7()).into_bytes(),
+    );
+    for i in 0..unique_count {
+        files.insert(
+            format!("{label}-only/file-{i}.bin"),
+            random_bytes(300 * 1024 + i),
+        );
+    }
+    for (rel, content) in &files {
+        write_file(dir, rel, content);
+    }
+    files
+}
+
+/// Asserts a backup run finished: no failures, a `Completed` event, and one
+/// `FileCompleted` per expected file.
+fn assert_backup_completed(label: &str, results: &[BackupResult], expected_files: usize) {
+    assert_no_backup_failures(results);
+    let completed = results
+        .iter()
+        .filter(|r| matches!(r, BackupResult::FileCompleted { .. }))
+        .count();
+    assert_eq!(
+        completed, expected_files,
+        "{label}: expected {expected_files} completed files, got {completed}"
+    );
+    assert!(
+        results
+            .iter()
+            .any(|r| matches!(r, BackupResult::Completed { .. })),
+        "{label}: the backup must finish with Completed"
+    );
+}
+
+/// Asserts a restore run finished with no failures and a `Completed` event, and
+/// that every file under `dir` matches `expected` byte for byte.
+fn assert_restore_completed(
+    label: &str,
+    results: &[RestoreResult],
+    dir: &Path,
+    expected: &HashMap<String, Vec<u8>>,
+) {
+    assert_no_restore_failures(results);
+    assert!(
+        results
+            .iter()
+            .any(|r| matches!(r, RestoreResult::Completed { .. })),
+        "{label}: the restore must finish with Completed"
+    );
+    for (rel, content) in expected {
+        assert_file_content(&dir.join(rel), content);
+    }
+    assert!(
+        leftover_temp_files(dir).is_empty(),
+        "{label}: a restore must not leave temp files behind"
+    );
+}
+
+/// Default API server for the concurrent-jobs test (billing disabled).
+const CONCURRENT_DEFAULT_API: &str = "http://localhost:9097";
+
+/// The concurrent-jobs test needs its own server, started with
+/// `BILLING_MODE=disabled`, because it creates two backup configs for a free user.
+/// The main server keeps billing enforced for `e2e_tier_gate_enforcement`.
+/// Read from `CONCURRENT_API_BASE_URL`, default `localhost:9097`.
+fn concurrent_api_base_url() -> url::Url {
+    let base = std::env::var("CONCURRENT_API_BASE_URL")
+        .unwrap_or_else(|_| CONCURRENT_DEFAULT_API.to_string());
+    url::Url::parse(&base).expect("Invalid CONCURRENT_API_BASE_URL")
+}
+
+/// Two backup configs on one device, sharing one storage, back up at the same
+/// time; then both are restored at the same time.
+///
+/// This is the "Photos and Documents to the same Drive" case. Both folders hold
+/// the same large files, so the two jobs race to upload identical chunks, and
+/// chunks are deduplicated per storage. Both folders also hold a `notes.txt` with
+/// different content.
+///
+/// | Phase | What | Expected |
+/// |---|---|---|
+/// | 1 | Back up both configs concurrently | No failures; each config lists exactly its own files at version 1 |
+/// | 2 | Restore both concurrently, each to its own folder | No failures; byte-identical files, including the shared ones and each `notes.txt` |
+/// | 3 | Change the shared files in both folders and back up concurrently again | No failures; every file restores to its new content |
+///
+/// Phase 3 repeats the race with fresh chunks, so a race that loses only some of
+/// the time gets a second chance to show up.
+///
+/// Needs two backup configs for one fresh user, which the free tier does not allow
+/// when billing is enforced. So it runs against its own server with billing off:
+///
+/// ```text
+/// BILLING_MODE=disabled PORT=9097 cargo run -p api_server
+/// CONCURRENT_API_BASE_URL=http://localhost:9097 \
+///   cargo test -p cloudless_core --test e2e_backup_restore -- --ignored e2e_concurrent
+/// ```
+#[tokio::test]
+#[ignore = "needs an API server with BILLING_MODE=disabled; see doc comment"]
+async fn e2e_concurrent_backup_jobs_share_storage_then_restore_both() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    const SHARED_FILES: usize = 6;
+    const SHARED_FILE_SIZE: usize = 4 * 1024 * 1024 + 5; // two chunks, the second tiny
+    const UNIQUE_FILES: usize = 3;
+
+    let storage_dir = TempDir::new().expect("Failed to create temp storage dir");
+    let index_dir = TempDir::new().expect("Failed to create temp index dir");
+    let local_index = SqliteLocalIndex::open(&index_dir.path().join(".cloudless_index.db"))
+        .await
+        .expect("SQLite index creation failed");
+    let env = AppEnv::new(concurrent_api_base_url(), local_index);
+    let (dek, derived_keys, device_id) = setup_e2e_user_dek_and_device(&env, "concurrent").await;
+
+    let storage_id = register_storage(
+        &env,
+        &dek,
+        "E2E Concurrent Storage",
+        RemoteStorageType::LocalFilesystem,
+        RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+            root_path: storage_dir.path().to_string_lossy().to_string(),
+        }),
+    )
+    .await;
+
+    let new_shared = || -> HashMap<String, Vec<u8>> {
+        (0..SHARED_FILES)
+            .map(|i| {
+                (
+                    format!("shared/clip-{i}.mov"),
+                    random_bytes(SHARED_FILE_SIZE),
+                )
+            })
+            .collect()
+    };
+    let shared = new_shared();
+    let dir_a = TempDir::new().expect("Failed to create source dir A");
+    let dir_b = TempDir::new().expect("Failed to create source dir B");
+    let mut files_a = write_concurrent_source(dir_a.path(), "photos", &shared, UNIQUE_FILES);
+    let mut files_b = write_concurrent_source(dir_b.path(), "documents", &shared, UNIQUE_FILES);
+
+    let config_a = create_backup_config_on_storage(
+        &env,
+        &derived_keys,
+        device_id,
+        &dir_a.path().to_string_lossy(),
+        storage_id,
+        "E2E Photos",
+    )
+    .await;
+    let config_b = create_backup_config_on_storage(
+        &env,
+        &derived_keys,
+        device_id,
+        &dir_b.path().to_string_lossy(),
+        storage_id,
+        "E2E Documents",
+    )
+    .await;
+
+    // Runs both backups at once and checks both finished.
+    let backup_both = |expected_a: usize, expected_b: usize| {
+        let (env, dek, dk) = (env.clone(), dek.clone(), derived_keys.clone());
+        async move {
+            let rx_a = start_backup(env.clone(), dek.clone(), dk.clone(), device_id, config_a);
+            let rx_b = start_backup(env.clone(), dek.clone(), dk.clone(), device_id, config_b);
+            let (results_a, results_b) =
+                tokio::join!(drain_backup_results(rx_a), drain_backup_results(rx_b));
+            assert_backup_completed("photos", &results_a, expected_a);
+            assert_backup_completed("documents", &results_b, expected_b);
+        }
+    };
+
+    // Restores both configs at once into fresh folders and checks every file.
+    let restore_both = |expected_a: HashMap<String, Vec<u8>>,
+                        expected_b: HashMap<String, Vec<u8>>| {
+        let (env, dek, dk) = (env.clone(), dek.clone(), derived_keys.clone());
+        async move {
+            let sel_a = latest_version_selections(&env, config_a, &dk).await;
+            let sel_b = latest_version_selections(&env, config_b, &dk).await;
+            let out_a = TempDir::new().expect("Failed to create restore dir A");
+            let out_b = TempDir::new().expect("Failed to create restore dir B");
+            let rx_a = start_restore(
+                env.clone(),
+                dek.clone(),
+                device_id,
+                config_a,
+                sel_a,
+                RestoreDestination::CustomPath(out_a.path().to_string_lossy().to_string()),
+                OverwriteBehavior::Overwrite,
+            );
+            let rx_b = start_restore(
+                env.clone(),
+                dek.clone(),
+                device_id,
+                config_b,
+                sel_b,
+                RestoreDestination::CustomPath(out_b.path().to_string_lossy().to_string()),
+                OverwriteBehavior::Overwrite,
+            );
+            let (results_a, results_b) =
+                tokio::join!(drain_restore_results(rx_a), drain_restore_results(rx_b));
+            assert_restore_completed("photos", &results_a, out_a.path(), &expected_a);
+            assert_restore_completed("documents", &results_b, out_b.path(), &expected_b);
+        }
+    };
+
+    // ── Phase 1: both configs back up at the same time ──
+    println!("\n=== Phase 1: concurrent backups to one storage ===");
+    backup_both(files_a.len(), files_b.len()).await;
+
+    // Each config lists exactly its own files: same-path files are not merged.
+    // Listed paths are absolute, so compare them with the files under each source.
+    for (label, config_id, dir, files) in [
+        ("photos", config_a, dir_a.path(), &files_a),
+        ("documents", config_b, dir_b.path(), &files_b),
+    ] {
+        let selections = latest_version_selections(&env, config_id, &derived_keys).await;
+        let mut listed: Vec<String> = selections.iter().map(|s| s.file_path.clone()).collect();
+        let mut expected: Vec<String> = files
+            .keys()
+            .map(|rel| dir.join(rel).to_string_lossy().to_string())
+            .collect();
+        listed.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(listed, expected, "{label} must list exactly its own files");
+        assert!(
+            selections.iter().all(|s| s.version == 1),
+            "{label}: every file must be at version 1 after the first backup"
+        );
+    }
+
+    // ── Phase 2: both configs restore at the same time ──
+    println!("\n=== Phase 2: concurrent restores ===");
+    restore_both(files_a.clone(), files_b.clone()).await;
+
+    // ── Phase 3: new shared content, race again ──
+    println!("\n=== Phase 3: change shared files, concurrent backups again ===");
+    let shared = new_shared();
+    for (dir, files) in [(dir_a.path(), &mut files_a), (dir_b.path(), &mut files_b)] {
+        for (rel, content) in &shared {
+            write_file(dir, rel, content);
+            files.insert(rel.clone(), content.clone());
+        }
+    }
+    backup_both(SHARED_FILES, SHARED_FILES).await;
+    restore_both(files_a, files_b).await;
+
+    println!("Concurrent backup/restore test PASSED ✓");
 }

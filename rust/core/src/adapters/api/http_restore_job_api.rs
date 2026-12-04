@@ -1,8 +1,10 @@
 use api_types::restore_job::{
-    CompleteRestoreJobFileRequest, CompleteRestoreJobRequest, CreateRestoreJobFileRequest,
-    CreateRestoreJobFileResponse, CreateRestoreJobRequest, CreateRestoreJobResponse,
-    GetLatestRestoreJobResponse, GetRestoreJobDetailRequest, GetRestoreJobDetailResponse,
+    AbandonStaleRestoreJobsRequest, AbandonStaleRestoreJobsResponse, CompleteRestoreJobFileRequest,
+    CompleteRestoreJobRequest, CreateRestoreJobFileRequest, CreateRestoreJobFileResponse,
+    CreateRestoreJobRequest, CreateRestoreJobResponse, GetLatestRestoreJobResponse,
+    GetRestoreJobDetailRequest, GetRestoreJobDetailResponse, GetResumableRestoreJobRequest,
     GetResumableRestoreJobResponse, ListRestoreJobsRequest, ListRestoreJobsResponse,
+    ResumeRestoreJobRequest, ResumeRestoreJobResponse,
 };
 use async_trait::async_trait;
 
@@ -75,9 +77,30 @@ impl RestoreJobApiPort for HttpRestoreJobApi {
         self.api.send_with_auth(request).await
     }
 
-    async fn get_resumable_job(&self) -> ApiResult<GetResumableRestoreJobResponse> {
+    async fn get_resumable_job(
+        &self,
+        req: GetResumableRestoreJobRequest,
+    ) -> ApiResult<GetResumableRestoreJobResponse> {
         let url = self.api.get_url("api/restore_job/resumable")?;
-        let request = self.api.client.get(url);
+        let request = self.api.client.post(url).json(&req);
+        self.api.send_with_auth(request).await
+    }
+
+    async fn abandon_stale_jobs(
+        &self,
+        req: AbandonStaleRestoreJobsRequest,
+    ) -> ApiResult<AbandonStaleRestoreJobsResponse> {
+        let url = self.api.get_url("api/restore_job/abandon_stale")?;
+        let request = self.api.client.post(url).json(&req);
+        self.api.send_with_auth(request).await
+    }
+
+    async fn resume_job(
+        &self,
+        req: ResumeRestoreJobRequest,
+    ) -> ApiResult<ResumeRestoreJobResponse> {
+        let url = self.api.get_url("api/restore_job/resume")?;
+        let request = self.api.client.post(url).json(&req);
         self.api.send_with_auth(request).await
     }
 }

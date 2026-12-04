@@ -513,12 +513,29 @@ pub trait RestoreJobRepo {
         user_id: Uuid,
     ) -> CoreResult<api_types::restore_job::GetLatestRestoreJobResponse>;
 
-    /// Returns a running restore job with its incomplete files, if any exists.
-    /// Used to resume an interrupted restore.
+    /// Returns this device's most recent *interrupted* restore job with its
+    /// incomplete files, if any. Running jobs are never returned: they may be live.
     async fn get_resumable_job(
         &self,
         user_id: Uuid,
+        req: api_types::restore_job::GetResumableRestoreJobRequest,
     ) -> CoreResult<api_types::restore_job::GetResumableRestoreJobResponse>;
+
+    /// Marks this device's jobs still 'running' as 'interrupted' (called once per app
+    /// start, when no restore can be live on this device).
+    async fn abandon_stale_jobs(
+        &self,
+        user_id: Uuid,
+        req: api_types::restore_job::AbandonStaleRestoreJobsRequest,
+    ) -> CoreResult<api_types::restore_job::AbandonStaleRestoreJobsResponse>;
+
+    /// Atomically moves an interrupted job back to 'running' and returns its pending
+    /// files. Conflict if the job is not interrupted, so a job is never resumed twice.
+    async fn resume_job(
+        &self,
+        user_id: Uuid,
+        req: api_types::restore_job::ResumeRestoreJobRequest,
+    ) -> CoreResult<api_types::restore_job::ResumeRestoreJobResponse>;
 }
 
 #[async_trait]

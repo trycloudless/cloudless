@@ -1,8 +1,10 @@
 use api_types::restore_job::{
-    CompleteRestoreJobFileRequest, CompleteRestoreJobRequest, CreateRestoreJobFileRequest,
-    CreateRestoreJobFileResponse, CreateRestoreJobRequest, CreateRestoreJobResponse,
-    GetLatestRestoreJobResponse, GetRestoreJobDetailResponse, GetResumableRestoreJobResponse,
-    ListRestoreJobsRequest, ListRestoreJobsResponse,
+    AbandonStaleRestoreJobsRequest, AbandonStaleRestoreJobsResponse, CompleteRestoreJobFileRequest,
+    CompleteRestoreJobRequest, CreateRestoreJobFileRequest, CreateRestoreJobFileResponse,
+    CreateRestoreJobRequest, CreateRestoreJobResponse, GetLatestRestoreJobResponse,
+    GetRestoreJobDetailResponse, GetResumableRestoreJobRequest, GetResumableRestoreJobResponse,
+    ListRestoreJobsRequest, ListRestoreJobsResponse, ResumeRestoreJobRequest,
+    ResumeRestoreJobResponse,
 };
 use uuid::Uuid;
 
@@ -63,9 +65,31 @@ pub async fn get_latest_job<E: RestoreJobEnv>(
     env.restore_job_repo().get_latest_job(user_id).await
 }
 
+/// Returns the device's most recent interrupted restore job, for the resume prompt.
 pub async fn get_resumable_job<E: RestoreJobEnv>(
     env: E,
     user_id: Uuid,
+    req: GetResumableRestoreJobRequest,
 ) -> CoreResult<GetResumableRestoreJobResponse> {
-    env.restore_job_repo().get_resumable_job(user_id).await
+    env.restore_job_repo().get_resumable_job(user_id, req).await
+}
+
+/// Marks the device's leftover 'running' restore jobs as 'interrupted'.
+pub async fn abandon_stale_jobs<E: RestoreJobEnv>(
+    env: E,
+    user_id: Uuid,
+    req: AbandonStaleRestoreJobsRequest,
+) -> CoreResult<AbandonStaleRestoreJobsResponse> {
+    env.restore_job_repo()
+        .abandon_stale_jobs(user_id, req)
+        .await
+}
+
+/// Claims an interrupted restore job for resuming (interrupted → running).
+pub async fn resume_job<E: RestoreJobEnv>(
+    env: E,
+    user_id: Uuid,
+    req: ResumeRestoreJobRequest,
+) -> CoreResult<ResumeRestoreJobResponse> {
+    env.restore_job_repo().resume_job(user_id, req).await
 }
