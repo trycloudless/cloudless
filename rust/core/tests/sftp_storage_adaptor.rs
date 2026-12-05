@@ -136,6 +136,95 @@ async fn host_key_mismatch_fails_closed() {
     );
 }
 
+/// The fingerprint we save for a server must be the one OpenSSH shows for one of the
+/// server's host keys (`ssh-keyscan -p <port> <host> | ssh-keygen -lf -`). Users compare
+/// these by hand, and saved storages compare them on every connection.
+///
+/// Set `CLOUDLESS_SFTP_TEST_HOST_KEY_FINGERPRINTS` to the comma-separated `SHA256:...`
+/// values from that command. Skipped when unset (CI does not set it).
+#[tokio::test]
+#[ignore = "requires CLOUDLESS_SFTP_TEST_* environment and a reachable SFTP server"]
+async fn host_key_fingerprint_matches_openssh() {
+    let Some(config) = SftpTestConfig::from_env() else {
+        eprintln!("skipping SFTP integration test: CLOUDLESS_SFTP_TEST_* env not configured");
+        return;
+    };
+    let Ok(expected) = std::env::var("CLOUDLESS_SFTP_TEST_HOST_KEY_FINGERPRINTS") else {
+        eprintln!("skipping: CLOUDLESS_SFTP_TEST_HOST_KEY_FINGERPRINTS not set");
+        return;
+    };
+    let Some(creds) = config.password_creds(None) else {
+        eprintln!("skipping SFTP fingerprint test: password env not configured");
+        return;
+    };
+
+    let result = SftpStorageAdaptor::test_connection(creds)
+        .await
+        .expect("connection test should pass");
+    let expected: Vec<&str> = expected.split(',').map(str::trim).collect();
+    assert!(
+        expected.contains(&result.host_key_fingerprint.as_str()),
+        "fingerprint {} is not one of the server's OpenSSH fingerprints {expected:?}",
+        result.host_key_fingerprint
+    );
+}
+
+/// Every private key file in `CLOUDLESS_SFTP_TEST_KEY_DIR` must load and authenticate.
+/// Use it to check the key formats users may have saved (OpenSSH ed25519 / RSA / ECDSA,
+/// PEM PKCS#1 RSA, PKCS#8, passphrase-protected). Files ending in `.pub` are ignored;
+/// files whose name ends in `_enc` are decrypted with
+/// `CLOUDLESS_SFTP_TEST_KEY_DIR_PASSPHRASE`. Skipped when unset (CI does not set it).
+#[tokio::test]
+#[ignore = "requires CLOUDLESS_SFTP_TEST_* environment and a reachable SFTP server"]
+async fn private_key_formats_authenticate() {
+    let Some(config) = SftpTestConfig::from_env() else {
+        eprintln!("skipping SFTP integration test: CLOUDLESS_SFTP_TEST_* env not configured");
+        return;
+    };
+    let Ok(key_dir) = std::env::var("CLOUDLESS_SFTP_TEST_KEY_DIR") else {
+        eprintln!("skipping: CLOUDLESS_SFTP_TEST_KEY_DIR not set");
+        return;
+    };
+    let passphrase = std::env::var("CLOUDLESS_SFTP_TEST_KEY_DIR_PASSPHRASE").ok();
+
+    let mut paths: Vec<_> = std::fs::read_dir(&key_dir)
+        .expect("key dir should be readable")
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.is_file() && path.extension().is_none_or(|ext| ext != "pub"))
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty(), "no private keys found in {key_dir}");
+
+    let mut failures = Vec::new();
+    for path in &paths {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let creds = SftpCredentials {
+            host: config.host.clone(),
+            port: config.port,
+            username: config.username.clone(),
+            auth: SftpAuthConfig::PrivateKey {
+                private_key_pem: std::fs::read_to_string(path).expect("key should be readable"),
+                passphrase: if name.ends_with("_enc") {
+                    passphrase.clone()
+                } else {
+                    None
+                },
+            },
+            remote_root_path: config.remote_root.clone(),
+            host_key_policy: SftpHostKeyPolicy::Strict,
+            known_host_key: None,
+        };
+        match SftpStorageAdaptor::test_connection(creds).await {
+            Ok(_) => eprintln!("key format ok: {name}"),
+            Err(e) => failures.push(format!("{name}: {e}")),
+        }
+    }
+    assert!(failures.is_empty(), "keys that failed: {failures:#?}");
+}
+
 async fn assert_storage_round_trip(creds: SftpCredentials) {
     let adaptor = SftpStorageAdaptor::new(creds).expect("valid SFTP credentials");
     let test_id = random_suffix();

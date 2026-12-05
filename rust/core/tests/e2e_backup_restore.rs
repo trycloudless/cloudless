@@ -456,6 +456,90 @@ async fn assert_backup_config_initial_run(
     }
 }
 
+/// Restores the latest version of every backed-up file to a fresh directory and checks
+/// each one byte-for-byte against `original_files` (keyed by path relative to
+/// `source_path`). Also asserts the pre-restore integrity scan found no missing chunks.
+///
+/// Used by storage-backend pipelines (e.g. SFTP) so a backend is proven to round-trip
+/// real backup data through download → decrypt → decompress → write, not just upload.
+async fn assert_restore_all_matches_originals(
+    env: &AppEnv,
+    dek: &Dek,
+    derived_keys: &DerivedKeys,
+    device_id: Uuid,
+    config_id: Uuid,
+    source_path: &str,
+    original_files: &HashMap<String, Vec<u8>>,
+) {
+    let browse = list_backed_up_files(env, config_id, None, 50, derived_keys)
+        .await
+        .expect("list_backed_up_files failed");
+    let selections: Vec<RestoreFileSelection> = browse
+        .files
+        .iter()
+        .map(|f| {
+            let latest = f
+                .versions
+                .iter()
+                .max_by_key(|v| v.version)
+                .expect("backed-up file has no versions");
+            RestoreFileSelection {
+                version_id: latest.version_id,
+                file_path: decrypt_backed_up_path(f, derived_keys),
+                size: latest.size,
+                version: latest.version,
+            }
+        })
+        .collect();
+    assert_eq!(selections.len(), original_files.len());
+
+    let restore_dir = TempDir::new().expect("Failed to create restore dir");
+    let rx = start_restore(
+        env.clone(),
+        dek.clone(),
+        device_id,
+        config_id,
+        selections.clone(),
+        RestoreDestination::CustomPath(restore_dir.path().to_string_lossy().to_string()),
+        OverwriteBehavior::Overwrite,
+        CancellationToken::new(),
+    );
+    let results = drain_restore_results(rx).await;
+    assert_no_restore_failures(&results);
+
+    // Restore must have verified every chunk exists in storage before writing.
+    let missing = results
+        .iter()
+        .find_map(|r| match r {
+            RestoreResult::IntegrityCheckComplete { missing, .. } => Some(*missing),
+            _ => None,
+        })
+        .expect("Expected IntegrityCheckComplete event");
+    assert_eq!(missing, 0, "Expected 0 missing chunks");
+
+    let restored = results
+        .iter()
+        .find_map(|r| match r {
+            RestoreResult::Completed { total_files, .. } => Some(*total_files),
+            _ => None,
+        })
+        .expect("Expected Completed event for restore");
+    assert_eq!(restored, original_files.len());
+
+    // Restored files land under the destination at their path relative to the source.
+    for selection in &selections {
+        let relative = selection
+            .file_path
+            .strip_prefix(source_path)
+            .unwrap_or(&selection.file_path)
+            .trim_start_matches('/');
+        let expected = original_files
+            .get(relative)
+            .unwrap_or_else(|| panic!("restored unexpected file {relative}"));
+        assert_file_content(&restore_dir.path().join(relative), expected);
+    }
+}
+
 fn sftp_password_credentials_from_env(known_host_key: Option<String>) -> Option<SftpCredentials> {
     let host = std::env::var("CLOUDLESS_SFTP_TEST_HOST").ok()?;
     let username = std::env::var("CLOUDLESS_SFTP_TEST_USERNAME").ok()?;
@@ -633,12 +717,24 @@ async fn sftp_backup_config_pipeline() {
     .await;
 
     assert_backup_config_initial_run(
-        env,
-        dek,
-        derived_keys,
+        env.clone(),
+        dek.clone(),
+        derived_keys.clone(),
         device_id,
         config_id,
         original_files.len(),
+    )
+    .await;
+
+    // Round-trip: restore everything from the SFTP server and compare to the source.
+    assert_restore_all_matches_originals(
+        &env,
+        &dek,
+        &derived_keys,
+        device_id,
+        config_id,
+        &source_path,
+        &original_files,
     )
     .await;
 }

@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use data_encoding::BASE64_NOPAD;
 use rand::distr::{Alphanumeric, SampleString};
 use russh::client::{self, AuthResult};
-use russh::keys::{PrivateKeyWithHashAlg, decode_secret_key, ssh_key};
+use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key, ssh_key};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::OpenFlags;
 use sha2::{Digest, Sha256};
@@ -283,10 +283,21 @@ struct SftpClient {
 impl client::Handler for SftpClient {
     type Error = SftpClientError;
 
+    /// Pin the server's host key by its OpenSSH-style SHA-256 fingerprint.
+    ///
+    /// Plain host keys are fingerprinted exactly as before the russh 0.65 upgrade, so
+    /// saved fingerprints keep matching. Host certificates are refused: our client
+    /// config never advertises certificate host-key algorithms (russh's default
+    /// `host_key_certificates` list is empty), so one arriving here is unexpected and
+    /// we fail closed rather than guess which key to pin.
     async fn check_server_key(
         &mut self,
-        server_public_key: &ssh_key::PublicKey,
+        server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        let server_public_key = match server_public_key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => key,
+            PublicKeyOrCertificate::Certificate(_) => return Ok(false),
+        };
         let fingerprint = host_key_fingerprint(server_public_key)?;
         if let Some(expected) = &self.expected_host_key
             && expected != &fingerprint
@@ -621,6 +632,117 @@ mod tests {
 
         creds.host = String::new();
         assert!(validate_sftp_config(&creds).is_err());
+    }
+
+    /// Host key fingerprints are saved with each SFTP storage (`known_host_key`) and
+    /// compared on every connection, so they must never change across russh / ssh-key
+    /// upgrades. Expected values come from `ssh-keygen -lf <key>.pub` (OpenSSH), which
+    /// is also what a user sees when checking their server's key by hand.
+    #[test]
+    fn host_key_fingerprint_matches_ssh_keygen() {
+        let cases = [
+            (
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKHUeSDjwm1kxUmULST+2t80AX6g779MFtCoNOrfbDsN t",
+                "SHA256:2qFyNUqne+PajRZhURXILG3r5MNXSoacsVADYXW9p2s",
+            ),
+            (
+                "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBNIQi6qIkqQT/LjIaF9H5JGDkuXnPXqE6NH7+FS/dsqUdGZoD9AgFpmMfVhtlLEY8wsP5aSpb9Vd4dAIP8EX0qk= t",
+                "SHA256:nRqXznLoUPS/EwHbYmHLiNWJQbenjgjMtBYksssaPB0",
+            ),
+            (
+                "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC+2cBm048I1SwmEo9MHVmp7zQtbOfUxVIfdtyr1mgOhoQpJVveMBH0jVnkBEeQYd3AsaO/Drvwyq0picWKL4o0I5WBYBeYa5tsongu2/eqn8Sw7jtyVxh8Y8R3RBH2ZWjXKe0G/2Y+WQByQfl9SsknNvEdIDWKU7tfjdQka5dVgzERNh55joM29JNNJAVYKKHRreSRBjBaHQcsO1+vf1wICM5ga5ZMaovcB5RUGBxBP1OAOqHpHrQ4MKny9u1JNFOhhX2N2UvXV4AqeVtzNLOe0Epf4Z8T4DU5B8krTsYL6XwK4rWydFv5PFkaB/PGvMutsajb58FP213QIt/jIbN0WGZBu7fOIalV1ppI+FinaEDh38ybkRsb/da6Y0yJjQVFPI5dgZAnIL/UHLnC+YgmewfrrFaX43HZVq6IXpVuOCUQPqIA1I5aQGOdotYQZzI8g2XAkioLSkTuxiPgNHo4koWCkHsspH1Z2sFUbGf/s88c3UhXFQkgyNJH049fkQ0= t",
+                "SHA256:QwR7uKEjVI64tkJNGkGygtUFna7G95msWqN346SWZrE",
+            ),
+        ];
+        for (openssh_public_key, expected) in cases {
+            let key = ssh_key::PublicKey::from_openssh(openssh_public_key)
+                .expect("fixture public key should parse");
+            assert_eq!(
+                host_key_fingerprint(&key).expect("fingerprint"),
+                expected,
+                "fingerprint changed for {}",
+                key.algorithm()
+            );
+        }
+    }
+
+    /// Deterministic ed25519 key for handler tests (no RNG needed).
+    fn test_private_key(seed: u8) -> ssh_key::PrivateKey {
+        ssh_key::PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[seed; 32]))
+    }
+
+    /// Handler with an optional pinned fingerprint, plus the shared slot it reports into.
+    fn test_handler(expected: Option<String>) -> (SftpClient, Arc<Mutex<Option<String>>>) {
+        let seen = Arc::new(Mutex::new(None));
+        let handler = SftpClient {
+            expected_host_key: expected,
+            seen_host_key: seen.clone(),
+        };
+        (handler, seen)
+    }
+
+    /// russh 0.65 hands the handler a `PublicKeyOrCertificate`. A plain host key whose
+    /// fingerprint matches the saved one must be accepted and recorded; with no saved
+    /// fingerprint (first connection) it is accepted and recorded so it can be pinned.
+    #[tokio::test]
+    async fn check_server_key_accepts_pinned_or_unpinned_plain_key() {
+        use client::Handler;
+
+        let key = test_private_key(7).public_key().clone();
+        let fingerprint = host_key_fingerprint(&key).expect("fingerprint");
+
+        for expected in [Some(fingerprint.clone()), None] {
+            let (mut handler, seen) = test_handler(expected);
+            let offered = PublicKeyOrCertificate::from(key.clone());
+            assert!(handler.check_server_key(&offered).await.expect("check"));
+            assert_eq!(
+                seen.lock().expect("lock").as_deref(),
+                Some(fingerprint.as_str())
+            );
+        }
+    }
+
+    /// A different host key than the saved fingerprint must be refused (fail closed),
+    /// and nothing is recorded as seen.
+    #[tokio::test]
+    async fn check_server_key_refuses_mismatched_plain_key() {
+        use client::Handler;
+
+        let pinned = host_key_fingerprint(test_private_key(7).public_key()).expect("fp");
+        let (mut handler, seen) = test_handler(Some(pinned));
+        let other = PublicKeyOrCertificate::from(test_private_key(8).public_key().clone());
+
+        assert!(!handler.check_server_key(&other).await.expect("check"));
+        assert!(seen.lock().expect("lock").is_none());
+    }
+
+    /// Host certificates are never negotiated by our config; if one is presented anyway
+    /// it is refused even when the certified key matches the pinned fingerprint.
+    #[tokio::test]
+    async fn check_server_key_refuses_host_certificate() {
+        use client::Handler;
+
+        let ca = test_private_key(1);
+        let host = test_private_key(2);
+        let mut builder = ssh_key::certificate::Builder::new(
+            vec![0u8; 16],
+            host.public_key().clone(),
+            0,
+            u64::MAX,
+        )
+        .expect("builder");
+        builder
+            .cert_type(ssh_key::certificate::CertType::Host)
+            .expect("cert type");
+        builder.all_principals_valid().expect("principals");
+        let certificate = builder.sign(&ca).expect("sign certificate");
+
+        let pinned = host_key_fingerprint(host.public_key()).expect("fp");
+        let (mut handler, seen) = test_handler(Some(pinned));
+        let offered = PublicKeyOrCertificate::from(certificate);
+
+        assert!(!handler.check_server_key(&offered).await.expect("check"));
+        assert!(seen.lock().expect("lock").is_none());
     }
 
     #[test]
