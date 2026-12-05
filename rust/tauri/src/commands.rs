@@ -21,9 +21,10 @@ use api_types::{
     },
     encrypted_dek::DekKeyType,
     local_device::{
-        CreateLocalDeviceRequest, CreateLocalDeviceResponse, GetLocalDeviceByPhysicalIdResponse,
-        GetOrCreateLocalDeviceRequest, GetOrCreateLocalDeviceResponse, ListAllDevicesResponse,
-        ListDevicesByPlatformRequest,
+        CreateLocalDeviceRequest, CreateLocalDeviceResponse, DeviceStep,
+        GetLocalDeviceByPhysicalIdResponse, GetOrCreateLocalDeviceRequest,
+        GetOrCreateLocalDeviceResponse, ListAllDevicesResponse, ListDevicesByPlatformRequest,
+        ReplaceLocalDeviceRequest, ReplaceLocalDeviceResponse, RETIRED_DEVICE_MESSAGE,
     },
     policy::{
         AcceptPolicyRequest, AcceptPolicyResponse, GetCheckoutPolicyResponse,
@@ -384,6 +385,9 @@ pub async fn get_or_create_device(
     .await?;
 
     *state.device_id_cache.write().await = Some(response.id);
+    // `get_or_create` hands back a replaced (retired) device unchanged (DEV-1): that
+    // machine may restore but not back up, so switch to restore-only.
+    set_restore_only(&state, response.retired_at.is_some()).await;
 
     // On mobile, persist the physical_device_id to store for future sessions
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -587,6 +591,147 @@ pub async fn update_backup_exclusions(
 #[tauri::command]
 pub async fn list_all_devices(state: State<'_, AppState>) -> TauriResult<ListAllDevicesResponse> {
     Ok(cloudless_core::applications::config::application::list_all_devices(&*state.env).await?)
+}
+
+// ── Desktop device resolution and replacing a computer (DEV-1) ─────
+
+/// This desktop's stable id (`machine_uid`). Replacing a computer and the desktop
+/// device step need it; mobile has no stable machine id, so it is refused there.
+fn desktop_physical_device_id() -> TauriResult<String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        match machine_uid::get() {
+            Ok(id) if !id.trim().is_empty() => Ok(id),
+            Ok(_) => Err(TauriError::from("machine_uid returned an empty id")),
+            Err(e) => Err(TauriError::from(e.to_string())),
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        Err(TauriError::user_facing(
+            "Replacing a computer is only available in the desktop app.",
+        ))
+    }
+}
+
+/// What a device step means for this session: the device id to cache and whether
+/// the session is restore-only. `None` = no device yet (the user must choose), so
+/// the cached id and the restore-only flag are left alone.
+pub(crate) fn session_device_for_step(step: &DeviceStep) -> Option<(uuid::Uuid, bool)> {
+    match step {
+        DeviceStep::Proceed { device } => Some((device.id, false)),
+        DeviceStep::Retired { device, .. } => Some((device.id, true)),
+        DeviceStep::RegisterNew
+        | DeviceStep::ChooseNewOrReplace { .. }
+        | DeviceStep::MustReplace { .. } => None,
+    }
+}
+
+/// Switches restore-only mode on or off. Turning it on also stops a running
+/// auto-backup scheduler, because every backup from a replaced computer is refused.
+pub(crate) async fn set_restore_only(state: &AppState, restore_only: bool) {
+    state
+        .restore_only
+        .store(restore_only, std::sync::atomic::Ordering::SeqCst);
+    if restore_only {
+        stop_scheduler_internal(state).await;
+        tracing::info!("This computer was replaced: restore-only mode");
+    }
+}
+
+/// Fails with the "this computer was replaced" message when the session is
+/// restore-only, so no backup path (button, tray, scheduler) starts one.
+pub(crate) fn ensure_can_back_up(restore_only: &std::sync::atomic::AtomicBool) -> TauriResult<()> {
+    if restore_only.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(TauriError::user_facing(RETIRED_DEVICE_MESSAGE));
+    }
+    Ok(())
+}
+
+/// Decides what the desktop app does with this machine after unlock (DEV-1, plan D):
+/// carry on, register it, ask "new computer or replaces X", require a replace at the
+/// device limit, or restore-only for a replaced machine.
+///
+/// Only uses endpoints a v0.2.1 server already has (device lookup, list-all,
+/// subscription), so a new app keeps working there. A known, active machine needs
+/// just the lookup, so existing users see no change. A lookup that fails for any
+/// reason other than "not found" is an error, never "unknown machine": that would
+/// offer to register a machine that is already registered.
+#[tauri::command]
+pub async fn resolve_desktop_device(state: State<'_, AppState>) -> TauriResult<DeviceStep> {
+    use cloudless_core::model::app_error::AppError;
+    use cloudless_core::ports::api::subscription_api_port::SubscriptionApiPort;
+
+    let physical_device_id = desktop_physical_device_id()?;
+    let this_machine = match cloudless_core::applications::config::application::get_local_device(
+        &*state.env,
+        physical_device_id,
+    )
+    .await
+    {
+        Ok(device) => Some(device),
+        Err(AppError::NotFound { .. }) => None,
+        Err(e) => return Err(e.into()),
+    };
+
+    let step = match this_machine {
+        // Fast path: a known, active machine goes straight through.
+        Some(device) if device.retired_at.is_none() => DeviceStep::Proceed { device },
+        this_machine => {
+            let devices =
+                cloudless_core::applications::config::application::list_all_devices(&*state.env)
+                    .await?
+                    .devices;
+            let limits = state
+                .env
+                .subscription_api()
+                .get_subscription()
+                .await?
+                .limits;
+            cloudless_core::applications::config::application::decide_device_step(
+                this_machine,
+                &devices,
+                &limits,
+            )
+        }
+    };
+
+    if let Some((device_id, restore_only)) = session_device_for_step(&step) {
+        *state.device_id_cache.write().await = Some(device_id);
+        set_restore_only(&state, restore_only).await;
+    }
+    Ok(step)
+}
+
+/// Replaces the computer `replaced_device_id` with this one (DEV-1). The server
+/// retires the old device (its backups stay restorable) and registers this machine
+/// in one transaction; retrying returns the same result. Also how a replaced
+/// computer becomes "my computer" again: it replaces the computer that replaced it.
+///
+/// Errors are shown as the server words them: a cooldown or "already replaced"
+/// Conflict, or "this server needs an update" from a server without the endpoint.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn replace_device(
+    state: State<'_, AppState>,
+    replaced_device_id: uuid::Uuid,
+    display_name: String,
+) -> TauriResult<ReplaceLocalDeviceResponse> {
+    let physical_device_id = desktop_physical_device_id()?;
+    let display_name = Some(display_name.trim().to_string()).filter(|n| !n.is_empty());
+    let response = cloudless_core::applications::config::application::replace_local_device(
+        &*state.env,
+        ReplaceLocalDeviceRequest {
+            replaced_device_id,
+            physical_device_id,
+            display_name,
+            platform: std::env::consts::OS.to_string(),
+        },
+    )
+    .await?;
+
+    *state.device_id_cache.write().await = Some(response.device.id);
+    set_restore_only(&state, false).await;
+    Ok(response)
 }
 
 // ── Mobile device resolution ───────────────────────────────────────
@@ -1600,6 +1745,7 @@ pub async fn start_backup_command(
     request: StartBackupRequest,
 ) -> TauriResult<()> {
     tracing::info!("Starting backup for config: {}", request.config_id);
+    ensure_can_back_up(&state.restore_only)?;
 
     let dek = state
         .dek_cache
@@ -2202,6 +2348,8 @@ pub(crate) async fn start_scheduler_internal(
 ) -> TauriResult<()> {
     // Stop any existing scheduler first
     stop_scheduler_internal(state).await;
+    // A replaced computer can't back up: don't start a loop that would only fail.
+    ensure_can_back_up(&state.restore_only)?;
 
     let physical_device_id = resolve_physical_device_id(app_handle).await?;
 
@@ -2292,6 +2440,7 @@ pub(crate) struct UnlockedSession<'a> {
     pub dek_cache: &'a RwLock<Option<Dek>>,
     pub derived_keys_cache: &'a RwLock<Option<DerivedKeys>>,
     pub device_id_cache: &'a RwLock<Option<uuid::Uuid>>,
+    pub restore_only: &'a std::sync::atomic::AtomicBool,
     pub pending_recovery: &'a tokio::sync::Mutex<Option<PendingRecoveryKey>>,
     pub active_backups: &'a ActiveJobs,
     pub active_restores: &'a ActiveJobs,
@@ -2304,6 +2453,7 @@ impl<'a> UnlockedSession<'a> {
             dek_cache: &state.dek_cache,
             derived_keys_cache: &state.derived_keys_cache,
             device_id_cache: &state.device_id_cache,
+            restore_only: &state.restore_only,
             pending_recovery: &state.pending_recovery,
             active_backups: &state.active_backups,
             active_restores: &state.active_restores,
@@ -2311,7 +2461,7 @@ impl<'a> UnlockedSession<'a> {
     }
 
     /// Cancels running backups and restores, then drops the encryption key, the keys
-    /// derived from it, the cached device id and any unconfirmed recovery key from
+    /// derived from it, the cached device id, restore-only mode and any unconfirmed recovery key from
     /// memory. Nothing on disk or on the server is touched: the stored encryption key
     /// and recovery key stay, so unlocking again works.
     async fn forget(&self) {
@@ -2320,6 +2470,9 @@ impl<'a> UnlockedSession<'a> {
         *self.dek_cache.write().await = None;
         *self.derived_keys_cache.write().await = None;
         *self.device_id_cache.write().await = None;
+        // The next unlock decides restore-only afresh (possibly as another user).
+        self.restore_only
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         *self.pending_recovery.lock().await = None;
         tracing::info!(
             cancelled_backups = backups,
@@ -3213,6 +3366,8 @@ mod tests {
         let dek_cache = RwLock::new(Some(dek));
         let derived_keys_cache = RwLock::new(Some(derived));
         let device_id_cache = RwLock::new(Some(uuid::Uuid::now_v7()));
+        // A replaced computer's session: restore-only must not leak into the next one.
+        let restore_only = std::sync::atomic::AtomicBool::new(true);
         let pending_recovery = tokio::sync::Mutex::new(Some(pending(RecoveryKeyMode::Create)));
         let active_backups = ActiveJobs::new();
         let active_restores = ActiveJobs::new();
@@ -3225,6 +3380,7 @@ mod tests {
             dek_cache: &dek_cache,
             derived_keys_cache: &derived_keys_cache,
             device_id_cache: &device_id_cache,
+            restore_only: &restore_only,
             pending_recovery: &pending_recovery,
             active_backups: &active_backups,
             active_restores: &active_restores,
@@ -3235,6 +3391,10 @@ mod tests {
         assert!(dek_cache.read().await.is_none(), "DEK must be dropped");
         assert!(derived_keys_cache.read().await.is_none());
         assert!(device_id_cache.read().await.is_none());
+        assert!(
+            !restore_only.load(std::sync::atomic::Ordering::SeqCst),
+            "restore-only mode is cleared on Lock / Sign out"
+        );
         assert!(pending_recovery.lock().await.is_none());
         assert!(backup_token.is_cancelled(), "running backup told to stop");
         assert!(restore_token.is_cancelled(), "running restore told to stop");
@@ -3319,5 +3479,71 @@ mod tests {
             store_mode_for(RecoveryKeyMode::Replace),
             RecoveryKeyStoreMode::Replace
         );
+    }
+
+    /// Builds a device row for this machine, retired or not, for the DEV-1 tests.
+    /// Built from JSON because this crate has no direct `chrono` dependency.
+    fn device_row(retired: bool) -> GetLocalDeviceByPhysicalIdResponse {
+        let when = "2026-12-01T10:00:00Z";
+        serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::now_v7(),
+            "physical_device_id": "uid",
+            "display_name": "Old",
+            "platform": "macos",
+            "created_at": when,
+            "retired_at": retired.then_some(when),
+            "replaced_by_device_id": retired.then(uuid::Uuid::now_v7),
+        }))
+        .expect("valid device JSON")
+    }
+
+    /// DEV-1: an active machine is cached and can back up; a replaced one is cached
+    /// (so its own backups can be browsed and restored) but restore-only; the
+    /// "choose" steps leave the session alone until the user decides.
+    #[test]
+    fn session_device_for_each_device_step() {
+        let active = device_row(false);
+        assert_eq!(
+            session_device_for_step(&DeviceStep::Proceed {
+                device: active.clone()
+            }),
+            Some((active.id, false))
+        );
+        let retired = device_row(true);
+        assert_eq!(
+            session_device_for_step(&DeviceStep::Retired {
+                device: retired.clone(),
+                replaced_by: None
+            }),
+            Some((retired.id, true))
+        );
+        assert_eq!(session_device_for_step(&DeviceStep::RegisterNew), None);
+        assert_eq!(
+            session_device_for_step(&DeviceStep::MustReplace {
+                replaceable: vec![]
+            }),
+            None
+        );
+        assert_eq!(
+            session_device_for_step(&DeviceStep::ChooseNewOrReplace {
+                replaceable: vec![]
+            }),
+            None
+        );
+    }
+
+    /// DEV-1: in restore-only mode every backup path is refused with the same
+    /// "this computer was replaced" text the server uses, shown to the user as-is.
+    #[test]
+    fn restore_only_refuses_backups_with_the_replaced_message() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        assert!(ensure_can_back_up(&flag).is_ok());
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        match ensure_can_back_up(&flag) {
+            Err(TauriError::UserFacing { message }) => {
+                assert_eq!(message, RETIRED_DEVICE_MESSAGE)
+            }
+            other => panic!("expected a user-facing refusal, got {other:?}"),
+        }
     }
 }

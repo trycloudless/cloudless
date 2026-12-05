@@ -20,9 +20,7 @@ use api_types::{
     subscription::TierLimits,
 };
 
-use chrono::{DateTime, Utc};
 use tracing::{debug, info};
-use uuid::Uuid;
 
 use crate::{
     applications::config::env::ConfigEnv,
@@ -186,25 +184,8 @@ pub async fn replace_local_device<E: ConfigEnv>(
     Ok(response)
 }
 
-/// What the desktop app should do with this machine after unlock (DEV-1).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DeviceStep {
-    /// This machine is an active device: carry on as usual.
-    Proceed(GetLocalDeviceByPhysicalIdResponse),
-    /// No devices on the account yet: register this machine as a new device.
-    RegisterNew,
-    /// There is room for another device, but the account already has some: ask
-    /// whether this is an extra computer or replaces one of `replaceable`.
-    ChooseNewOrReplace { replaceable: Vec<DeviceSummary> },
-    /// The plan's device limit is reached: the only way to back up this machine is to
-    /// replace one of `replaceable` (restoring works either way).
-    MustReplace { replaceable: Vec<DeviceSummary> },
-    /// This machine was replaced by another computer: restore only, no backups.
-    Retired {
-        replaced_by: Option<Uuid>,
-        retired_at: DateTime<Utc>,
-    },
-}
+/// The step type lives in `api_types` so the Tauri command and the UI share it.
+pub use api_types::local_device::DeviceStep;
 
 /// Decides the [`DeviceStep`] for this machine. Pure, so the UI stays dumb and every
 /// branch is unit-tested.
@@ -220,12 +201,16 @@ pub fn decide_device_step(
     limits: &TierLimits,
 ) -> DeviceStep {
     if let Some(device) = this_machine {
-        return match device.retired_at {
-            Some(retired_at) => DeviceStep::Retired {
-                replaced_by: device.replaced_by_device_id,
-                retired_at,
-            },
-            None => DeviceStep::Proceed(device),
+        if device.retired_at.is_none() {
+            return DeviceStep::Proceed { device };
+        }
+        // Look the replacement up so the UI can name it ("replaced by *New*").
+        let replaced_by = device
+            .replaced_by_device_id
+            .and_then(|id| devices.iter().find(|d| d.id == id).cloned());
+        return DeviceStep::Retired {
+            device,
+            replaced_by,
         };
     }
 
@@ -1074,24 +1059,45 @@ mod tests {
             &[other_device("Old", false)],
             &limits(Some(1)),
         );
-        assert_eq!(step, DeviceStep::Proceed(me));
+        assert_eq!(step, DeviceStep::Proceed { device: me });
     }
 
     /// Known but retired machine: restore-only, and the UI is told who replaced it.
+    /// The replacement is found in the account's device list by id.
     #[test]
     fn decide_known_retired_machine_is_retired() {
         let me = this_machine(true);
-        let step = decide_device_step(Some(me.clone()), &[], &limits(Some(1)));
-        match step {
+        let mut new_machine = other_device("New", false);
+        new_machine.id = me
+            .replaced_by_device_id
+            .expect("retired row has a successor");
+        let step = decide_device_step(
+            Some(me.clone()),
+            &[other_device("Other", false), new_machine.clone()],
+            &limits(Some(1)),
+        );
+        assert_eq!(
+            step,
             DeviceStep::Retired {
-                replaced_by,
-                retired_at,
-            } => {
-                assert_eq!(replaced_by, me.replaced_by_device_id);
-                assert_eq!(Some(retired_at), me.retired_at);
+                device: me,
+                replaced_by: Some(new_machine)
             }
-            other => panic!("expected Retired, got {other:?}"),
-        }
+        );
+    }
+
+    /// Retired machine whose replacement is no longer in the list (or the server sent
+    /// no successor id): still Retired, just without a name to show.
+    #[test]
+    fn decide_retired_machine_without_known_successor() {
+        let me = this_machine(true);
+        let step = decide_device_step(Some(me.clone()), &[], &limits(None));
+        assert_eq!(
+            step,
+            DeviceStep::Retired {
+                device: me,
+                replaced_by: None
+            }
+        );
     }
 
     /// Unknown machine on an empty account: just register it.

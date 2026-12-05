@@ -134,6 +134,43 @@ pub struct ReplaceLocalDeviceResponse {
     pub replaced_at: DateTime<Utc>,
 }
 
+/// User-facing message for every write the server refuses because the device was
+/// replaced by another computer (DEV-1). Shown verbatim by old and new clients (it
+/// travels as `ApiError::Conflict { message }`), so it must explain both what happened
+/// and that nothing was lost. The desktop app shows the same text next to the backup
+/// buttons it disables on a replaced computer.
+pub const RETIRED_DEVICE_MESSAGE: &str = "This computer was replaced by another computer, so it can't back up any more. \
+     Its backups are kept and can still be restored.";
+
+/// What the desktop app should do with this machine after unlock (DEV-1).
+///
+/// Decided by `cloudless_core`'s pure `decide_device_step`, returned by the Tauri
+/// `resolve_desktop_device` command and rendered by the UI's device step, so all three
+/// share this one type. Not a server API type: no endpoint sends it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum DeviceStep {
+    /// This machine is an active device: carry on as usual.
+    Proceed {
+        device: GetLocalDeviceByPhysicalIdResponse,
+    },
+    /// No active devices on the account: register this machine as a new device.
+    RegisterNew,
+    /// There is room for another device, but the account already has some: ask
+    /// whether this is an extra computer or replaces one of `replaceable`.
+    ChooseNewOrReplace { replaceable: Vec<DeviceSummary> },
+    /// The plan's device limit is reached: the only way to back up this machine is to
+    /// replace one of `replaceable` (restoring works either way).
+    MustReplace { replaceable: Vec<DeviceSummary> },
+    /// This machine was replaced by another computer: restore only, no backups.
+    /// `device` is this machine's (retired) row; `replaced_by` is the computer that
+    /// replaced it, when it is still on the account.
+    Retired {
+        device: GetLocalDeviceByPhysicalIdResponse,
+        replaced_by: Option<DeviceSummary>,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,5 +228,31 @@ mod tests {
         let json = serde_json::to_string(&req).expect("serialize");
         let back: ReplaceLocalDeviceRequest = serde_json::from_str(&json).expect("parse");
         assert_eq!(back, req);
+    }
+
+    /// The device step crosses the Tauri boundary as JSON tagged by `type`, which the
+    /// UI matches on; a round trip must keep every field.
+    #[test]
+    fn device_step_round_trips_with_type_tag() {
+        let device = GetLocalDeviceByPhysicalIdResponse {
+            id: Uuid::nil(),
+            physical_device_id: "uid".into(),
+            display_name: Some("Old".into()),
+            platform: "macos".into(),
+            created_at: Utc::now(),
+            retired_at: Some(Utc::now()),
+            replaced_by_device_id: Some(Uuid::nil()),
+        };
+        let step = DeviceStep::Retired {
+            device,
+            replaced_by: None,
+        };
+        let json = serde_json::to_value(&step).expect("serialises");
+        assert_eq!(json["type"], "Retired");
+        let back: DeviceStep = serde_json::from_value(json).expect("parses");
+        assert_eq!(back, step);
+
+        let json = serde_json::to_value(DeviceStep::RegisterNew).expect("serialises");
+        assert_eq!(json, serde_json::json!({ "type": "RegisterNew" }));
     }
 }
