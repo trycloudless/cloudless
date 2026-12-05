@@ -11,6 +11,7 @@ use api_types::{
     },
     remote_storage::RemoteStorageType,
 };
+use leptos::portal::Portal;
 use leptos::prelude::*;
 use serde::Serialize;
 use uuid::Uuid;
@@ -2355,22 +2356,27 @@ fn VersionRowDesktop(
     let delete_dialog = move || {
         confirm_delete.get().then(|| {
             let days = retention.and_then(|d| d.0.get_untracked());
+            // Portal: the version row keeps `transform` from `animate-expand-in`,
+            // which would make it the containing block of the fixed-position
+            // dialog and clip the dialog inside the row.
             view! {
-                <ConfirmDialog
-                    title="Move to Bin?"
-                    body=bin_confirm_message(version, days)
-                    confirm_label="Move to Bin"
-                    destructive=true
-                    busy=deleting
-                    on_confirm=Callback::new(move |()| {
-                        confirm_delete.set(false);
-                        deleting.set(true);
-                        spawn_local(move_version_to_bin(
-                            version_id, version, config_id, files, bin_files, deleting,
-                        ));
-                    })
-                    on_cancel=Callback::new(move |()| confirm_delete.set(false))
-                />
+                <Portal>
+                    <ConfirmDialog
+                        title="Move to Bin?"
+                        body=bin_confirm_message(version, days)
+                        confirm_label="Move to Bin"
+                        destructive=true
+                        busy=deleting
+                        on_confirm=Callback::new(move |()| {
+                            confirm_delete.set(false);
+                            deleting.set(true);
+                            spawn_local(move_version_to_bin(
+                                version_id, version, config_id, files, bin_files, deleting,
+                            ));
+                        })
+                        on_cancel=Callback::new(move |()| confirm_delete.set(false))
+                    />
+                </Portal>
             }
         })
     };
@@ -2449,22 +2455,27 @@ fn VersionRowMobile(
     let delete_dialog = move || {
         confirm_delete.get().then(|| {
             let days = retention.and_then(|d| d.0.get_untracked());
+            // Portal: the version row keeps `transform` from `animate-expand-in`,
+            // which would make it the containing block of the fixed-position
+            // dialog and clip the dialog inside the row.
             view! {
-                <ConfirmDialog
-                    title="Move to Bin?"
-                    body=bin_confirm_message(version, days)
-                    confirm_label="Move to Bin"
-                    destructive=true
-                    busy=deleting
-                    on_confirm=Callback::new(move |()| {
-                        confirm_delete.set(false);
-                        deleting.set(true);
-                        spawn_local(move_version_to_bin(
-                            version_id, version, config_id, files, bin_files, deleting,
-                        ));
-                    })
-                    on_cancel=Callback::new(move |()| confirm_delete.set(false))
-                />
+                <Portal>
+                    <ConfirmDialog
+                        title="Move to Bin?"
+                        body=bin_confirm_message(version, days)
+                        confirm_label="Move to Bin"
+                        destructive=true
+                        busy=deleting
+                        on_confirm=Callback::new(move |()| {
+                            confirm_delete.set(false);
+                            deleting.set(true);
+                            spawn_local(move_version_to_bin(
+                                version_id, version, config_id, files, bin_files, deleting,
+                            ));
+                        })
+                        on_cancel=Callback::new(move |()| confirm_delete.set(false))
+                    />
+                </Portal>
             }
         })
     };
@@ -2905,6 +2916,34 @@ mod tests {
 
     /// Row checkboxes are named after the file or folder they select, so a
     /// screen reader says "Select report.pdf, checkbox" instead of "checkbox".
+    /// Regression (functional suite, Files spec): the single-version "Move to
+    /// Bin?" dialog was rendered inside the version row. That row keeps a CSS
+    /// `transform` from `animate-expand-in`, so the fixed-position dialog was
+    /// boxed into the row and never shown. Both row variants must render the
+    /// dialog through a `<Portal>` so it attaches to the document body.
+    #[test]
+    fn version_row_delete_dialog_is_portaled() {
+        let src = include_str!("files_view.rs");
+        for row in ["fn VersionRowDesktop(", "fn VersionRowMobile("] {
+            let start = src.find(row).unwrap_or_else(|| panic!("{row} not found"));
+            let body = &src[start..];
+            // Search only up to the next `#[component]`, so a later
+            // component's Portal cannot satisfy this row's check.
+            let end = body[1..].find("#[component]").map_or(body.len(), |i| i + 1);
+            let body = &body[..end];
+            let portal = body
+                .find("<Portal>")
+                .unwrap_or_else(|| panic!("{row} has no <Portal>"));
+            let dialog = body
+                .find("<ConfirmDialog")
+                .unwrap_or_else(|| panic!("{row} has no dialog"));
+            assert!(
+                portal < dialog,
+                "{row}: ConfirmDialog must sit inside <Portal>"
+            );
+        }
+    }
+
     #[test]
     fn checkbox_label_names_the_item() {
         assert_eq!(select_item_label("report.pdf"), "Select report.pdf");
