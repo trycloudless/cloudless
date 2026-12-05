@@ -2,7 +2,10 @@ use crate::core::{
     CoreResult,
     ports::RemoteFileVersionRepo,
     remote_file_version::env::RemoteFileVersionEnv,
-    subscription::{application as sub_app, env::{PaymentEnv, SubscriptionEnv}},
+    subscription::{
+        application as sub_app,
+        env::{PaymentEnv, SubscriptionEnv},
+    },
 };
 use api_types::remote_file_version::{
     CreateFileVersionRequest, CreateFileVersionResponse, ListAllVersionsRequest,
@@ -429,12 +432,21 @@ mod tests {
         fn payment_webhook_verifier(&self) -> &Self::Verifier {
             unimplemented!("not used in remote_file_version tests")
         }
-        fn product_id_for_tier(&self, _: api_types::subscription::SubscriptionTier) -> Option<String> {
+        fn product_id_for_tier(
+            &self,
+            _: api_types::subscription::SubscriptionTier,
+        ) -> Option<String> {
             None
         }
-        fn payment_environment(&self) -> &str { "" }
-        fn return_url_base(&self) -> &str { "" }
-        fn cancel_url_base(&self) -> &str { "" }
+        fn payment_environment(&self) -> &str {
+            ""
+        }
+        fn return_url_base(&self) -> &str {
+            ""
+        }
+        fn cancel_url_base(&self) -> &str {
+            ""
+        }
     }
 
     fn make_env(limits: TierLimits) -> (MockRemoteFileVersionRepo, MockVersionEnv) {

@@ -308,6 +308,10 @@ async fn setup_e2e_user_dek_and_device(env: &AppEnv, label: &str) -> (Dek, Deriv
 
 /// Registers a storage (config encrypted with the DEK, as the app does) and creates
 /// one backup config on it. Returns the backup config id.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "test helper mirroring the app's setup steps"
+)]
 async fn register_storage_and_create_backup_config(
     env: &AppEnv,
     dek: &Dek,

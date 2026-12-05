@@ -1,7 +1,7 @@
-/// Theme management utilities for switching between light and dark modes.
-///
-/// Requires the `theme` feature flag (enabled automatically for WASM/CSR targets).
-/// In SSR context, theme is set via inline `<script>` in the HTML `<head>`.
+//! Theme management utilities for switching between light and dark modes.
+//!
+//! Requires the `theme` feature flag (enabled automatically for WASM/CSR targets).
+//! In SSR context, theme is set via inline `<script>` in the HTML `<head>`.
 
 /// Get the current theme from the `data-theme` attribute on `<html>`.
 /// Returns `"dark"` or `"light"`.

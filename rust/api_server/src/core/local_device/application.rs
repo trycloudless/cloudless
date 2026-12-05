@@ -2,7 +2,10 @@ use crate::core::{
     CoreError, CoreResult,
     local_device::env::LocalDeviceEnv,
     ports::LocalDeviceRepo,
-    subscription::{application as sub_app, env::{PaymentEnv, SubscriptionEnv}},
+    subscription::{
+        application as sub_app,
+        env::{PaymentEnv, SubscriptionEnv},
+    },
 };
 use api_types::{
     local_device::{
@@ -388,12 +391,21 @@ mod tests {
         fn payment_webhook_verifier(&self) -> &Self::Verifier {
             unimplemented!("not used in local_device tests")
         }
-        fn product_id_for_tier(&self, _: api_types::subscription::SubscriptionTier) -> Option<String> {
+        fn product_id_for_tier(
+            &self,
+            _: api_types::subscription::SubscriptionTier,
+        ) -> Option<String> {
             None
         }
-        fn payment_environment(&self) -> &str { "" }
-        fn return_url_base(&self) -> &str { "" }
-        fn cancel_url_base(&self) -> &str { "" }
+        fn payment_environment(&self) -> &str {
+            ""
+        }
+        fn return_url_base(&self) -> &str {
+            ""
+        }
+        fn cancel_url_base(&self) -> &str {
+            ""
+        }
     }
 
     fn free_limits() -> TierLimits {
@@ -563,7 +575,12 @@ mod tests {
         let captured = call_log.lock().unwrap().clone();
         assert_eq!(
             captured,
-            Some((user_id, "".to_string(), "ios".to_string(), Some("My iPhone".to_string())))
+            Some((
+                user_id,
+                "".to_string(),
+                "ios".to_string(),
+                Some("My iPhone".to_string())
+            ))
         );
     }
 

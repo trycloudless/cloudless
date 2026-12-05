@@ -1470,14 +1470,14 @@ fn FileListHeader(
                     <button
                         class=move || {
                             let bin_count = bin_files.get().len();
-                            let base = if view_mode.get() == ViewMode::Bin {
+
+                            if view_mode.get() == ViewMode::Bin {
                                 "px-3 py-1 rounded-md text-sm font-medium bg-error text-white transition-all"
                             } else if bin_count > 0 {
                                 "px-3 py-1 rounded-md text-sm font-medium text-error hover:opacity-80 transition-all"
                             } else {
                                 "px-3 py-1 rounded-md text-sm font-medium text-text-secondary hover:text-text-primary transition-all"
-                            };
-                            base
+                            }
                         }
                         on:click=move |_| view_mode.set(ViewMode::Bin)
                     >
@@ -2557,9 +2557,7 @@ fn TreeNodeList(
     bin_files: RwSignal<Vec<BackedUpFile>>,
     selected_file_ids: RwSignal<BTreeSet<Uuid>>,
 ) -> impl IntoView {
-    nodes
-        .into_iter()
-        .map(|(_, node)| {
+    nodes.into_values().map(|node| {
             view! { <TreeNodeView node=node depth=depth config_id=config_id restore_modal=restore_modal files_signal=files_signal bin_files=bin_files selected_file_ids=selected_file_ids /> }
         })
         .collect_view()

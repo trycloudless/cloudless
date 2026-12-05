@@ -29,7 +29,7 @@ impl Dek {
         let mut nonce = [0u8; 12];
         OsRng.try_fill_bytes(&mut nonce)?;
 
-        let ciphertext = cipher.encrypt(&Nonce::from_slice(&nonce), self.key.as_ref())?;
+        let ciphertext = cipher.encrypt(Nonce::from_slice(&nonce), self.key.as_ref())?;
 
         Ok(EncryptedData {
             algorithm: EncryptionAlgorithm::Aes256Gcm,
@@ -58,7 +58,7 @@ impl Dek {
         let mut nonce = [0u8; 12];
         OsRng.try_fill_bytes(&mut nonce)?;
 
-        let ciphertext = cipher.encrypt(&Nonce::from_slice(&nonce), self.key.as_ref())?;
+        let ciphertext = cipher.encrypt(Nonce::from_slice(&nonce), self.key.as_ref())?;
 
         Ok(EncryptedData {
             algorithm: EncryptionAlgorithm::Aes256Gcm,

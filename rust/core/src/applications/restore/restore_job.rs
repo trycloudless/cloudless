@@ -13,7 +13,7 @@ use api_types::{
     },
 };
 use chrono::Utc;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -1179,6 +1179,10 @@ fn restore_destination_metadata(
 
 /// Restores one file directly into configured storage after resolving remote
 /// conflict behavior against the destination key.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "existing signature; changing it is out of scope for a lint-only fix"
+)]
 async fn restore_file_to_configured_storage(
     tx: &mpsc::Sender<RestoreResult>,
     source_storage: &dyn StoragePort,
@@ -1356,7 +1360,7 @@ fn skip_existing_local_file(overwrite_behavior: &OverwriteBehavior, dest_exists:
 /// Determines the final file path, preserving folder structure relative to
 /// the backup source directory, and applying overwrite behavior.
 fn resolve_file_destination(
-    base_dest: &PathBuf,
+    base_dest: &Path,
     original_file_path: &str,
     source_directory: &str,
     destination: &RestoreDestination,
@@ -1399,8 +1403,8 @@ fn resolve_file_destination(
                     }
                 }
                 // Exhausted all attempts — fall back to a UUID-suffixed name
-                let fallback = parent.join(format!("{stem} ({}){ext}", Uuid::now_v7()));
-                fallback
+
+                parent.join(format!("{stem} ({}){ext}", Uuid::now_v7()))
             } else {
                 dest_path
             }

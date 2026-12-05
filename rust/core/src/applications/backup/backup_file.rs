@@ -164,6 +164,10 @@ async fn reupload_chunk(
 /// record on the server with its storage location (S3 key), hash, size, and status.
 /// Returns both the server response (which includes `existed_in_db`) and the `ChunkMeta`
 /// for progress tracking.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "existing signature; changing it is out of scope for a lint-only fix"
+)]
 async fn register_chunk<E: BackupEnv>(
     env: &E,
     chunk: &crate::model::base::Chunk,
@@ -232,6 +236,10 @@ async fn register_chunk<E: BackupEnv>(
 ///
 /// The function spawns a background tokio task and returns a receiver immediately, making it
 /// non-blocking for the caller. If the receiver is dropped, the background task stops gracefully.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "existing signature; changing it is out of scope for a lint-only fix"
+)]
 #[tracing::instrument(skip(env, storage, dek, candidate), fields(base_version = ?candidate.base_version, size = candidate.size))]
 pub fn backup_file<E, S>(
     env: E,
@@ -967,7 +975,7 @@ mod tests {
         assert_eq!(total_size, data.len() as u32);
         assert!(!chunks[0].deduplicated);
         assert_eq!(env.chunk_api.created.lock().unwrap().len(), chunks.len());
-        assert!(storage.stored_keys().len() >= 1);
+        assert!(!storage.stored_keys().is_empty());
     }
 
     #[tokio::test]

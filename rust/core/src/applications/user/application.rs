@@ -286,7 +286,7 @@ mod tests {
     use uuid::Uuid;
 
     use crate::ports::api::{ApiClientError, ApiResult, user_api_port::UserApiPort};
-    use api_types::auth::{LoginRequest, LoginResponse, Tokens};
+    use api_types::auth::{LoginRequest, Tokens};
     use api_types::email_verification::{
         ResendVerificationRequest, ResendVerificationResponse, VerifyEmailRequest,
         VerifyEmailResponse,

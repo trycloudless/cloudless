@@ -686,9 +686,9 @@ pub async fn confirm_mobile_device(
 pub async fn get_hostname() -> TauriResult<String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        Ok(hostname::get()?
+        hostname::get()?
             .into_string()
-            .map_err(|_| TauriError::from("hostname contains invalid UTF-8"))?)
+            .map_err(|_| TauriError::from("hostname contains invalid UTF-8"))
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
@@ -701,7 +701,7 @@ pub async fn get_machine_id(app: tauri::AppHandle) -> TauriResult<String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let _ = app;
-        Ok(machine_uid::get().map_err(|e| TauriError::from(e.to_string()))?)
+        machine_uid::get().map_err(|e| TauriError::from(e.to_string()))
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
@@ -977,6 +977,10 @@ fn build_sftp_auth_config(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "existing signature; changing it is out of scope for a lint-only fix"
+)]
 fn build_sftp_credentials(
     host: String,
     port: u16,
@@ -2710,6 +2714,11 @@ pub async fn enable_biometric_unlock(
     })?;
 
     // Store BK in OS keychain (biometric-protected)
+    // Pass the key by reference so no extra copy of it is made on the stack.
+    #[allow(
+        clippy::needless_borrows_for_generic_args,
+        reason = "key material: keep the borrow, don't copy the array"
+    )]
     let bk_base64 = STANDARD.encode(&bk);
     app_handle
         .biometry()

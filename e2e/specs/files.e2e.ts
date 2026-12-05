@@ -156,7 +156,7 @@ describe("Files — bulk selection", () => {
   });
 
   it("should update count when a second file is checked", async () => {
-    const checkboxes = await $$(Selectors.fileCheckbox);
+    const checkboxes = await $$(Selectors.fileCheckbox).getElements();
     if (checkboxes.length >= 2) {
       await browser.execute((el: HTMLElement) => el.click(), checkboxes[1]);
       await browser.pause(300);
@@ -217,10 +217,10 @@ describe("Files — bulk selection", () => {
     expect(barText).toMatch(/\d+ selected/);
 
     // All visible file checkboxes should now be checked.
-    const checkboxes = await $$(Selectors.fileCheckbox);
+    const checkboxes = await $$(Selectors.fileCheckbox).getElements();
     for (const cb of checkboxes.slice(0, 3)) {
       const checked = await browser.execute(
-        (el: HTMLInputElement) => el.checked,
+        (el: HTMLElement) => (el as HTMLInputElement).checked,
         cb
       );
       expect(checked).toBe(true);

@@ -101,14 +101,10 @@ impl OneDriveBackendError {
 
 impl From<reqwest::Error> for OneDriveBackendError {
     fn from(err: reqwest::Error) -> Self {
-        if err.is_connect() || err.is_timeout() {
-            OneDriveBackendError::Network {
-                source: Some(Box::new(err)),
-            }
-        } else {
-            OneDriveBackendError::Network {
-                source: Some(Box::new(err)),
-            }
+        // Every reqwest error is treated as a network error (both former
+        // branches were identical).
+        OneDriveBackendError::Network {
+            source: Some(Box::new(err)),
         }
     }
 }
@@ -336,7 +332,10 @@ impl OneDriveStorageAdaptor {
         F: Fn(String) -> Fut,
         Fut: std::future::Future<Output = Result<T, OneDriveBackendError>>,
     {
-        retry_cloud_drive(OneDriveBackendError::is_transient, || self.with_auth_refresh(&f)).await
+        retry_cloud_drive(OneDriveBackendError::is_transient, || {
+            self.with_auth_refresh(&f)
+        })
+        .await
     }
 
     /// One attempt of an operation, refreshing the access token once on 401.
@@ -702,7 +701,12 @@ mod tests {
     /// reauth prompts and real errors surface without a 15s delay.
     #[test]
     fn onedrive_is_transient_classifies_errors() {
-        assert!(super::OneDriveBackendError::UserFacing { message: "rate limited".into() }.is_transient());
+        assert!(
+            super::OneDriveBackendError::UserFacing {
+                message: "rate limited".into()
+            }
+            .is_transient()
+        );
         assert!(super::OneDriveBackendError::Network { source: None }.is_transient());
         assert!(!super::OneDriveBackendError::Auth { source: None }.is_transient());
         assert!(!super::OneDriveBackendError::NotFound { source: None }.is_transient());

@@ -3315,7 +3315,6 @@ fn StorageSection() -> impl IntoView {
 
                                             // Expired storage: reconnect button + help text
                                             {(is_expired && is_oauth_storage).then(|| {
-                                                let set_storages = set_storages.clone();
                                                 let (reauth_loading, set_reauth_loading) = signal(false);
                                                 let (reauth_error, set_reauth_error) = signal(Option::<String>::None);
                                                 let command_name = if is_onedrive {
@@ -3345,7 +3344,6 @@ fn StorageSection() -> impl IntoView {
                                                             on:click=move |_| {
                                                                 set_reauth_loading.set(true);
                                                                 set_reauth_error.set(None);
-                                                                let set_storages = set_storages.clone();
                                                                 spawn_local(async move {
                                                                     match tauri_invoke::<_, ReauthRemoteStorageResponse>(
                                                                         command_name,
@@ -3781,18 +3779,16 @@ fn EncryptionSection() -> impl IntoView {
 
 /// Copies text to clipboard using the Clipboard API.
 fn copy_to_clipboard(text: &str) {
-    if let Some(window) = web_sys::window() {
-        if let Ok(navigator) = js_sys::Reflect::get(&window, &JsValue::from_str("navigator")) {
-            if let Ok(clipboard) = js_sys::Reflect::get(&navigator, &JsValue::from_str("clipboard"))
-            {
-                let _ = js_sys::Reflect::get(&clipboard, &JsValue::from_str("writeText")).and_then(
-                    |write_fn| {
-                        let write_fn: js_sys::Function = write_fn.unchecked_into();
-                        write_fn.call1(&clipboard, &JsValue::from_str(text))
-                    },
-                );
-            }
-        }
+    if let Some(window) = web_sys::window()
+        && let Ok(navigator) = js_sys::Reflect::get(&window, &JsValue::from_str("navigator"))
+        && let Ok(clipboard) = js_sys::Reflect::get(&navigator, &JsValue::from_str("clipboard"))
+    {
+        let _ = js_sys::Reflect::get(&clipboard, &JsValue::from_str("writeText")).and_then(
+            |write_fn| {
+                let write_fn: js_sys::Function = write_fn.unchecked_into();
+                write_fn.call1(&clipboard, &JsValue::from_str(text))
+            },
+        );
     }
 }
 

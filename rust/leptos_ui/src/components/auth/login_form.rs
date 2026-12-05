@@ -60,7 +60,7 @@ pub fn LoginForm() -> impl IntoView {
                     }
                     return;
                 }
-                Err(e) if matches!(e, TauriClientError::Validation { .. }) => {
+                Err(TauriClientError::Validation { .. }) => {
                     set_session.update(|s| {
                         s.user_email = email.clone();
                         s.pending_password = password_clone;

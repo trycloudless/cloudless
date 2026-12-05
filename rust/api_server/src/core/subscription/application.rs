@@ -2,7 +2,8 @@ use api_types::subscription::*;
 use uuid::Uuid;
 
 use crate::core::{
-    CoreError, CoreResult, ports::SubscriptionRepo,
+    CoreError, CoreResult,
+    ports::SubscriptionRepo,
     subscription::env::{PaymentEnv, SubscriptionEnv},
 };
 
@@ -97,6 +98,10 @@ pub async fn ensure_subscription<E: SubscriptionEnv>(
 /// This is the central mutation method — every subscription change (webhook,
 /// admin override, plan change) should go through this to ensure the audit
 /// trail is always complete.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "existing signature; changing it is out of scope for a lint-only fix"
+)]
 pub async fn apply_change<E: SubscriptionEnv>(
     env: &E,
     subscription: &Subscription,
@@ -204,23 +209,111 @@ mod tests {
         }
 
         // All other methods are unreachable in these tests.
-        async fn get_by_provider_subscription_id(&self, _: &str) -> CoreResult<Option<Subscription>> { unimplemented!() }
-        async fn create(&self, _: Uuid, _: SubscriptionTier, _: SubscriptionStatus) -> CoreResult<Subscription> { unimplemented!() }
-        async fn update_tier_and_status(&self, _: Uuid, _: SubscriptionTier, _: SubscriptionStatus, _: Option<chrono::DateTime<chrono::Utc>>, _: Option<chrono::DateTime<chrono::Utc>>, _: bool) -> CoreResult<Subscription> { unimplemented!() }
-        async fn set_provider_ids(&self, _: Uuid, _: Option<&str>, _: &str) -> CoreResult<()> { unimplemented!() }
-        async fn update_provider_fields(&self, _: Uuid, _: &str, _: Option<&str>, _: Option<chrono::DateTime<chrono::Utc>>, _: Option<chrono::DateTime<chrono::Utc>>, _: Option<chrono::DateTime<chrono::Utc>>) -> CoreResult<()> { unimplemented!() }
-        async fn get_provider_fields(&self, _: Uuid) -> CoreResult<Option<crate::core::ports::SubscriptionProviderFields>> { unimplemented!() }
-        async fn record_webhook_event(&self, _: crate::core::ports::RecordWebhookEventParams<'_>) -> CoreResult<bool> { unimplemented!() }
-        async fn mark_event_processed(&self, _: &str, _: Option<&str>) -> CoreResult<()> { unimplemented!() }
-        async fn create_checkout_session_record(&self, _: crate::core::ports::CreateCheckoutSessionRecord) -> CoreResult<()> { unimplemented!() }
-        async fn complete_checkout_session(&self, _: &str) -> CoreResult<()> { unimplemented!() }
-        async fn complete_checkout_session_by_id(&self, _: Uuid) -> CoreResult<()> { unimplemented!() }
-        async fn fail_checkout_session_by_id(&self, _: Uuid) -> CoreResult<()> { unimplemented!() }
-        async fn get_checkout_session_status(&self, _: Uuid, _: Uuid) -> CoreResult<Option<String>> { unimplemented!() }
-        async fn record_history(&self, _: Uuid, _: Uuid, _: Option<SubscriptionTier>, _: SubscriptionTier, _: Option<SubscriptionStatus>, _: SubscriptionStatus, _: TierChangeReason, _: Option<&str>, _: Option<serde_json::Value>) -> CoreResult<()> { unimplemented!() }
-        async fn get_history(&self, _: Uuid) -> CoreResult<Vec<SubscriptionHistoryEntry>> { unimplemented!() }
-        async fn list_pending_webhook_events(&self, _: i64) -> CoreResult<Vec<crate::core::ports::PendingWebhookEvent>> { unimplemented!() }
-        async fn apply_subscription_change_atomic(&self, _: crate::core::ports::SubscriptionChangeParams<'_>) -> CoreResult<()> { unimplemented!() }
+        async fn get_by_provider_subscription_id(
+            &self,
+            _: &str,
+        ) -> CoreResult<Option<Subscription>> {
+            unimplemented!()
+        }
+        async fn create(
+            &self,
+            _: Uuid,
+            _: SubscriptionTier,
+            _: SubscriptionStatus,
+        ) -> CoreResult<Subscription> {
+            unimplemented!()
+        }
+        async fn update_tier_and_status(
+            &self,
+            _: Uuid,
+            _: SubscriptionTier,
+            _: SubscriptionStatus,
+            _: Option<chrono::DateTime<chrono::Utc>>,
+            _: Option<chrono::DateTime<chrono::Utc>>,
+            _: bool,
+        ) -> CoreResult<Subscription> {
+            unimplemented!()
+        }
+        async fn set_provider_ids(&self, _: Uuid, _: Option<&str>, _: &str) -> CoreResult<()> {
+            unimplemented!()
+        }
+        async fn update_provider_fields(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: Option<&str>,
+            _: Option<chrono::DateTime<chrono::Utc>>,
+            _: Option<chrono::DateTime<chrono::Utc>>,
+            _: Option<chrono::DateTime<chrono::Utc>>,
+        ) -> CoreResult<()> {
+            unimplemented!()
+        }
+        async fn get_provider_fields(
+            &self,
+            _: Uuid,
+        ) -> CoreResult<Option<crate::core::ports::SubscriptionProviderFields>> {
+            unimplemented!()
+        }
+        async fn record_webhook_event(
+            &self,
+            _: crate::core::ports::RecordWebhookEventParams<'_>,
+        ) -> CoreResult<bool> {
+            unimplemented!()
+        }
+        async fn mark_event_processed(&self, _: &str, _: Option<&str>) -> CoreResult<()> {
+            unimplemented!()
+        }
+        async fn create_checkout_session_record(
+            &self,
+            _: crate::core::ports::CreateCheckoutSessionRecord,
+        ) -> CoreResult<()> {
+            unimplemented!()
+        }
+        async fn complete_checkout_session(&self, _: &str) -> CoreResult<()> {
+            unimplemented!()
+        }
+        async fn complete_checkout_session_by_id(&self, _: Uuid) -> CoreResult<()> {
+            unimplemented!()
+        }
+        async fn fail_checkout_session_by_id(&self, _: Uuid) -> CoreResult<()> {
+            unimplemented!()
+        }
+        async fn get_checkout_session_status(
+            &self,
+            _: Uuid,
+            _: Uuid,
+        ) -> CoreResult<Option<String>> {
+            unimplemented!()
+        }
+        async fn record_history(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: Option<SubscriptionTier>,
+            _: SubscriptionTier,
+            _: Option<SubscriptionStatus>,
+            _: SubscriptionStatus,
+            _: TierChangeReason,
+            _: Option<&str>,
+            _: Option<serde_json::Value>,
+        ) -> CoreResult<()> {
+            unimplemented!()
+        }
+        async fn get_history(&self, _: Uuid) -> CoreResult<Vec<SubscriptionHistoryEntry>> {
+            unimplemented!()
+        }
+        async fn list_pending_webhook_events(
+            &self,
+            _: i64,
+        ) -> CoreResult<Vec<crate::core::ports::PendingWebhookEvent>> {
+            unimplemented!()
+        }
+        async fn apply_subscription_change_atomic(
+            &self,
+            _: crate::core::ports::SubscriptionChangeParams<'_>,
+        ) -> CoreResult<()> {
+            unimplemented!()
+        }
     }
 
     // ---------------------------------------------------------------------------
@@ -245,13 +338,30 @@ mod tests {
         type Provider = crate::infra::billing::disabled::DisabledPaymentProvider;
         type Verifier = crate::infra::billing::disabled::DisabledPaymentProvider;
 
-        fn payment_provider(&self) -> &Self::Provider { unimplemented!() }
-        fn payment_webhook_verifier(&self) -> &Self::Verifier { unimplemented!() }
-        fn product_id_for_tier(&self, _: api_types::subscription::SubscriptionTier) -> Option<String> { None }
-        fn payment_environment(&self) -> &str { "" }
-        fn return_url_base(&self) -> &str { "" }
-        fn cancel_url_base(&self) -> &str { "" }
-        fn billing_enabled(&self) -> bool { self.billing_enabled }
+        fn payment_provider(&self) -> &Self::Provider {
+            unimplemented!()
+        }
+        fn payment_webhook_verifier(&self) -> &Self::Verifier {
+            unimplemented!()
+        }
+        fn product_id_for_tier(
+            &self,
+            _: api_types::subscription::SubscriptionTier,
+        ) -> Option<String> {
+            None
+        }
+        fn payment_environment(&self) -> &str {
+            ""
+        }
+        fn return_url_base(&self) -> &str {
+            ""
+        }
+        fn cancel_url_base(&self) -> &str {
+            ""
+        }
+        fn billing_enabled(&self) -> bool {
+            self.billing_enabled
+        }
     }
 
     // ---------------------------------------------------------------------------
@@ -315,12 +425,27 @@ mod tests {
         let env = self_hosted_env();
         let resp = get_subscription(&env, Uuid::now_v7()).await.unwrap();
 
-        assert!(!resp.billing_enabled, "billing_enabled must be false in self-hosted mode");
+        assert!(
+            !resp.billing_enabled,
+            "billing_enabled must be false in self-hosted mode"
+        );
         assert_eq!(resp.effective_tier, SubscriptionTier::Pro);
-        assert_eq!(resp.limits.max_devices, None, "unlimited devices in self-hosted mode");
-        assert_eq!(resp.limits.max_backup_configs, None, "unlimited configs in self-hosted mode");
-        assert!(resp.limits.auto_backup_enabled, "auto-backup must be enabled in self-hosted mode");
-        assert_eq!(resp.limits.metadata_retention_days, None, "unlimited retention in self-hosted mode");
+        assert_eq!(
+            resp.limits.max_devices, None,
+            "unlimited devices in self-hosted mode"
+        );
+        assert_eq!(
+            resp.limits.max_backup_configs, None,
+            "unlimited configs in self-hosted mode"
+        );
+        assert!(
+            resp.limits.auto_backup_enabled,
+            "auto-backup must be enabled in self-hosted mode"
+        );
+        assert_eq!(
+            resp.limits.metadata_retention_days, None,
+            "unlimited retention in self-hosted mode"
+        );
     }
 
     #[tokio::test]
@@ -329,10 +454,20 @@ mod tests {
         let env = hosted_env_no_row();
         let resp = get_subscription(&env, Uuid::now_v7()).await.unwrap();
 
-        assert!(resp.billing_enabled, "billing_enabled must be true for hosted deployment");
+        assert!(
+            resp.billing_enabled,
+            "billing_enabled must be true for hosted deployment"
+        );
         assert_eq!(resp.effective_tier, SubscriptionTier::Free);
-        assert_eq!(resp.limits.max_devices, Some(1), "free tier capped at 1 device");
-        assert!(!resp.limits.auto_backup_enabled, "auto-backup disabled on free tier");
+        assert_eq!(
+            resp.limits.max_devices,
+            Some(1),
+            "free tier capped at 1 device"
+        );
+        assert!(
+            !resp.limits.auto_backup_enabled,
+            "auto-backup disabled on free tier"
+        );
     }
 
     #[tokio::test]
@@ -341,9 +476,18 @@ mod tests {
         let env = hosted_env_pro_row();
         let resp = get_subscription(&env, Uuid::now_v7()).await.unwrap();
 
-        assert!(resp.billing_enabled, "billing_enabled must be true for hosted deployment");
+        assert!(
+            resp.billing_enabled,
+            "billing_enabled must be true for hosted deployment"
+        );
         assert_eq!(resp.effective_tier, SubscriptionTier::Pro);
-        assert_eq!(resp.limits.max_devices, None, "Pro tier has unlimited devices");
-        assert!(resp.limits.auto_backup_enabled, "auto-backup enabled on Pro tier");
+        assert_eq!(
+            resp.limits.max_devices, None,
+            "Pro tier has unlimited devices"
+        );
+        assert!(
+            resp.limits.auto_backup_enabled,
+            "auto-backup enabled on Pro tier"
+        );
     }
 }

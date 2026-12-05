@@ -32,12 +32,14 @@ pub fn map_sqlx_error(error: sqlx::Error) -> CoreError {
 /// CoreError::Forbidden: the caller supplied a foreign id that exists but
 /// belongs to a different user — an authz failure, not an infra error.
 pub fn map_ownership_violation(error: sqlx::Error) -> CoreError {
-    if let sqlx::Error::Database(db_err) = &error {
-        if db_err.constraint().is_some_and(|c| c.ends_with("_owned_by_user")) {
-            return CoreError::forbidden(
-                "one or more referenced resources do not belong to this account",
-            );
-        }
+    if let sqlx::Error::Database(db_err) = &error
+        && db_err
+            .constraint()
+            .is_some_and(|c| c.ends_with("_owned_by_user"))
+    {
+        return CoreError::forbidden(
+            "one or more referenced resources do not belong to this account",
+        );
     }
     map_sqlx_error(error)
 }
@@ -47,7 +49,11 @@ pub fn map_ownership_violation(error: sqlx::Error) -> CoreError {
 /// serde_json serializes struct fields in declaration order deterministically,
 /// so identical requests always produce identical bytes here.
 pub fn fingerprint_request<T: serde::Serialize>(value: &T) -> CoreResult<Vec<u8>> {
-    let bytes = serde_json::to_vec(value)
-        .map_err(|e| CoreError::internal_with_source("Failed to serialize request for idempotency fingerprint", e))?;
+    let bytes = serde_json::to_vec(value).map_err(|e| {
+        CoreError::internal_with_source(
+            "Failed to serialize request for idempotency fingerprint",
+            e,
+        )
+    })?;
     Ok(Sha256::digest(&bytes).to_vec())
 }

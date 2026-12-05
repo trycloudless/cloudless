@@ -76,7 +76,7 @@ pub async fn rebuild_local_index<E: BackupEnv>(
 
     // Decrypt and upsert each file into the local index
     let mut files_recovered = 0;
-    for (_, version) in &latest_by_file {
+    for version in latest_by_file.values() {
         let encrypted = EncryptedMetadata {
             encrypted_name: version.encrypted_name.clone(),
             nonce: version.name_nonce.clone(),

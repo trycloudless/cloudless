@@ -19,18 +19,15 @@ use crate::core::{
 use super::map_sqlx_error;
 
 fn parse_tier(s: &str) -> CoreResult<SubscriptionTier> {
-    s.parse::<SubscriptionTier>()
-        .map_err(|e| CoreError::internal(e))
+    s.parse::<SubscriptionTier>().map_err(CoreError::internal)
 }
 
 fn parse_status(s: &str) -> CoreResult<SubscriptionStatus> {
-    s.parse::<SubscriptionStatus>()
-        .map_err(|e| CoreError::internal(e))
+    s.parse::<SubscriptionStatus>().map_err(CoreError::internal)
 }
 
 fn parse_reason(s: &str) -> CoreResult<TierChangeReason> {
-    s.parse::<TierChangeReason>()
-        .map_err(|e| CoreError::internal(e))
+    s.parse::<TierChangeReason>().map_err(CoreError::internal)
 }
 
 fn map_subscription(r: &sqlx::postgres::PgRow) -> CoreResult<Subscription> {

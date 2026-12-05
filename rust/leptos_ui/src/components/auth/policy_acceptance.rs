@@ -276,7 +276,6 @@ pub fn PolicyAcceptance() -> impl IntoView {
 
                                             <div class="flex items-center gap-3 justify-end">
                                                 {if can_skip {
-                                                    let on_skip = on_skip.clone();
                                                     view! {
                                                         <button
                                                             class="px-4 py-2 rounded-xl text-sm text-text-secondary border border-border hover:bg-bg transition-all disabled:opacity-50"
@@ -293,7 +292,6 @@ pub fn PolicyAcceptance() -> impl IntoView {
                                                     class="btn-gradient text-white px-6 py-2 rounded-xl font-semibold shadow-lg shadow-primary-tint hover:shadow-xl transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                                                     disabled=move || processing.get()
                                                     on:click={
-                                                        let on_accept = on_accept.clone();
                                                         move |_| on_accept(version_id)
                                                     }
                                                 >

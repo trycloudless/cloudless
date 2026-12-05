@@ -270,7 +270,7 @@ impl<T> LoadState<Vec<T>> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SessionInfo {
     pub user_id: Option<Uuid>,
     pub user_name: String,
@@ -305,32 +305,6 @@ pub struct SessionInfo {
     /// step so we can auto-login immediately after the code is confirmed.
     /// Cleared as soon as login succeeds or the user leaves the verification screen.
     pub pending_password: String,
-}
-
-impl Default for SessionInfo {
-    fn default() -> Self {
-        Self {
-            user_id: None,
-            user_name: String::new(),
-            user_email: String::new(),
-            physical_device_id: String::new(),
-            device_display_name: None,
-            device_platform: String::new(),
-            local_device_id: None,
-            storage_id: None,
-            storage_display_name: None,
-            config_id: None,
-            source_directory: None,
-            storage_type: None,
-            device_registered: false,
-            storage_configured: false,
-            returning_user: false,
-            is_first_time_setup: false,
-            encryption_ready_banner: false,
-            unlock_notice: None,
-            pending_password: String::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]

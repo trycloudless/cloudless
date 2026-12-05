@@ -269,7 +269,10 @@ mod tests {
         };
         let result = update_retention_settings(env, user_id, request).await;
         assert!(result.is_ok());
-        assert_eq!(log.lock().unwrap().update_retention_call, Some((user_id, 7)));
+        assert_eq!(
+            log.lock().unwrap().update_retention_call,
+            Some((user_id, 7))
+        );
     }
 
     #[tokio::test]

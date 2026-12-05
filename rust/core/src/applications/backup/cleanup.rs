@@ -121,16 +121,15 @@ pub async fn run_local_cleanup<L: LocalIndexPort, J: BackupJobApiPort>(
 
     let files_deleted = deleted_entries.len();
 
-    if !deleted_entries.is_empty() {
-        if let Err(e) = backup_job_api
+    if !deleted_entries.is_empty()
+        && let Err(e) = backup_job_api
             .log_cleanup_files(LogCleanupFilesRequest {
                 job_id,
                 files: deleted_entries,
             })
             .await
-        {
-            error!(job_id = %job_id, error = %e, "Failed to log cleanup files to server");
-        }
+    {
+        error!(job_id = %job_id, error = %e, "Failed to log cleanup files to server");
     }
 
     CleanupResult {

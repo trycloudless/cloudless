@@ -84,8 +84,9 @@ impl RemoteStorageType {
 ///
 /// Tracks whether the storage's auth credentials are still valid.
 /// Stored in the `status` column of the `remote_storages` DB table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum RemoteStorageStatus {
+    #[default]
     Active,
     AuthTokenExpired,
 }
@@ -108,12 +109,6 @@ impl std::str::FromStr for RemoteStorageStatus {
             "AuthTokenExpired" | "auth_token_expired" => Ok(Self::AuthTokenExpired),
             _ => Err(format!("unknown remote storage status: {}", s)),
         }
-    }
-}
-
-impl Default for RemoteStorageStatus {
-    fn default() -> Self {
-        Self::Active
     }
 }
 

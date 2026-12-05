@@ -9,8 +9,8 @@ use crate::{
         ports::{
             payment_provider::*,
             payment_webhook::{
-                PaymentEvent, PaymentWebhookVerifier, VerifiedPaymentEvent,
-                WebhookPaymentData, WebhookSubscriptionData,
+                PaymentEvent, PaymentWebhookVerifier, VerifiedPaymentEvent, WebhookPaymentData,
+                WebhookSubscriptionData,
             },
         },
     },
@@ -191,7 +191,7 @@ impl PaymentProvider for DodoClient {
         let cancel_at_period_end = matches!(sub.status.as_str(), "cancelled" | "canceled")
             && sub
                 .next_billing_date
-                .map_or(false, |end| end > chrono::Utc::now());
+                .is_some_and(|end| end > chrono::Utc::now());
 
         let subscription_status =
             dodo_status_to_subscription_status(&sub.status).unwrap_or(SubscriptionStatus::Active);
@@ -296,33 +296,34 @@ fn dodo_event_to_payment_event(
             Ok(PaymentEvent::SubscriptionActive(dodo_sub_to_normalized(d)))
         }
         "subscription.on_hold" => {
-            let d: DodoWebhookSubscriptionData = serde_json::from_value(data).map_err(|e| {
-                CoreError::internal(format!("Failed to parse on_hold event: {e}"))
-            })?;
+            let d: DodoWebhookSubscriptionData = serde_json::from_value(data)
+                .map_err(|e| CoreError::internal(format!("Failed to parse on_hold event: {e}")))?;
             Ok(PaymentEvent::SubscriptionOnHold(dodo_sub_to_normalized(d)))
         }
         "subscription.cancelled" => {
             let d: DodoWebhookSubscriptionData = serde_json::from_value(data).map_err(|e| {
                 CoreError::internal(format!("Failed to parse cancelled event: {e}"))
             })?;
-            Ok(PaymentEvent::SubscriptionCancelled(dodo_sub_to_normalized(d)))
+            Ok(PaymentEvent::SubscriptionCancelled(dodo_sub_to_normalized(
+                d,
+            )))
         }
         "subscription.expired" | "subscription.failed" => {
-            let d: DodoWebhookSubscriptionData = serde_json::from_value(data).map_err(|e| {
-                CoreError::internal(format!("Failed to parse expired event: {e}"))
-            })?;
+            let d: DodoWebhookSubscriptionData = serde_json::from_value(data)
+                .map_err(|e| CoreError::internal(format!("Failed to parse expired event: {e}")))?;
             Ok(PaymentEvent::SubscriptionExpired(dodo_sub_to_normalized(d)))
         }
         "payment.succeeded" => {
             let d: DodoWebhookPaymentData = serde_json::from_value(data).map_err(|e| {
                 CoreError::internal(format!("Failed to parse payment.succeeded: {e}"))
             })?;
-            Ok(PaymentEvent::PaymentSucceeded(dodo_payment_to_normalized(d)))
+            Ok(PaymentEvent::PaymentSucceeded(dodo_payment_to_normalized(
+                d,
+            )))
         }
         "payment.failed" => {
-            let d: DodoWebhookPaymentData = serde_json::from_value(data).map_err(|e| {
-                CoreError::internal(format!("Failed to parse payment.failed: {e}"))
-            })?;
+            let d: DodoWebhookPaymentData = serde_json::from_value(data)
+                .map_err(|e| CoreError::internal(format!("Failed to parse payment.failed: {e}")))?;
             Ok(PaymentEvent::PaymentFailed(dodo_payment_to_normalized(d)))
         }
         other => Ok(PaymentEvent::Unknown {
@@ -599,8 +600,7 @@ mod tests {
     /// Unrecognized event types map to Unknown — never an error.
     #[test]
     fn test_unknown_event_type() {
-        let event =
-            dodo_event_to_payment_event("some.new.event", serde_json::Value::Null).unwrap();
+        let event = dodo_event_to_payment_event("some.new.event", serde_json::Value::Null).unwrap();
         let PaymentEvent::Unknown { event_type } = event else {
             panic!("expected Unknown");
         };

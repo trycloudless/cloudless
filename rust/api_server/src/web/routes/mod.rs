@@ -45,7 +45,7 @@ pub struct AuthContext {
 ///
 /// Defaults to all billing routes disabled — correct for self-hosted deployments.
 /// The hosted binary (private `cloudless-hosting` crate) sets both fields to `true`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RouterOptions {
     /// When true, mounts `POST /webhooks/dodo`.
     /// Must be false in self-hosted mode: the webhook route is meaningless without
@@ -59,16 +59,6 @@ pub struct RouterOptions {
     /// localhost origins. Parsed from the `CORS_ORIGINS` env var (comma-separated).
     /// Example: `["https://backup.example.com"]`
     pub extra_cors_origins: Vec<String>,
-}
-
-impl Default for RouterOptions {
-    fn default() -> Self {
-        Self {
-            enable_billing_webhooks: false,
-            enable_checkout_routes: false,
-            extra_cors_origins: Vec::new(),
-        }
-    }
 }
 
 pub fn create_router(env: AppEnv, opts: RouterOptions) -> Router {
@@ -100,8 +90,7 @@ pub fn create_router(env: AppEnv, opts: RouterOptions) -> Router {
 
     // Checkout and portal routes are absent in self-hosted (billing-disabled) mode.
     if opts.enable_checkout_routes {
-        api_routes = api_routes
-            .nest("/subscription", subscription_route::payment_router());
+        api_routes = api_routes.nest("/subscription", subscription_route::payment_router());
     }
 
     let api_routes = api_routes
@@ -138,20 +127,20 @@ pub fn create_router(env: AppEnv, opts: RouterOptions) -> Router {
     }
 
     root.layer(
-            CorsLayer::new()
-                .allow_origin(AllowOrigin::list(cors_origins))
-                .allow_methods([
-                    Method::GET,
-                    Method::POST,
-                    Method::PUT,
-                    Method::DELETE,
-                    Method::OPTIONS,
-                    Method::PATCH,
-                ])
-                .allow_headers([CONTENT_TYPE, AUTHORIZATION]),
-        )
-        .layer(TraceLayer::new_for_http())
-        .with_state(env)
+        CorsLayer::new()
+            .allow_origin(AllowOrigin::list(cors_origins))
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::DELETE,
+                Method::OPTIONS,
+                Method::PATCH,
+            ])
+            .allow_headers([CONTENT_TYPE, AUTHORIZATION]),
+    )
+    .layer(TraceLayer::new_for_http())
+    .with_state(env)
 }
 
 pub async fn health_check() -> impl IntoResponse {

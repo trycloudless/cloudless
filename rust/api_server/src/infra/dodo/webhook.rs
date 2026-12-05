@@ -98,7 +98,7 @@ pub enum WebhookVerifyError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::{engine::general_purpose::STANDARD as BASE64};
+    use base64::engine::general_purpose::STANDARD as BASE64;
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
 

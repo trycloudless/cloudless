@@ -51,7 +51,7 @@ pub fn EmptyState(
             })}
             <p class="text-text-secondary">{message}</p>
             {action_label.map(|label| {
-                let cb = on_action.clone();
+                let cb = on_action;
                 view! {
                     <button
                         class="mt-4 px-5 py-2 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-primary-tint hover:text-primary hover:border-primary-glow transition-all"

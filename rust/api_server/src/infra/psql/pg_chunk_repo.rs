@@ -80,9 +80,8 @@ impl ChunkRepo for PgChunkRepo {
             return Ok(response);
         }
 
-        let storage_meta = serde_json::to_value(&chunk.storage_meta).map_err(|e| {
-            CoreError::internal_with_source("Failed to serialize storage_meta", e)
-        })?;
+        let storage_meta = serde_json::to_value(&chunk.storage_meta)
+            .map_err(|e| CoreError::internal_with_source("Failed to serialize storage_meta", e))?;
         let status_history = serde_json::to_value(&chunk.status_history).map_err(|e| {
             CoreError::internal_with_source("Failed to serialize status_history", e)
         })?;

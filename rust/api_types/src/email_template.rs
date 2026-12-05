@@ -22,6 +22,11 @@ impl std::fmt::Display for EmailTemplateType {
 }
 
 impl EmailTemplateType {
+    /// Parses a template type; unknown values fall back to `Service`.
+    #[allow(
+        clippy::should_implement_trait,
+        reason = "infallible with a fallback, unlike FromStr; renaming would change public API"
+    )]
     pub fn from_str(s: &str) -> Self {
         match s {
             "password_reset" => EmailTemplateType::PasswordReset,

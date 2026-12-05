@@ -164,7 +164,6 @@ pub fn UnlockForm() -> impl IntoView {
 
     // Check biometric availability + enabled state on mount
     spawn_local({
-        let set_biometric_ready = set_biometric_ready.clone();
         async move {
             // Both conditions must be true: hardware available AND user opted in
             let available =

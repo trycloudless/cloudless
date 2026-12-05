@@ -56,7 +56,8 @@ export async function completeSignupWizard(): Promise<{ email: string }> {
   await browser.waitUntil(
     async () => {
       const input = await $(Selectors.deviceName);
-      return (await input.getValue()).length > 0;
+      const value = await input.getValue();
+      return typeof value === "string" && value.length > 0;
     },
     { timeout: 10000, timeoutMsg: "Device name was not auto-filled within 10s" }
   );

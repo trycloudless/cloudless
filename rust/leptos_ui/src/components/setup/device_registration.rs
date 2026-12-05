@@ -74,7 +74,7 @@ pub fn DeviceRegistration() -> impl IntoView {
 fn DesktopDeviceRegistration() -> impl IntoView {
     let (_, set_session) = use_context::<SessionSignal>().unwrap();
     let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
-    let is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
+    let _is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
 
     let (display_name, set_display_name) = signal(String::new());
     let (error, set_error) = signal(Option::<String>::None);
@@ -82,7 +82,6 @@ fn DesktopDeviceRegistration() -> impl IntoView {
 
     // Auto-fetch hostname as default display name
     spawn_local({
-        let set_display_name = set_display_name.clone();
         async move {
             match tauri_invoke_no_args::<String>("get_hostname").await {
                 Ok(name) => {
@@ -173,10 +172,6 @@ fn MobileDeviceRegistration() -> impl IntoView {
 
     // On mount, call resolve_mobile_device
     spawn_local({
-        let set_state = set_state.clone();
-        let set_session = set_session.clone();
-        let set_phase = set_phase.clone();
-        let set_error = set_error.clone();
         async move {
             match tauri_invoke_no_args::<DeviceResolutionResult>("resolve_mobile_device").await {
                 Ok(DeviceResolutionResult::Resolved { device }) => {

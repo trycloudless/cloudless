@@ -109,9 +109,8 @@ impl RemoteFileVersionRepo for PgRemoteFileVersionRepo {
 
         let new_version = max_version.map(|v| v + 1).unwrap_or(1);
         let id = Uuid::now_v7();
-        let status_json = serde_json::to_value(&request.status).map_err(|e| {
-            CoreError::internal_with_source("Failed to serialize status", e)
-        })?;
+        let status_json = serde_json::to_value(&request.status)
+            .map_err(|e| CoreError::internal_with_source("Failed to serialize status", e))?;
         let status_history = FileVersionStatusHistory(vec![(Utc::now(), request.status.clone())]);
         let status_history_json = serde_json::to_value(&status_history).map_err(|e| {
             CoreError::internal_with_source("Failed to serialize status_history", e)
@@ -175,7 +174,7 @@ impl RemoteFileVersionRepo for PgRemoteFileVersionRepo {
         user_id: Uuid,
         request: ListBackedUpFilesRequest,
     ) -> CoreResult<ListBackedUpFilesResponse> {
-        let limit = request.limit.min(200).max(1);
+        let limit = request.limit.clamp(1, 200);
         // Fetch limit+1 files to detect has_more
         let fetch_limit = limit + 1;
 

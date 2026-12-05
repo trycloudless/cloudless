@@ -769,10 +769,10 @@ fn file_parent_dir(path: &str) -> String {
         let parent = parts[1];
         // Abbreviate home prefix
         for prefix in &["/Users/", "/home/"] {
-            if let Some(rest) = parent.strip_prefix(prefix) {
-                if let Some(slash) = rest.find('/') {
-                    return format!("~/…/{}", rest[slash + 1..].rsplit('/').next().unwrap_or(""));
-                }
+            if let Some(rest) = parent.strip_prefix(prefix)
+                && let Some(slash) = rest.find('/')
+            {
+                return format!("~/…/{}", rest[slash + 1..].rsplit('/').next().unwrap_or(""));
             }
         }
         // Fallback: just show the last directory component
@@ -878,14 +878,14 @@ fn BackupJobDetailView<F: Fn() + 'static>(
         let bp = backup_progress.get();
         let previously_running = backup_was_running.get_value();
         backup_was_running.set_value(bp.is_running);
-        if previously_running && !bp.is_running {
-            if detail
+        if previously_running
+            && !bp.is_running
+            && detail
                 .get_untracked()
                 .map(|j| matches!(j.status.as_str(), "in_progress" | "running" | "queued"))
                 .unwrap_or(false)
-            {
-                refresh_tick.update(|n| *n += 1);
-            }
+        {
+            refresh_tick.update(|n| *n += 1);
         }
     });
 
@@ -935,7 +935,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                         let completed_label = if is_running {
                             "In progress".to_string()
                         } else {
-                            job.completed_at.as_ref().map(|t| format_local_datetime_sec(t)).unwrap_or_else(|| "—".to_string())
+                            job.completed_at.as_ref().map(format_local_datetime_sec).unwrap_or_else(|| "—".to_string())
                         };
                         let total_files_succeeded = job.total_files_succeeded;
                         let total_files_failed = job.total_files_failed;
@@ -1887,7 +1887,7 @@ fn RestoreJobDetailView<F: Fn() + 'static>(
                             _ => "bg-warning-tint text-warning",
                         };
                         let started = format_local_datetime_sec(&job.started_at);
-                        let completed = job.completed_at.as_ref().map(|t| format_local_datetime_sec(t)).unwrap_or_else(|| "--".to_string());
+                        let completed = job.completed_at.as_ref().map(format_local_datetime_sec).unwrap_or_else(|| "--".to_string());
                         let identity = backup_report_identity(&configs.get(), job.backup_config_id);
                         let job_short_id = short_job_id(job.id);
                         let device_short_label = short_device_label(&identity.device_label);

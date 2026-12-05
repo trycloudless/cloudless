@@ -39,10 +39,9 @@ impl HttpApi {
     }
 
     pub fn get_url(&self, uri: &str) -> ApiResult<reqwest::Url> {
-        Ok(self
-            .base_url
+        self.base_url
             .join(uri)
-            .map_err(|e| ApiClientError::InvalidUrl(e.to_string()))?)
+            .map_err(|e| ApiClientError::InvalidUrl(e.to_string()))
     }
 
     /// Reads the access and refresh token together, so a caller always holds a
@@ -244,21 +243,21 @@ impl HttpApi {
         }
 
         // On 401, attempt token refresh and retry once
-        if res.status() == reqwest::StatusCode::UNAUTHORIZED {
-            if let Some(retry) = retry_request {
-                tracing::debug!("Got 401, attempting token refresh");
-                self.refresh_access_token(&tokens.refresh_token).await?;
-                let new_tokens = self
-                    .get_tokens()
-                    .await
-                    .ok_or_else(|| ApiClientError::InvalidUrl("Not authenticated".to_string()))?;
-                let res = retry.bearer_auth(&new_tokens.access_token).send().await?;
-                if res.status().is_success() {
-                    return Self::parse_response(res).await;
-                }
-                let api_err = res.json::<ApiError>().await?;
-                return Err(ApiClientError::Api(api_err));
+        if res.status() == reqwest::StatusCode::UNAUTHORIZED
+            && let Some(retry) = retry_request
+        {
+            tracing::debug!("Got 401, attempting token refresh");
+            self.refresh_access_token(&tokens.refresh_token).await?;
+            let new_tokens = self
+                .get_tokens()
+                .await
+                .ok_or_else(|| ApiClientError::InvalidUrl("Not authenticated".to_string()))?;
+            let res = retry.bearer_auth(&new_tokens.access_token).send().await?;
+            if res.status().is_success() {
+                return Self::parse_response(res).await;
             }
+            let api_err = res.json::<ApiError>().await?;
+            return Err(ApiClientError::Api(api_err));
         }
 
         let api_err = res.json::<ApiError>().await?;

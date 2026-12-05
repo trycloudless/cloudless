@@ -22,10 +22,7 @@ pub struct DisabledPaymentProvider;
 
 #[async_trait]
 impl PaymentProvider for DisabledPaymentProvider {
-    async fn create_checkout_session(
-        &self,
-        _: CreateCheckoutParams,
-    ) -> CoreResult<CheckoutResult> {
+    async fn create_checkout_session(&self, _: CreateCheckoutParams) -> CoreResult<CheckoutResult> {
         Err(CoreError::validation(
             "Billing is disabled on this self-hosted instance.",
         ))
