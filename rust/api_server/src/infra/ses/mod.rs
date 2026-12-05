@@ -3,10 +3,14 @@ use aws_config::BehaviorVersion;
 use aws_config::Region;
 use aws_sdk_sesv2::Client;
 use aws_sdk_sesv2::config::Credentials;
+use aws_sdk_sesv2::error::SdkError;
+use aws_sdk_sesv2::operation::RequestId;
+use aws_sdk_sesv2::operation::send_email::SendEmailError;
 use aws_sdk_sesv2::types::{Body, Content, Destination, EmailContent, Message};
 
 use crate::config::AppServerConfig;
 use crate::core::{CoreError, CoreResult, ports::EmailPort};
+use crate::infra::redact::{REDACTED_EMAIL, RedactedError};
 use crate::infra::resend::ResendEmailAdapter;
 
 /// AWS SES v2 email adapter for production use.
@@ -81,7 +85,10 @@ impl EmailPort for SesEmailAdapter {
                                     .charset("UTF-8")
                                     .build()
                                     .map_err(|e| {
-                                        CoreError::external_service("SES content error", e)
+                                        CoreError::external_service(
+                                            "SES content error",
+                                            RedactedError::from_error(&e),
+                                        )
                                     })?,
                             )
                             .body(
@@ -92,7 +99,10 @@ impl EmailPort for SesEmailAdapter {
                                             .charset("UTF-8")
                                             .build()
                                             .map_err(|e| {
-                                                CoreError::external_service("SES content error", e)
+                                                CoreError::external_service(
+                                                    "SES content error",
+                                                    RedactedError::from_error(&e),
+                                                )
                                             })?,
                                     )
                                     .build(),
@@ -103,16 +113,42 @@ impl EmailPort for SesEmailAdapter {
             )
             .send()
             .await
-            .map_err(|e| CoreError::external_service("SES send_email failed", e))?;
+            .map_err(|e| {
+                CoreError::external_service("SES send_email failed", ses_send_error(&e))
+            })?;
         Ok(())
     }
+}
+
+/// Turn an SES `send_email` failure into a log-safe error source.
+///
+/// SES rejection messages can quote addresses ("identities failed the check ...:
+/// user@example.com"), and the SDK error's Debug form includes the raw HTTP
+/// response. Keep only the HTTP status, the Display text of the error chain (error
+/// code and message) and the request id, with every email address redacted, and
+/// drop the SDK error itself so nothing later can print the unredacted text.
+fn ses_send_error(
+    err: &SdkError<SendEmailError, aws_sdk_sesv2::config::http::HttpResponse>,
+) -> RedactedError {
+    // The Display chain only: `DisplayErrorContext` (and Debug) also print the raw
+    // HTTP response, body and headers included.
+    let chain = RedactedError::from_error(err);
+    let mut text = String::new();
+    if let Some(raw) = err.raw_response() {
+        text.push_str(&format!("HTTP {}: ", raw.status().as_u16()));
+    }
+    text.push_str(chain.as_str());
+    if let Some(request_id) = err.request_id() {
+        text.push_str(&format!(" (request id {request_id})"));
+    }
+    RedactedError::from_text(&text)
 }
 
 /// Name of the env setting that opts in to logging email bodies with the log adapter.
 pub const EMAIL_LOG_BODY_ENV: &str = "EMAIL_LOG_BODY";
 
 /// Placeholder written in place of the recipient address wherever it appears.
-const REDACTED_ADDRESS: &str = "[redacted-email]";
+const REDACTED_ADDRESS: &str = REDACTED_EMAIL;
 
 /// Parse the `EMAIL_LOG_BODY` setting.
 ///
@@ -406,6 +442,74 @@ mod tests {
         .await;
 
         assert_eq!(probe.await.expect("probe task"), Some(TLS_HANDSHAKE_RECORD));
+    }
+
+    /// An SES rejection whose message quotes addresses (plain, `%40` and JSON-escaped
+    /// `\u0040`) must not put any of them in the server log. The real SES client is
+    /// pointed at a local one-shot server that answers 400 MessageRejected; the test
+    /// then checks the error exactly as `web_app_error.rs` logs it (Display chain)
+    /// and as `{:?}` log lines print it, and that the diagnosis (status, error code,
+    /// the rest of the message) is still there.
+    #[tokio::test]
+    async fn ses_send_error_redacts_addresses_and_keeps_diagnosis() {
+        let body = r#"{"message":"Email address is not verified. The following identities failed the check in region EU-WEST-1: rcpt@example.com, sender%40example.org, other\u0040example.net"}"#;
+        let endpoint = crate::infra::redact::test_http::serve_once(
+            "400 Bad Request",
+            &[
+                ("content-type", "application/json"),
+                ("x-amzn-ErrorType", "MessageRejected"),
+                ("x-amzn-RequestId", "req-1234"),
+            ],
+            body.to_string(),
+        )
+        .await;
+        let adapter = SesEmailAdapter {
+            client: Client::new(&local_sdk_config(&endpoint).await),
+            from_address: "sender@example.org".to_string(),
+        };
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(20),
+            adapter.send_email("rcpt@example.com", "Subject", "<p>body</p>"),
+        )
+        .await
+        .expect("SES call finished")
+        .expect_err("a 400 response is an error");
+
+        let chain = crate::web::web_app_error::format_error_chain(&err);
+        let debug = format!("{err:?}");
+        for logged in [&chain, &debug] {
+            for leaked in [
+                "rcpt",
+                "sender",
+                "other",
+                "example.com",
+                "example.org",
+                "example.net",
+            ] {
+                assert!(!logged.contains(leaked), "{leaked:?} leaked into {logged}");
+            }
+        }
+        assert!(matches!(err, CoreError::ExternalService { .. }));
+        assert!(chain.starts_with("External service error: SES send_email failed -> HTTP 400: "));
+        assert!(
+            chain.contains("MessageRejected"),
+            "error code kept: {chain}"
+        );
+        assert!(
+            chain.contains("Email address is not verified"),
+            "message kept: {chain}"
+        );
+        assert!(chain.contains("EU-WEST-1: [redacted-email], [redacted-email], [redacted-email]"));
+        assert!(
+            chain.contains("(request id req-1234)"),
+            "request id kept: {chain}"
+        );
+        // The raw response (body, headers) is not carried at all.
+        assert!(
+            !debug.contains("SdkBody") && !debug.contains("x-amzn"),
+            "{debug}"
+        );
     }
 }
 
