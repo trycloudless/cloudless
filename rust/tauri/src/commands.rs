@@ -226,11 +226,17 @@ pub async fn setup_encryption(
     Ok(())
 }
 
+/// Unlocks the encryption key with the password and caches the derived keys.
+///
+/// Does NOT start the auto-backup scheduler: at this point the current device is not
+/// known yet (the cached device id is cleared on lock and empty at startup), and on
+/// the desktop the device step may still be pending or the computer may turn out to
+/// be a replaced, restore-only one. The scheduler is started by
+/// [`auto_start_scheduler_if_enabled`] once the device has been resolved.
 #[tauri::command]
-#[tracing::instrument(skip(state, app_handle, request))]
+#[tracing::instrument(skip(state, request))]
 pub async fn unlock_encryption(
     state: State<'_, AppState>,
-    app_handle: AppHandle,
     request: UnlockEncryptionRequest,
 ) -> TauriResult<()> {
     tracing::info!("Unlocking encryption (decrypting DEK)");
@@ -244,7 +250,7 @@ pub async fn unlock_encryption(
 
     // Derive purpose-specific keys from the DEK
     let derived_keys = DerivedKeys::derive(&dek)?;
-    *state.dek_cache.write().await = Some(dek.clone());
+    *state.dek_cache.write().await = Some(dek);
     *state.derived_keys_cache.write().await = Some(derived_keys);
 
     // Mark any jobs that were running when the app was last killed as interrupted
@@ -252,51 +258,111 @@ pub async fn unlock_encryption(
         tracing::warn!("Failed to abandon stale backup jobs on unlock: {}", e);
     }
 
-    // Auto-start scheduler only if auto-backup is both locally enabled and allowed
-    // by the current subscription tier. A user who enabled auto-backup while paid
-    // and then downgraded must not silently keep the scheduler running.
-    if let Some(settings) = load_auto_backup_settings(&app_handle) {
-        if settings.enabled {
-            use cloudless_core::ports::api::subscription_api_port::SubscriptionApiPort;
-            let allowed = state
-                .env
-                .subscription_api()
-                .get_subscription()
-                .await
-                .map(|s| s.limits.auto_backup_enabled);
-            if let Err(e) = &allowed {
-                tracing::warn!(
-                    "Could not check subscription on unlock; keeping auto-backup setting: {}",
-                    e
-                );
-            }
+    Ok(())
+}
 
-            match auto_backup_decision(allowed.map_err(|_| ())) {
-                AutoBackupDecision::Start => {
-                    if let Err(e) =
-                        start_scheduler_internal(&state, &app_handle, dek, &settings).await
-                    {
-                        tracing::warn!("Failed to auto-start backup scheduler: {}", e);
-                    }
-                }
-                AutoBackupDecision::Disable => {
-                    tracing::info!(
-                        "Auto-backup not permitted by subscription tier — disabling saved setting"
-                    );
-                    let disabled = AutoBackupSettings {
-                        enabled: false,
-                        interval_minutes: settings.interval_minutes,
-                    };
-                    if let Err(e) = save_auto_backup_settings(&app_handle, &disabled) {
-                        tracing::warn!("Failed to save disabled auto-backup setting: {}", e);
-                    }
-                }
-                AutoBackupDecision::KeepWithoutStarting => {}
-            }
-        }
+/// Whether the auto-backup scheduler may be started right now, before asking the
+/// server about the subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SchedulerStartGate {
+    /// Everything local is in place: go on to the subscription check.
+    CheckSubscription,
+    /// Auto-backup is not turned on in this app's settings.
+    AutoBackupOff,
+    /// The encryption key is not unlocked (locked or signed out meanwhile).
+    NotUnlocked,
+    /// The current device is not known yet (e.g. the desktop device step is pending).
+    DeviceNotResolved,
+    /// This computer was replaced: it may restore but never back up.
+    RestoreOnly,
+}
+
+/// Decides whether the scheduler may start. Pure so the rules can be unit-tested:
+/// the scheduler needs an unlocked key AND a resolved, active device. Starting it
+/// before the device is known used to fail (or, with a stale id, could back up as
+/// the wrong device state), and a replaced computer must never run it.
+pub(crate) fn scheduler_start_gate(
+    auto_backup_enabled: bool,
+    unlocked: bool,
+    device_resolved: bool,
+    restore_only: bool,
+) -> SchedulerStartGate {
+    if !auto_backup_enabled {
+        SchedulerStartGate::AutoBackupOff
+    } else if !unlocked {
+        SchedulerStartGate::NotUnlocked
+    } else if !device_resolved {
+        SchedulerStartGate::DeviceNotResolved
+    } else if restore_only {
+        SchedulerStartGate::RestoreOnly
+    } else {
+        SchedulerStartGate::CheckSubscription
+    }
+}
+
+/// Auto-starts the scheduler after the current device has been resolved (desktop
+/// device step, registering this device, replacing a computer, mobile resolution).
+///
+/// Starts only if auto-backup is locally enabled, the session is unlocked, the device
+/// is known and active, and the subscription allows auto-backup. A user who enabled
+/// auto-backup while paid and then downgraded must not silently keep the scheduler
+/// running, so a definite "not allowed" turns the saved setting off; a failed check
+/// keeps the setting but does not start. Never fails the calling command: problems
+/// are logged, the device step itself already succeeded.
+pub(crate) async fn auto_start_scheduler_if_enabled(state: &AppState, app_handle: &AppHandle) {
+    use cloudless_core::ports::api::subscription_api_port::SubscriptionApiPort;
+
+    let Some(settings) = load_auto_backup_settings(app_handle) else {
+        return;
+    };
+    let dek = state.dek_cache.read().await.clone();
+    let device_resolved = state.device_id_cache.read().await.is_some();
+    let restore_only = state.restore_only.load(std::sync::atomic::Ordering::SeqCst);
+
+    let gate = scheduler_start_gate(
+        settings.enabled,
+        dek.is_some(),
+        device_resolved,
+        restore_only,
+    );
+    let (SchedulerStartGate::CheckSubscription, Some(dek)) = (gate, dek) else {
+        tracing::debug!(?gate, "Auto-backup scheduler not started");
+        return;
+    };
+
+    let allowed = state
+        .env
+        .subscription_api()
+        .get_subscription()
+        .await
+        .map(|s| s.limits.auto_backup_enabled);
+    if let Err(e) = &allowed {
+        tracing::warn!(
+            "Could not check subscription after device resolution; keeping auto-backup setting: {}",
+            e
+        );
     }
 
-    Ok(())
+    match auto_backup_decision(allowed.map_err(|_| ())) {
+        AutoBackupDecision::Start => {
+            if let Err(e) = start_scheduler_internal(state, app_handle, dek, &settings).await {
+                tracing::warn!("Failed to auto-start backup scheduler: {}", e);
+            }
+        }
+        AutoBackupDecision::Disable => {
+            tracing::info!(
+                "Auto-backup not permitted by subscription tier — disabling saved setting"
+            );
+            let disabled = AutoBackupSettings {
+                enabled: false,
+                interval_minutes: settings.interval_minutes,
+            };
+            if let Err(e) = save_auto_backup_settings(app_handle, &disabled) {
+                tracing::warn!("Failed to save disabled auto-backup setting: {}", e);
+            }
+        }
+        AutoBackupDecision::KeepWithoutStarting => {}
+    }
 }
 
 /// What to do with a locally enabled auto-backup setting after unlock.
@@ -393,6 +459,10 @@ pub async fn get_or_create_device(
     // On mobile, persist the physical_device_id to store for future sessions
     #[cfg(any(target_os = "android", target_os = "ios"))]
     save_device_id_to_store(&app, &response.physical_device_id)?;
+
+    // The device is now known (registered or found): auto-backup may start. The gate
+    // refuses a retired device, which is restore-only.
+    auto_start_scheduler_if_enabled(&state, &app).await;
 
     Ok(response)
 }
@@ -658,8 +728,15 @@ pub(crate) fn ensure_can_back_up(restore_only: &std::sync::atomic::AtomicBool) -
 /// just the lookup, so existing users see no change. A lookup that fails for any
 /// reason other than "not found" is an error, never "unknown machine": that would
 /// offer to register a machine that is already registered.
+///
+/// Auto-backup starts here, and only for `Proceed`: while the step is pending
+/// (register / choose / must replace) no device is known, and a `Retired` computer
+/// is restore-only.
 #[tauri::command]
-pub async fn resolve_desktop_device(state: State<'_, AppState>) -> TauriResult<DeviceStep> {
+pub async fn resolve_desktop_device(
+    state: State<'_, AppState>,
+    app_handle: AppHandle,
+) -> TauriResult<DeviceStep> {
     use cloudless_core::model::app_error::AppError;
     use cloudless_core::ports::api::subscription_api_port::SubscriptionApiPort;
 
@@ -700,6 +777,8 @@ pub async fn resolve_desktop_device(state: State<'_, AppState>) -> TauriResult<D
     if let Some((device_id, restore_only)) = session_device_for_step(&step) {
         *state.device_id_cache.write().await = Some(device_id);
         set_restore_only(&state, restore_only).await;
+        // Only reached with a resolved device; the gate also refuses restore-only.
+        auto_start_scheduler_if_enabled(&state, &app_handle).await;
     }
     Ok(step)
 }
@@ -714,6 +793,7 @@ pub async fn resolve_desktop_device(state: State<'_, AppState>) -> TauriResult<D
 #[tauri::command(rename_all = "snake_case")]
 pub async fn replace_device(
     state: State<'_, AppState>,
+    app_handle: AppHandle,
     replaced_device_id: uuid::Uuid,
     display_name: String,
 ) -> TauriResult<ReplaceLocalDeviceResponse> {
@@ -732,6 +812,8 @@ pub async fn replace_device(
 
     *state.device_id_cache.write().await = Some(response.device.id);
     set_restore_only(&state, false).await;
+    // This machine is now the active computer: auto-backup may start.
+    auto_start_scheduler_if_enabled(&state, &app_handle).await;
     Ok(response)
 }
 
@@ -761,6 +843,7 @@ pub async fn resolve_mobile_device(
 
         if let Ok(device) = lookup {
             *state.device_id_cache.write().await = Some(device.id);
+            auto_start_scheduler_if_enabled(&state, &app).await;
             return Ok(DeviceResolutionResult::Resolved {
                 device: api_types::local_device::DeviceSummary {
                     id: device.id,
@@ -805,6 +888,7 @@ pub async fn resolve_mobile_device(
             #[cfg(any(target_os = "android", target_os = "ios"))]
             save_device_id_to_store(&app, &device.physical_device_id)?;
 
+            auto_start_scheduler_if_enabled(&state, &app).await;
             Ok(DeviceResolutionResult::Resolved { device })
         }
         _ => Ok(DeviceResolutionResult::MultipleFound {
@@ -3432,6 +3516,122 @@ mod tests {
             auto_backup_decision(Err(())),
             AutoBackupDecision::KeepWithoutStarting
         );
+    }
+
+    // ── Scheduler start gate (the scheduler starts only after the device is known) ──
+    //
+    // Background: `unlock_encryption` used to start the scheduler straight after
+    // decrypting the key, before the device step had run. The device id is cleared on
+    // lock and empty at startup, so the start failed, and on a replaced computer a
+    // run could slip in before restore-only mode was known. The start now happens
+    // after device resolution and goes through `scheduler_start_gate`.
+
+    /// Normal device after unlock + device step: go on to the subscription check.
+    #[test]
+    fn scheduler_gate_passes_for_unlocked_resolved_active_device() {
+        assert_eq!(
+            scheduler_start_gate(true, true, true, false),
+            SchedulerStartGate::CheckSubscription
+        );
+    }
+
+    /// Straight after unlock (or while the desktop device step is pending) no device
+    /// is cached yet: never start.
+    #[test]
+    fn scheduler_gate_refuses_while_device_step_pending() {
+        assert_eq!(
+            scheduler_start_gate(true, true, false, false),
+            SchedulerStartGate::DeviceNotResolved
+        );
+    }
+
+    /// A replaced computer is restore-only: never start, even with auto-backup on.
+    #[test]
+    fn scheduler_gate_refuses_restore_only_computer() {
+        assert_eq!(
+            scheduler_start_gate(true, true, true, true),
+            SchedulerStartGate::RestoreOnly
+        );
+    }
+
+    /// Locked or signed out in the meantime: no key, no scheduler.
+    #[test]
+    fn scheduler_gate_refuses_when_not_unlocked() {
+        assert_eq!(
+            scheduler_start_gate(true, false, true, false),
+            SchedulerStartGate::NotUnlocked
+        );
+    }
+
+    /// Auto-backup turned off in settings wins over everything else, so the
+    /// subscription is not even checked.
+    #[test]
+    fn scheduler_gate_refuses_when_auto_backup_off() {
+        for unlocked in [false, true] {
+            for resolved in [false, true] {
+                for restore_only in [false, true] {
+                    assert_eq!(
+                        scheduler_start_gate(false, unlocked, resolved, restore_only),
+                        SchedulerStartGate::AutoBackupOff
+                    );
+                }
+            }
+        }
+    }
+
+    /// Exhaustive: only one combination of the four inputs may lead to a start.
+    #[test]
+    fn scheduler_gate_has_exactly_one_passing_combination() {
+        let mut passing = 0;
+        for enabled in [false, true] {
+            for unlocked in [false, true] {
+                for resolved in [false, true] {
+                    for restore_only in [false, true] {
+                        if scheduler_start_gate(enabled, unlocked, resolved, restore_only)
+                            == SchedulerStartGate::CheckSubscription
+                        {
+                            passing += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(passing, 1);
+    }
+
+    /// The device step decides the gate's inputs: only `Proceed` gives a resolved,
+    /// active device; `Retired` resolves the device but is restore-only; the pending
+    /// steps leave the device unresolved, so the scheduler cannot start.
+    #[test]
+    fn device_steps_map_to_the_scheduler_gate() {
+        let gate_for = |step: &DeviceStep| match session_device_for_step(step) {
+            Some((_, restore_only)) => scheduler_start_gate(true, true, true, restore_only),
+            None => scheduler_start_gate(true, true, false, false),
+        };
+        assert_eq!(
+            gate_for(&DeviceStep::Proceed {
+                device: device_row(false),
+            }),
+            SchedulerStartGate::CheckSubscription
+        );
+        assert_eq!(
+            gate_for(&DeviceStep::Retired {
+                device: device_row(true),
+                replaced_by: None,
+            }),
+            SchedulerStartGate::RestoreOnly
+        );
+        for pending in [
+            DeviceStep::RegisterNew,
+            DeviceStep::ChooseNewOrReplace {
+                replaceable: vec![],
+            },
+            DeviceStep::MustReplace {
+                replaceable: vec![],
+            },
+        ] {
+            assert_eq!(gate_for(&pending), SchedulerStartGate::DeviceNotResolved);
+        }
     }
 
     use api_types::encryption::RecoveryKeyMode;
