@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     core::{CoreError, CoreResult, local_device::RETIRED_DEVICE_MESSAGE, ports::BackupJobRepo},
-    infra::psql::map_sqlx_error,
+    infra::psql::{map_sqlx_error, require_affected},
 };
 
 #[derive(Clone)]
@@ -88,7 +88,10 @@ impl BackupJobRepo for PgBackupJobRepo {
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
-        if device.is_some_and(|d| d.retired_at.is_some()) {
+        // No row: the config doesn't exist or is another user's. The job row's FK
+        // only checks that the config exists, so ownership is checked here.
+        let device = device.ok_or_else(|| CoreError::not_found("backup config not found"))?;
+        if device.retired_at.is_some() {
             return Err(CoreError::conflict(RETIRED_DEVICE_MESSAGE));
         }
 
@@ -117,12 +120,13 @@ impl BackupJobRepo for PgBackupJobRepo {
         req: CreateBackupJobFileRequest,
     ) -> CoreResult<CreateBackupJobFileResponse> {
         let id = Uuid::now_v7();
-        let _ = user_id;
 
-        sqlx::query!(
+        // Insert only into a job of the caller's.
+        let result = sqlx::query!(
             r#"
             INSERT INTO backup_job_files (id, job_id, encrypted_name, name_nonce, blind_index, original_size, status)
-            VALUES ($1, $2, $3, $4, $5, $6, 'uploading')
+            SELECT $1, $2, $3, $4, $5, $6, 'uploading'
+            WHERE EXISTS (SELECT 1 FROM backup_jobs WHERE id = $2 AND user_id = $7)
             "#,
             id,
             req.job_id,
@@ -130,10 +134,12 @@ impl BackupJobRepo for PgBackupJobRepo {
             req.name_nonce,
             req.blind_index,
             req.original_size,
+            user_id,
         )
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_error)?;
+        require_affected(result.rows_affected(), "backup job")?;
 
         Ok(CreateBackupJobFileResponse { id })
     }
@@ -143,9 +149,9 @@ impl BackupJobRepo for PgBackupJobRepo {
         user_id: Uuid,
         req: CompleteBackupJobFileRequest,
     ) -> CoreResult<()> {
-        let _ = user_id;
-
-        sqlx::query!(
+        // Only a file of one of the caller's jobs. No status filter: a late or
+        // repeated completion of the caller's own file still applies.
+        let result = sqlx::query!(
             r#"
             UPDATE backup_job_files
             SET uploaded_size = $2,
@@ -155,6 +161,7 @@ impl BackupJobRepo for PgBackupJobRepo {
                 status = $6,
                 error_message = $7
             WHERE id = $1
+              AND job_id IN (SELECT id FROM backup_jobs WHERE user_id = $8)
             "#,
             req.id,
             req.uploaded_size,
@@ -163,18 +170,21 @@ impl BackupJobRepo for PgBackupJobRepo {
             req.deduplicated_chunks,
             req.status,
             req.error_message,
+            user_id,
         )
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_error)?;
+        require_affected(result.rows_affected(), "backup job file")?;
 
         Ok(())
     }
 
+    /// Ends one of the caller's jobs with its totals computed from its files. No
+    /// status filter: a late or repeated completion (for example after the stale-job
+    /// cleanup failed the job) still applies to the caller's own job.
     async fn complete_job(&self, user_id: Uuid, req: CompleteBackupJobRequest) -> CoreResult<()> {
-        let _ = user_id;
-
-        sqlx::query!(
+        let result = sqlx::query!(
             r#"
             UPDATE backup_jobs
             SET status = $2,
@@ -187,15 +197,17 @@ impl BackupJobRepo for PgBackupJobRepo {
                 uploaded_bytes = (SELECT COALESCE(SUM(uploaded_size), 0) FROM backup_job_files WHERE job_id = $1),
                 deduplicated_bytes = (SELECT COALESCE(SUM(deduplicated_size), 0) FROM backup_job_files WHERE job_id = $1),
                 deduplicated_chunks = (SELECT COALESCE(SUM(deduplicated_chunks), 0) FROM backup_job_files WHERE job_id = $1)::INTEGER
-            WHERE id = $1
+            WHERE id = $1 AND user_id = $4
             "#,
             req.id,
             req.status,
             req.error_message,
+            user_id,
         )
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_error)?;
+        require_affected(result.rows_affected(), "backup job")?;
 
         Ok(())
     }
@@ -466,9 +478,11 @@ impl BackupJobRepo for PgBackupJobRepo {
         self.fail_interrupted_jobs(user_id, job_ids).await
     }
 
+    /// Records the local files a cleanup deleted on one of the caller's jobs and adds
+    /// them to the job's totals, all in one transaction.
     async fn log_cleanup_files(
         &self,
-        _user_id: Uuid,
+        user_id: Uuid,
         req: LogCleanupFilesRequest,
     ) -> CoreResult<()> {
         if req.files.is_empty() {
@@ -477,6 +491,27 @@ impl BackupJobRepo for PgBackupJobRepo {
 
         let files_deleted = req.files.len() as i64;
         let bytes_freed: i64 = req.files.iter().map(|f| f.size).sum();
+
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+
+        // Update the caller's job first: it both checks ownership (nothing is
+        // written for another user's or an unknown job) and locks the row.
+        let result = sqlx::query!(
+            r#"
+            UPDATE backup_jobs
+            SET cleanup_files_deleted = cleanup_files_deleted + $2,
+                cleanup_bytes_freed   = cleanup_bytes_freed   + $3
+            WHERE id = $1 AND user_id = $4
+            "#,
+            req.job_id,
+            files_deleted as i32,
+            bytes_freed,
+            user_id,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        require_affected(result.rows_affected(), "backup job")?;
 
         for file in &req.files {
             let id = Uuid::now_v7();
@@ -492,25 +527,12 @@ impl BackupJobRepo for PgBackupJobRepo {
                 file.blind_index,
                 file.size,
             )
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;
         }
 
-        sqlx::query!(
-            r#"
-            UPDATE backup_jobs
-            SET cleanup_files_deleted = cleanup_files_deleted + $2,
-                cleanup_bytes_freed   = cleanup_bytes_freed   + $3
-            WHERE id = $1
-            "#,
-            req.job_id,
-            files_deleted as i32,
-            bytes_freed,
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_error)?;
+        tx.commit().await.map_err(map_sqlx_error)?;
 
         Ok(())
     }

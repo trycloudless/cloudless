@@ -4323,3 +4323,229 @@ async fn e2e_concurrent_devices_stale_backup_cleanup_is_per_device() {
 
     println!("Per-device stale backup cleanup test PASSED ✓");
 }
+
+/// Backup job writes check ownership: each write is refused for another user's job
+/// (or config, or job file) and still works for the owner.
+///
+/// Two users, each with one device and one backup config (the free tier allows
+/// that, so this runs against the default `BILLING_MODE=enforce` server). The owner
+/// starts a job and adds one file to it; the other user then tries every backup job
+/// write on those ids.
+///
+/// | Step | Other user tries | Expected |
+/// |---|---|---|
+/// | 1 | create a job on the owner's config | NotFound; the other user has no job |
+/// | 2 | add a file to the owner's job | NotFound; the job still has one file |
+/// | 3 | complete the owner's job file | NotFound; the file is still 'uploading' with 0 bytes |
+/// | 4 | complete the owner's job | NotFound; the job is still 'running' |
+/// | 5 | log cleanup files on the owner's job | NotFound |
+/// | 6 | owner does steps 2-5 itself, and repeats the completions | Each succeeds (a retried completion is not refused) |
+///
+/// Cleanup totals are not readable through the API, so step 5 checks the refusal
+/// only; the server writes nothing before the ownership check fails.
+/// No S3 needed: storage is a local folder and no file is uploaded.
+#[tokio::test]
+async fn e2e_backup_job_writes_check_ownership() {
+    use api_types::{
+        backup_job::{
+            CleanupFileEntry, CompleteBackupJobFileRequest, CompleteBackupJobRequest,
+            CreateBackupJobFileRequest, CreateBackupJobRequest, GetBackupJobDetailRequest,
+            ListBackupJobsRequest, LogCleanupFilesRequest,
+        },
+        error::ApiError,
+    };
+    use cloudless_core::ports::api::{
+        ApiClientError, ApiResult, backup_job_api_port::BackupJobApiPort,
+    };
+
+    /// Asserts that a write was refused with the not-found error other endpoints use.
+    fn assert_not_found<T: std::fmt::Debug>(result: ApiResult<T>, what: &str) {
+        assert!(
+            matches!(result, Err(ApiClientError::Api(ApiError::NotFound { .. }))),
+            "{what}: another user's write must be NotFound, got {result:?}"
+        );
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    // ── Two users, one device and one backup config each ──────────────────────
+    let dirs: Vec<TempDir> = (0..6).map(|_| TempDir::new().expect("temp dir")).collect();
+    let mut envs = Vec::new();
+    let mut configs = Vec::new();
+    for (i, label) in ["job_owner", "job_other"].into_iter().enumerate() {
+        let (index_dir, storage_dir, source_dir) =
+            (&dirs[i * 3], &dirs[i * 3 + 1], &dirs[i * 3 + 2]);
+        let env = AppEnv::new(
+            api_base_url(),
+            SqliteLocalIndex::open(&index_dir.path().join(".cloudless_index.db"))
+                .await
+                .expect("SQLite index"),
+        );
+        let (dek, keys, device) = setup_e2e_user_dek_and_device(&env, label).await;
+        let config = register_storage_and_create_backup_config(
+            &env,
+            &dek,
+            &keys,
+            device,
+            &source_dir.path().to_string_lossy(),
+            &format!("E2E {label} Storage"),
+            RemoteStorageType::LocalFilesystem,
+            RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+                root_path: storage_dir.path().to_string_lossy().to_string(),
+            }),
+        )
+        .await;
+        envs.push(env);
+        configs.push(config);
+    }
+    let (owner, other) = (envs[0].backup_job_api(), envs[1].backup_job_api());
+    let owner_config = configs[0];
+
+    // The owner's running job with one file being uploaded.
+    let job_id = owner
+        .create_job(CreateBackupJobRequest {
+            backup_config_id: owner_config,
+            started_at: chrono::Utc::now(),
+        })
+        .await
+        .expect("owner creates a job")
+        .id;
+    let new_file = |job_id: Uuid| CreateBackupJobFileRequest {
+        job_id,
+        encrypted_name: vec![1; 32],
+        name_nonce: vec![2; 12],
+        blind_index: vec![3; 32],
+        original_size: 100,
+    };
+    let file_id = owner
+        .create_job_file(new_file(job_id))
+        .await
+        .expect("owner adds a file")
+        .id;
+    let complete_file = |status: &str| CompleteBackupJobFileRequest {
+        id: file_id,
+        uploaded_size: 60,
+        deduplicated_size: 40,
+        total_chunks: 1,
+        deduplicated_chunks: 0,
+        status: status.to_string(),
+        error_message: None,
+    };
+    let complete_job = |status: &str| CompleteBackupJobRequest {
+        id: job_id,
+        status: status.to_string(),
+        error_message: None,
+    };
+    let cleanup = || LogCleanupFilesRequest {
+        job_id,
+        files: vec![CleanupFileEntry {
+            encrypted_name: vec![4; 32],
+            name_nonce: vec![5; 12],
+            blind_index: vec![6; 32],
+            size: 100,
+        }],
+    };
+    // The owner's view of the job: status and its files.
+    let owner_detail = || async {
+        owner
+            .get_job_detail(GetBackupJobDetailRequest { id: job_id })
+            .await
+            .expect("owner reads the job")
+            .job
+    };
+
+    // ── 1-5. The other user is refused everywhere, and nothing changes ────────
+    assert_not_found(
+        other
+            .create_job(CreateBackupJobRequest {
+                backup_config_id: owner_config,
+                started_at: chrono::Utc::now(),
+            })
+            .await,
+        "create job on another user's config",
+    );
+    let other_jobs = other
+        .list_jobs(ListBackupJobsRequest {
+            page: 1,
+            page_size: 10,
+        })
+        .await
+        .expect("other user lists jobs");
+    assert_eq!(other_jobs.total_count, 0, "no job was created");
+
+    assert_not_found(
+        other.create_job_file(new_file(job_id)).await,
+        "create job file",
+    );
+    assert_not_found(
+        other.complete_job_file(complete_file("completed")).await,
+        "complete job file",
+    );
+    assert_not_found(
+        other.complete_job(complete_job("completed")).await,
+        "complete job",
+    );
+    assert_not_found(
+        other.log_cleanup_files(cleanup()).await,
+        "log cleanup files",
+    );
+
+    let job = owner_detail().await;
+    assert_eq!(job.status, "running", "the job was not completed");
+    assert_eq!(job.files.len(), 1, "no file was added");
+    assert_eq!(
+        job.files[0].status, "uploading",
+        "the file was not completed"
+    );
+    assert_eq!(job.files[0].uploaded_size, 0);
+
+    // ── 6. The owner's own writes work, and retried completions too ──────────
+    owner
+        .create_job_file(new_file(job_id))
+        .await
+        .expect("owner adds a second file");
+    for attempt in 1..=2 {
+        owner
+            .complete_job_file(complete_file("completed"))
+            .await
+            .unwrap_or_else(|e| panic!("owner completes the file (attempt {attempt}): {e:?}"));
+    }
+    owner
+        .log_cleanup_files(cleanup())
+        .await
+        .expect("owner logs cleanup files");
+    for attempt in 1..=2 {
+        owner
+            .complete_job(complete_job("completed"))
+            .await
+            .unwrap_or_else(|e| panic!("owner completes the job (attempt {attempt}): {e:?}"));
+    }
+    let job = owner_detail().await;
+    assert_eq!(job.status, "completed");
+    assert_eq!(job.files.len(), 2);
+    let file = job
+        .files
+        .iter()
+        .find(|f| f.id == file_id)
+        .expect("first file listed");
+    assert_eq!(file.status, "completed");
+    assert_eq!(file.uploaded_size, 60);
+
+    // An id that exists nowhere is NotFound for the owner too, not a silent success.
+    assert_not_found(
+        owner
+            .complete_job(CompleteBackupJobRequest {
+                id: Uuid::now_v7(),
+                status: "completed".to_string(),
+                error_message: None,
+            })
+            .await,
+        "complete an unknown job",
+    );
+
+    println!("Backup job ownership test PASSED ✓");
+}

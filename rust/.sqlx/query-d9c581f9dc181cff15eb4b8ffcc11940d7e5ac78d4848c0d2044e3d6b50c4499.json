@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO backup_job_files (id, job_id, encrypted_name, name_nonce, blind_index, original_size, status)\n            SELECT $1, $2, $3, $4, $5, $6, 'uploading'\n            WHERE EXISTS (SELECT 1 FROM backup_jobs WHERE id = $2 AND user_id = $7)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Bytea",
+        "Bytea",
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d9c581f9dc181cff15eb4b8ffcc11940d7e5ac78d4848c0d2044e3d6b50c4499"
+}

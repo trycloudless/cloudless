@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::{
     core::{CoreError, CoreResult, ports::RestoreJobRepo},
-    infra::psql::map_sqlx_error,
+    infra::psql::{map_sqlx_error, require_affected},
 };
 
 #[derive(Clone)]
@@ -55,19 +55,6 @@ impl PgRestoreJobRepo {
                 original_size: f.original_size,
             })
             .collect())
-    }
-}
-
-/// Turns "the UPDATE/INSERT matched no row" into NotFound.
-///
-/// Why: restore job and job-file writes are filtered by the authenticated user, so a
-/// zero row count means the id doesn't exist *or belongs to someone else*. Both must
-/// fail loudly; silently succeeding would hide lost progress or an ownership attack.
-fn require_affected(rows_affected: u64, what: &str) -> CoreResult<()> {
-    if rows_affected == 0 {
-        Err(CoreError::not_found(format!("{what} not found")))
-    } else {
-        Ok(())
     }
 }
 
@@ -518,25 +505,5 @@ impl RestoreJobRepo for PgRestoreJobRepo {
         Ok(ResumeRestoreJobResponse {
             job: ResumableRestoreJob { job, pending_files },
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A write that matched a row succeeds.
-    #[test]
-    fn require_affected_ok_when_a_row_matched() {
-        assert!(require_affected(1, "restore job").is_ok());
-    }
-
-    /// A write that matched nothing (unknown id, or another user's job) is NotFound,
-    /// never a silent success.
-    #[test]
-    fn require_affected_not_found_when_nothing_matched() {
-        let err = require_affected(0, "restore job file").expect_err("must fail");
-        assert!(matches!(err, CoreError::NotFound { .. }), "got {err:?}");
-        assert!(err.to_string().contains("restore job file not found"));
     }
 }
