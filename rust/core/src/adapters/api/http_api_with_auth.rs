@@ -223,10 +223,30 @@ impl HttpApi {
         Ok(())
     }
 
+    /// Sends an authenticated request and parses the JSON body. A non-success
+    /// response is decoded as an [`ApiError`].
     pub async fn send_with_auth<T: DeserializeOwned>(
         &self,
         request: RequestBuilder,
     ) -> ApiResult<T> {
+        let res = self.send_with_auth_response(request).await?;
+        if res.status().is_success() {
+            return Self::parse_response(res).await;
+        }
+        let api_err = res.json::<ApiError>().await?;
+        Err(ApiClientError::Api(api_err))
+    }
+
+    /// Sends an authenticated request and returns the raw response, success or not.
+    ///
+    /// Refreshes the token first if it is about to expire, and on a 401 refreshes and
+    /// retries once. Adapters that need to look at the status code themselves (for
+    /// example to tell an old server's missing endpoint from a real "not found") use
+    /// this; everything else should use [`HttpApi::send_with_auth`].
+    pub async fn send_with_auth_response(
+        &self,
+        request: RequestBuilder,
+    ) -> ApiResult<reqwest::Response> {
         self.refresh_if_expiring_soon().await?;
 
         let tokens = self
@@ -238,9 +258,6 @@ impl HttpApi {
         let retry_request = request.try_clone();
 
         let res = request.bearer_auth(&tokens.access_token).send().await?;
-        if res.status().is_success() {
-            return Self::parse_response(res).await;
-        }
 
         // On 401, attempt token refresh and retry once
         if res.status() == reqwest::StatusCode::UNAUTHORIZED
@@ -252,23 +269,19 @@ impl HttpApi {
                 .get_tokens()
                 .await
                 .ok_or_else(|| ApiClientError::InvalidUrl("Not authenticated".to_string()))?;
-            let res = retry.bearer_auth(&new_tokens.access_token).send().await?;
-            if res.status().is_success() {
-                return Self::parse_response(res).await;
-            }
-            let api_err = res.json::<ApiError>().await?;
-            return Err(ApiClientError::Api(api_err));
+            return Ok(retry.bearer_auth(&new_tokens.access_token).send().await?);
         }
 
-        let api_err = res.json::<ApiError>().await?;
-        Err(ApiClientError::Api(api_err))
+        Ok(res)
     }
 
     /// Parses a successful HTTP response body as JSON.
     ///
     /// Handles empty response bodies (e.g. from endpoints returning `()`) by
     /// deserializing from `"null"` instead of the empty string.
-    async fn parse_response<T: DeserializeOwned>(res: reqwest::Response) -> ApiResult<T> {
+    pub(crate) async fn parse_response<T: DeserializeOwned>(
+        res: reqwest::Response,
+    ) -> ApiResult<T> {
         let body = res.bytes().await?;
         if body.is_empty() {
             return serde_json::from_str("null").map_err(|e| {

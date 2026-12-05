@@ -8,17 +8,21 @@ use api_types::{
         UpdateExclusionConfigResponse,
     },
     local_device::{
-        CreateLocalDeviceRequest, CreateLocalDeviceResponse, GetLocalDeviceByPhysicalIdRequest,
-        GetLocalDeviceByPhysicalIdResponse, GetOrCreateLocalDeviceRequest,
-        GetOrCreateLocalDeviceResponse, ListAllDevicesResponse, ListDevicesByPlatformRequest,
-        ListDevicesByPlatformResponse,
+        CreateLocalDeviceRequest, CreateLocalDeviceResponse, DeviceSummary,
+        GetLocalDeviceByPhysicalIdRequest, GetLocalDeviceByPhysicalIdResponse,
+        GetOrCreateLocalDeviceRequest, GetOrCreateLocalDeviceResponse, ListAllDevicesResponse,
+        ListDevicesByPlatformRequest, ListDevicesByPlatformResponse, ReplaceLocalDeviceRequest,
+        ReplaceLocalDeviceResponse,
     },
     remote_storage::{
         CreateRemoteStorageRequest, CreateRemoteStorageResponse, ListRemoteStoragesResponse,
     },
+    subscription::TierLimits,
 };
 
+use chrono::{DateTime, Utc};
 use tracing::{debug, info};
+use uuid::Uuid;
 
 use crate::{
     applications::config::env::ConfigEnv,
@@ -156,6 +160,93 @@ pub async fn list_all_devices<E: ConfigEnv>(env: &E) -> AppResult<ListAllDevices
     let response = local_device_api.list_all().await?;
     debug!(count = response.devices.len(), "Listed all devices");
     Ok(response)
+}
+
+/// Replaces the computer `request.replaced_device_id` with this one (DEV-1).
+///
+/// The server retires the old device (its backups stay restorable, it can't back up
+/// any more), pauses its folders and registers this machine, all in one transaction.
+/// Safe to retry: the same request returns the same response.
+///
+/// Errors: `Conflict` for the 30-day cooldown on limited plans, an already-replaced
+/// device or this machine already being an active device; `NotFound` when the old
+/// device isn't the user's; `Validation` when the server is too old to replace.
+pub async fn replace_local_device<E: ConfigEnv>(
+    env: &E,
+    request: ReplaceLocalDeviceRequest,
+) -> AppResult<ReplaceLocalDeviceResponse> {
+    let replaced_device_id = request.replaced_device_id;
+    let response = env.local_device_api().replace(request).await?;
+    info!(
+        device_id = %response.device.id,
+        replaced_device_id = %replaced_device_id,
+        was_created = response.device.was_created,
+        "Computer replaced"
+    );
+    Ok(response)
+}
+
+/// What the desktop app should do with this machine after unlock (DEV-1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceStep {
+    /// This machine is an active device: carry on as usual.
+    Proceed(GetLocalDeviceByPhysicalIdResponse),
+    /// No devices on the account yet: register this machine as a new device.
+    RegisterNew,
+    /// There is room for another device, but the account already has some: ask
+    /// whether this is an extra computer or replaces one of `replaceable`.
+    ChooseNewOrReplace { replaceable: Vec<DeviceSummary> },
+    /// The plan's device limit is reached: the only way to back up this machine is to
+    /// replace one of `replaceable` (restoring works either way).
+    MustReplace { replaceable: Vec<DeviceSummary> },
+    /// This machine was replaced by another computer: restore only, no backups.
+    Retired {
+        replaced_by: Option<Uuid>,
+        retired_at: DateTime<Utc>,
+    },
+}
+
+/// Decides the [`DeviceStep`] for this machine. Pure, so the UI stays dumb and every
+/// branch is unit-tested.
+///
+/// * `this_machine`: the device row for this machine's `machine_uid`, if any.
+/// * `devices`: every device on the account (`list_all`, which includes retired
+///   ones; they are filtered out here and never offered for replacement).
+/// * `limits`: the effective plan limits (`max_devices: None` = unlimited, e.g.
+///   self-hosted).
+pub fn decide_device_step(
+    this_machine: Option<GetLocalDeviceByPhysicalIdResponse>,
+    devices: &[DeviceSummary],
+    limits: &TierLimits,
+) -> DeviceStep {
+    if let Some(device) = this_machine {
+        return match device.retired_at {
+            Some(retired_at) => DeviceStep::Retired {
+                replaced_by: device.replaced_by_device_id,
+                retired_at,
+            },
+            None => DeviceStep::Proceed(device),
+        };
+    }
+
+    let replaceable: Vec<DeviceSummary> = devices
+        .iter()
+        .filter(|d| d.retired_at.is_none())
+        .cloned()
+        .collect();
+    if replaceable.is_empty() {
+        return DeviceStep::RegisterNew;
+    }
+    // usize -> u64 never truncates on supported targets; saturate just in case.
+    let active = u64::try_from(replaceable.len()).unwrap_or(u64::MAX);
+    let full = limits
+        .max_devices
+        .is_some_and(|max| active >= u64::from(max));
+    if full {
+        DeviceStep::MustReplace { replaceable }
+    } else {
+        DeviceStep::ChooseNewOrReplace { replaceable }
+    }
 }
 
 pub async fn toggle_backup_config<E: ConfigEnv>(
@@ -313,6 +404,32 @@ mod tests {
                 return Err(ApiClientError::InvalidUrl("list all devices failed".into()));
             }
             Ok(ListAllDevicesResponse { devices: vec![] })
+        }
+
+        async fn replace(
+            &self,
+            req: ReplaceLocalDeviceRequest,
+        ) -> ApiResult<ReplaceLocalDeviceResponse> {
+            if self.should_fail {
+                return Err(ApiClientError::Api(api_types::error::ApiError::Conflict {
+                    message: "cooldown".into(),
+                }));
+            }
+            let now = Utc::now();
+            Ok(ReplaceLocalDeviceResponse {
+                device: GetOrCreateLocalDeviceResponse {
+                    id: Uuid::now_v7(),
+                    physical_device_id: req.physical_device_id,
+                    display_name: req.display_name,
+                    platform: req.platform,
+                    created_at: now,
+                    was_created: true,
+                    retired_at: None,
+                    replaced_by_device_id: None,
+                },
+                replaced_device_id: req.replaced_device_id,
+                replaced_at: now,
+            })
         }
     }
 
@@ -862,5 +979,187 @@ mod tests {
         };
         let result = toggle_backup_config(&env, req).await;
         assert!(result.is_err());
+    }
+
+    // --- Tests: replace_local_device ---
+
+    /// The replace call returns the new device and the id of the computer it replaced.
+    #[tokio::test]
+    async fn test_replace_local_device_success() {
+        let env = MockConfigEnv::new();
+        let old = Uuid::now_v7();
+        let resp = replace_local_device(
+            &env,
+            ReplaceLocalDeviceRequest {
+                replaced_device_id: old,
+                physical_device_id: "new-machine".into(),
+                display_name: Some("New Mac".into()),
+                platform: "macos".into(),
+            },
+        )
+        .await
+        .expect("replace should succeed");
+        assert_eq!(resp.replaced_device_id, old);
+        assert_eq!(resp.device.physical_device_id, "new-machine");
+    }
+
+    /// A server 409 (e.g. the 30-day cooldown) reaches the UI as `AppError::Conflict`
+    /// with the server's message, so it can be shown as is.
+    #[tokio::test]
+    async fn test_replace_local_device_conflict_is_typed() {
+        let env = MockConfigEnv::with_device_failure();
+        let err = replace_local_device(
+            &env,
+            ReplaceLocalDeviceRequest {
+                replaced_device_id: Uuid::now_v7(),
+                physical_device_id: "new-machine".into(),
+                display_name: None,
+                platform: "macos".into(),
+            },
+        )
+        .await
+        .expect_err("mock returns a conflict");
+        assert!(matches!(err, AppError::Conflict { ref message, .. } if message == "cooldown"));
+    }
+
+    // --- Tests: decide_device_step ---
+    //
+    // The desktop app calls this after unlock with: this machine's device row (looked
+    // up by machine_uid), every device on the account, and the plan limits. The table
+    // below is every branch the UI can end up in.
+
+    /// Builds a device row for this machine, active or retired.
+    fn this_machine(retired: bool) -> GetLocalDeviceByPhysicalIdResponse {
+        GetLocalDeviceByPhysicalIdResponse {
+            id: Uuid::now_v7(),
+            physical_device_id: "this-machine".into(),
+            display_name: Some("This Mac".into()),
+            platform: "macos".into(),
+            created_at: Utc::now(),
+            retired_at: retired.then(Utc::now),
+            replaced_by_device_id: retired.then(Uuid::now_v7),
+        }
+    }
+
+    /// Builds an account device summary (another computer), active or retired.
+    fn other_device(name: &str, retired: bool) -> DeviceSummary {
+        DeviceSummary {
+            id: Uuid::now_v7(),
+            physical_device_id: format!("{name}-uid"),
+            display_name: Some(name.into()),
+            platform: "macos".into(),
+            created_at: Utc::now(),
+            retired_at: retired.then(Utc::now),
+            replaced_by_device_id: retired.then(Uuid::now_v7),
+            last_backup_at: None,
+        }
+    }
+
+    /// Plan limits with the given device cap (`None` = unlimited).
+    fn limits(max_devices: Option<u32>) -> TierLimits {
+        TierLimits {
+            max_devices,
+            max_backup_configs: None,
+            auto_backup_enabled: false,
+            metadata_retention_days: None,
+        }
+    }
+
+    /// Known, active machine: carry on, whatever the limit says.
+    #[test]
+    fn decide_known_active_machine_proceeds() {
+        let me = this_machine(false);
+        let step = decide_device_step(
+            Some(me.clone()),
+            &[other_device("Old", false)],
+            &limits(Some(1)),
+        );
+        assert_eq!(step, DeviceStep::Proceed(me));
+    }
+
+    /// Known but retired machine: restore-only, and the UI is told who replaced it.
+    #[test]
+    fn decide_known_retired_machine_is_retired() {
+        let me = this_machine(true);
+        let step = decide_device_step(Some(me.clone()), &[], &limits(Some(1)));
+        match step {
+            DeviceStep::Retired {
+                replaced_by,
+                retired_at,
+            } => {
+                assert_eq!(replaced_by, me.replaced_by_device_id);
+                assert_eq!(Some(retired_at), me.retired_at);
+            }
+            other => panic!("expected Retired, got {other:?}"),
+        }
+    }
+
+    /// Unknown machine on an empty account: just register it.
+    #[test]
+    fn decide_unknown_machine_on_empty_account_registers() {
+        assert_eq!(
+            decide_device_step(None, &[], &limits(Some(1))),
+            DeviceStep::RegisterNew
+        );
+    }
+
+    /// Unknown machine, room for one more (Plus: 3 devices, 1 used): the user picks
+    /// "extra computer" or "replaces X".
+    #[test]
+    fn decide_unknown_machine_with_room_offers_choice() {
+        let old = other_device("Old", false);
+        let step = decide_device_step(None, std::slice::from_ref(&old), &limits(Some(3)));
+        assert_eq!(
+            step,
+            DeviceStep::ChooseNewOrReplace {
+                replaceable: vec![old]
+            }
+        );
+    }
+
+    /// Unknown machine, plan full (Free: 1 device, 1 used): must replace to back up.
+    #[test]
+    fn decide_unknown_machine_when_full_must_replace() {
+        let old = other_device("Old", false);
+        let step = decide_device_step(None, std::slice::from_ref(&old), &limits(Some(1)));
+        assert_eq!(
+            step,
+            DeviceStep::MustReplace {
+                replaceable: vec![old]
+            }
+        );
+    }
+
+    /// Retired devices neither count towards the limit nor are offered for
+    /// replacement: one retired + one active on Free is still "full", and only the
+    /// active one is replaceable.
+    #[test]
+    fn decide_ignores_retired_devices() {
+        let retired = other_device("Older", true);
+        let active = other_device("Old", false);
+        let step = decide_device_step(None, &[retired.clone(), active.clone()], &limits(Some(1)));
+        assert_eq!(
+            step,
+            DeviceStep::MustReplace {
+                replaceable: vec![active]
+            }
+        );
+        // Only retired devices left: nothing to replace, register normally.
+        assert_eq!(
+            decide_device_step(None, &[retired], &limits(Some(1))),
+            DeviceStep::RegisterNew
+        );
+    }
+
+    /// Self-hosted / unlimited plan: never forced to replace, always a choice.
+    #[test]
+    fn decide_unlimited_plan_never_forces_replace() {
+        let devices: Vec<DeviceSummary> = (0..10)
+            .map(|i| other_device(&format!("D{i}"), false))
+            .collect();
+        let step = decide_device_step(None, &devices, &limits(None));
+        assert!(
+            matches!(step, DeviceStep::ChooseNewOrReplace { replaceable } if replaceable.len() == 10)
+        );
     }
 }

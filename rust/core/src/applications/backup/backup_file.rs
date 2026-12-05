@@ -716,6 +716,12 @@ mod tests {
         async fn list_all(&self) -> ApiResult<ListAllDevicesResponse> {
             unimplemented!()
         }
+        async fn replace(
+            &self,
+            _: api_types::local_device::ReplaceLocalDeviceRequest,
+        ) -> ApiResult<api_types::local_device::ReplaceLocalDeviceResponse> {
+            unimplemented!()
+        }
     }
     #[derive(Clone)]
     struct StubRemoteStorageApi;

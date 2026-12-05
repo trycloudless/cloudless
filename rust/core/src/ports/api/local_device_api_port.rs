@@ -2,7 +2,7 @@ use api_types::local_device::{
     CreateLocalDeviceRequest, CreateLocalDeviceResponse, GetLocalDeviceByPhysicalIdRequest,
     GetLocalDeviceByPhysicalIdResponse, GetOrCreateLocalDeviceRequest,
     GetOrCreateLocalDeviceResponse, ListAllDevicesResponse, ListDevicesByPlatformRequest,
-    ListDevicesByPlatformResponse,
+    ListDevicesByPlatformResponse, ReplaceLocalDeviceRequest, ReplaceLocalDeviceResponse,
 };
 use async_trait::async_trait;
 
@@ -31,4 +31,12 @@ pub trait LocalDeviceApiPort: Send + Sync {
     ) -> ApiResult<ListDevicesByPlatformResponse>;
 
     async fn list_all(&self) -> ApiResult<ListAllDevicesResponse>;
+
+    /// Registers this computer as the replacement for `request.replaced_device_id`.
+    /// The old device is retired: it keeps its backups, which stay restorable, but
+    /// can't back up any more. Replaying the same request returns the same response.
+    async fn replace(
+        &self,
+        request: ReplaceLocalDeviceRequest,
+    ) -> ApiResult<ReplaceLocalDeviceResponse>;
 }
