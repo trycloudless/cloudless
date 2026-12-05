@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO security_events (id, user_id, event_type, physical_device_id, ip_address, user_agent)\n            VALUES ($1, $2, $3, $4, NULL, $5)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a7e27d120ff1e8fffdedcde5b28a3e274724bff6117122808df3ce33e3b5afb8"
+}

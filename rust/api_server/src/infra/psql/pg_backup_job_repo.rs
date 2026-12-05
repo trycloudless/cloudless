@@ -11,7 +11,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
-    core::{CoreResult, ports::BackupJobRepo},
+    core::{CoreError, CoreResult, local_device::RETIRED_DEVICE_MESSAGE, ports::BackupJobRepo},
     infra::psql::map_sqlx_error,
 };
 
@@ -35,6 +35,28 @@ impl BackupJobRepo for PgBackupJobRepo {
     ) -> CoreResult<CreateBackupJobResponse> {
         let id = Uuid::now_v7();
 
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+
+        // A replaced (retired) computer can't start backups. FOR SHARE OF ld
+        // serialises with the replace's FOR UPDATE on the device row.
+        let device = sqlx::query!(
+            r#"
+            SELECT ld.retired_at
+            FROM backup_config bc
+            JOIN local_devices ld ON ld.id = bc.local_device_id AND ld.user_id = bc.user_id
+            WHERE bc.id = $1 AND bc.user_id = $2
+            FOR SHARE OF ld
+            "#,
+            req.backup_config_id,
+            user_id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        if device.is_some_and(|d| d.retired_at.is_some()) {
+            return Err(CoreError::conflict(RETIRED_DEVICE_MESSAGE));
+        }
+
         sqlx::query!(
             r#"
             INSERT INTO backup_jobs (id, user_id, backup_config_id, status, started_at)
@@ -45,9 +67,11 @@ impl BackupJobRepo for PgBackupJobRepo {
             req.backup_config_id,
             req.started_at,
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
+
+        tx.commit().await.map_err(map_sqlx_error)?;
 
         Ok(CreateBackupJobResponse { id })
     }

@@ -1,7 +1,7 @@
 use crate::core::{
     CoreError, CoreResult,
     local_device::env::LocalDeviceEnv,
-    ports::LocalDeviceRepo,
+    ports::{LocalDeviceRepo, ReplaceDeviceOutcome},
     subscription::{
         application as sub_app,
         env::{PaymentEnv, SubscriptionEnv},
@@ -12,11 +12,27 @@ use api_types::{
         CreateLocalDeviceRequest, CreateLocalDeviceResponse, GetLocalDeviceByPhysicalIdRequest,
         GetLocalDeviceByPhysicalIdResponse, GetOrCreateLocalDeviceRequest,
         GetOrCreateLocalDeviceResponse, ListAllDevicesResponse, ListDevicesByPlatformRequest,
-        ListDevicesByPlatformResponse,
+        ListDevicesByPlatformResponse, ReplaceLocalDeviceRequest, ReplaceLocalDeviceResponse,
     },
     subscription::TierUsage,
 };
+use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
+
+/// Message of the 409 returned when a new device would exceed the plan's limit.
+/// A 409 with a message (not a bare 403) so every client, old ones included, can
+/// show the real reason (DEV-1, decision D4).
+pub const DEVICE_LIMIT_MESSAGE: &str = "device limit reached for your current plan";
+
+/// On plans with a device limit, at most one replacement per this many days, so a
+/// free account can't be used to back up two computers by swapping back and forth
+/// (DEV-1, decision D2). Plans without a device limit have no cooldown.
+pub const REPLACE_COOLDOWN_DAYS: i64 = 30;
+
+/// Builds the 409 for a new device over the plan limit.
+fn device_limit_error() -> CoreError {
+    CoreError::conflict(DEVICE_LIMIT_MESSAGE)
+}
 
 pub async fn create_local_device<E: LocalDeviceEnv + SubscriptionEnv + PaymentEnv>(
     env: E,
@@ -26,9 +42,7 @@ pub async fn create_local_device<E: LocalDeviceEnv + SubscriptionEnv + PaymentEn
     let limits = sub_app::get_subscription(&env, user_id).await?.limits;
     let count = env.local_device_repo().count_for_user(user_id).await?;
     if !TierUsage::new(limits, count, 0).can_add_device() {
-        return Err(CoreError::forbidden(
-            "device limit reached for your current plan",
-        ));
+        return Err(device_limit_error());
     }
     env.local_device_repo().create(user_id, payload).await
 }
@@ -60,6 +74,8 @@ pub async fn get_or_create<E: LocalDeviceEnv + SubscriptionEnv + PaymentEnv>(
         )
         .await?
     {
+        // A retired (replaced) device is returned as it is: the client sees
+        // retired_at and the server refuses its writes. Never re-created.
         return Ok(GetOrCreateLocalDeviceResponse {
             id: existing.id,
             physical_device_id: existing.physical_device_id,
@@ -67,15 +83,15 @@ pub async fn get_or_create<E: LocalDeviceEnv + SubscriptionEnv + PaymentEnv>(
             platform: existing.platform,
             created_at: existing.created_at,
             was_created: false,
+            retired_at: existing.retired_at,
+            replaced_by_device_id: existing.replaced_by_device_id,
         });
     }
     // New device — enforce tier limit before creating.
     let limits = sub_app::get_subscription(&env, user_id).await?.limits;
     let count = env.local_device_repo().count_for_user(user_id).await?;
     if !TierUsage::new(limits, count, 0).can_add_device() {
-        return Err(CoreError::forbidden(
-            "device limit reached for your current plan",
-        ));
+        return Err(device_limit_error());
     }
     let created = env
         .local_device_repo()
@@ -95,7 +111,59 @@ pub async fn get_or_create<E: LocalDeviceEnv + SubscriptionEnv + PaymentEnv>(
         platform: created.platform,
         created_at: created.created_at,
         was_created: true,
+        retired_at: None,
+        replaced_by_device_id: None,
     })
+}
+
+/// Replaces one of the user's computers with this machine (DEV-1).
+///
+/// The old device is retired (never deleted, so its backup history stays and stays
+/// restorable), its folders are paused, and this machine gets its own device: the
+/// two namespaces are never merged. Retrying the same request returns the same
+/// response. On plans with a device limit, at most one replacement per
+/// [`REPLACE_COOLDOWN_DAYS`]; the refusal says when the next one is possible.
+pub async fn replace_device<E: LocalDeviceEnv + SubscriptionEnv + PaymentEnv>(
+    env: E,
+    user_id: Uuid,
+    payload: ReplaceLocalDeviceRequest,
+    user_agent: Option<String>,
+) -> CoreResult<ReplaceLocalDeviceResponse> {
+    // Replacing is a desktop flow: a retry is recognised by this machine's stable id,
+    // which mobile devices (empty id) don't have.
+    if payload.physical_device_id.trim().is_empty() {
+        return Err(CoreError::validation(
+            "replacing a computer needs this computer's device id",
+        ));
+    }
+
+    let limits = sub_app::get_subscription(&env, user_id).await?.limits;
+    let now = Utc::now();
+    let cooldown_since = limits
+        .max_devices
+        .map(|_| now - Duration::days(REPLACE_COOLDOWN_DAYS));
+
+    match env
+        .local_device_repo()
+        .replace(user_id, &payload, cooldown_since, user_agent)
+        .await?
+    {
+        ReplaceDeviceOutcome::Done(response) => Ok(response),
+        ReplaceDeviceOutcome::CooldownActive { last_replaced_at } => {
+            Err(cooldown_error(last_replaced_at))
+        }
+    }
+}
+
+/// Builds the 409 for a replace inside the cooldown window, naming the first day
+/// the next replacement is allowed.
+fn cooldown_error(last_replaced_at: DateTime<Utc>) -> CoreError {
+    let next = last_replaced_at + Duration::days(REPLACE_COOLDOWN_DAYS);
+    CoreError::conflict(format!(
+        "a computer was already replaced in the last {REPLACE_COOLDOWN_DAYS} days on your plan; \
+         you can replace a computer again from {}",
+        next.format("%Y-%m-%d")
+    ))
 }
 
 pub async fn list_by_platform<E: LocalDeviceEnv>(
@@ -143,10 +211,22 @@ mod tests {
     /// against reintroducing a field-skipping short-circuit like the original bug).
     type FindMatchingDeviceCall = (Uuid, String, String, Option<String>);
 
+    /// What the mock's `replace` returns. `Done` builds a plausible response from the
+    /// request; `Err` lets tests check that repo errors reach the caller unchanged.
+    #[derive(Clone)]
+    enum MockReplaceBehaviour {
+        Done,
+        Cooldown(chrono::DateTime<Utc>),
+        NotFound,
+    }
+
     struct MockLocalDeviceRepo {
         device_count: u32,
         existing_device: Option<GetLocalDeviceByPhysicalIdResponse>,
         last_find_matching_device_call: Arc<Mutex<Option<FindMatchingDeviceCall>>>,
+        replace_behaviour: MockReplaceBehaviour,
+        /// The `cooldown_since` the application passed to `replace`, if called.
+        last_replace_cooldown: Arc<Mutex<Option<Option<chrono::DateTime<Utc>>>>>,
     }
 
     #[async_trait]
@@ -203,6 +283,38 @@ mod tests {
                 display_name.map(|s| s.to_string()),
             ));
             Ok(self.existing_device.clone())
+        }
+
+        async fn replace(
+            &self,
+            _user_id: Uuid,
+            request: &ReplaceLocalDeviceRequest,
+            cooldown_since: Option<chrono::DateTime<Utc>>,
+            _user_agent: Option<String>,
+        ) -> CoreResult<ReplaceDeviceOutcome> {
+            *self.last_replace_cooldown.lock().unwrap() = Some(cooldown_since);
+            match &self.replace_behaviour {
+                MockReplaceBehaviour::Done => {
+                    Ok(ReplaceDeviceOutcome::Done(ReplaceLocalDeviceResponse {
+                        device: GetOrCreateLocalDeviceResponse {
+                            id: Uuid::now_v7(),
+                            physical_device_id: request.physical_device_id.clone(),
+                            display_name: request.display_name.clone(),
+                            platform: request.platform.clone(),
+                            created_at: Utc::now(),
+                            was_created: true,
+                            retired_at: None,
+                            replaced_by_device_id: None,
+                        },
+                        replaced_device_id: request.replaced_device_id,
+                        replaced_at: Utc::now(),
+                    }))
+                }
+                MockReplaceBehaviour::Cooldown(at) => Ok(ReplaceDeviceOutcome::CooldownActive {
+                    last_replaced_at: *at,
+                }),
+                MockReplaceBehaviour::NotFound => Err(CoreError::not_found("device")),
+            }
         }
     }
 
@@ -422,6 +534,8 @@ mod tests {
                 device_count,
                 existing_device: None,
                 last_find_matching_device_call: Arc::new(Mutex::new(None)),
+                replace_behaviour: MockReplaceBehaviour::Done,
+                last_replace_cooldown: Arc::new(Mutex::new(None)),
             },
             subscription_repo: MockSubscriptionRepo {
                 tier_limits: limits,
@@ -439,6 +553,8 @@ mod tests {
                 device_count,
                 existing_device: Some(existing),
                 last_find_matching_device_call: Arc::new(Mutex::new(None)),
+                replace_behaviour: MockReplaceBehaviour::Done,
+                last_replace_cooldown: Arc::new(Mutex::new(None)),
             },
             subscription_repo: MockSubscriptionRepo {
                 tier_limits: limits,
@@ -453,6 +569,8 @@ mod tests {
             display_name: Some("MacBook Pro".into()),
             platform: "macos".into(),
             created_at: Utc::now(),
+            retired_at: None,
+            replaced_by_device_id: None,
         }
     }
 
@@ -487,11 +605,12 @@ mod tests {
     #[tokio::test]
     async fn test_create_device_at_limit_is_rejected() {
         // Free tier allows 1 device; 1 already registered → should be rejected.
+        // A 409 Conflict with the reason (DEV-1, D4), not a bare 403.
         let env = make_env(1, free_limits());
         let err = create_local_device(env, Uuid::now_v7(), create_req())
             .await
             .unwrap_err();
-        assert!(matches!(err, CoreError::Forbidden { .. }));
+        assert_device_limit_conflict(err);
     }
 
     #[tokio::test]
@@ -532,11 +651,12 @@ mod tests {
     async fn test_get_or_create_new_device_at_limit_is_rejected() {
         // No existing device (find_matching_device returns None); free tier is
         // already at 1/1 → limit check should block the creation.
+        // A 409 Conflict with the reason (DEV-1, D4), not a bare 403.
         let env = make_env(1, free_limits());
         let err = get_or_create(env, Uuid::now_v7(), get_or_create_req())
             .await
             .unwrap_err();
-        assert!(matches!(err, CoreError::Forbidden { .. }));
+        assert_device_limit_conflict(err);
     }
 
     #[tokio::test]
@@ -557,6 +677,8 @@ mod tests {
                 device_count: 0,
                 existing_device: None,
                 last_find_matching_device_call: call_log.clone(),
+                replace_behaviour: MockReplaceBehaviour::Done,
+                last_replace_cooldown: Arc::new(Mutex::new(None)),
             },
             subscription_repo: MockSubscriptionRepo {
                 tier_limits: free_limits(),
@@ -600,5 +722,150 @@ mod tests {
         let result = get_or_create(env, Uuid::now_v7(), req).await;
         assert!(result.is_ok());
         assert!(result.unwrap().was_created);
+    }
+
+    /// Asserts the error is the device-limit 409 and carries its message, which old
+    /// clients show to the user as is.
+    fn assert_device_limit_conflict(err: CoreError) {
+        match err {
+            CoreError::Conflict { message, .. } => assert_eq!(message, DEVICE_LIMIT_MESSAGE),
+            other => panic!("expected device-limit Conflict, got {other:?}"),
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // get_or_create on a replaced computer
+    // ---------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_get_or_create_returns_retired_device_unchanged() {
+        // A replaced computer comes back and calls get-or-create with its own
+        // machine id. It must get its *own* (retired) row back with retired_at set,
+        // never a fresh device, and the limit must not even be consulted (1/1 here).
+        let mut retired = dummy_existing_device();
+        let replacement_id = Uuid::now_v7();
+        retired.retired_at = Some(Utc::now());
+        retired.replaced_by_device_id = Some(replacement_id);
+        let env = make_env_with_existing(1, free_limits(), retired.clone());
+
+        let resp = get_or_create(env, Uuid::now_v7(), get_or_create_req())
+            .await
+            .expect("a known machine is always returned");
+        assert_eq!(resp.id, retired.id);
+        assert!(!resp.was_created);
+        assert_eq!(resp.retired_at, retired.retired_at);
+        assert_eq!(resp.replaced_by_device_id, Some(replacement_id));
+    }
+
+    // ---------------------------------------------------------------------------
+    // replace_device tests
+    // ---------------------------------------------------------------------------
+
+    fn replace_req() -> ReplaceLocalDeviceRequest {
+        ReplaceLocalDeviceRequest {
+            replaced_device_id: Uuid::now_v7(),
+            physical_device_id: "mac-new".into(),
+            display_name: Some("New Mac".into()),
+            platform: "macos".into(),
+        }
+    }
+
+    fn make_replace_env(limits: TierLimits, behaviour: MockReplaceBehaviour) -> MockDeviceEnv {
+        let mut env = make_env(1, limits);
+        env.device_repo.replace_behaviour = behaviour;
+        env
+    }
+
+    #[tokio::test]
+    async fn test_replace_succeeds_on_free_plan_at_device_limit() {
+        // The whole point of DEV-1: a free user (1/1 devices) on a new computer can
+        // replace the old one. The device limit is not checked for a replace (the
+        // active count stays the same), and the response names the old device.
+        let env = make_replace_env(free_limits(), MockReplaceBehaviour::Done);
+        let req = replace_req();
+        let resp = replace_device(env, Uuid::now_v7(), req.clone(), None)
+            .await
+            .expect("replace at the limit must succeed");
+        assert_eq!(resp.replaced_device_id, req.replaced_device_id);
+        assert_eq!(resp.device.physical_device_id, "mac-new");
+    }
+
+    #[tokio::test]
+    async fn test_replace_on_capped_plan_passes_30_day_cooldown_window() {
+        // Free has max_devices = Some(1) → the repo must be asked to enforce a
+        // cooldown starting REPLACE_COOLDOWN_DAYS ago (D2).
+        let env = make_replace_env(free_limits(), MockReplaceBehaviour::Done);
+        let cooldown_log = env.device_repo.last_replace_cooldown.clone();
+        let before = Utc::now();
+        replace_device(env, Uuid::now_v7(), replace_req(), None)
+            .await
+            .expect("replace succeeds");
+        let since = cooldown_log
+            .lock()
+            .unwrap()
+            .expect("replace was called")
+            .expect("capped plan must pass a cooldown");
+        let expected = before - Duration::days(REPLACE_COOLDOWN_DAYS);
+        let drift = (since - expected).num_seconds().abs();
+        assert!(drift < 5, "cooldown window off by {drift}s");
+    }
+
+    #[tokio::test]
+    async fn test_replace_on_unlimited_plan_has_no_cooldown() {
+        // Pro (and self-hosted) have no device limit, so no cooldown either.
+        let env = make_replace_env(unlimited_limits(), MockReplaceBehaviour::Done);
+        let cooldown_log = env.device_repo.last_replace_cooldown.clone();
+        replace_device(env, Uuid::now_v7(), replace_req(), None)
+            .await
+            .expect("replace succeeds");
+        assert_eq!(*cooldown_log.lock().unwrap(), Some(None));
+    }
+
+    #[tokio::test]
+    async fn test_replace_inside_cooldown_is_conflict_with_next_date() {
+        // The repo found a replacement 10 days ago. The user gets a 409 that says
+        // from which day the next replacement is possible (last + 30 days).
+        let last = Utc::now() - Duration::days(10);
+        let env = make_replace_env(free_limits(), MockReplaceBehaviour::Cooldown(last));
+        let err = replace_device(env, Uuid::now_v7(), replace_req(), None)
+            .await
+            .unwrap_err();
+        let next = (last + Duration::days(REPLACE_COOLDOWN_DAYS))
+            .format("%Y-%m-%d")
+            .to_string();
+        match err {
+            CoreError::Conflict { message, .. } => {
+                assert!(message.contains(&next), "message {message:?} lacks {next}")
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_replace_device_of_another_user_is_not_found() {
+        // The repo looks the old device up by (id, user_id); another user's device
+        // is simply not found, and that must reach the caller unchanged.
+        let env = make_replace_env(free_limits(), MockReplaceBehaviour::NotFound);
+        let err = replace_device(env, Uuid::now_v7(), replace_req(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::NotFound { .. }), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn test_replace_without_physical_device_id_is_rejected_before_repo() {
+        // Mobile devices have no stable id; a replace needs one to recognise retries.
+        let env = make_replace_env(free_limits(), MockReplaceBehaviour::Done);
+        let cooldown_log = env.device_repo.last_replace_cooldown.clone();
+        let mut req = replace_req();
+        req.physical_device_id = "  ".into();
+        let err = replace_device(env, Uuid::now_v7(), req, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Validation { .. }), "got {err:?}");
+        assert!(
+            cooldown_log.lock().unwrap().is_none(),
+            "repo must not be called"
+        );
     }
 }

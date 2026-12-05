@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                SELECT ld.retired_at\n                FROM backup_config bc\n                JOIN local_devices ld\n                  ON ld.id = bc.local_device_id AND ld.user_id = bc.user_id\n                WHERE bc.id = $1 AND bc.user_id = $2\n                FOR SHARE OF ld\n                ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "retired_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "9d4df563b1c76f4611bd4e21672ffe8a7c9d549ef89783a8881b49131f834fdd"
+}

@@ -622,6 +622,9 @@ pub async fn resolve_mobile_device(
                     display_name: device.display_name,
                     platform: device.platform,
                     created_at: device.created_at,
+                    retired_at: device.retired_at,
+                    replaced_by_device_id: device.replaced_by_device_id,
+                    last_backup_at: None,
                 },
             });
         }

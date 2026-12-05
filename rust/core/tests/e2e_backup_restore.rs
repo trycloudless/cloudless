@@ -2083,9 +2083,11 @@ async fn test_backup_resumption() {
 ///
 /// All new users are free-tier (max 1 device, max 1 backup config). This test
 /// checks that:
-/// - Registering a second device returns a `PermissionDenied` error (HTTP 403).
+/// - Registering a second device returns a `Conflict` error (HTTP 409) carrying the
+///   "device limit reached" message (it was a message-less 403 before DEV-1).
 /// - Re-registering the same device by physical_id succeeds (bypasses the limit).
-/// - Creating a second backup config returns `PermissionDenied` (HTTP 403).
+/// - Creating a second backup config returns `Conflict` (HTTP 409) with the
+///   "backup config limit reached" message.
 ///
 /// Requires a running API server at `API_BASE_URL` (defaults to localhost:9099).
 /// Does NOT require S3 credentials.
@@ -2166,8 +2168,8 @@ async fn e2e_tier_gate_enforcement() {
     .await
     .expect_err("Second device registration should be rejected at free tier");
     assert!(
-        matches!(device_2_err, AppError::PermissionDenied { .. }),
-        "Expected PermissionDenied, got: {device_2_err:?}"
+        matches!(&device_2_err, AppError::Conflict { message, .. } if message.contains("device limit reached")),
+        "Expected Conflict (409) with the device-limit message, got: {device_2_err:?}"
     );
     println!("  Second device correctly rejected: {device_2_err}");
 
@@ -2241,8 +2243,8 @@ async fn e2e_tier_gate_enforcement() {
         .await
         .expect_err("Second backup config should be rejected at free tier");
     assert!(
-        matches!(config_2_err, AppError::PermissionDenied { .. }),
-        "Expected PermissionDenied, got: {config_2_err:?}"
+        matches!(&config_2_err, AppError::Conflict { message, .. } if message.contains("backup config limit reached")),
+        "Expected Conflict (409) with the config-limit message, got: {config_2_err:?}"
     );
     println!("  Second backup config correctly rejected: {config_2_err}");
 

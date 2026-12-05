@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                SELECT MAX(retired_at) AS last_replaced_at\n                FROM local_devices\n                WHERE user_id = $1 AND retired_at IS NOT NULL\n                ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "last_replaced_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "8a34f051e3216bd8ef663d3fc97e97a1e10ed7b22cf671d7bee6ac6181daa4bf"
+}

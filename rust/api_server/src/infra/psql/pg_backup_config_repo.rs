@@ -8,7 +8,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
-    core::{CoreResult, ports::BackupConfigRepo},
+    core::{CoreError, CoreResult, local_device::RETIRED_DEVICE_MESSAGE, ports::BackupConfigRepo},
     infra::psql::{map_ownership_violation, map_sqlx_error},
 };
 
@@ -34,6 +34,30 @@ impl BackupConfigRepo for PgBackupConfigRepo {
         let cleanup_type_json = serde_json::to_value(&config.cleanup_type).map_err(|e| {
             crate::core::CoreError::internal_with_source("Failed to serialize cleanup_type", e)
         })?;
+
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+
+        // A replaced (retired) computer can't get new folders. FOR SHARE serialises
+        // with the replace's FOR UPDATE on the device row. A device that doesn't
+        // exist or isn't the user's falls through to the composite FK below, which
+        // keeps reporting it as an ownership violation.
+        let device = sqlx::query!(
+            r#"
+            SELECT retired_at
+            FROM local_devices
+            WHERE id = $1 AND user_id = $2
+            FOR SHARE
+            "#,
+            config.local_device_id,
+            user_id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        if device.is_some_and(|d| d.retired_at.is_some()) {
+            return Err(CoreError::conflict(RETIRED_DEVICE_MESSAGE));
+        }
+
         let row = sqlx::query!(
             r#"
             INSERT INTO backup_config (id, user_id, storage_id, local_device_id, encrypted_source_dir, source_dir_nonce, source_dir_blind_index, display_name, cleanup_type, encrypted_exclusion_config, exclusion_config_nonce)
@@ -52,9 +76,11 @@ impl BackupConfigRepo for PgBackupConfigRepo {
             config.encrypted_exclusion_config as Option<Vec<u8>>,
             config.exclusion_config_nonce as Option<Vec<u8>>,
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(map_ownership_violation)?;
+
+        tx.commit().await.map_err(map_sqlx_error)?;
 
         Ok(CreateBackupConfigResponse { id: row.id })
     }
@@ -242,6 +268,32 @@ impl BackupConfigRepo for PgBackupConfigRepo {
         id: Uuid,
         is_active: bool,
     ) -> CoreResult<ToggleBackupConfigResponse> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+
+        // Re-enabling a folder of a replaced (retired) computer is refused: it can't
+        // back up any more. Pausing is always allowed. FOR SHARE OF ld serialises
+        // with the replace's FOR UPDATE on the device row.
+        if is_active {
+            let device = sqlx::query!(
+                r#"
+                SELECT ld.retired_at
+                FROM backup_config bc
+                JOIN local_devices ld
+                  ON ld.id = bc.local_device_id AND ld.user_id = bc.user_id
+                WHERE bc.id = $1 AND bc.user_id = $2
+                FOR SHARE OF ld
+                "#,
+                id,
+                user_id
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+            if device.is_some_and(|d| d.retired_at.is_some()) {
+                return Err(CoreError::conflict(RETIRED_DEVICE_MESSAGE));
+            }
+        }
+
         let row = sqlx::query!(
             r#"
             UPDATE backup_config
@@ -253,9 +305,11 @@ impl BackupConfigRepo for PgBackupConfigRepo {
             id,
             user_id
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
+
+        tx.commit().await.map_err(map_sqlx_error)?;
 
         Ok(ToggleBackupConfigResponse {
             id: row.id,
@@ -344,7 +398,12 @@ impl BackupConfigRepo for PgBackupConfigRepo {
 
     async fn count_for_user(&self, user_id: Uuid) -> CoreResult<u32> {
         let row = sqlx::query!(
-            r#"SELECT COUNT(*)::int AS count FROM backup_config WHERE user_id = $1"#,
+            r#"
+            SELECT COUNT(*)::int AS count
+            FROM backup_config bc
+            JOIN local_devices ld ON ld.id = bc.local_device_id AND ld.user_id = bc.user_id
+            WHERE bc.user_id = $1 AND ld.retired_at IS NULL
+            "#,
             user_id
         )
         .fetch_one(&self.pool)

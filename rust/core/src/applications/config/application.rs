@@ -263,6 +263,8 @@ mod tests {
                 display_name: Some("Test Device".into()),
                 platform: "macos".into(),
                 created_at: Utc::now(),
+                retired_at: None,
+                replaced_by_device_id: None,
             })
         }
 
@@ -280,6 +282,8 @@ mod tests {
                 platform: req.platform,
                 created_at: Utc::now(),
                 was_created: true,
+                retired_at: None,
+                replaced_by_device_id: None,
             })
         }
 
@@ -297,6 +301,9 @@ mod tests {
                     display_name: Some("Device 1".into()),
                     platform: req.platform,
                     created_at: Utc::now(),
+                    retired_at: None,
+                    replaced_by_device_id: None,
+                    last_backup_at: None,
                 }],
             })
         }

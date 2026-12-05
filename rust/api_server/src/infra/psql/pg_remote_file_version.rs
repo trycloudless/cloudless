@@ -11,7 +11,9 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
-    core::{CoreError, CoreResult, ports::RemoteFileVersionRepo},
+    core::{
+        CoreError, CoreResult, local_device::RETIRED_DEVICE_MESSAGE, ports::RemoteFileVersionRepo,
+    },
     infra::psql::{fingerprint_request, map_ownership_violation, map_sqlx_error},
 };
 
@@ -85,6 +87,32 @@ impl RemoteFileVersionRepo for PgRemoteFileVersionRepo {
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
+
+        // No new version may land in a replaced (retired) computer's namespace.
+        // Checks both the device named in the request and the config's device, and
+        // locks them FOR SHARE so this serialises with the replace's FOR UPDATE:
+        // once a replace has committed, no version can be created for that device.
+        let devices = sqlx::query!(
+            r#"
+            SELECT d.retired_at
+            FROM local_devices d
+            WHERE d.user_id = $1
+              AND (d.id = $2
+                   OR d.id = (SELECT bc.local_device_id
+                                FROM backup_config bc
+                               WHERE bc.id = $3 AND bc.user_id = $1))
+            FOR SHARE
+            "#,
+            user_id,
+            request.device_id,
+            request.backup_config_id,
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        if devices.iter().any(|d| d.retired_at.is_some()) {
+            return Err(CoreError::conflict(RETIRED_DEVICE_MESSAGE));
+        }
 
         let max_version = sqlx::query!(
             r#"
