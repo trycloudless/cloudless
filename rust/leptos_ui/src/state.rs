@@ -298,6 +298,14 @@ pub struct SessionInfo {
     pub is_first_time_setup: bool,
     /// One-shot banner shown after encryption setup routes to the next setup step.
     pub encryption_ready_banner: bool,
+    /// This computer was replaced by another one (DEV-1): restoring works, backing
+    /// up doesn't. Mirrors the Tauri `restore_only` flag and drives the restore-only
+    /// banner and the disabled backup buttons.
+    pub restore_only: bool,
+    /// What the desktop Device screen shows after unlock (DEV-1): "new computer or
+    /// replace", "must replace" or "this computer was replaced". `None` = the
+    /// first-run registration form of the setup wizard.
+    pub device_step: Option<api_types::local_device::DeviceStep>,
     /// One-shot notice shown on the unlock screen, e.g. when encryption setup found
     /// the account was already set up. The unlock form shows it once and clears it.
     pub unlock_notice: Option<String>,
@@ -664,6 +672,27 @@ pub fn signed_out_session(current: &SessionInfo) -> SessionInfo {
     }
 }
 
+impl SessionInfo {
+    /// Makes `id` this session's device after the desktop device step (DEV-1) and
+    /// closes the step. `restore_only` is true when this computer was replaced
+    /// (browse and restore only); every path that picks the device sets it, so a
+    /// stale value from an earlier unlock never survives.
+    pub fn use_device(
+        &mut self,
+        id: Uuid,
+        physical_device_id: String,
+        display_name: Option<String>,
+        restore_only: bool,
+    ) {
+        self.local_device_id = Some(id);
+        self.physical_device_id = physical_device_id;
+        self.device_display_name = display_name;
+        self.device_registered = true;
+        self.restore_only = restore_only;
+        self.device_step = None;
+    }
+}
+
 /// The signals Lock and Sign out change, captured once while a component is
 /// being created. Event handlers run outside the reactive owner, where
 /// `use_context` can't be relied on, so callers take this up front
@@ -747,6 +776,29 @@ impl SessionControls {
 mod tests {
     use super::*;
 
+    /// DEV-1: picking a device closes the device step and sets restore-only
+    /// exactly as asked, so a replaced computer's flag can't leak into the next
+    /// unlock (or the other way round).
+    #[test]
+    fn use_device_sets_device_and_restore_only_and_closes_step() {
+        let mut session = SessionInfo {
+            restore_only: true,
+            device_step: Some(api_types::local_device::DeviceStep::RegisterNew),
+            ..SessionInfo::default()
+        };
+        let id = Uuid::now_v7();
+        session.use_device(id, "machine-1".into(), Some("Studio".into()), false);
+        assert_eq!(session.local_device_id, Some(id));
+        assert_eq!(session.physical_device_id, "machine-1");
+        assert_eq!(session.device_display_name.as_deref(), Some("Studio"));
+        assert!(session.device_registered);
+        assert!(!session.restore_only);
+        assert!(session.device_step.is_none());
+
+        session.use_device(id, "machine-1".into(), None, true);
+        assert!(session.restore_only);
+    }
+
     /// D8: sign out clears the user but keeps the machine's identity, which the
     /// next login needs and which is only read at start-up.
     #[test]
@@ -765,6 +817,8 @@ mod tests {
         assert_eq!(next.user_id, None);
         assert!(next.user_email.is_empty());
         assert!(!next.storage_configured);
+        assert!(!next.restore_only);
+        assert!(next.device_step.is_none());
     }
 
     /// D5/D6: a cancel and a resumable failure both offer Resume; an integrity

@@ -165,6 +165,31 @@ fn parse_tauri_error(e: JsValue) -> TauriClientError {
     })
 }
 
+/// Returns a masked UUID showing only the first 8 and last 5 characters.
+/// Example: `"019de8d7-…-7ea91"` — safe to display in primary settings views.
+pub fn masked_uuid(id: &uuid::Uuid) -> String {
+    let s = id.to_string();
+    let prefix = &s[..8.min(s.len())];
+    let suffix = s.rsplit('-').next().unwrap_or("");
+    format!("{}-\u{2026}-{}", prefix, suffix)
+}
+
+/// Copies text to clipboard using the Clipboard API.
+pub fn copy_to_clipboard(text: &str) {
+    if let Some(window) = web_sys::window()
+        && let Ok(navigator) =
+            js_sys::Reflect::get(&window, &wasm_bindgen::JsValue::from_str("navigator"))
+        && let Ok(clipboard) =
+            js_sys::Reflect::get(&navigator, &wasm_bindgen::JsValue::from_str("clipboard"))
+    {
+        let _ = js_sys::Reflect::get(&clipboard, &wasm_bindgen::JsValue::from_str("writeText"))
+            .and_then(|write_fn| {
+                let write_fn: js_sys::Function = wasm_bindgen::JsCast::unchecked_into(write_fn);
+                write_fn.call1(&clipboard, &wasm_bindgen::JsValue::from_str(text))
+            });
+    }
+}
+
 /// Mirrors the `DeviceResolutionResult` enum from tauri/src/models.rs.
 /// Used by both DeviceRegistration and UnlockForm to deserialize the
 /// result of the `resolve_mobile_device` Tauri command.

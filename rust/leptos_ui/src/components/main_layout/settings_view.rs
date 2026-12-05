@@ -1,7 +1,9 @@
 use crate::components::common::{
-    TauriClientError, format_bytes, format_local_date, format_local_datetime, read_local_storage,
-    tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args, write_local_storage,
+    TauriClientError, copy_to_clipboard, format_bytes, format_local_date, format_local_datetime,
+    masked_uuid, read_local_storage, tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args,
+    write_local_storage,
 };
+use crate::components::device_card::{DeviceCard, ReplaceComputerDialog, device_name};
 use crate::components::main_layout::checkout_policy_modal::CheckoutPolicyModal;
 use crate::components::recovery_key_flow::RecoveryKeyFlow;
 use crate::components::storage::connection_probe::ConnectionProbeResult;
@@ -21,7 +23,7 @@ use api_types::dashboard::GetDashboardStatsResponse;
 use api_types::encryption::RecoveryKeyMode;
 use api_types::gc::{GcRunStatus, GcRunSummary, GetRetentionSettingsResponse, ListGcRunsResponse};
 use api_types::local_device::{
-    DeviceSummary, GetOrCreateLocalDeviceResponse, ListAllDevicesResponse,
+    DeviceSummary, GetOrCreateLocalDeviceResponse, ListAllDevicesResponse, RETIRED_DEVICE_MESSAGE,
 };
 use api_types::remote_storage::{
     ConnectionProbeReport, CreateRemoteStorageResponse, ListRemoteStoragesResponse,
@@ -35,7 +37,6 @@ use shared_ui::dialog::{ConfirmDialog, Modal};
 use shared_ui::display::{ErrorAlert, LoadError, SuccessAlert};
 use shared_ui::theme;
 use uuid::Uuid;
-use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::wasm_bindgen::JsValue;
 
@@ -55,15 +56,6 @@ async fn sleep_ms(ms: u32) {
         }
     });
     JsFuture::from(promise).await.ok();
-}
-
-/// Returns a masked UUID showing only the first 8 and last 5 characters.
-/// Example: `"019de8d7-…-7ea91"` — safe to display in primary settings views.
-fn masked_uuid(id: &Uuid) -> String {
-    let s = id.to_string();
-    let prefix = &s[..8.min(s.len())];
-    let suffix = s.rsplit('-').next().unwrap_or("");
-    format!("{}-\u{2026}-{}", prefix, suffix)
 }
 
 /// Whether a plan-gated feature can be used, as far as the UI knows (UX-PAY-02).
@@ -481,6 +473,10 @@ async fn load_auto_backup_plan(
 #[component]
 fn AutoBackupSection() -> impl IntoView {
     let (scheduler_state, set_scheduler_state) = use_context::<SchedulerSignal>().unwrap();
+    let (session, _) = use_context::<SessionSignal>().unwrap();
+    // DEV-1: a replaced computer can't back up, so automatic backups can't be
+    // turned on (turning them off still works).
+    let restore_only = Signal::derive(move || session.get().restore_only);
 
     let (loading, set_loading) = signal(true);
     let (saving, set_saving) = signal(false);
@@ -659,6 +655,11 @@ fn AutoBackupSection() -> impl IntoView {
                         <div class="flex items-center justify-between">
                             <div>
                                 <p class="text-sm font-medium" id="auto-backup-switch-label">"Enable automatic backups"</p>
+                                {move || restore_only.get().then(|| view! {
+                                    <p class="text-xs text-text-secondary mt-0.5" data-testid="auto-backup-restore-only">
+                                        {RETIRED_DEVICE_MESSAGE}
+                                    </p>
+                                })}
                                 {(gate == PlanGate::UpgradeRequired).then(|| view! {
                                     <p class="text-xs text-text-secondary mt-0.5">
                                         "Available on Starter and above. "
@@ -709,7 +710,9 @@ fn AutoBackupSection() -> impl IntoView {
                                         }
                                     }
                                     on:click=on_toggle
-                                    disabled=move || is_saving || plan_gate(auto_backup_allowed.get()) == PlanGate::UpgradeRequired
+                                    disabled=move || is_saving
+                                        || plan_gate(auto_backup_allowed.get()) == PlanGate::UpgradeRequired
+                                        || (restore_only.get() && !enabled.get())
                                 >
                                     <span
                                         class=move || if enabled.get() && plan_gate(auto_backup_allowed.get()) != PlanGate::UpgradeRequired {
@@ -2538,7 +2541,7 @@ fn InfrastructureTab() -> impl IntoView {
 
 #[component]
 fn DevicesSection() -> impl IntoView {
-    let (session, _) = use_context::<SessionSignal>().unwrap();
+    let (session, set_session) = use_context::<SessionSignal>().unwrap();
     let (devices, set_devices) = signal(Vec::<DeviceSummary>::new());
     let (loading, set_loading) = signal(true);
     // Why the list failed to load; shown with Retry instead of "No devices
@@ -2565,6 +2568,33 @@ fn DevicesSection() -> impl IntoView {
         });
     };
     load_devices();
+
+    // The device being replaced by this computer (confirmation dialog open).
+    let (confirm, set_confirm) = signal(Option::<DeviceSummary>::None);
+    // This computer keeps its name when it becomes the active one again.
+    let own_name = Signal::derive(move || {
+        let s = session.get();
+        device_name(s.device_display_name.as_deref(), &s.device_platform)
+    });
+    let on_replaced = Callback::new(
+        move |response: api_types::local_device::ReplaceLocalDeviceResponse| {
+            set_confirm.set(None);
+            let device = response.device;
+            set_session.update(|s| {
+                s.use_device(
+                    device.id,
+                    device.physical_device_id,
+                    device.display_name,
+                    false,
+                )
+            });
+            show_toast(
+                shared_ui::display::ToastTone::Success,
+                "This computer is your active computer again.",
+            );
+            load_devices();
+        },
+    );
 
     view! {
         <div class="glass bg-elevation-2 border border-elevation-2-border shadow-elevation-2 rounded-2xl p-6">
@@ -2600,63 +2630,52 @@ fn DevicesSection() -> impl IntoView {
                     b_current.cmp(&a_current)
                 });
 
+                // DEV-1 / D3: a replaced computer can take over from an active one
+                // ("Make this my computer again" from Settings). An active computer
+                // can't replace another (the server refuses), so the button only
+                // appears in restore-only mode.
+                let restore_only = session.get().restore_only;
                 view! {
                     <div class="space-y-2">
                         {list.into_iter().map(|d| {
                             let is_current = d.physical_device_id == physical_device_id;
-                            let name = d.display_name.clone().unwrap_or_else(|| d.physical_device_id.clone());
-                            let created = format_local_date(&d.created_at);
-                            view! {
-                                <div class={if is_current {
-                                    "flex items-center justify-between py-3 px-4 bg-primary-tint border border-primary-glow rounded-xl"
-                                } else {
-                                    "flex items-center justify-between py-3 px-4 bg-bg/30 border border-border rounded-xl"
-                                }}>
-                                    <div class="min-w-0">
-                                        <div class="flex items-center gap-2 flex-wrap">
-                                            <span class="font-medium text-sm">{name}</span>
-                                            {if is_current {
-                                                view! {
-                                                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-success-tint text-success">
-                                                        <span class="w-1.5 h-1.5 rounded-full bg-success"></span>
-                                                        "This device"
-                                                    </span>
-                                                }.into_any()
-                                            } else {
-                                                view! {
-                                                    <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium bg-bg text-text-secondary">
-                                                        "Registered"
-                                                    </span>
-                                                }.into_any()
-                                            }}
-                                        </div>
-                                        <div class="flex items-center gap-1.5 text-xs text-text-secondary mt-0.5">
-                                            <span>{format!("{} \u{00b7} {}", d.platform, masked_uuid(&d.id))}</span>
-                                            {let full_id = d.id.to_string(); view! {
-                                                <button
-                                                    class="text-text-secondary/60 hover:text-text-primary transition-colors"
-                                                    title="Copy full device ID"
-                                                    aria-label="Copy full device ID"
-                                                    on:click=move |_| copy_to_clipboard(&full_id)
-                                                >
-                                                    <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>
-                                                </button>
-                                            }}
-                                        </div>
-                                    </div>
-                                    <div class="text-right flex-shrink-0 ml-3">
-                                        <div class="text-xs text-text-secondary">"Added"</div>
-                                        <div class="text-xs font-medium">{created}</div>
-                                    </div>
-                                </div>
+                            let can_take_over = restore_only && !is_current && d.retired_at.is_none();
+                            if !can_take_over {
+                                return view! { <DeviceCard device=d is_current=is_current /> }.into_any();
                             }
+                            let target = d.clone();
+                            view! {
+                                <DeviceCard device=d is_current=is_current>
+                                    <button
+                                        type="button"
+                                        class="px-3 py-1.5 rounded-xl text-sm font-medium text-text-primary border border-border hover:bg-bg transition-all"
+                                        data-testid="device-replace-with-this"
+                                        on:click=move |_| set_confirm.set(Some(target.clone()))
+                                    >
+                                        "Replace with this computer"
+                                    </button>
+                                </DeviceCard>
+                            }.into_any()
                         }).collect_view()}
                     </div>
                 }.into_any()
             }}
+            {move || confirm.get().map(|device| view! {
+                <ReplaceComputerDialog
+                    replaced=device
+                    display_name=own_name
+                    note=SETTINGS_TAKE_OVER_NOTE
+                    on_replaced=on_replaced
+                    on_cancel=Callback::new(move |_| set_confirm.set(None))
+                />
+            })}
         </div>
     }
 }
+
+/// D5: replacing back from Settings leaves this computer's folders paused.
+const SETTINGS_TAKE_OVER_NOTE: &str =
+    "This computer's folders stay paused until you turn them back on under Backups.";
 
 // ── Storage Section ────────────────────────────────────────────────
 
@@ -3776,21 +3795,6 @@ fn EncryptionSection() -> impl IntoView {
 }
 
 // ── Recovery Key Modal (Create / Replace) ──────────────────────────
-
-/// Copies text to clipboard using the Clipboard API.
-fn copy_to_clipboard(text: &str) {
-    if let Some(window) = web_sys::window()
-        && let Ok(navigator) = js_sys::Reflect::get(&window, &JsValue::from_str("navigator"))
-        && let Ok(clipboard) = js_sys::Reflect::get(&navigator, &JsValue::from_str("clipboard"))
-    {
-        let _ = js_sys::Reflect::get(&clipboard, &JsValue::from_str("writeText")).and_then(
-            |write_fn| {
-                let write_fn: js_sys::Function = write_fn.unchecked_into();
-                write_fn.call1(&clipboard, &JsValue::from_str(text))
-            },
-        );
-    }
-}
 
 /// Settings wrapper around the shared [`RecoveryKeyFlow`], inside an accessible
 /// [`Modal`]. Closing the modal (button, Escape, Cancel) drops the pending key in the

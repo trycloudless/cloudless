@@ -1,8 +1,15 @@
+use crate::components::auth::unlock_form::load_configs_and_navigate;
 use crate::components::common::{
     DeviceResolutionResult, format_local_date, tauri_invoke, tauri_invoke_no_args,
 };
+use crate::components::device_card::{
+    DeviceCard, ReplaceComputerDialog, device_name, retired_headline,
+};
 use crate::state::*;
-use api_types::local_device::{DeviceSummary, GetOrCreateLocalDeviceResponse};
+use api_types::local_device::{
+    DeviceStep, DeviceSummary, GetLocalDeviceByPhysicalIdResponse, GetOrCreateLocalDeviceResponse,
+    RETIRED_DEVICE_MESSAGE, ReplaceLocalDeviceResponse,
+};
 use leptos::prelude::*;
 use shared_ui::display::ErrorAlert;
 use wasm_bindgen_futures::spawn_local;
@@ -55,7 +62,26 @@ pub fn DeviceRegistration() -> impl IntoView {
     let body = if is_mobile_platform(&platform) {
         MobileDeviceRegistration().into_any()
     } else {
-        DesktopDeviceRegistration().into_any()
+        match session.get_untracked().device_step {
+            // DEV-1: after unlock on a computer the account doesn't know yet, or one
+            // that was replaced.
+            Some(DeviceStep::ChooseNewOrReplace { replaceable }) => {
+                view! { <ReplaceComputerStep replaceable=replaceable allow_new=true /> }.into_any()
+            }
+            Some(DeviceStep::MustReplace { replaceable }) => {
+                view! { <ReplaceComputerStep replaceable=replaceable allow_new=false /> }.into_any()
+            }
+            Some(DeviceStep::Retired {
+                device,
+                replaced_by,
+            }) => {
+                view! { <RetiredComputerStep device=device replaced_by=replaced_by /> }.into_any()
+            }
+            // First-run setup wizard (and the two steps the unlock flow handles itself).
+            Some(DeviceStep::Proceed { .. }) | Some(DeviceStep::RegisterNew) | None => {
+                DesktopDeviceRegistration().into_any()
+            }
+        }
     };
 
     view! {
@@ -156,6 +182,308 @@ fn DesktopDeviceRegistration() -> impl IntoView {
         </form>
     }
 }
+
+/// Intro text of the desktop "Replace a computer" step. With room on the plan the
+/// user may also set this computer up as an extra one; at the limit replacing is
+/// the only way to back it up.
+fn replace_step_intro(allow_new: bool) -> &'static str {
+    if allow_new {
+        "This account already backs up other computers. Set this one up as a new computer, \
+         or choose the computer it replaces (for example, one you no longer use)."
+    } else {
+        "Your plan covers the computers you already have. To back up this one, choose the \
+         computer it replaces. That computer's backups are kept and can still be restored here."
+    }
+}
+
+/// After the device step picked a device: make it this session's device and
+/// continue like a normal unlock (configs, tray, policy gate).
+async fn continue_with_device(
+    device: GetOrCreateLocalDeviceResponse,
+    set_session: WriteSignal<SessionInfo>,
+    set_phase: WriteSignal<AppPhase>,
+    set_error: WriteSignal<Option<String>>,
+    set_loading: WriteSignal<bool>,
+) {
+    let restore_only = device.retired_at.is_some();
+    set_session.update(|s| {
+        s.use_device(
+            device.id,
+            device.physical_device_id.clone(),
+            device.display_name.clone(),
+            restore_only,
+        )
+    });
+    load_configs_and_navigate(
+        device.physical_device_id,
+        set_session,
+        set_phase,
+        set_error,
+        set_loading,
+    )
+    .await;
+}
+
+/// Small "Sign out" link for the device step: the way out when the user doesn't
+/// want to replace anything on this computer.
+#[component]
+fn DeviceStepSignOut() -> impl IntoView {
+    let session_controls = SessionControls::from_context();
+    view! {
+        <button
+            type="button"
+            class="mt-4 w-full text-sm text-text-secondary hover:text-text-primary transition-colors"
+            on:click=move |_| session_controls.sign_out()
+        >
+            "Sign out"
+        </button>
+    }
+}
+
+/// Desktop device step for a computer the account doesn't know yet (DEV-1, plan
+/// option D): pick the computer this one replaces, or (when `allow_new`) set it
+/// up as a new computer. Replacing asks for confirmation first.
+#[component]
+fn ReplaceComputerStep(replaceable: Vec<DeviceSummary>, allow_new: bool) -> impl IntoView {
+    let (_, set_session) = use_context::<SessionSignal>().unwrap();
+    let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
+
+    let (display_name, set_display_name) = signal(String::new());
+    let (error, set_error) = signal(Option::<String>::None);
+    let (loading, set_loading) = signal(false);
+    let (confirm, set_confirm) = signal(Option::<DeviceSummary>::None);
+
+    spawn_local(async move {
+        match tauri_invoke_no_args::<String>("get_hostname").await {
+            Ok(name) => {
+                let _ = set_display_name.try_set(name);
+            }
+            // The field just stays empty for the user to fill in.
+            Err(e) => leptos::logging::warn!("Couldn't read the computer name: {e:?}"),
+        }
+    });
+
+    // "Set up as a new computer": the server still enforces the plan's limit and
+    // says so if it's reached.
+    let on_new = move |_| {
+        set_loading.set(true);
+        set_error.set(None);
+        spawn_local(async move {
+            match tauri_invoke::<_, GetOrCreateLocalDeviceResponse>(
+                "get_or_create_device",
+                "display_name",
+                display_name.get_untracked(),
+            )
+            .await
+            {
+                Ok(device) => {
+                    continue_with_device(device, set_session, set_phase, set_error, set_loading)
+                        .await;
+                }
+                Err(e) => {
+                    let _ = set_error.try_set(Some(e.ui_message("Couldn't set up this computer")));
+                    let _ = set_loading.try_set(false);
+                }
+            }
+        });
+    };
+
+    let on_replaced = Callback::new(move |response: ReplaceLocalDeviceResponse| {
+        set_confirm.set(None);
+        set_loading.set(true);
+        spawn_local(async move {
+            continue_with_device(
+                response.device,
+                set_session,
+                set_phase,
+                set_error,
+                set_loading,
+            )
+            .await;
+        });
+    });
+
+    let cards = replaceable
+        .into_iter()
+        .map(|device| {
+            let for_confirm = device.clone();
+            view! {
+                <DeviceCard device=device>
+                    <button
+                        type="button"
+                        class="px-4 py-2 rounded-xl text-sm font-medium text-text-primary border border-border hover:bg-bg transition-all disabled:opacity-50"
+                        data-testid="replace-computer-pick"
+                        disabled=move || loading.get() || display_name.get().trim().is_empty()
+                        on:click=move |_| set_confirm.set(Some(for_confirm.clone()))
+                    >
+                        "This computer replaces it"
+                    </button>
+                </DeviceCard>
+            }
+        })
+        .collect_view();
+
+    view! {
+        <div data-testid="device-step-replace">
+            <h2 class="text-3xl font-display font-bold gradient-text mb-2">
+                {if allow_new { "New computer?" } else { "Replace a computer" }}
+            </h2>
+            <p class="text-text-secondary mb-6">{replace_step_intro(allow_new)}</p>
+
+            <div class="mb-5">
+                <label class="block text-sm font-medium text-text-secondary mb-2" for="device-step-name">"Name for this computer"</label>
+                <input
+                    type="text"
+                    id="device-step-name"
+                    class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
+                    prop:value=move || display_name.try_get().unwrap_or_default()
+                    on:input=move |ev| set_display_name.set(event_target_value(&ev))
+                    required
+                />
+            </div>
+
+            {move || error.try_get().flatten().map(|e| view! { <ErrorAlert message=e /> })}
+
+            {allow_new.then(|| view! {
+                <button
+                    type="button"
+                    class="w-full btn-gradient text-white py-3 rounded-xl font-semibold text-lg shadow-lg shadow-primary-tint transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                    data-testid="device-step-new"
+                    disabled=move || loading.get() || display_name.get().trim().is_empty()
+                    on:click=on_new
+                >
+                    {move || if loading.get() { "Setting up\u{2026}" } else { "Set up as a new computer" }}
+                </button>
+                <p class="text-sm font-medium text-text-secondary mt-6 mb-3">"Or choose the computer this one replaces:"</p>
+            })}
+
+            <div class="space-y-3">{cards}</div>
+
+            {move || confirm.get().map(|device| view! {
+                <ReplaceComputerDialog
+                    replaced=device
+                    display_name=display_name
+                    on_replaced=on_replaced
+                    on_cancel=Callback::new(move |_| set_confirm.set(None))
+                />
+            })}
+
+            <DeviceStepSignOut />
+        </div>
+    }
+}
+
+/// Desktop device step for a computer that was replaced by another one (DEV-1):
+/// explains what happened and offers restore-only access, "Make this my computer
+/// again" (replace the computer that replaced it) and Sign out.
+#[component]
+fn RetiredComputerStep(
+    device: GetLocalDeviceByPhysicalIdResponse,
+    replaced_by: Option<DeviceSummary>,
+) -> impl IntoView {
+    let (_, set_session) = use_context::<SessionSignal>().unwrap();
+    let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
+
+    let (error, set_error) = signal(Option::<String>::None);
+    let (loading, set_loading) = signal(false);
+    let (confirming, set_confirming) = signal(false);
+
+    let headline = retired_headline(
+        replaced_by
+            .as_ref()
+            .map(|d| device_name(d.display_name.as_deref(), &d.platform))
+            .as_deref(),
+        device.retired_at.as_ref().map(format_local_date).as_deref(),
+    );
+    // Keeps this computer's own name when it becomes the active one again.
+    let own_name = Signal::stored(device_name(
+        device.display_name.as_deref(),
+        &device.platform,
+    ));
+    // Only an active successor can be replaced back.
+    let take_back_from = replaced_by.filter(|d| d.retired_at.is_none());
+
+    let restore_device = GetOrCreateLocalDeviceResponse {
+        id: device.id,
+        physical_device_id: device.physical_device_id.clone(),
+        display_name: device.display_name.clone(),
+        platform: device.platform.clone(),
+        created_at: device.created_at,
+        was_created: false,
+        retired_at: device.retired_at,
+        replaced_by_device_id: device.replaced_by_device_id,
+    };
+    let on_restore_only = move |_| {
+        set_loading.set(true);
+        set_error.set(None);
+        let device = restore_device.clone();
+        spawn_local(async move {
+            continue_with_device(device, set_session, set_phase, set_error, set_loading).await;
+        });
+    };
+
+    let on_replaced = Callback::new(move |response: ReplaceLocalDeviceResponse| {
+        set_confirming.set(false);
+        set_loading.set(true);
+        spawn_local(async move {
+            continue_with_device(
+                response.device,
+                set_session,
+                set_phase,
+                set_error,
+                set_loading,
+            )
+            .await;
+        });
+    });
+
+    view! {
+        <div data-testid="device-step-retired">
+            <h2 class="text-3xl font-display font-bold gradient-text mb-2">"This computer was replaced"</h2>
+            <p class="text-text-primary mb-2">{headline}</p>
+            <p class="text-text-secondary mb-6">{RETIRED_DEVICE_MESSAGE}</p>
+
+            {move || error.try_get().flatten().map(|e| view! { <ErrorAlert message=e /> })}
+
+            <button
+                type="button"
+                class="w-full btn-gradient text-white py-3 rounded-xl font-semibold text-lg shadow-lg shadow-primary-tint transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                data-testid="device-step-restore-only"
+                disabled=move || loading.get()
+                on:click=on_restore_only
+            >
+                "Browse and restore files"
+            </button>
+
+            {take_back_from.clone().map(|successor| view! {
+                <button
+                    type="button"
+                    class="mt-3 w-full px-4 py-3 rounded-xl font-medium text-text-primary border border-border hover:bg-bg transition-all disabled:opacity-50"
+                    data-testid="device-step-take-back"
+                    disabled=move || loading.get()
+                    on:click=move |_| set_confirming.set(true)
+                >
+                    "Make this my computer again"
+                </button>
+                {move || confirming.get().then(|| view! {
+                    <ReplaceComputerDialog
+                        replaced=successor.clone()
+                        display_name=own_name
+                        note=TAKE_BACK_NOTE
+                        on_replaced=on_replaced
+                        on_cancel=Callback::new(move |_| set_confirming.set(false))
+                    />
+                })}
+            })}
+
+            <DeviceStepSignOut />
+        </div>
+    }
+}
+
+/// D5: taking a computer back doesn't turn its folders back on by itself.
+const TAKE_BACK_NOTE: &str =
+    "This computer's folders stay paused until you turn them back on in Settings \u{203a} Backups.";
 
 /// Mobile device registration — interactive resolution flow.
 /// Automatically resolves the device if possible, otherwise shows a picker or new-device form.
@@ -401,5 +729,27 @@ fn MobileNewDeviceForm() -> impl IntoView {
                 {move || if loading.try_get().unwrap_or(false) { "Registering..." } else { "Register Device" }}
             </button>
         </form>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The intro tells a user at the plan's limit that replacing is the way to
+    /// back up this computer, and otherwise offers both choices.
+    #[test]
+    fn replace_step_intro_matches_the_choice() {
+        assert!(replace_step_intro(true).contains("Set this one up as a new computer"));
+        let at_limit = replace_step_intro(false);
+        assert!(at_limit.contains("choose the computer it replaces"));
+        assert!(at_limit.contains("backups are kept"));
+        assert!(!at_limit.contains("new computer"));
+    }
+
+    /// D5: the take-back dialog says the folders stay paused.
+    #[test]
+    fn take_back_note_says_folders_stay_paused() {
+        assert!(TAKE_BACK_NOTE.contains("stay paused"));
     }
 }

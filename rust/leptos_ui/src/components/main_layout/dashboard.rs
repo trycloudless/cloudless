@@ -6,6 +6,7 @@ use api_types::backup_job::{
     display_job_status,
 };
 use api_types::dashboard::GetDashboardStatsResponse;
+use api_types::local_device::RETIRED_DEVICE_MESSAGE;
 use api_types::restore_job::{GetLatestRestoreJobResponse, RestoreJobSummary};
 use chrono::{DateTime, Utc};
 use leptos::prelude::*;
@@ -892,6 +893,16 @@ fn QuickActionsWidget(session: ReadSignal<SessionInfo>) -> impl IntoView {
                 if let Some(message) = load_error.get() {
                     return view! {
                         <LoadError message=message on_retry=Callback::new(move |_| load()) />
+                    }.into_any();
+                }
+
+                // DEV-1: a replaced computer can't back up; say so instead of
+                // offering to set up a first backup.
+                if session.get().restore_only {
+                    return view! {
+                        <p class="text-sm text-text-secondary" data-testid="quick-backup-restore-only">
+                            {RETIRED_DEVICE_MESSAGE}
+                        </p>
                     }.into_any();
                 }
 
