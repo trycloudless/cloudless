@@ -23,6 +23,9 @@ impl SesEmailAdapter {
     /// explicit credentials. Otherwise falls back to the default AWS
     /// credential chain (instance profile, ECS task role, etc.).
     pub async fn from_config(config: &AppServerConfig) -> Self {
+        // Keep the pinned BehaviorVersion: newer versions turn on default retries and a
+        // 3.1s connect timeout, which is a behaviour change to decide on separately.
+        #[allow(deprecated)]
         let mut aws_config = aws_config::defaults(BehaviorVersion::v2025_08_07())
             .region(Region::new(config.aws_region.clone()));
 

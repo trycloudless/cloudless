@@ -163,6 +163,9 @@ impl S3StorageAdaptor {
         // that bundles Mozilla's root certificates via webpki-roots.
         let http_client = build_http_client();
 
+        // Keep the pinned BehaviorVersion: newer versions turn on default retries and a
+        // 3.1s connect timeout, which is a behaviour change to decide on separately.
+        #[allow(deprecated)]
         let s3_config = aws_sdk_s3::Config::builder()
             .behavior_version(BehaviorVersion::v2025_08_07())
             .region(region)

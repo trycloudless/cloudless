@@ -64,6 +64,9 @@ async fn main() -> anyhow::Result<()> {
 
     // Media storage (S3) for blog image uploads.
     let media_storage: Arc<Box<dyn cloudless_core::ports::storage::StoragePort>> = {
+        // Keep the pinned BehaviorVersion: newer versions turn on default retries and a
+        // 3.1s connect timeout, which is a behaviour change to decide on separately.
+        #[allow(deprecated)]
         let mut aws_cfg = aws_config::defaults(aws_config::BehaviorVersion::v2025_08_07())
             .region(aws_config::Region::new(config.aws_region.clone()));
 
