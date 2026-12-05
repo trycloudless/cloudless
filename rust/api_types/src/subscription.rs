@@ -19,6 +19,19 @@ pub enum SubscriptionTier {
     Lifetime,
 }
 
+impl SubscriptionTier {
+    /// Plan name shown to users ("Starter"), shared by the plan card and the
+    /// checkout dialog so the two never disagree.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            SubscriptionTier::Free => "Free",
+            SubscriptionTier::Starter => "Starter",
+            SubscriptionTier::Pro => "Pro",
+            SubscriptionTier::Lifetime => "Lifetime",
+        }
+    }
+}
+
 impl Default for SubscriptionTier {
     fn default() -> Self {
         Self::Free
@@ -475,6 +488,16 @@ pub struct CheckoutStatusResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plan names shown in the UI; the checkout dialog and the plan card both
+    /// use these.
+    #[test]
+    fn tier_display_names() {
+        assert_eq!(SubscriptionTier::Free.display_name(), "Free");
+        assert_eq!(SubscriptionTier::Starter.display_name(), "Starter");
+        assert_eq!(SubscriptionTier::Pro.display_name(), "Pro");
+        assert_eq!(SubscriptionTier::Lifetime.display_name(), "Lifetime");
+    }
 
     #[test]
     fn test_free_tier_limits() {

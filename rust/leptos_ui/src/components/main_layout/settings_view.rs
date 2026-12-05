@@ -32,7 +32,7 @@ use leptos::portal::Portal;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use shared_ui::dialog::{ConfirmDialog, Modal};
-use shared_ui::display::{ErrorAlert, LoadError};
+use shared_ui::display::{ErrorAlert, LoadError, SuccessAlert};
 use shared_ui::theme;
 use uuid::Uuid;
 use wasm_bindgen::JsCast;
@@ -208,47 +208,6 @@ struct TestS3ConnectionRequest {
     pub s3_bucket: String,
 }
 
-/// Maps known storage/network failures to friendly, actionable text. Only
-/// fixed sentences come out of this; anything unrecognised falls back to the
-/// error's `user_message()`, so raw technical text never reaches the UI.
-fn storage_error_message(e: &TauriClientError) -> String {
-    known_storage_error(&e.to_string()).unwrap_or_else(|| e.user_message().to_string())
-}
-
-/// Recognises common storage failure messages; `None` when unknown.
-fn known_storage_error(err: &str) -> Option<String> {
-    let lower = err.to_lowercase();
-    let msg = if lower.contains("nosuchbucket")
-        || lower.contains("no such bucket")
-        || lower.contains("bucket not found")
-    {
-        "Bucket not found \u{2014} check the bucket name and region."
-    } else if lower.contains("invalidregion")
-        || lower.contains("incorrect region")
-        || lower.contains("redirect")
-    {
-        "Region does not match bucket \u{2014} check the bucket's actual region."
-    } else if lower.contains("accessdenied")
-        || lower.contains("access denied")
-        || lower.contains("forbidden")
-    {
-        "Access denied \u{2014} verify the access key has s3:GetObject and s3:PutObject permissions."
-    } else if lower.contains("invalidsignature")
-        || lower.contains("invalid access key")
-        || lower.contains("invalid secret")
-    {
-        "Invalid credentials \u{2014} check the access key and secret key."
-    } else if lower.contains("timeout")
-        || lower.contains("timed out")
-        || lower.contains("connection refused")
-    {
-        "Connection timed out \u{2014} check your network connectivity."
-    } else {
-        return None;
-    };
-    Some(msg.to_string())
-}
-
 /// Mirrors the GcSummary from cloudless_core (not available in WASM).
 #[derive(Debug, Clone, Deserialize)]
 #[allow(dead_code)]
@@ -263,7 +222,10 @@ struct GcSummary {
 
 #[component]
 pub fn SettingsView() -> impl IntoView {
-    let (active_tab, set_active_tab) = use_context::<SettingsTabSignal>().unwrap();
+    let Some((active_tab, set_active_tab)) = use_context::<SettingsTabSignal>() else {
+        leptos::logging::error!("SettingsView rendered without SettingsTabSignal context");
+        return ().into_any();
+    };
 
     let tabs = vec![
         ("system", "Backups"),
@@ -278,11 +240,21 @@ pub fn SettingsView() -> impl IntoView {
             <h2 class="text-2xl md:text-3xl font-display font-bold gradient-text mb-2">"Settings"</h2>
             <p class="text-text-secondary mb-6 md:mb-8 text-sm md:text-base">"Manage your backup configuration"</p>
 
-            // Tab bar
-            <div class="flex gap-1 mb-6 bg-surface border border-border rounded-xl p-1 overflow-x-auto flex-nowrap scrollbar-none">
+            // Tab bar (UX-A11Y-06: tablist / tab / tabpanel so screen readers
+            // announce "Storage, tab, 2 of 5, selected").
+            <div
+                class="flex gap-1 mb-6 bg-surface border border-border rounded-xl p-1 overflow-x-auto flex-nowrap scrollbar-none"
+                role="tablist"
+                aria-label="Settings sections"
+            >
                 {tabs.into_iter().map(|(id, label)| {
                     view! {
                         <button
+                            type="button"
+                            role="tab"
+                            id=settings_tab_id(id)
+                            aria-controls=SETTINGS_TABPANEL_ID
+                            aria-selected=move || if active_tab.get() == id { "true" } else { "false" }
                             class=move || if active_tab.get() == id {
                                 "py-2 px-3 md:px-4 rounded-lg bg-primary-tint text-primary-light font-medium text-xs md:text-sm transition-all whitespace-nowrap"
                             } else {
@@ -297,16 +269,32 @@ pub fn SettingsView() -> impl IntoView {
             </div>
 
             // Tab content
-            {move || match active_tab.get() {
-                "system" => view! { <SystemTab /> }.into_any(),
-                "infrastructure" => view! { <InfrastructureTab /> }.into_any(),
-                "security" => view! { <SecurityTab /> }.into_any(),
-                "data" => view! { <DataManagementTab /> }.into_any(),
-                "preferences" => view! { <PreferencesTab /> }.into_any(),
-                _ => ().into_any(),
-            }}
+            <div
+                role="tabpanel"
+                id=SETTINGS_TABPANEL_ID
+                aria-labelledby=move || settings_tab_id(active_tab.get())
+            >
+                {move || match active_tab.get() {
+                    "system" => view! { <SystemTab /> }.into_any(),
+                    "infrastructure" => view! { <InfrastructureTab /> }.into_any(),
+                    "security" => view! { <SecurityTab /> }.into_any(),
+                    "data" => view! { <DataManagementTab /> }.into_any(),
+                    "preferences" => view! { <PreferencesTab /> }.into_any(),
+                    _ => ().into_any(),
+                }}
+            </div>
         </div>
     }
+    .into_any()
+}
+
+/// DOM id of the single Settings tab panel (its content swaps with the tab).
+const SETTINGS_TABPANEL_ID: &str = "settings-tabpanel";
+
+/// DOM id of a Settings tab button, so the panel can point back at the
+/// selected tab with `aria-labelledby`.
+fn settings_tab_id(tab: &str) -> String {
+    format!("settings-tab-{tab}")
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -664,7 +652,7 @@ fn AutoBackupSection() -> impl IntoView {
                         // Toggle row
                         <div class="flex items-center justify-between">
                             <div>
-                                <p class="text-sm font-medium">"Enable automatic backups"</p>
+                                <p class="text-sm font-medium" id="auto-backup-switch-label">"Enable automatic backups"</p>
                                 {(gate == PlanGate::UpgradeRequired).then(|| view! {
                                     <p class="text-xs text-text-secondary mt-0.5">
                                         "Available on Starter and above. "
@@ -699,6 +687,11 @@ fn AutoBackupSection() -> impl IntoView {
                                 }}
 
                                 <button
+                                    type="button"
+                                    role="switch"
+                                    aria-labelledby="auto-backup-switch-label"
+                                    aria-checked=move || if enabled.get() && plan_gate(auto_backup_allowed.get()) != PlanGate::UpgradeRequired { "true" } else { "false" }
+                                    data-testid="auto-backup-switch"
                                     class=move || {
                                         let allowed = plan_gate(auto_backup_allowed.get()) != PlanGate::UpgradeRequired;
                                         if !allowed {
@@ -731,7 +724,7 @@ fn AutoBackupSection() -> impl IntoView {
                                 <div>
                                     <label class="block text-sm font-medium text-text-secondary mb-1.5">"Backup frequency"</label>
                                     <select
-                                        class="w-full bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all"
+                                        class="w-full bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
                                         on:change=on_interval_change
                                         disabled=is_saving
                                     >
@@ -772,6 +765,7 @@ fn AutoBackupSection() -> impl IntoView {
 
             {move || show_checkout_modal.get().then(|| view! {
                 <CheckoutPolicyModal
+                    tier=SubscriptionTier::Starter
                     on_close=Callback::new(move |accepted: bool| {
                         set_show_checkout_modal.set(false);
                         if accepted {
@@ -1255,7 +1249,7 @@ fn BackupConfigsSection() -> impl IntoView {
         });
     };
 
-    let input_class = "w-full bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all";
+    let input_class = "w-full bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all";
     let label_class = "block text-sm font-medium text-text-secondary mb-1.5";
     // The wizard error is about the fields on the visible step, so those fields
     // point at it (UX-A11Y-05).
@@ -1431,17 +1425,17 @@ fn BackupConfigsSection() -> impl IntoView {
                                 view! {
                                     <div class="space-y-3">
                                         <div>
-                                            <label class=label_class>"Config Name"</label>
-                                            <input type="text" class=input_class placeholder="My Backup Config"
+                                            <label class=label_class for="wizard-config-name">"Config Name"</label>
+                                            <input type="text" id="wizard-config-name" class=input_class placeholder="My Backup Config"
                                                 aria-invalid=wizard_invalid
                                                 aria-describedby=wizard_describedby
                                                 prop:value=move || config_name.get()
                                                 on:input=move |ev| set_config_name.set(event_target_value(&ev)) />
                                         </div>
                                         <div>
-                                            <label class=label_class>"Folder to protect"</label>
+                                            <label class=label_class for="wizard-source-dir">"Folder to protect"</label>
                                             <div class="flex gap-2">
-                                                <input type="text" class=input_class placeholder="/Users/you/Documents"
+                                                <input type="text" id="wizard-source-dir" class=input_class placeholder="/Users/you/Documents"
                                                     aria-invalid=wizard_invalid
                                                     aria-describedby=wizard_describedby
                                                     prop:value=move || source_dir.get()
@@ -1589,6 +1583,7 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                 view! {
                                                                     <div class="flex items-center gap-2">
                                                                         <input type="checkbox" class="w-4 h-4 accent-primary flex-shrink-0"
+                                                                            aria-label="Rule enabled"
                                                                             prop:checked=enabled
                                                                             on:change=move |ev| {
                                                                                 let checked = ev.target().unwrap()
@@ -1623,6 +1618,7 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                             <option value="PathContains" selected={kind_val == "PathContains"}>"Path contains"</option>
                                                                         </select>
                                                                         <input type="text" class="flex-1 bg-input border border-border rounded-lg px-2 py-1.5 text-text-primary text-xs"
+                                                                            aria-label="Rule pattern"
                                                                             placeholder="e.g. log"
                                                                             prop:value=value_val
                                                                             on:input=move |ev| {
@@ -1662,7 +1658,7 @@ fn BackupConfigsSection() -> impl IntoView {
                                             </button>
                                             {move || wiz_advanced_expanded.get().then(|| view! {
                                                 <textarea
-                                                    class="mt-2 w-full bg-input border border-border rounded-xl px-3 py-2 text-text-primary text-xs font-mono focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all resize-none"
+                                                    class="mt-2 w-full bg-input border border-border rounded-xl px-3 py-2 text-text-primary text-xs font-mono focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all resize-none"
                                                     rows="4"
                                                     placeholder="**/*.log&#10;**/build/**"
                                                     prop:value=move || wiz_advanced_globs.get()
@@ -1743,6 +1739,7 @@ fn BackupConfigsSection() -> impl IntoView {
                                         {move || form_cleanup_enabled.get().then(|| view! {
                                             <div class="flex items-center gap-2">
                                                 <input type="number" min="1" max="3650" class=input_class placeholder="30"
+                                                    aria-label="Days after backup before deleting local files"
                                                     aria-invalid=wizard_invalid
                                                     aria-describedby=wizard_describedby
                                                     prop:value=move || form_cleanup_days.get()
@@ -1982,7 +1979,8 @@ fn BackupConfigsSection() -> impl IntoView {
                                                             >
                                                                 <input
                                                                     type="text"
-                                                                    class="flex-1 min-w-0 bg-input border border-primary rounded-lg px-2 py-0.5 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-primary-tint"
+                                                                    aria-label="Config name"
+                                                                    class="flex-1 min-w-0 bg-input border border-primary rounded-lg px-2 py-0.5 text-sm font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                                                                     prop:value=move || rename_value.get()
                                                                     on:input=move |ev| set_rename_value.set(event_target_value(&ev))
                                                                     autofocus
@@ -2079,7 +2077,7 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                 type="number"
                                                                 min="1"
                                                                 max="3650"
-                                                                class="w-16 bg-input border border-border rounded-lg px-2 py-0.5 text-xs focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary-tint"
+                                                                class="w-16 bg-input border border-border rounded-lg px-2 py-0.5 text-xs focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary"
                                                                 aria-label="Days after last backup"
                                                                 aria-invalid=move || aria_invalid(cleanup_edit_error.get().is_some())
                                                                 aria-describedby=move || cleanup_edit_error.get().is_some().then_some(CLEANUP_EDIT_ERROR_ID)
@@ -2264,6 +2262,7 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                                             <option value="PathContains" selected={kind_val == "PathContains"}>"Path contains"</option>
                                                                                         </select>
                                                                                         <input type="text" class="flex-1 bg-input border border-border rounded-lg px-2 py-1 text-xs text-text-primary"
+                                                                                            aria-label="Rule pattern"
                                                                                             placeholder="e.g. log"
                                                                                             prop:value=value_val
                                                                                             on:input=move |ev| {
@@ -2298,7 +2297,7 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                     </button>
                                                                     {move || edit_excl_advanced_expanded.get().then(|| view! {
                                                                         <textarea
-                                                                            class="mt-2 w-full bg-input border border-border rounded-xl px-3 py-2 text-text-primary text-xs font-mono focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all resize-none"
+                                                                            class="mt-2 w-full bg-input border border-border rounded-xl px-3 py-2 text-text-primary text-xs font-mono focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all resize-none"
                                                                             rows="3"
                                                                             placeholder="**/*.log&#10;**/build/**"
                                                                             prop:value=move || edit_excl_globs.get()
@@ -2456,6 +2455,7 @@ fn BackupConfigsSection() -> impl IntoView {
                 let starting_tier = current_tier.get()?;
                 Some(view! {
                     <CheckoutPolicyModal
+                        tier=tier
                         on_close=Callback::new(move |accepted: bool| {
                             set_show_checkout_modal.set(false);
                             if accepted {
@@ -2814,7 +2814,9 @@ fn StorageSection() -> impl IntoView {
                     let _ = set_s3_probe.try_set(Some(Ok(report)));
                 }
                 Err(e) => {
-                    let _ = set_s3_probe.try_set(Some(Err(storage_error_message(&e))));
+                    let _ = set_s3_probe.try_set(Some(Err(
+                        crate::components::storage::error_message::storage_error_message(&e),
+                    )));
                 }
             }
             let _ = set_testing.try_set(false);
@@ -2835,7 +2837,9 @@ fn StorageSection() -> impl IntoView {
                     let _ = set_test_status.try_set(Some(Ok("local".to_string())));
                 }
                 Err(e) => {
-                    let _ = set_test_status.try_set(Some(Err(storage_error_message(&e))));
+                    let _ = set_test_status.try_set(Some(Err(
+                        crate::components::storage::error_message::storage_error_message(&e),
+                    )));
                 }
             }
             let _ = set_testing.try_set(false);
@@ -2875,7 +2879,7 @@ fn StorageSection() -> impl IntoView {
         });
     };
 
-    let input_class = "w-full bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all";
+    let input_class = "w-full bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all";
     let label_class = "block text-sm font-medium text-text-secondary mb-1.5";
 
     view! {
@@ -2992,22 +2996,22 @@ fn StorageSection() -> impl IntoView {
                         {(current_provider == "s3").then(|| view! {
                             <form on:submit=on_add_s3 class="space-y-3">
                                 <div>
-                                    <label class=label_class>"Storage Name"</label>
-                                    <input type="text" class=input_class placeholder="My S3 Bucket"
+                                    <label class=label_class for="settings-s3-name">"Storage Name"</label>
+                                    <input type="text" id="settings-s3-name" class=input_class placeholder="My S3 Bucket"
                                         prop:value=move || storage_name.get()
                                         on:input=move |ev| set_storage_name.set(event_target_value(&ev)) required />
                                 </div>
                                 <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
                                     <div>
-                                        <label class=label_class>"Access Key"</label>
-                                        <input type="text" class=input_class placeholder="AKIA..."
+                                        <label class=label_class for="settings-s3-access-key">"Access Key"</label>
+                                        <input type="text" id="settings-s3-access-key" class=input_class placeholder="AKIA..."
                                             prop:value=move || access_key.get()
                                             on:input=move |ev| set_access_key.set(event_target_value(&ev)) required />
                                         <p class="text-xs text-text-secondary mt-1">"Used only to authenticate writes to your bucket."</p>
                                     </div>
                                     <div>
-                                        <label class=label_class>"Secret Key"</label>
-                                        <input type="password" class=input_class placeholder="secret"
+                                        <label class=label_class for="settings-s3-secret">"Secret Key"</label>
+                                        <input type="password" id="settings-s3-secret" class=input_class placeholder="secret"
                                             prop:value=move || secret.get()
                                             on:input=move |ev| set_secret.set(event_target_value(&ev)) required />
                                         <p class="text-xs text-text-secondary mt-1">"Stored encrypted on this device."</p>
@@ -3015,15 +3019,15 @@ fn StorageSection() -> impl IntoView {
                                 </div>
                                 <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
                                     <div>
-                                        <label class=label_class>"Region"</label>
-                                        <input type="text" class=input_class
+                                        <label class=label_class for="settings-s3-region">"Region"</label>
+                                        <input type="text" id="settings-s3-region" class=input_class
                                             prop:value=move || region.try_get().unwrap_or_default()
                                             on:input=move |ev| set_region.set(event_target_value(&ev)) required />
                                         <p class="text-xs text-text-secondary mt-1">"Must match the bucket's region."</p>
                                     </div>
                                     <div>
-                                        <label class=label_class>"Bucket"</label>
-                                        <input type="text" class=input_class placeholder="my-bucket"
+                                        <label class=label_class for="settings-s3-bucket">"Bucket"</label>
+                                        <input type="text" id="settings-s3-bucket" class=input_class placeholder="my-bucket"
                                             prop:value=move || bucket.get()
                                             on:input=move |ev| set_bucket.set(event_target_value(&ev)) required />
                                         <p class="text-xs text-text-secondary mt-1">"CloudLess will only write inside this bucket."</p>
@@ -3067,8 +3071,8 @@ fn StorageSection() -> impl IntoView {
                         {(current_provider == "gdrive").then(|| view! {
                             <form on:submit=on_add_gdrive class="space-y-3">
                                 <div>
-                                    <label class=label_class>"Storage Name"</label>
-                                    <input type="text" class=input_class placeholder="My Google Drive"
+                                    <label class=label_class for="settings-gdrive-name">"Storage Name"</label>
+                                    <input type="text" id="settings-gdrive-name" class=input_class placeholder="My Google Drive"
                                         on:input=move |ev| set_gdrive_name.set(event_target_value(&ev)) required />
                                 </div>
 
@@ -3094,8 +3098,8 @@ fn StorageSection() -> impl IntoView {
                         {(current_provider == "onedrive").then(|| view! {
                             <form on:submit=on_add_onedrive class="space-y-3">
                                 <div>
-                                    <label class=label_class>"Storage Name"</label>
-                                    <input type="text" class=input_class placeholder="My OneDrive"
+                                    <label class=label_class for="settings-onedrive-name">"Storage Name"</label>
+                                    <input type="text" id="settings-onedrive-name" class=input_class placeholder="My OneDrive"
                                         on:input=move |ev| set_onedrive_name.set(event_target_value(&ev)) required />
                                 </div>
 
@@ -3135,13 +3139,13 @@ fn StorageSection() -> impl IntoView {
                         {(current_provider == "local").then(|| view! {
                             <form on:submit=on_submit_local class="space-y-3">
                                 <div>
-                                    <label class=label_class>"Storage Name"</label>
+                                    <label class=label_class for="settings-local-storage-name">"Storage Name"</label>
                                     <input type="text" id="settings-local-storage-name" class=input_class placeholder="My Local Backup"
                                         prop:value=move || local_name.get()
                                         on:input=move |ev| set_local_name.set(event_target_value(&ev)) required />
                                 </div>
                                 <div>
-                                    <label class=label_class>"Storage Directory"</label>
+                                    <label class=label_class for="settings-local-root-path">"Storage Directory"</label>
                                     <div class="flex gap-2">
                                         <input type="text" id="settings-local-root-path" class=input_class placeholder="/mnt/external/backups"
                                             prop:value=move || local_path.get()
@@ -3251,7 +3255,7 @@ fn StorageSection() -> impl IntoView {
                                                     ></div>
                                                     <div class="min-w-0">
                                                         <div class="flex items-center gap-2">
-                                                            <span class="font-medium text-sm">{s.name.clone()}</span>
+                                                            <span class="font-medium text-sm" data-testid="storage-row-name">{s.name.clone()}</span>
                                                             {is_expired.then(|| view! {
                                                                 <span class="text-xs font-medium text-error bg-error-tint px-2 py-0.5 rounded-full">"Auth Expired"</span>
                                                             })}
@@ -3514,7 +3518,7 @@ fn EncryptionSection() -> impl IntoView {
             <div class="border-t border-elevation-1-border pt-4 space-y-3">
                 <EncryptionRow label="Algorithm" value="AES-256-GCM" />
                 <EncryptionRow label="Key Derivation" value="Argon2id" />
-                <EncryptionRow label="Key Storage" value="Local Device Only" />
+                <EncryptionRow label="Encryption key" value=super::security_summary::KEY_STORAGE_FACT />
                 <EncryptionRow label="Key Status" value="Active" />
                 {move || {
                     let status = rk_status.get();
@@ -3888,7 +3892,7 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
         }
     };
 
-    let input_class = "w-full bg-input border border-border rounded-xl px-4 py-2.5 pr-10 text-text-primary text-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all";
+    let input_class = "w-full bg-input border border-border rounded-xl px-4 py-2.5 pr-10 text-text-primary text-sm focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all";
 
     let current_invalid = move || aria_invalid(error.get().is_some() && !error_on_new.get());
     let current_describedby =
@@ -3931,10 +3935,11 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
                                 </p>
 
                                 <div>
-                                    <label class="block text-sm font-medium text-text-secondary mb-1.5">"Current Password"</label>
+                                    <label class="block text-sm font-medium text-text-secondary mb-1.5" for="settings-current-password">"Current Password"</label>
                                     <div class="relative">
                                         <input
                                             type=move || if show_current.get() { "text" } else { "password" }
+                                            id="settings-current-password"
                                             class=input_class
                                             placeholder="Enter current password"
                                             aria-invalid=current_invalid
@@ -3948,10 +3953,11 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
                                 </div>
 
                                 <div>
-                                    <label class="block text-sm font-medium text-text-secondary mb-1.5">"New Password"</label>
+                                    <label class="block text-sm font-medium text-text-secondary mb-1.5" for="settings-new-password">"New Password"</label>
                                     <div class="relative">
                                         <input
                                             type=move || if show_new.get() { "text" } else { "password" }
+                                            id="settings-new-password"
                                             class=input_class
                                             placeholder="Enter new password"
                                             aria-invalid=new_invalid
@@ -3965,10 +3971,11 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
                                 </div>
 
                                 <div>
-                                    <label class="block text-sm font-medium text-text-secondary mb-1.5">"Confirm New Password"</label>
+                                    <label class="block text-sm font-medium text-text-secondary mb-1.5" for="settings-confirm-password">"Confirm New Password"</label>
                                     <div class="relative">
                                         <input
                                             type=move || if show_new.get() { "text" } else { "password" }
+                                            id="settings-confirm-password"
                                             class=input_class
                                             placeholder="Confirm new password"
                                             aria-invalid=new_invalid
@@ -4287,12 +4294,7 @@ fn AccountSection() -> impl IntoView {
                             };
                             // Show the effective tier as the plan name so expired/past-period
                             // users see their current access level, not a stale subscribed tier.
-                            let tier_label = match sub.effective_tier {
-                                SubscriptionTier::Free => "Free",
-                                SubscriptionTier::Starter => "Starter",
-                                SubscriptionTier::Pro => "Pro",
-                                SubscriptionTier::Lifetime => "Lifetime",
-                            };
+                            let tier_label = sub.effective_tier.display_name();
                             // For gracefully-cancelled subscriptions (still within paid period),
                             // show an amber "Cancels at period end" badge rather than a red
                             // "Canceled" badge — access is still active until the period expires.
@@ -4655,10 +4657,13 @@ fn AppearanceSection() -> impl IntoView {
 
 #[component]
 fn DataManagementTab() -> impl IntoView {
+    // The saved Bin retention, shared so the cleanup confirmation can name it
+    // (UX-SAFE-12). `None` until loaded.
+    let saved_days = RwSignal::new(Option::<i32>::None);
     view! {
         <div class="space-y-6">
-            <RetentionSettingsSection />
-            <GarbageCollectionSection />
+            <RetentionSettingsSection saved_days=saved_days />
+            <GarbageCollectionSection saved_days=saved_days />
             <GcHistorySection />
         </div>
     }
@@ -4666,20 +4671,60 @@ fn DataManagementTab() -> impl IntoView {
 
 // ── Retention Settings Section ─────────────────────────────────────
 
+/// Bin retention choices. The server accepts 7 to 30 days only
+/// (`api_server` `gc::application::update_retention_settings`); longer options
+/// used to be offered and were always rejected.
+const RETENTION_OPTIONS: &[(i32, &str)] = &[
+    (7, "7 days"),
+    (14, "14 days"),
+    (21, "21 days"),
+    (30, "30 days"),
+];
+
+/// Warning shown while the chosen retention is shorter than the saved one
+/// (UX-SAFE-12): the next cleanup deletes items the old setting still kept.
+/// `None` when the setting isn't lowered or the saved value is unknown.
+pub(crate) fn retention_lowering_warning(saved: Option<i32>, chosen: i32) -> Option<String> {
+    match saved {
+        Some(saved) if chosen < saved => Some(format!(
+            "Lowering the retention to {chosen} days means the next cleanup permanently \
+             deletes Bin items older than {chosen} days, including items the current \
+             {saved}-day setting would keep."
+        )),
+        _ => None,
+    }
+}
+
+/// Body of the "Run cleanup?" confirmation (UX-SAFE-12 / N8): what is deleted for
+/// good, with the retention days when known.
+pub(crate) fn gc_confirm_message(days: Option<i32>) -> String {
+    let older = match days {
+        Some(d) => format!("older than {d} days"),
+        None => "past the retention period".to_string(),
+    };
+    format!(
+        "This permanently deletes Bin items {older} and frees their storage. They can't be \
+         restored afterwards."
+    )
+}
+
 #[component]
-fn RetentionSettingsSection() -> impl IntoView {
+fn RetentionSettingsSection(saved_days: RwSignal<Option<i32>>) -> impl IntoView {
     let loading = RwSignal::new(true);
     let saving = RwSignal::new(false);
     let error = RwSignal::new(Option::<String>::None);
     let retention_days = RwSignal::new(30i32);
+    // "Saved" confirmation after a successful save; cleared on the next change.
+    let saved_notice = RwSignal::new(false);
 
     spawn_local(async move {
         match tauri_invoke_no_args::<GetRetentionSettingsResponse>("get_retention_settings").await {
             Ok(resp) => {
                 let _ = retention_days.try_set(resp.bin_retention_days);
+                let _ = saved_days.try_set(Some(resp.bin_retention_days));
             }
             Err(e) => {
-                let _ = error.try_set(Some(e.to_string()));
+                let _ = error.try_set(Some(e.ui_message("Couldn't load the Bin settings")));
             }
         }
         let _ = loading.try_set(false);
@@ -4688,30 +4733,24 @@ fn RetentionSettingsSection() -> impl IntoView {
     let on_save = move |_| {
         saving.set(true);
         error.set(None);
+        saved_notice.set(false);
         let days = retention_days.get_untracked();
 
         spawn_local(async move {
             match tauri_invoke::<_, ()>("update_retention_settings", "bin_retention_days", days)
                 .await
             {
-                Ok(()) => {}
+                Ok(()) => {
+                    let _ = saved_days.try_set(Some(days));
+                    let _ = saved_notice.try_set(true);
+                }
                 Err(e) => {
-                    let _ = error.try_set(Some(e.to_string()));
+                    let _ = error.try_set(Some(e.ui_message("Couldn't save the Bin settings")));
                 }
             }
             let _ = saving.try_set(false);
         });
     };
-
-    let retention_options: Vec<(i32, &str)> = vec![
-        (7, "7 days"),
-        (14, "14 days"),
-        (30, "30 days"),
-        (60, "60 days"),
-        (90, "90 days"),
-        (180, "180 days"),
-        (365, "365 days"),
-    ];
 
     view! {
         <div class="glass bg-elevation-1 border border-elevation-1-border shadow-elevation-1 rounded-2xl p-6">
@@ -4734,17 +4773,19 @@ fn RetentionSettingsSection() -> impl IntoView {
 
             {move || (!loading.get()).then(|| {
                 let current_days = retention_days.get();
-                let options = retention_options.clone();
+                let options = RETENTION_OPTIONS.iter().copied();
                 view! {
                     <div class="space-y-4">
                         <div>
-                            <label class="block text-sm font-medium text-text-secondary mb-1.5">"Retention period"</label>
+                            <label for="bin-retention-select" class="block text-sm font-medium text-text-secondary mb-1.5">"Retention period"</label>
                             <div class="flex items-center gap-3">
                                 <select
-                                    class="flex-1 bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all"
+                                    id="bin-retention-select"
+                                    class="flex-1 bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
                                     on:change=move |ev| {
                                         let val: i32 = event_target_value(&ev).parse().unwrap_or(30);
                                         retention_days.set(val);
+                                        saved_notice.set(false);
                                     }
                                 >
                                     {options.into_iter().map(|(days, label)| {
@@ -4763,8 +4804,16 @@ fn RetentionSettingsSection() -> impl IntoView {
                         </div>
 
                         <p class="text-xs text-text-secondary">
-                            "Versions moved to the bin will be permanently deleted after this period. Garbage collection must run to finalize deletion."
+                            "Versions moved to the Bin are permanently deleted after this period, the next time cleanup runs."
                         </p>
+
+                        {move || retention_lowering_warning(saved_days.get(), retention_days.get()).map(|w| view! {
+                            <p role="status" data-testid="retention-lowering-warning" class="text-xs text-warning">{w}</p>
+                        })}
+
+                        {move || saved_notice.get().then(|| view! {
+                            <SuccessAlert message="Saved" class="" />
+                        })}
 
                         {move || error.get().map(|e| view! {
                             <ErrorAlert message=e class="" />
@@ -4779,12 +4828,15 @@ fn RetentionSettingsSection() -> impl IntoView {
 // ── Garbage Collection Section ─────────────────────────────────────
 
 #[component]
-fn GarbageCollectionSection() -> impl IntoView {
+fn GarbageCollectionSection(saved_days: RwSignal<Option<i32>>) -> impl IntoView {
     let running = RwSignal::new(false);
     let error = RwSignal::new(Option::<String>::None);
     let result = RwSignal::new(Option::<GcSummary>::None);
+    // UX-SAFE-12: cleanup deletes for good, so it asks first.
+    let confirm_gc = RwSignal::new(false);
 
-    let on_run_gc = move |_| {
+    let on_run_gc = move |()| {
+        confirm_gc.set(false);
         running.set(true);
         error.set(None);
         result.set(None);
@@ -4795,7 +4847,7 @@ fn GarbageCollectionSection() -> impl IntoView {
                     let _ = result.try_set(Some(summary));
                 }
                 Err(e) => {
-                    let _ = error.try_set(Some(e.to_string()));
+                    let _ = error.try_set(Some(e.ui_message("Couldn't run cleanup")));
                 }
             }
             let _ = running.try_set(false);
@@ -4820,7 +4872,7 @@ fn GarbageCollectionSection() -> impl IntoView {
             <div class="space-y-4">
                 <button
                     class="w-full py-2.5 rounded-xl text-sm font-medium bg-primary-tint text-primary border border-primary-glow hover:bg-primary hover:text-white transition-all disabled:opacity-50 disabled:cursor-not-allowed"
-                    on:click=on_run_gc
+                    on:click=move |_| confirm_gc.set(true)
                     disabled=move || running.get()
                 >
                     {move || if running.get() {
@@ -4829,6 +4881,18 @@ fn GarbageCollectionSection() -> impl IntoView {
                         "Run Garbage Collection Now"
                     }}
                 </button>
+
+                {move || confirm_gc.get().then(|| view! {
+                    <ConfirmDialog
+                        title="Run cleanup now?"
+                        body=gc_confirm_message(saved_days.get_untracked())
+                        confirm_label="Delete permanently"
+                        destructive=true
+                        busy=running
+                        on_confirm=Callback::new(on_run_gc)
+                        on_cancel=Callback::new(move |()| confirm_gc.set(false))
+                    />
+                })}
 
                 {move || running.get().then(|| view! {
                     <div class="flex items-center gap-2 py-2 px-3 bg-primary-tint border border-primary-tint rounded-xl">
@@ -4884,7 +4948,7 @@ fn GcHistorySection() -> impl IntoView {
                 let _ = runs.try_set(resp.runs);
             }
             Err(e) => {
-                let _ = error.try_set(Some(e.to_string()));
+                let _ = error.try_set(Some(e.ui_message("Couldn't load cleanup history")));
             }
         }
         let _ = loading.try_set(false);
@@ -5227,5 +5291,58 @@ mod cleanup_policy_tests {
             cleanup_policy_label(&CleanupType::DaysAfterLastBackup(0))
                 .contains("Minimum is 1 day; please update")
         );
+    }
+}
+
+#[cfg(test)]
+mod retention_and_gc_tests {
+    use super::*;
+
+    /// UX-SAFE-12: lowering the retention warns before saving; keeping or raising
+    /// it, or not knowing the saved value yet, shows nothing.
+    #[test]
+    fn lowering_retention_warns() {
+        let warning = retention_lowering_warning(Some(30), 7).expect("lowered");
+        assert!(warning.contains("7 days"), "{warning}");
+        assert!(warning.contains("30-day"), "{warning}");
+        assert_eq!(retention_lowering_warning(Some(14), 14), None);
+        assert_eq!(retention_lowering_warning(Some(14), 30), None);
+        assert_eq!(retention_lowering_warning(None, 7), None);
+    }
+
+    /// UX-SAFE-12 / N8: the cleanup confirmation says it deletes for good and
+    /// names the retention days when known.
+    #[test]
+    fn gc_confirm_names_days_and_permanence() {
+        let msg = gc_confirm_message(Some(14));
+        assert!(
+            msg.contains("permanently deletes Bin items older than 14 days"),
+            "{msg}"
+        );
+        assert!(msg.contains("can't be restored"), "{msg}");
+        assert!(gc_confirm_message(None).contains("past the retention period"));
+    }
+
+    /// The offered retention choices stay inside the 7–30 days the server accepts.
+    #[test]
+    fn retention_options_match_server_bounds() {
+        assert!(RETENTION_OPTIONS.iter().all(|(d, _)| (7..=30).contains(d)));
+    }
+}
+
+#[cfg(test)]
+mod settings_tabs_tests {
+    use super::*;
+
+    /// Each tab button gets a stable id built from its key; the tab panel's
+    /// `aria-labelledby` uses the same function, so the two always match.
+    #[test]
+    fn tab_ids_are_derived_from_the_tab_key() {
+        assert_eq!(
+            settings_tab_id("infrastructure"),
+            "settings-tab-infrastructure"
+        );
+        assert_eq!(settings_tab_id("system"), "settings-tab-system");
+        assert_ne!(settings_tab_id("system"), SETTINGS_TABPANEL_ID);
     }
 }

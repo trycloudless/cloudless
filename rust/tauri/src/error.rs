@@ -4,26 +4,94 @@ use cloudless_core::ports::api::ApiClientError;
 use serde::Serialize;
 use std::fmt;
 
-#[derive(Debug, Serialize)]
-#[serde(tag = "code", rename_all = "snake_case")]
+/// Error returned by every Tauri command. Sent to the UI as
+/// `{"code": "...", "message": "...", "user_facing"?: true, "network"?: true}`.
+///
+/// `UserFacing` and `Network` are sent with code `"internal"` plus a flag, so an
+/// older UI build that only knows the five codes still parses them (UX-COPY-01).
+#[derive(Debug)]
 pub enum TauriError {
-    NotFound { message: String },
-    Unauthorized { message: String },
-    Validation { message: String },
-    Internal { message: String },
-    Conflict { message: String },
+    NotFound {
+        message: String,
+    },
+    Unauthorized {
+        message: String,
+    },
+    Validation {
+        message: String,
+    },
+    /// Unexpected failure; the message is technical and the UI shows a generic text.
+    Internal {
+        message: String,
+    },
+    Conflict {
+        message: String,
+    },
+    /// A curated message that is safe and useful to show the user as-is.
+    UserFacing {
+        message: String,
+    },
+    /// The API or the network could not be reached; the UI says "check your connection".
+    Network {
+        message: String,
+    },
+}
+
+impl TauriError {
+    /// A message written for the user (shown as-is by the UI).
+    pub fn user_facing(message: impl Into<String>) -> Self {
+        Self::UserFacing {
+            message: message.into(),
+        }
+    }
+
+    /// The command needs the encryption key, but the app is locked. Expected after
+    /// Lock or before unlock, so it is logged at debug level only.
+    pub fn not_unlocked() -> Self {
+        tracing::debug!("Command skipped: encryption not unlocked");
+        Self::user_facing(NOT_UNLOCKED_MESSAGE)
+    }
+
+    /// Wire form: (code, message, user_facing, network).
+    fn wire(&self) -> (&'static str, &str, bool, bool) {
+        match self {
+            Self::NotFound { message } => ("not_found", message, false, false),
+            Self::Unauthorized { message } => ("unauthorized", message, false, false),
+            Self::Validation { message } => ("validation", message, false, false),
+            Self::Internal { message } => ("internal", message, false, false),
+            Self::Conflict { message } => ("conflict", message, false, false),
+            Self::UserFacing { message } => ("internal", message, true, false),
+            Self::Network { message } => ("internal", message, false, true),
+        }
+    }
+}
+
+/// Shown when a command needs the encryption key while the app is locked.
+pub const NOT_UNLOCKED_MESSAGE: &str =
+    "CloudLess is locked. Unlock it with your encryption password and try again.";
+
+impl Serialize for TauriError {
+    /// Serialises as a flat object; the flags are only present when true.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let (code, message, user_facing, network) = self.wire();
+        let len = 2 + usize::from(user_facing) + usize::from(network);
+        let mut map = serializer.serialize_map(Some(len))?;
+        map.serialize_entry("code", code)?;
+        map.serialize_entry("message", message)?;
+        if user_facing {
+            map.serialize_entry("user_facing", &true)?;
+        }
+        if network {
+            map.serialize_entry("network", &true)?;
+        }
+        map.end()
+    }
 }
 
 impl fmt::Display for TauriError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let msg = match self {
-            Self::NotFound { message }
-            | Self::Unauthorized { message }
-            | Self::Validation { message }
-            | Self::Internal { message }
-            | Self::Conflict { message } => message,
-        };
-        write!(f, "{}", msg)
+        write!(f, "{}", self.wire().1)
     }
 }
 
@@ -38,9 +106,10 @@ impl From<AppError> for TauriError {
             AppError::AuthTokenExpired { storage_id } => Self::Unauthorized {
                 message: format!("Auth token expired for storage {}", storage_id),
             },
-            AppError::Network { message, .. }
-            | AppError::Internal { message, .. }
-            | AppError::Integrity { message, .. } => Self::Internal { message },
+            AppError::Network { message, .. } => Self::Network { message },
+            AppError::Internal { message, .. } | AppError::Integrity { message, .. } => {
+                Self::Internal { message }
+            }
         }
     }
 }
@@ -66,6 +135,9 @@ impl From<ApiClientError> for TauriError {
                     message: api_err.to_string(),
                 },
             },
+            ApiClientError::Transport(e) => Self::Network {
+                message: e.to_string(),
+            },
             other => Self::Internal {
                 message: other.to_string(),
             },
@@ -76,18 +148,14 @@ impl From<ApiClientError> for TauriError {
 impl From<serde_json::Error> for TauriError {
     fn from(e: serde_json::Error) -> Self {
         tracing::error!(error = %e, "Serialization failed");
-        Self::Internal {
-            message: "Failed to process data. Please try again.".to_string(),
-        }
+        Self::user_facing("Failed to process data. Please try again.")
     }
 }
 
 impl From<argon2::password_hash::Error> for TauriError {
     fn from(e: argon2::password_hash::Error) -> Self {
         tracing::error!(error = %e, "Password hash failed");
-        Self::Internal {
-            message: "Encryption operation failed. Please try again.".to_string(),
-        }
+        Self::user_facing("Encryption operation failed. Please try again.")
     }
 }
 
@@ -131,3 +199,62 @@ fn is_expected_state_error(msg: &str) -> bool {
 }
 
 pub type TauriResult<T> = Result<T, TauriError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The five classic codes keep their wire form exactly (old UI builds parse them).
+    #[test]
+    fn classic_codes_serialise_unchanged() {
+        let v = serde_json::to_value(TauriError::Conflict {
+            message: "x".into(),
+        })
+        .expect("serialise");
+        assert_eq!(v, serde_json::json!({"code": "conflict", "message": "x"}));
+    }
+
+    /// UserFacing and Network go out as code "internal" plus a flag, so a UI that
+    /// doesn't know the flag still sees a valid Internal error.
+    #[test]
+    fn new_kinds_are_internal_with_a_flag() {
+        let v = serde_json::to_value(TauriError::user_facing("Nice text")).expect("serialise");
+        assert_eq!(
+            v,
+            serde_json::json!({"code": "internal", "message": "Nice text", "user_facing": true})
+        );
+        let v = serde_json::to_value(TauriError::Network {
+            message: "dns".into(),
+        })
+        .expect("serialise");
+        assert_eq!(
+            v,
+            serde_json::json!({"code": "internal", "message": "dns", "network": true})
+        );
+    }
+
+    /// Core network errors become Network (shown as "check your connection"),
+    /// while internal and integrity errors stay Internal (generic text).
+    #[test]
+    fn app_errors_map_to_network_or_internal() {
+        let net = TauriError::from(AppError::Network {
+            message: "timeout".into(),
+            source: None,
+        });
+        assert!(matches!(net, TauriError::Network { .. }));
+        let internal = TauriError::from(AppError::Internal {
+            message: "boom".into(),
+            source: None,
+        });
+        assert!(matches!(internal, TauriError::Internal { .. }));
+    }
+
+    /// The locked message is user-facing and tells the user what to do.
+    #[test]
+    fn not_unlocked_is_user_facing() {
+        let e = TauriError::not_unlocked();
+        assert!(
+            matches!(e, TauriError::UserFacing { ref message } if message == NOT_UNLOCKED_MESSAGE)
+        );
+    }
+}

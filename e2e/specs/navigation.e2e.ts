@@ -4,6 +4,7 @@ import {
   navigateTo,
 } from "../helpers/selectors";
 import { TEST_ENCRYPTION_PASSWORD } from "../helpers/setup-wizard";
+import assert from "node:assert/strict";
 
 // Runs LAST in the grouped session — tests navigation, lock/unlock, sign out.
 
@@ -39,6 +40,24 @@ describe("Navigation", () => {
   it("should navigate back to Dashboard", async () => {
     await navigateTo("Dashboard");
     await waitForHeading(Headings.dashboard);
+  });
+
+  // UX-A11Y-06: the sidebar marks the current view with aria-current="page",
+  // and only that one item.
+  it("should mark the current view in the sidebar with aria-current", async () => {
+    for (const view of ["Files", "Backup", "Settings", "Dashboard"] as const) {
+      await navigateTo(view);
+      await browser.waitUntil(
+        async () => {
+          const current = Array.from(await $$('aside nav[aria-label="Main"] [aria-current="page"]'));
+          if (current.length !== 1) return false;
+          return (await current[0].getText()).trim() === view;
+        },
+        { timeout: 10000, timeoutMsg: `aria-current="page" did not move to ${view}` }
+      );
+      const current = Array.from(await $$('aside nav[aria-label="Main"] [aria-current="page"]'));
+      assert.equal(current.length, 1);
+    }
   });
 
   it("should lock the app and show unlock encryption screen", async () => {

@@ -73,7 +73,9 @@ export const Selectors = {
   changePasswordButton: "button=Change Password",
 
   // ── Settings — Data (Retention & GC) ──────────────────────────────
-  runGcButton: "button=Run Garbage Collection",
+  // Partial match: the label is "Run Garbage Collection Now" (an exact match
+  // never found it, so the GC test silently skipped).
+  runGcButton: "button*=Run Garbage Collection",
 
   // ── Backup view tabs ──────────────────────────────────────────────
   tabBackups: "button=Backups",

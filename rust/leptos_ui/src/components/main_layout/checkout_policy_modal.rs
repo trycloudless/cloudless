@@ -2,6 +2,7 @@ use crate::components::common::{tauri_invoke, tauri_invoke_no_args};
 use crate::components::policy_content::PolicyContent;
 use crate::state::SessionSignal;
 use api_types::policy::{AcceptPolicyRequest, GetCheckoutPolicyResponse, PendingPolicyResponse};
+use api_types::subscription::SubscriptionTier;
 use leptos::portal::Portal;
 use leptos::prelude::*;
 use shared_ui::dialog::Modal;
@@ -34,8 +35,11 @@ pub(crate) fn checkout_modal_view<T>(result: Result<Option<T>, String>) -> Check
     }
 }
 
-/// Title of the modal while the policy loads (also its accessible name).
-const LOADING_TITLE: &str = "Refund & Cancellation policy";
+/// Heading naming the plan being bought (UX-PAY-03), so the dialog says what
+/// the user is about to pay for. No price here: checkout shows it (D9.7).
+pub(crate) fn upgrade_heading(tier: SubscriptionTier) -> String {
+    format!("Upgrade to {}", tier.display_name())
+}
 /// Title of the modal when the policy could not be loaded.
 const FAILED_TITLE: &str = "Couldn't open checkout";
 
@@ -50,6 +54,8 @@ const FAILED_TITLE: &str = "Couldn't open checkout";
 /// a focus trap, Escape and focus return.
 #[component]
 pub fn CheckoutPolicyModal(
+    /// Plan the user is upgrading to; named in the dialog.
+    tier: SubscriptionTier,
     /// `true` = accepted (proceed to checkout), `false` = cancelled.
     on_close: Callback<bool>,
 ) -> impl IntoView {
@@ -121,7 +127,7 @@ pub fn CheckoutPolicyModal(
         <Portal>
         {move || match state.get() {
             CheckoutModalState::Loading | CheckoutModalState::Proceed => view! {
-                <Modal on_close=dismiss title=LOADING_TITLE max_width="max-w-md">
+                <Modal on_close=dismiss title=upgrade_heading(tier) max_width="max-w-md">
                     <div class="flex items-center justify-between gap-4">
                         <span role="status" class="text-text-secondary text-sm">"Loading…"</span>
                         <button
@@ -159,6 +165,7 @@ pub fn CheckoutPolicyModal(
                 let version_id = p.policy_version_id;
                 view! {
                     <Modal on_close=dismiss title=p.policy_title.clone() close_on_backdrop=true>
+                        <p class="font-medium mb-1" data-testid="checkout-upgrade-heading">{upgrade_heading(tier)}</p>
                         <p class="text-sm text-text-secondary mb-4">
                             "Please review our Refund & Cancellation policy before upgrading."
                         </p>
@@ -230,7 +237,20 @@ mod tests {
     /// the accessible name.
     #[test]
     fn modal_titles_are_not_empty() {
-        assert!(!LOADING_TITLE.trim().is_empty());
+        assert!(!upgrade_heading(SubscriptionTier::Starter).trim().is_empty());
         assert!(!FAILED_TITLE.trim().is_empty());
+    }
+
+    /// UX-PAY-03: the dialog names the plan being bought, and shows no price
+    /// (the checkout page owns prices, D9.7).
+    #[test]
+    fn heading_names_the_plan_without_a_price() {
+        assert_eq!(
+            upgrade_heading(SubscriptionTier::Starter),
+            "Upgrade to Starter"
+        );
+        assert_eq!(upgrade_heading(SubscriptionTier::Pro), "Upgrade to Pro");
+        let heading = upgrade_heading(SubscriptionTier::Starter);
+        assert!(!heading.contains('$') && !heading.contains('€'));
     }
 }

@@ -44,6 +44,14 @@ const NAV_ITEMS: &[NavItem] = &[
     },
 ];
 
+/// Whether a nav item is the current page. Backup reports are part of the
+/// Backup section, so the Backup item stays current there. Drives both the
+/// highlight and `aria-current="page"` (UX-A11Y-06).
+fn nav_item_is_active(active_view: MainView, item_view: MainView) -> bool {
+    active_view == item_view
+        || (item_view == MainView::Backup && active_view == MainView::BackupReports)
+}
+
 /// Text of the sidebar status line, from the live backup and restore state.
 ///
 /// Pure so the rules are unit-tested. A restore that was cancelled or interrupted
@@ -142,16 +150,16 @@ pub fn Sidebar(active_view: MainView) -> impl IntoView {
                 <p class="text-xs text-text-secondary mt-1">"Private backup you control"</p>
             </div>
 
-            <nav class="flex-1 px-3 py-4 space-y-1">
+            <nav class="flex-1 px-3 py-4 space-y-1" aria-label="Main">
                 {NAV_ITEMS.iter().map(|item| {
-                    let is_active = active_view == item.view
-                        || (item.view == MainView::Backup && active_view == MainView::BackupReports);
+                    let is_active = nav_item_is_active(active_view, item.view);
                     let target_view = item.view;
                     let label = item.label;
                     let icon = item.icon;
 
                     view! {
                         <button
+                            aria-current=is_active.then_some("page")
                             class=move || if is_active {
                                 "w-full flex items-center gap-3 px-3 py-2.5 rounded-lg bg-primary-tint text-primary-light font-medium text-sm transition-all"
                             } else {
@@ -232,11 +240,11 @@ pub fn Sidebar(active_view: MainView) -> impl IntoView {
         // Mobile bottom nav — hidden on desktop
         // env(safe-area-inset-bottom) works on iOS; Android WebView returns 0 so we use a fallback
         <nav class="fixed bottom-0 left-0 right-0 md:hidden bg-sidebar border-t border-border z-50"
+             aria-label="Main"
              style="padding-bottom: env(safe-area-inset-bottom, 16px)">
             <div class="flex items-center justify-around h-14">
                 {NAV_ITEMS.iter().map(|item| {
-                    let is_active = active_view == item.view
-                        || (item.view == MainView::Backup && active_view == MainView::BackupReports);
+                    let is_active = nav_item_is_active(active_view, item.view);
                     let target_view = item.view;
                     let label = item.label;
                     let icon = item.icon;
@@ -244,6 +252,7 @@ pub fn Sidebar(active_view: MainView) -> impl IntoView {
                     view! {
                         <button
                             aria-label=label
+                            aria-current=is_active.then_some("page")
                             class=move || if is_active {
                                 "flex flex-col items-center justify-center gap-0.5 px-3 py-1 text-primary-light"
                             } else {
@@ -275,6 +284,30 @@ pub fn Sidebar(active_view: MainView) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exactly one nav item is current for every view; the reports page counts
+    /// as Backup so screen readers and the highlight agree on where the user is.
+    #[test]
+    fn exactly_one_nav_item_is_current() {
+        for view in [
+            MainView::Dashboard,
+            MainView::Files,
+            MainView::Backup,
+            MainView::BackupReports,
+            MainView::Settings,
+        ] {
+            let current: Vec<&str> = NAV_ITEMS
+                .iter()
+                .filter(|item| nav_item_is_active(view, item.view))
+                .map(|item| item.label)
+                .collect();
+            assert_eq!(current.len(), 1, "{view:?} -> {current:?}");
+        }
+        assert!(nav_item_is_active(
+            MainView::BackupReports,
+            MainView::Backup
+        ));
+    }
 
     /// Running work wins over everything else, backup first.
     #[test]

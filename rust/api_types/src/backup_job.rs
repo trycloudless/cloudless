@@ -227,6 +227,8 @@ pub fn display_file_status(status: &str) -> &'static str {
         "uploading" => "Uploading",
         "pending" => "Pending",
         "restoring" => "Restoring",
+        // Restore: the file already existed at the destination and was kept.
+        "skipped" => "Skipped",
         _ => "Unknown",
     }
 }
@@ -234,6 +236,15 @@ pub fn display_file_status(status: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A restore that kept an existing file reports "skipped"; it must read as
+    /// "Skipped", not "Unknown" (UX-COPY-02).
+    #[test]
+    fn file_status_skipped_has_a_label() {
+        assert_eq!(display_file_status("skipped"), "Skipped");
+        assert_eq!(display_file_status("restoring"), "Restoring");
+        assert_eq!(display_file_status("something_new"), "Unknown");
+    }
 
     #[test]
     fn job_status_display_labels() {

@@ -13,6 +13,7 @@ import {
   completeRecoveryKeyStep,
 } from "../helpers/selectors";
 import { finishFirstBackupStepLater } from "../helpers/setup-wizard";
+import assert from "node:assert/strict";
 
 // This test runs the complete signup wizard using Local Filesystem instead of S3.
 // No cloud credentials needed — uses a temp directory on disk.
@@ -81,6 +82,18 @@ describe("Local Filesystem Storage Wizard", () => {
 
     // ── Step 5: Configure Backup ────────────────────────────────────
     await waitForHeading(Headings.configureBackup);
+
+    // UX-SETUP-04: Back returns to Storage, which shows the storage just
+    // connected; Continue reuses it (no second storage is created; checked in
+    // the Settings test below).
+    await clickButton("← Back");
+    await waitForHeading(Headings.configureStorage);
+    const connected = await $('[data-testid="connected-storage"]');
+    await connected.waitForDisplayed({ timeout: 10000, timeoutMsg: "Connected storage view not shown after Back" });
+    assert.ok((await connected.getText()).includes("Connected: E2E Local Storage"));
+    await clickButton("Continue");
+    await waitForHeading(Headings.configureBackup);
+
     // The source directory field is read-only; set its value programmatically.
     await fillReadonlyField(Selectors.sourceDirectory, LOCAL_BACKUP_DIR);
     await submitForm();
@@ -130,5 +143,10 @@ describe("Local Filesystem Storage Wizard", () => {
         (await hasText("E2E Local Storage")) || (await hasText("Local Filesystem")),
       { timeout: 10000, timeoutMsg: "Local storage not found in settings" }
     );
+
+    // Back then Continue in the wizard must not have created a second storage.
+    const names = await $$('[data-testid="storage-row-name"]');
+    const texts = await Promise.all(Array.from(names).map((n) => n.getText()));
+    assert.equal(texts.filter((t) => t === "E2E Local Storage").length, 1);
   });
 });

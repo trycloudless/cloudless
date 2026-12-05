@@ -4,8 +4,17 @@ use crate::state::*;
 use api_types::backup_config::{CreateBackupConfigResponse, CreateBackupConfigUiRequest};
 use leptos::prelude::*;
 use shared_ui::display::ErrorAlert;
-use uuid::Uuid;
 use wasm_bindgen_futures::spawn_local;
+
+/// Message and button label for an earlier step whose result is missing
+/// (UX-SETUP-04: a button to the step instead of "Please go back").
+fn missing_step_prompt(step: SetupStep) -> Option<(&'static str, &'static str)> {
+    match step {
+        SetupStep::RemoteStorage => Some(("No storage is connected yet.", "Choose storage")),
+        SetupStep::Device => Some(("This device isn't registered yet.", "Register this device")),
+        SetupStep::EncryptionPassword | SetupStep::RecoveryKey | SetupStep::BackupConfig => None,
+    }
+}
 
 /// Last setup step: choose the first folder to protect, then offer to start the
 /// first backup right away ("Start first backup now") or "Later" (D10). Before
@@ -34,7 +43,11 @@ pub fn BackupConfigSetup() -> impl IntoView {
     let (loading, set_loading) = signal(false);
     // Set once the backup config is created; switches the step to the
     // "Start first backup now" / "Later" choice.
-    let created_config = RwSignal::new(None::<Uuid>);
+    // Starts from the session so returning to this step after the folder was
+    // saved shows the start choice again instead of creating a second config.
+    let created_config = RwSignal::new(session.get_untracked().config_id);
+    // Set when an earlier step's result is missing; shows a button to that step.
+    let missing_step = RwSignal::new(None::<SetupStep>);
     let starting = RwSignal::new(false);
     let start_error = RwSignal::new(None::<String>);
 
@@ -48,7 +61,7 @@ pub fn BackupConfigSetup() -> impl IntoView {
         let storage_id = match s.storage_id {
             Some(id) => id,
             None => {
-                set_error.set(Some("No storage configured. Please go back.".to_string()));
+                missing_step.set(Some(SetupStep::RemoteStorage));
                 set_loading.set(false);
                 return;
             }
@@ -57,7 +70,7 @@ pub fn BackupConfigSetup() -> impl IntoView {
         let device_id = match s.local_device_id {
             Some(id) => id,
             None => {
-                set_error.set(Some("No device registered. Please go back.".to_string()));
+                missing_step.set(Some(SetupStep::Device));
                 set_loading.set(false);
                 return;
             }
@@ -222,6 +235,18 @@ pub fn BackupConfigSetup() -> impl IntoView {
                 </div>
 
                 {move || error.try_get().flatten().map(|e| view! { <ErrorAlert message=e /> })}
+                {move || missing_step.get().and_then(|step| missing_step_prompt(step).map(|(message, label)| view! {
+                    <div class="mb-4" data-testid="missing-setup-step">
+                        <ErrorAlert message=message.to_string() />
+                        <button
+                            type="button"
+                            class="w-full py-2.5 rounded-xl text-sm font-medium border border-border text-text-primary hover:bg-bg transition-all"
+                            on:click=move |_| set_phase.set(AppPhase::Setup(step))
+                        >
+                            {label}
+                        </button>
+                    </div>
+                }))}
 
                 <button
                     type="submit"
@@ -249,4 +274,25 @@ pub fn BackupConfigSetup() -> impl IntoView {
         .into_any()
     })
     .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A missing storage or device leads to a button for that step; the
+    /// one-way steps never get a "go back" button.
+    #[test]
+    fn missing_step_prompt_offers_a_button() {
+        assert_eq!(
+            missing_step_prompt(SetupStep::RemoteStorage),
+            Some(("No storage is connected yet.", "Choose storage"))
+        );
+        assert_eq!(
+            missing_step_prompt(SetupStep::Device).map(|(_, label)| label),
+            Some("Register this device")
+        );
+        assert_eq!(missing_step_prompt(SetupStep::EncryptionPassword), None);
+        assert_eq!(missing_step_prompt(SetupStep::RecoveryKey), None);
+    }
 }

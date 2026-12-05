@@ -537,14 +537,17 @@ fn BackupJobsList(
                                     <line x1="21" y1="21" x2="16.65" y2="16.65" />
                                 </svg>
                                 <input
-                                    type="text"
-                                    class="w-full bg-input border border-border rounded-lg pl-9 pr-8 py-2 text-sm focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary-tint transition-all"
-                                    placeholder="Search backup reports..."
+                                    type="search"
+                                    aria-label="Search this page"
+                                    class="w-full bg-input border border-border rounded-lg pl-9 pr-8 py-2 text-sm focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
+                                    placeholder="Search this page"
                                     prop:value=move || search_query.get()
                                     on:input=move |ev| search_query.set(event_target_value(&ev))
                                 />
                                 {move || (!search_query.get().is_empty()).then(|| view! {
                                     <button
+                                        type="button"
+                                        aria-label="Clear search"
                                         class="absolute right-2 top-1/2 -translate-y-1/2 w-5 h-5 flex items-center justify-center rounded-full text-text-secondary hover:text-text-primary hover:bg-bg transition-colors"
                                         on:click=move |_| search_query.set(String::new())
                                     >
@@ -1282,12 +1285,7 @@ fn BackupProgressPanel() -> impl IntoView {
                     <div class="text-xs text-text-secondary mb-1">
                         {format!("Encrypting and uploading {} of {} files", bp.completed_files, bp.total_files)}
                     </div>
-                    <div class="h-3 bg-input border border-border rounded-full overflow-hidden" aria-label={format!("{}% complete", overall_pct as u32)}>
-                        <div
-                            class="h-full bg-gradient-to-r from-accent to-accent-light rounded-full progress-glow transition-all duration-500"
-                            style:width=format!("{}%", overall_pct)
-                        ></div>
-                    </div>
+                    <shared_ui::display::ProgressBar value=overall_pct label="Backup progress" />
                 </div>
 
                 // Current file progress — show basename, full path on hover
@@ -1300,12 +1298,7 @@ fn BackupProgressPanel() -> impl IntoView {
                             >
                                 {current_file_basename}
                             </div>
-                            <div class="h-2 bg-input border border-border rounded-full overflow-hidden">
-                                <div
-                                    class="h-full bg-primary-light rounded-full transition-all duration-300"
-                                    style:width=format!("{}%", file_pct)
-                                ></div>
-                            </div>
+                            <shared_ui::display::ProgressBar value=file_pct label="Current file progress" height_class="h-2" fill_class="bg-primary-light transition-all duration-300" />
                         </div>
                     }.into_any()
                 } else {
@@ -1670,14 +1663,17 @@ fn RestoreJobsList(
                                     <line x1="21" y1="21" x2="16.65" y2="16.65" />
                                 </svg>
                                 <input
-                                    type="text"
-                                    class="w-full bg-input border border-border rounded-lg pl-9 pr-8 py-2 text-sm focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary-tint transition-all"
-                                    placeholder="Search restore reports..."
+                                    type="search"
+                                    aria-label="Search this page"
+                                    class="w-full bg-input border border-border rounded-lg pl-9 pr-8 py-2 text-sm focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
+                                    placeholder="Search this page"
                                     prop:value=move || search_query.get()
                                     on:input=move |ev| search_query.set(event_target_value(&ev))
                                 />
                                 {move || (!search_query.get().is_empty()).then(|| view! {
                                     <button
+                                        type="button"
+                                        aria-label="Clear search"
                                         class="absolute right-2 top-1/2 -translate-y-1/2 w-5 h-5 flex items-center justify-center rounded-full text-text-secondary hover:text-text-primary hover:bg-bg transition-colors"
                                         on:click=move |_| search_query.set(String::new())
                                     >

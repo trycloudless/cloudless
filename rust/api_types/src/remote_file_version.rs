@@ -18,6 +18,23 @@ pub enum FileVersionStatus {
     Deleted,
 }
 
+/// User-facing label for a file version's status (UX-COPY-02). Replaces the
+/// `Debug` text (`UploadFailed("…")`, `VerifiedOnRemoteStorage`) the file
+/// browser used to show. Failure details stay out of the label: they are
+/// technical and may name storage internals.
+pub fn display_version_status(status: &FileVersionStatus) -> &'static str {
+    match status {
+        FileVersionStatus::Uploading => "Uploading",
+        FileVersionStatus::UploadCompleted => "Uploaded",
+        FileVersionStatus::UploadFailed(_) => "Upload failed",
+        FileVersionStatus::VerifiedOnRemoteStorage => "Backed up",
+        FileVersionStatus::VerifiedOnRemoteStorageFailed(_) => "Verification failed",
+        FileVersionStatus::MovedToBin => "In Bin",
+        FileVersionStatus::Restored => "Backed up",
+        FileVersionStatus::Deleted => "Deleted",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileVersionStatusHistory(pub Vec<(DateTime<Utc>, FileVersionStatus)>);
 
@@ -284,5 +301,26 @@ mod tests {
         assert!(!FileVersionStatus::VerifiedOnRemoteStorageFailed(String::new()).is_restorable());
         assert!(!FileVersionStatus::MovedToBin.is_restorable());
         assert!(!FileVersionStatus::Deleted.is_restorable());
+    }
+
+    /// Every status gets a plain label and none leaks the Debug form or the
+    /// failure detail string (UX-COPY-02).
+    #[test]
+    fn version_status_labels_are_plain_text() {
+        assert_eq!(
+            display_version_status(&FileVersionStatus::VerifiedOnRemoteStorage),
+            "Backed up"
+        );
+        assert_eq!(
+            display_version_status(&FileVersionStatus::Restored),
+            "Backed up"
+        );
+        assert_eq!(
+            display_version_status(&FileVersionStatus::MovedToBin),
+            "In Bin"
+        );
+        let failed = FileVersionStatus::UploadFailed("S3 503 SlowDown".into());
+        assert_eq!(display_version_status(&failed), "Upload failed");
+        assert!(!display_version_status(&failed).contains("503"));
     }
 }

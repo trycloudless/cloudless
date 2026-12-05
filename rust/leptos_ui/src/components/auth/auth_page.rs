@@ -8,7 +8,10 @@ use super::unlock_form::UnlockForm;
 
 #[component]
 pub fn AuthPage() -> impl IntoView {
-    let (auth_mode, set_auth_mode) = use_context::<AuthModeSignal>().unwrap();
+    let Some((auth_mode, set_auth_mode)) = use_context::<AuthModeSignal>() else {
+        leptos::logging::error!("AuthPage rendered without AuthModeSignal context");
+        return ().into_any();
+    };
 
     view! {
         <div class="flex items-center justify-center min-h-[100dvh] p-4 md:p-8">
@@ -61,4 +64,5 @@ pub fn AuthPage() -> impl IntoView {
             </div>
         </div>
     }
+    .into_any()
 }

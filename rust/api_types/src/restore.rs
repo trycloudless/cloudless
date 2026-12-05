@@ -47,10 +47,15 @@ pub enum RestoreResult {
     /// A file was skipped because it already exists at the destination and the
     /// user selected `Skip existing`.
     FileSkipped { file_path: String },
-    /// All selected files have been restored successfully.
+    /// The restore finished. `total_files` counts files actually restored;
+    /// files left alone because they already existed (`Skip existing`) are
+    /// counted in `skipped_files`, not as restored (UX-FILES-01). There is no
+    /// failed count: a file that fails ends the job as `Failed` / `Interrupted`.
     Completed {
         total_files: usize,
         total_bytes: u64,
+        #[serde(default)]
+        skipped_files: usize,
     },
     /// An error occurred during restore that retrying cannot fix (for example an
     /// integrity or verification failure). The job ends `failed`.

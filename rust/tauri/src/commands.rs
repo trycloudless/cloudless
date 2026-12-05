@@ -428,7 +428,7 @@ pub async fn create_backup_config(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from("Encryption not unlocked."))?;
+        .ok_or(TauriError::not_unlocked())?;
 
     let source_directory = expand_tilde(&request.source_directory);
     let encrypted_request = encrypt_create_config_request(
@@ -460,7 +460,7 @@ pub async fn list_backup_configs(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from("Encryption not unlocked."))?;
+        .ok_or(TauriError::not_unlocked())?;
 
     let response = cloudless_core::applications::config::application::list_backup_configs(
         &*state.env,
@@ -486,7 +486,7 @@ pub async fn list_all_backup_configs(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from("Encryption not unlocked."))?;
+        .ok_or(TauriError::not_unlocked())?;
 
     let response =
         cloudless_core::applications::config::application::list_all_backup_configs(&*state.env)
@@ -566,7 +566,7 @@ pub async fn update_backup_exclusions(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from("Encryption not unlocked."))?;
+        .ok_or(TauriError::not_unlocked())?;
 
     let encrypted_request =
         cloudless_core::applications::backup::backup_config::encrypt_update_exclusion_config_request(
@@ -735,9 +735,7 @@ pub async fn add_remote_storage(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from(
-            "Encryption not unlocked. Please enter your encryption password first.",
-        ))?;
+        .ok_or(TauriError::not_unlocked())?;
 
     let s3_creds = S3Credentials {
         access_key: request.s3_access_key,
@@ -779,9 +777,7 @@ pub async fn complete_storage_setup(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from(
-            "Encryption not unlocked. Please enter your encryption password first.",
-        ))?;
+        .ok_or(TauriError::not_unlocked())?;
 
     let s3_creds = S3Credentials {
         access_key: request.s3_access_key,
@@ -811,7 +807,7 @@ pub async fn complete_storage_setup(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from("Encryption not unlocked."))?;
+        .ok_or(TauriError::not_unlocked())?;
 
     let source_directory = expand_tilde(&request.source_directory);
     let encrypted_config_request = encrypt_create_config_request(
@@ -877,9 +873,7 @@ pub async fn add_local_storage(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from(
-            "Encryption not unlocked. Please enter your encryption password first.",
-        ))?;
+        .ok_or(TauriError::not_unlocked())?;
 
     // Validate the path exists and is a directory
     let path = std::path::Path::new(&request.root_path);
@@ -960,7 +954,7 @@ fn build_sftp_auth_config(
     match auth_method {
         "password" => {
             let password = password.filter(|p| !p.is_empty()).ok_or_else(|| {
-                TauriError::from("Password is required for SFTP password authentication.")
+                TauriError::user_facing("Password is required for SFTP password authentication.")
             })?;
             Ok(SftpAuthConfig::Password { password })
         }
@@ -1048,7 +1042,9 @@ pub async fn add_sftp_storage(
         .clone()
         .filter(|k| !k.trim().is_empty())
         .ok_or_else(|| {
-            TauriError::from("Confirm the server fingerprint before saving this SFTP storage.")
+            TauriError::user_facing(
+                "Confirm the server fingerprint before saving this SFTP storage.",
+            )
         })?;
 
     let dek = state
@@ -1056,9 +1052,7 @@ pub async fn add_sftp_storage(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from(
-            "Encryption not unlocked. Please enter your encryption password first.",
-        ))?;
+        .ok_or(TauriError::not_unlocked())?;
 
     let config = RemoteStorageConfig::Sftp(build_sftp_credentials(
         request.host,
@@ -1089,6 +1083,35 @@ pub async fn add_sftp_storage(
     )
 }
 
+// ── Browser OAuth flow control (UX-SETUP-05) ───────────────────────
+
+/// Opens the running OAuth flow's authorization page in the browser again,
+/// without starting a new flow (which would bind a second listener).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn reopen_oauth_url(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> TauriResult<()> {
+    let url = state
+        .oauth
+        .current_url()
+        .ok_or_else(|| TauriError::user_facing(crate::oauth_flow::NO_OAUTH_FLOW_MESSAGE))?;
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_url(&url, None::<&str>)
+        .map_err(|e| TauriError::from(format!("Failed to open browser: {}", e)))
+}
+
+/// Stops the running OAuth flow's wait for the browser. The pending
+/// `add_*_storage` / `reauth_*` call then fails with "Connecting was cancelled."
+/// Returns whether a flow was running.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn cancel_oauth(state: State<'_, AppState>) -> TauriResult<bool> {
+    let cancelled = state.oauth.cancel();
+    tracing::info!(cancelled, "OAuth flow cancel requested");
+    Ok(cancelled)
+}
+
 // ── Google Drive storage ───────────────────────────────────────────
 
 /// Runs OAuth2 PKCE flow, encrypts credentials, and registers Google Drive storage.
@@ -1113,9 +1136,15 @@ pub async fn add_google_drive_storage(
 
     // 1. Run OAuth flow (opens browser, waits for callback)
     let client_secret = crate::google_auth::google_client_secret();
-    let creds =
-        crate::google_auth::google_drive_oauth_flow(&app, &client_id, client_secret.as_deref())
-            .await?;
+    let flow = state.oauth.begin();
+    let creds = crate::google_auth::google_drive_oauth_flow(
+        &app,
+        &client_id,
+        client_secret.as_deref(),
+        &flow,
+    )
+    .await?;
+    drop(flow);
 
     // 2. Get DEK for encryption
     let dek = state
@@ -1123,9 +1152,7 @@ pub async fn add_google_drive_storage(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from(
-            "Encryption not unlocked. Please enter your encryption password first.",
-        ))?;
+        .ok_or(TauriError::not_unlocked())?;
 
     // 3. Encrypt credentials (same pattern as S3)
     let config = RemoteStorageConfig::GoogleDrive(creds);
@@ -1171,9 +1198,7 @@ pub async fn reauth_google_drive_storage(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from(
-            "Encryption not unlocked. Please enter your encryption password first.",
-        ))?;
+        .ok_or(TauriError::not_unlocked())?;
 
     let storage_response = RestoreEnv::remote_storage_api(&*state.env)
         .get_by_id(GetRemoteStorageRequest { id: storage_id })
@@ -1205,9 +1230,15 @@ pub async fn reauth_google_drive_storage(
         .client_secret
         .clone()
         .or_else(crate::google_auth::google_client_secret);
-    let new_creds =
-        crate::google_auth::google_drive_oauth_flow(&app, &client_id, client_secret.as_deref())
-            .await?;
+    let flow = state.oauth.begin();
+    let new_creds = crate::google_auth::google_drive_oauth_flow(
+        &app,
+        &client_id,
+        client_secret.as_deref(),
+        &flow,
+    )
+    .await?;
+    drop(flow);
 
     // 3. Client-side identity verification
     // Compare the new google_user_id with the stored one.
@@ -1300,17 +1331,18 @@ pub async fn add_onedrive_storage(
         })
         .unwrap_or_else(|_| "http://localhost:3000/api/storage/onedrive/callback".to_string());
 
+    let flow = state.oauth.begin();
     let creds =
-        crate::onedrive_auth::onedrive_oauth_flow(&app, &client_id, &tenant, &redirect_uri).await?;
+        crate::onedrive_auth::onedrive_oauth_flow(&app, &client_id, &tenant, &redirect_uri, &flow)
+            .await?;
+    drop(flow);
 
     let dek = state
         .dek_cache
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from(
-            "Encryption not unlocked. Please enter your encryption password first.",
-        ))?;
+        .ok_or(TauriError::not_unlocked())?;
 
     let config = RemoteStorageConfig::OneDrive(creds);
     let config_json = serde_json::to_vec(&config)?;
@@ -1348,9 +1380,7 @@ pub async fn reauth_onedrive_storage(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from(
-            "Encryption not unlocked. Please enter your encryption password first.",
-        ))?;
+        .ok_or(TauriError::not_unlocked())?;
 
     let storage_response = RestoreEnv::remote_storage_api(&*state.env)
         .get_by_id(GetRemoteStorageRequest { id: storage_id })
@@ -1382,13 +1412,16 @@ pub async fn reauth_onedrive_storage(
                 .ok_or(std::env::VarError::NotPresent)
         })
         .unwrap_or_else(|_| "http://localhost:3000/api/storage/onedrive/callback".to_string());
+    let flow = state.oauth.begin();
     let new_creds = crate::onedrive_auth::onedrive_oauth_flow(
         &app,
         &existing_onedrive.client_id,
         &existing_onedrive.tenant,
         &redirect_uri,
+        &flow,
     )
     .await?;
+    drop(flow);
 
     if let Some(ref stored_user_id) = existing_onedrive.microsoft_user_id {
         if let Some(ref new_user_id) = new_creds.microsoft_user_id {
@@ -1452,7 +1485,7 @@ pub async fn list_backed_up_files(
         .read()
         .await
         .clone()
-        .ok_or_else(|| TauriError::from("Encryption not unlocked"))?;
+        .ok_or_else(TauriError::not_unlocked)?;
 
     let page_size = limit.unwrap_or(api_types::remote_file_version::DEFAULT_PAGE_SIZE);
 
@@ -1517,7 +1550,7 @@ pub async fn list_bin_versions(
         .read()
         .await
         .clone()
-        .ok_or_else(|| TauriError::from("Encryption not unlocked"))?;
+        .ok_or_else(TauriError::not_unlocked)?;
 
     Ok(
         cloudless_core::applications::backup::browse::list_bin_versions(
@@ -1538,7 +1571,7 @@ pub async fn rebuild_index(state: State<'_, AppState>, config_id: uuid::Uuid) ->
         .read()
         .await
         .clone()
-        .ok_or_else(|| TauriError::from("Encryption not unlocked"))?;
+        .ok_or_else(TauriError::not_unlocked)?;
 
     let result = cloudless_core::applications::backup::recovery::rebuild_local_index(
         &*state.env,
@@ -1566,9 +1599,7 @@ pub async fn start_backup_command(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from(
-            "Encryption not unlocked. Please enter your encryption password first.",
-        ))?;
+        .ok_or(TauriError::not_unlocked())?;
 
     let derived_keys = state
         .derived_keys_cache
@@ -1642,7 +1673,7 @@ pub async fn get_backup_job_detail(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from("Encryption not unlocked."))?;
+        .ok_or(TauriError::not_unlocked())?;
     Ok(decrypt_backup_job_detail(
         encrypted_response,
         &derived_keys.metadata_key,
@@ -1713,9 +1744,7 @@ pub async fn start_restore_command(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from(
-            "Encryption not unlocked. Please enter your encryption password first.",
-        ))?;
+        .ok_or(TauriError::not_unlocked())?;
 
     let file_selections: Vec<RestoreFileSelection> = request
         .file_selections
@@ -1731,9 +1760,7 @@ pub async fn start_restore_command(
     let device_id = require_device_id(&state).await?;
     let env_clone = (*state.env).clone();
     let cancel = CancellationToken::new();
-    let guard = state
-        .active_restores
-        .register(request.config_id, cancel.clone());
+    let guard = register_single_restore(&state.active_restores, request.config_id, &cancel)?;
     let rx = start_restore(
         env_clone,
         dek,
@@ -1757,6 +1784,28 @@ pub async fn cancel_restore_command(state: State<'_, AppState>) -> TauriResult<b
     let cancelled = state.active_restores.cancel_all();
     tracing::info!(cancelled, "Cancel restore requested");
     Ok(cancelled)
+}
+
+/// Shown when the user starts a restore (or resume) while another is running.
+pub(crate) const RESTORE_ALREADY_RUNNING: &str =
+    "A restore is already running. Wait for it to finish or cancel it first.";
+
+/// Registers a restore as running, refusing with a Conflict if one already is
+/// (UX-FILES-01). The UI also disables Restore while one runs; this is the
+/// backstop for a double click or a second window.
+fn register_single_restore(
+    restores: &ActiveJobs,
+    subject_id: uuid::Uuid,
+    cancel: &CancellationToken,
+) -> TauriResult<ActiveJobGuard> {
+    restores
+        .register_exclusive(subject_id, cancel.clone())
+        .ok_or_else(|| {
+            tracing::warn!(%subject_id, "Restore refused: another restore is running");
+            TauriError::Conflict {
+                message: RESTORE_ALREADY_RUNNING.to_string(),
+            }
+        })
 }
 
 /// The device this app runs as. Restores are recorded against it, so stale-job
@@ -1787,8 +1836,9 @@ fn forward_restore_events(
                 cloudless_core::applications::restore::restore_job::RestoreResultType::Completed {
                     total_files,
                     total_bytes,
+                    skipped_files,
                 } => {
-                    tracing::info!(total_files, total_bytes, "Restore completed");
+                    tracing::info!(total_files, total_bytes, skipped_files, "Restore completed");
                 }
                 _ => {}
             }
@@ -1843,12 +1893,10 @@ pub async fn resume_restore_command(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from(
-            "Encryption not unlocked. Please enter your encryption password first.",
-        ))?;
+        .ok_or(TauriError::not_unlocked())?;
     let device_id = require_device_id(&state).await?;
     let cancel = CancellationToken::new();
-    let guard = state.active_restores.register(job_id, cancel.clone());
+    let guard = register_single_restore(&state.active_restores, job_id, &cancel)?;
     let rx = resume_restore((*state.env).clone(), dek, device_id, job_id, cancel);
     forward_restore_events(app_handle, rx, guard);
     Ok(())
@@ -1885,7 +1933,7 @@ pub async fn get_restore_job_detail(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from("Encryption not unlocked."))?;
+        .ok_or(TauriError::not_unlocked())?;
     Ok(decrypt_restore_job_detail(
         encrypted_response,
         &derived_keys.metadata_key,
@@ -2005,9 +2053,7 @@ pub async fn open_restored_file(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from(
-            "Encryption not unlocked. Please enter your encryption password first.",
-        ))?;
+        .ok_or(TauriError::not_unlocked())?;
     let storage_response = RestoreEnv::remote_storage_api(&*state.env)
         .get_by_id(GetRemoteStorageRequest { id: storage_id })
         .await
@@ -2134,7 +2180,7 @@ async fn resolve_physical_device_id(app: &AppHandle) -> TauriResult<String> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
         read_device_id_from_store(app).ok_or_else(|| {
-            TauriError::from("Device ID not found. Please register your device first.")
+            TauriError::user_facing("Device ID not found. Please register your device first.")
         })
     }
 }
@@ -2317,9 +2363,7 @@ pub async fn enable_auto_backup(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from(
-            "Encryption not unlocked. Please enter your encryption password first.",
-        ))?;
+        .ok_or(TauriError::not_unlocked())?;
 
     let settings = AutoBackupSettings {
         enabled: true,
@@ -2406,7 +2450,7 @@ pub async fn begin_recovery_key(
     request: api_types::encryption::BeginRecoveryKeyRequest,
 ) -> TauriResult<api_types::encryption::BeginRecoveryKeyResponse> {
     if state.dek_cache.read().await.is_none() {
-        return Err(TauriError::from("Encryption not unlocked."));
+        return Err(TauriError::not_unlocked());
     }
     let secret = cloudless_core::applications::user::application::new_recovery_secret()?;
     let recovery_key = secret.to_display_string();
@@ -2439,7 +2483,7 @@ pub async fn confirm_recovery_key(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from("Encryption not unlocked."))?;
+        .ok_or(TauriError::not_unlocked())?;
 
     // On any error below, `pending` is left as it was: nothing new was stored and
     // the user can retry. It is cleared only after the store succeeded.
@@ -2542,7 +2586,7 @@ pub async fn change_password_after_recovery(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from("Encryption not unlocked."))?;
+        .ok_or(TauriError::not_unlocked())?;
 
     cloudless_core::applications::user::application::change_password(
         &*state.env,
@@ -2568,7 +2612,7 @@ pub async fn change_encryption_password(
         DekKeyType::Password,
     )
     .await
-    .map_err(|_| TauriError::from("Current password is incorrect."))?;
+    .map_err(|_| TauriError::user_facing("Current password is incorrect."))?;
 
     // Re-encrypt DEK with new password
     cloudless_core::applications::user::application::change_password(
@@ -2653,7 +2697,7 @@ pub async fn enable_biometric_unlock(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from("Encryption not unlocked."))?;
+        .ok_or(TauriError::not_unlocked())?;
 
     // Generate a random 256-bit biometric key (BK)
     let mut bk = [0u8; 32];
@@ -2802,7 +2846,7 @@ pub async fn run_garbage_collection(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from("Encryption not unlocked."))?;
+        .ok_or(TauriError::not_unlocked())?;
 
     Ok(cloudless_core::applications::gc::application::run_gc(&*state.env, &dek).await?)
 }
@@ -3182,6 +3226,35 @@ mod tests {
         assert!(pending_recovery.lock().await.is_none());
         assert!(backup_token.is_cancelled(), "running backup told to stop");
         assert!(restore_token.is_cancelled(), "running restore told to stop");
+    }
+
+    /// UX-FILES-01: starting a second restore while one runs is refused with a
+    /// Conflict carrying a plain message, instead of two restores racing on the
+    /// same destination files. The first restore stays registered (cancellable).
+    #[test]
+    fn second_restore_is_refused_while_one_runs() {
+        let restores = ActiveJobs::new();
+        let first_cancel = CancellationToken::new();
+        let _first = register_single_restore(&restores, uuid::Uuid::now_v7(), &first_cancel)
+            .expect("first restore starts");
+
+        let second =
+            register_single_restore(&restores, uuid::Uuid::now_v7(), &CancellationToken::new());
+        match second {
+            Err(TauriError::Conflict { message }) => {
+                assert_eq!(message, RESTORE_ALREADY_RUNNING)
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+        assert_eq!(
+            restores.subject_ids().len(),
+            1,
+            "only the first is registered"
+        );
+        assert!(
+            !first_cancel.is_cancelled(),
+            "the running restore is untouched"
+        );
     }
 
     /// A pending key as `begin_recovery_key` would create it.

@@ -118,7 +118,7 @@ fn DesktopDeviceRegistration() -> impl IntoView {
                     return;
                 }
                 Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
+                    let _ = set_error.try_set(Some(e.ui_message("Couldn't register this device")));
                 }
             }
             let _ = set_loading.try_set(false);
@@ -136,7 +136,7 @@ fn DesktopDeviceRegistration() -> impl IntoView {
                     type="text"
                     id="device-name"
                     aria-label="Device Name"
-                    class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all"
+                    class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
                     prop:value=move || display_name.try_get().unwrap_or_default()
                     on:input=move |ev| set_display_name.set(event_target_value(&ev))
                     required
@@ -190,7 +190,7 @@ fn MobileDeviceRegistration() -> impl IntoView {
                     set_state.set(MobileResolutionState::NoneFound);
                 }
                 Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
+                    let _ = set_error.try_set(Some(e.ui_message("Couldn't look up this device")));
                     set_state.set(MobileResolutionState::NoneFound);
                 }
             }
@@ -293,7 +293,7 @@ fn MobileDevicePicker(
                     navigate_after_registration(returning_user, &set_phase, is_unlocked);
                 }
                 Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
+                    let _ = set_error.try_set(Some(e.ui_message("Couldn't confirm this device")));
                     let _ = set_loading.try_set(false);
                 }
             }
@@ -308,7 +308,7 @@ fn MobileDevicePicker(
             <div class="mb-5">
                 <label class="block text-sm font-medium text-text-secondary mb-2">"Your Device"</label>
                 <select
-                    class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all"
+                    class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
                     on:change=move |ev| set_selected.set(event_target_value(&ev))
                     required
                 >
@@ -369,7 +369,7 @@ fn MobileNewDeviceForm() -> impl IntoView {
                     return;
                 }
                 Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
+                    let _ = set_error.try_set(Some(e.ui_message("Couldn't register this device")));
                 }
             }
             let _ = set_loading.try_set(false);
@@ -382,11 +382,12 @@ fn MobileNewDeviceForm() -> impl IntoView {
             <p class="text-text-secondary mb-6">"Give this device a name to identify it"</p>
 
             <div class="mb-5">
-                <label class="block text-sm font-medium text-text-secondary mb-2">"Device Name"</label>
+                <label class="block text-sm font-medium text-text-secondary mb-2" for="new-device-name">"Device Name"</label>
                 <input
                     type="text"
+                    id="new-device-name"
                     placeholder="e.g. My iPhone"
-                    class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all"
+                    class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
                     prop:value=move || display_name.try_get().unwrap_or_default()
                     on:input=move |ev| set_display_name.set(event_target_value(&ev))
                     required

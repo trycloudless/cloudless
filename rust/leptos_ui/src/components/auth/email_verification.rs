@@ -216,7 +216,7 @@ pub fn EmailVerification() -> impl IntoView {
                             inputmode="numeric"
                             autocomplete="one-time-code"
                             placeholder="000000"
-                            class="w-full bg-input border border-border rounded-xl px-4 py-4 text-text-primary text-center text-2xl font-mono tracking-[0.5em] focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all"
+                            class="w-full bg-input border border-border rounded-xl px-4 py-4 text-text-primary text-center text-2xl font-mono tracking-[0.5em] focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
                             required
                         />
                     </div>

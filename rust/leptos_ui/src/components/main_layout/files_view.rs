@@ -4,9 +4,10 @@ use std::sync::Arc;
 use api_types::{
     backup_config::DecryptedBackupConfigWithRemoteStorage,
     file_filter::{FileTypeGroup, file_type_group, is_system_file},
+    gc::GetRetentionSettingsResponse,
     remote_file_version::{
         BackedUpFile, DEFAULT_PAGE_SIZE, FileVersionSummary, ListBackedUpFilesResponse,
-        ListBinVersionsResponse,
+        ListBinVersionsResponse, display_version_status,
     },
     remote_storage::RemoteStorageType,
 };
@@ -49,9 +50,42 @@ struct MoveAllVersionsToBinArgs {
 const INCOMPLETE_VERSION_TITLE: &str =
     "This version isn't fully backed up yet, so it can't be restored";
 
+/// The user's Bin retention (`users.bin_retention_days`), loaded once by
+/// `FileBrowser` and read by the rows' confirmations. `None` until loaded or
+/// when the load failed; the texts then fall back to "after the retention period".
+#[derive(Clone, Copy)]
+struct BinRetentionDays(RwSignal<Option<i32>>);
+
+/// When Bin items are deleted for good, for the confirmation and Bin texts:
+/// "after 30 days" (or "after 1 day"), or a neutral phrase while unknown.
+fn bin_deadline_phrase(days: Option<i32>) -> String {
+    match days {
+        Some(1) => "after 1 day".to_string(),
+        Some(d) if d > 0 => format!("after {d} days"),
+        _ => "when the Bin retention period ends".to_string(),
+    }
+}
+
+/// Body of the single-version "Move to Bin?" confirmation (UX-SAFE-11):
+/// "Move version 3 to Bin? It will be permanently deleted after 30 days."
+pub(crate) fn bin_confirm_message(version: u32, days: Option<i32>) -> String {
+    format!(
+        "Move version {version} to Bin? It will be permanently deleted {}.",
+        bin_deadline_phrase(days)
+    )
+}
+
+/// The note shown in the Bin view (UX-SAFE-11): how long items stay.
+pub(crate) fn bin_retention_note(days: Option<i32>) -> String {
+    format!(
+        "Items in the Bin are permanently deleted {}. Restore them before then to keep them.",
+        bin_deadline_phrase(days)
+    )
+}
+
 /// Body of the bulk "Move to Bin?" confirmation (UX-SAFE-06b): how many files
-/// move and that they can be brought back from the Bin.
-pub(crate) fn bulk_bin_confirm_message(count: usize) -> String {
+/// move, that they can be brought back from the Bin, and until when (UX-SAFE-11).
+pub(crate) fn bulk_bin_confirm_message(count: usize, days: Option<i32>) -> String {
     let what = if count == 1 {
         "this file".to_string()
     } else {
@@ -59,7 +93,8 @@ pub(crate) fn bulk_bin_confirm_message(count: usize) -> String {
     };
     format!(
         "All versions of {what} will be moved to the Bin. You can restore them from the \
-         Bin until it is emptied."
+         Bin; they are permanently deleted {}.",
+        bin_deadline_phrase(days)
     )
 }
 
@@ -103,6 +138,51 @@ async fn refresh_bin(config_id: Uuid, bin_files: RwSignal<Vec<BackedUpFile>>) {
                 "Moved to the Bin, but couldn't refresh the Bin list. {}",
                 e.user_message()
             ));
+        }
+    }
+}
+
+/// Bring one version back from the Bin, then reload the file list and the Bin.
+/// Shared by the Bin row's Restore button and the Undo on the "Moved to the Bin"
+/// toast (UX-SAFE-11). Failures are shown as error toasts (UX-FAIL-01).
+async fn restore_from_bin_and_refresh(
+    version_id: Uuid,
+    config_id: Uuid,
+    main_files: RwSignal<Vec<BackedUpFile>>,
+    bin_files: RwSignal<Vec<BackedUpFile>>,
+) {
+    match tauri_invoke::<_, ()>("restore_version_from_bin", "version_id", version_id).await {
+        Ok(()) => {
+            let _ = bin_files.try_update(|f| {
+                for file in f.iter_mut() {
+                    file.versions.retain(|v| v.version_id != version_id);
+                }
+                f.retain(|file| !file.versions.is_empty());
+            });
+            match tauri_invoke::<_, ListBackedUpFilesResponse>(
+                "list_backed_up_files",
+                "backup_config_id",
+                config_id,
+            )
+            .await
+            {
+                Ok(resp) => {
+                    let _ = main_files.try_set(resp.files);
+                }
+                Err(e) => {
+                    leptos::logging::error!(
+                        "Failed to reload files after restoring from bin: {}",
+                        e
+                    );
+                    show_error_toast(
+                        e.ui_message("Restored from the Bin, but couldn't refresh the file list"),
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            leptos::logging::error!("Failed to restore from bin: {}", e);
+            show_error_toast(e.ui_message("Couldn't restore this version from the Bin"));
         }
     }
 }
@@ -197,6 +277,12 @@ fn storage_type_icon(storage_type: &RemoteStorageType) -> &'static str {
             r#"<svg class="w-5 h-5 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M7 20h10"/><path d="M12 18v2"/><path d="M7 8h.01"/><path d="M10 8h.01"/><path d="M13 8h4"/><path d="M7 12h10"/></svg>"#
         }
     }
+}
+
+/// Accessible name for a row's selection checkbox (UX-A11Y-04). Without it a
+/// screen reader announces every row as just "checkbox".
+fn select_item_label(name: &str) -> String {
+    format!("Select {name}")
 }
 
 fn file_type_icon(filename: &str) -> &'static str {
@@ -375,18 +461,20 @@ pub(crate) fn restore_progress_label(rp: &RestoreProgress) -> Option<String> {
     if rp.is_running {
         // Hide "0 / 0 files" until the engine has reported the total.
         return Some(if rp.total_files > 0 {
-            format!(
-                "Restore: {} — {} / {} files",
-                rp.phase, rp.completed_files, rp.total_files
-            )
+            format!("Restore: {} — {}", rp.phase, rp.file_count_text())
         } else {
             format!("Restore: {}", rp.phase)
         });
     }
     match rp.outcome.as_ref()? {
+        RestoreOutcome::Succeeded if rp.skipped_files > 0 => Some(format!(
+            "Restore completed — {} restored, {} skipped because they already existed",
+            files_word(rp.completed_files),
+            rp.skipped_files
+        )),
         RestoreOutcome::Succeeded => Some(format!(
-            "Restore completed — {}",
-            files_word(rp.total_files)
+            "Restore completed — {} restored",
+            files_word(rp.completed_files)
         )),
         RestoreOutcome::Cancelled => Some(format!(
             "Restore cancelled. {} restored; you can resume it.",
@@ -489,11 +577,7 @@ fn RestoreProgressBanner() -> impl IntoView {
             "w-4 h-4 text-accent flex-shrink-0"
         };
 
-        let overall_pct = if rp.total_files > 0 {
-            (rp.completed_files as f64 / rp.total_files as f64 * 100.0).min(100.0)
-        } else {
-            0.0
-        };
+        let overall_pct = rp.overall_percent();
 
         let label_title = label.clone();
         view! {
@@ -561,12 +645,12 @@ fn RestoreProgressBanner() -> impl IntoView {
 
                 {if rp.is_running {
                     view! {
-                        <div class="h-1.5 bg-input border border-border rounded-full overflow-hidden">
-                            <div
-                                class="h-full bg-gradient-to-r from-accent to-accent-light rounded-full transition-all duration-500"
-                                style:width=format!("{}%", overall_pct)
-                            ></div>
-                        </div>
+                        <shared_ui::display::ProgressBar
+                            value=overall_pct
+                            label="Restore progress"
+                            height_class="h-1.5"
+                            fill_class="bg-gradient-to-r from-accent to-accent-light transition-all duration-500"
+                        />
                     }.into_any()
                 } else {
                     ().into_any()
@@ -605,6 +689,20 @@ fn FileBrowser() -> impl IntoView {
         RwSignal::new(None);
     let files: RwSignal<Vec<BackedUpFile>> = RwSignal::new(Vec::new());
     let bin_files: RwSignal<Vec<BackedUpFile>> = RwSignal::new(Vec::new());
+    // Bin retention for the "Move to Bin?" texts (UX-SAFE-11). A failed load only
+    // makes the texts less specific, so it is logged rather than shown.
+    let bin_retention_days: RwSignal<Option<i32>> = RwSignal::new(None);
+    provide_context(BinRetentionDays(bin_retention_days));
+    spawn_local(async move {
+        match tauri_invoke_no_args::<GetRetentionSettingsResponse>("get_retention_settings").await {
+            Ok(resp) => {
+                let _ = bin_retention_days.try_set(Some(resp.bin_retention_days));
+            }
+            Err(e) => {
+                leptos::logging::warn!("FileBrowser: couldn't load Bin retention: {}", e);
+            }
+        }
+    });
     // State of the first-page load for the selected config (files plus bin). The
     // file list itself stays in `files` because later pages are appended to it.
     let files_load: RwSignal<LoadState<()>> = RwSignal::new(LoadState::Ready(()));
@@ -1117,6 +1215,8 @@ fn FileListView(
     bulk_op_pending: RwSignal<bool>,
 ) -> impl IntoView {
     let config_id = config.config_id;
+    // Bin retention for the Bin view's note (UX-SAFE-11), provided by FileBrowser.
+    let bin_retention = use_context::<BinRetentionDays>();
     let source_dir = config.source_directory.clone();
     let source_dir_for_content = source_dir.clone();
     let source_dir_for_tree = source_dir.clone();
@@ -1184,8 +1284,14 @@ fn FileListView(
                 // Bin view
                 if view_mode.get() == ViewMode::Bin {
                     let all_bin = bin_files.get();
+                    let note = view! {
+                        <p class="text-xs text-text-secondary mb-3" data-testid="bin-retention-note">
+                            {bin_retention_note(bin_retention.and_then(|d| d.0.get()))}
+                        </p>
+                    };
                     if all_bin.is_empty() {
                         return view! {
+                            {note}
                             <div class="flex items-center justify-center h-64 text-text-secondary text-sm">
                                 "Bin is empty"
                             </div>
@@ -1194,6 +1300,7 @@ fn FileListView(
                     let query = search_query.get();
                     let filtered_bin = filter_files(&all_bin, &query, type_filter.get(), show_system.get());
                     return view! {
+                        {note}
                         <BinFileList files=filtered_bin source_directory=source_dir_for_content.clone() config_id=config_id bin_files=bin_files main_files=files />
                     }.into_any();
                 }
@@ -1388,14 +1495,17 @@ fn FileListHeader(
                     <line x1="21" y1="21" x2="16.65" y2="16.65" />
                 </svg>
                 <input
-                    type="text"
-                    class="w-full bg-input border border-border rounded-lg pl-9 pr-8 py-2 text-sm focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary-tint transition-all"
+                    type="search"
+                    aria-label="Search files"
+                    class="w-full bg-input border border-border rounded-lg pl-9 pr-8 py-2 text-sm focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
                     placeholder="Search files..."
                     prop:value=move || search_query.get()
                     on:input=move |ev| search_query.set(event_target_value(&ev))
                 />
                 {move || (!search_query.get().is_empty()).then(|| view! {
                     <button
+                        type="button"
+                        aria-label="Clear search"
                         class="absolute right-2 top-1/2 -translate-y-1/2 w-5 h-5 flex items-center justify-center rounded-full text-text-secondary hover:text-text-primary hover:bg-bg transition-colors"
                         on:click=move |_| search_query.set(String::new())
                     >
@@ -1498,6 +1608,13 @@ fn BulkActionBar(
     has_more: RwSignal<bool>,
     total_files: RwSignal<Option<i64>>,
 ) -> impl IntoView {
+    // One restore at a time (UX-FILES-01): Restore is disabled while one runs.
+    let restore_running = use_context::<RestoreProgressSignal>()
+        .map(|(rp, _)| Signal::derive(move || rp.with(|p| p.is_running)))
+        .unwrap_or_else(|| {
+            leptos::logging::error!("BulkActionBar: RestoreProgressSignal context missing");
+            Signal::derive(|| false)
+        });
     // Label: "N selected" or "N selected (M of T loaded)" when pagination is incomplete.
     let count_label = move || {
         let selected = selected_file_ids.get().len();
@@ -1611,7 +1728,8 @@ fn BulkActionBar(
                 <button
                     class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-accent hover:bg-accent-tint transition-colors text-xs font-medium disabled:opacity-50 disabled:cursor-not-allowed"
                     data-testid="bulk-restore-button"
-                    disabled=move || bulk_op_pending.get()
+                    disabled=move || bulk_op_pending.get() || restore_running.get()
+                    title=move || restore_running.get().then_some("A restore is already running")
                     on:click=on_restore
                 >
                     <svg class="w-3.5 h-3.5 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -1646,7 +1764,7 @@ fn BulkActionBar(
             {move || confirm_bin.get().then(|| view! {
                 <ConfirmDialog
                     title="Move to Bin?"
-                    body=bulk_bin_confirm_message(selected_file_ids.get_untracked().len())
+                    body=bulk_bin_confirm_message(selected_file_ids.get_untracked().len(), use_context::<BinRetentionDays>().and_then(|d| d.0.get_untracked()))
                     confirm_label="Move to Bin"
                     destructive=true
                     busy=bulk_op_pending
@@ -1733,6 +1851,7 @@ fn FileListTableDesktop(
                             <input
                                 type="checkbox"
                                 data-testid="select-all-checkbox"
+                                aria-label="Select all files"
                                 class="w-3.5 h-3.5 rounded accent-primary cursor-pointer"
                                 prop:checked=move || {
                                     let ids = selected_file_ids.get();
@@ -1815,6 +1934,7 @@ fn FileListTableDesktop(
                             let version_count = file.versions.len();
                             let versions = file.versions.clone();
                             let file_name = relative_path.rsplit('/').next().unwrap_or(&relative_path).to_string();
+                            let checkbox_label = select_item_label(&file_name);
                             let icon = file_type_icon(&file_name);
                             let last_date = file.latest_restorable_version()
                                 .map(|v| format_local_datetime(&v.created_at))
@@ -1835,6 +1955,7 @@ fn FileListTableDesktop(
                                             <input
                                                 type="checkbox"
                                                 data-testid="file-checkbox"
+                                                aria-label=checkbox_label.clone()
                                                 class="w-3.5 h-3.5 rounded accent-primary cursor-pointer"
                                                 prop:checked=move || selected_file_ids.get().contains(&file_id)
                                                 on:change=move |_| {
@@ -1967,6 +2088,7 @@ fn FileListMobile(
                         let version_count = file.versions.len();
                         let versions = file.versions.clone();
                         let file_name = relative_path.rsplit('/').next().unwrap_or(&relative_path).to_string();
+                        let checkbox_label = select_item_label(&file_name);
                         let icon = file_type_icon(&file_name);
 
                         view! {
@@ -1985,6 +2107,7 @@ fn FileListMobile(
                                         <input
                                             type="checkbox"
                                             data-testid="file-checkbox"
+                                            aria-label=checkbox_label.clone()
                                             class="w-4 h-4 rounded accent-primary cursor-pointer"
                                             prop:checked=move || selected_file_ids.get().contains(&file_id)
                                             on:change=move |_| {
@@ -2161,10 +2284,12 @@ fn VersionRow(
 }
 
 /// Move one version to the Bin, then drop it from the file list and refresh the
-/// Bin. Shared by the desktop and mobile rows. Failures are shown as a toast
-/// (UX-FAIL-01); `deleting` drives the button's busy state.
+/// Bin. Shared by the desktop and mobile rows, after their confirmation. Success
+/// shows a toast with Undo; failures are shown as a toast (UX-FAIL-01).
+/// `deleting` drives the button's busy state.
 async fn move_version_to_bin(
     version_id: Uuid,
+    version: u32,
     config_id: Uuid,
     files: RwSignal<Vec<BackedUpFile>>,
     bin_files: RwSignal<Vec<BackedUpFile>>,
@@ -2172,6 +2297,16 @@ async fn move_version_to_bin(
 ) {
     match tauri_invoke::<_, ()>("move_version_to_bin", "version_id", version_id).await {
         Ok(()) => {
+            // UX-SAFE-11: confirm the move and offer Undo (restore from the Bin).
+            show_toast_with_action(
+                shared_ui::display::ToastTone::Success,
+                format!("Moved version {version} to the Bin."),
+                Some(shared_ui::display::ToastAction::new("Undo", move || {
+                    spawn_local(restore_from_bin_and_refresh(
+                        version_id, config_id, files, bin_files,
+                    ));
+                })),
+            );
             // Remove the version; a file with no versions left leaves the list.
             let _ = files.try_update(|f| {
                 for file in f.iter_mut() {
@@ -2203,13 +2338,38 @@ fn VersionRowDesktop(
 ) -> impl IntoView {
     let v_size = format_size(v.size);
     let v_date = format_local_datetime(&v.created_at);
-    let v_status = format!("{:?}", v.status);
+    let v_status = display_version_status(&v.status);
     // Only finished versions can be restored (N3); others get a disabled button.
     let restorable = v.status.is_restorable();
     let version_id = v.version_id;
     let version = v.version;
     let size = v.size;
     let deleting = RwSignal::new(false);
+    // UX-SAFE-11: Delete asks first, naming the version and the retention.
+    let confirm_delete = RwSignal::new(false);
+    let retention = use_context::<BinRetentionDays>();
+    let delete_dialog = move || {
+        confirm_delete.get().then(|| {
+            let days = retention.and_then(|d| d.0.get_untracked());
+            view! {
+                <ConfirmDialog
+                    title="Move to Bin?"
+                    body=bin_confirm_message(version, days)
+                    confirm_label="Move to Bin"
+                    destructive=true
+                    busy=deleting
+                    on_confirm=Callback::new(move |()| {
+                        confirm_delete.set(false);
+                        deleting.set(true);
+                        spawn_local(move_version_to_bin(
+                            version_id, version, config_id, files, bin_files, deleting,
+                        ));
+                    })
+                    on_cancel=Callback::new(move |()| confirm_delete.set(false))
+                />
+            }
+        })
+    };
 
     view! {
         <div class="animate-expand-in flex items-center gap-4 py-1 px-3 text-xs text-text-secondary border-l-2 border-primary-light bg-primary-tint/30 rounded-r-lg mb-0.5 group">
@@ -2248,8 +2408,7 @@ fn VersionRowDesktop(
                 disabled=move || deleting.get()
                 on:click=move |ev: leptos::ev::MouseEvent| {
                     ev.stop_propagation();
-                    deleting.set(true);
-                    spawn_local(move_version_to_bin(version_id, config_id, files, bin_files, deleting));
+                    confirm_delete.set(true);
                 }
             >
                 <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -2258,6 +2417,7 @@ fn VersionRowDesktop(
                 </svg>
                 {move || if deleting.get() { "..." } else { "Delete" }}
             </button>
+            {delete_dialog}
         </div>
     }
 }
@@ -2279,6 +2439,31 @@ fn VersionRowMobile(
     let version = v.version;
     let size = v.size;
     let deleting = RwSignal::new(false);
+    // UX-SAFE-11: Delete asks first, naming the version and the retention.
+    let confirm_delete = RwSignal::new(false);
+    let retention = use_context::<BinRetentionDays>();
+    let delete_dialog = move || {
+        confirm_delete.get().then(|| {
+            let days = retention.and_then(|d| d.0.get_untracked());
+            view! {
+                <ConfirmDialog
+                    title="Move to Bin?"
+                    body=bin_confirm_message(version, days)
+                    confirm_label="Move to Bin"
+                    destructive=true
+                    busy=deleting
+                    on_confirm=Callback::new(move |()| {
+                        confirm_delete.set(false);
+                        deleting.set(true);
+                        spawn_local(move_version_to_bin(
+                            version_id, version, config_id, files, bin_files, deleting,
+                        ));
+                    })
+                    on_cancel=Callback::new(move |()| confirm_delete.set(false))
+                />
+            }
+        })
+    };
 
     view! {
         <div class="animate-expand-in py-2 px-3 text-xs text-text-secondary border-l-2 border-primary-light bg-primary-tint/30 rounded-r-lg mb-0.5">
@@ -2316,8 +2501,7 @@ fn VersionRowMobile(
                         disabled=move || deleting.get()
                         on:click=move |ev: leptos::ev::MouseEvent| {
                             ev.stop_propagation();
-                            deleting.set(true);
-                            spawn_local(move_version_to_bin(version_id, config_id, files, bin_files, deleting));
+                            confirm_delete.set(true);
                         }
                     >
                         {move || if deleting.get() {
@@ -2334,6 +2518,7 @@ fn VersionRowMobile(
                 </div>
             </div>
             <div class="mt-0.5 text-[10px] text-text-secondary/70">{v_date}</div>
+            {delete_dialog}
         </div>
     }
 }
@@ -2401,6 +2586,7 @@ fn TreeNodeView(
             // NodeRef used to imperatively set the indeterminate DOM property,
             // which cannot be expressed as a plain HTML attribute.
             let dir_checkbox_ref = NodeRef::<leptos::html::Input>::new();
+            let dir_checkbox_label = select_item_label(&name);
 
             Effect::new(move || {
                 let ids = selected_file_ids.get();
@@ -2427,6 +2613,7 @@ fn TreeNodeView(
                                 view! {
                                     <input
                                         type="checkbox"
+                                        aria-label=dir_checkbox_label.clone()
                                         class="w-3.5 h-3.5 rounded accent-primary cursor-pointer"
                                         node_ref=dir_checkbox_ref
                                         prop:checked=move || {
@@ -2520,6 +2707,7 @@ fn TreeNodeView(
             let versions = file.versions.clone();
             let show_versions: RwSignal<bool> = RwSignal::new(false);
             let file_icon = file_type_icon(&name);
+            let checkbox_label = select_item_label(&name);
 
             view! {
                 <div>
@@ -2539,6 +2727,7 @@ fn TreeNodeView(
                             <input
                                 type="checkbox"
                                 data-testid="file-checkbox"
+                                aria-label=checkbox_label.clone()
                                 class="w-3.5 h-3.5 rounded accent-primary cursor-pointer"
                                 prop:checked=move || selected_file_ids.get().contains(&file_id)
                                 on:change=move |_| {
@@ -2693,37 +2882,7 @@ fn BinVersionRow(
                     ev.stop_propagation();
                     restoring.set(true);
                     spawn_local(async move {
-                        match tauri_invoke::<_, ()>("restore_version_from_bin", "version_id", version_id).await {
-                            Ok(()) => {
-                                // Remove from bin
-                                bin_files.update(|f| {
-                                    for file in f.iter_mut() {
-                                        file.versions.retain(|v| v.version_id != version_id);
-                                    }
-                                    f.retain(|file| !file.versions.is_empty());
-                                });
-                                // Reload main files
-                                match tauri_invoke::<_, ListBackedUpFilesResponse>("list_backed_up_files", "backup_config_id", config_id).await {
-                                    Ok(resp) => {
-                                        let _ = main_files.try_set(resp.files);
-                                    }
-                                    Err(e) => {
-                                        leptos::logging::error!("Failed to reload files after restoring from bin: {}", e);
-                                        show_error_toast(format!(
-                                            "Restored from the Bin, but couldn't refresh the file list. {}",
-                                            e.user_message()
-                                        ));
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                leptos::logging::error!("Failed to restore from bin: {}", e);
-                                show_error_toast(format!(
-                                    "Couldn't restore this version from the Bin. {}",
-                                    e.user_message()
-                                ));
-                            }
-                        }
+                        restore_from_bin_and_refresh(version_id, config_id, main_files, bin_files).await;
                         let _ = restoring.try_set(false);
                     });
                 }
@@ -2741,6 +2900,14 @@ fn BinVersionRow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Row checkboxes are named after the file or folder they select, so a
+    /// screen reader says "Select report.pdf, checkbox" instead of "checkbox".
+    #[test]
+    fn checkbox_label_names_the_item() {
+        assert_eq!(select_item_label("report.pdf"), "Select report.pdf");
+        assert_eq!(select_item_label("Photos"), "Select Photos");
+    }
 
     /// Every selected file moved: the toast just says how many, with the right
     /// plural, and never mentions failures.
@@ -2780,11 +2947,40 @@ mod tests {
     /// they can be restored from the Bin.
     #[test]
     fn bulk_bin_confirm_message_names_count_and_recovery() {
-        let one = bulk_bin_confirm_message(1);
+        let one = bulk_bin_confirm_message(1, Some(30));
         assert!(one.starts_with("All versions of this file"), "{one}");
-        let many = bulk_bin_confirm_message(4);
+        let many = bulk_bin_confirm_message(4, Some(14));
         assert!(many.starts_with("All versions of these 4 files"), "{many}");
         assert!(many.contains("restore them from the Bin"), "{many}");
+        assert!(many.contains("after 14 days"), "{many}");
+    }
+
+    /// UX-SAFE-11: the single-version confirmation names the version and the
+    /// retention days from `users.bin_retention_days`, with a neutral phrase while
+    /// the setting is unknown (never a made-up number).
+    #[test]
+    fn bin_confirm_message_names_version_and_days() {
+        assert_eq!(
+            bin_confirm_message(3, Some(30)),
+            "Move version 3 to Bin? It will be permanently deleted after 30 days."
+        );
+        assert!(bin_confirm_message(1, Some(1)).ends_with("after 1 day."));
+        let unknown = bin_confirm_message(2, None);
+        assert!(
+            unknown.contains("when the Bin retention period ends"),
+            "{unknown}"
+        );
+        assert!(
+            !unknown.chars().any(|c| c.is_ascii_digit() && c != '2'),
+            "{unknown}"
+        );
+    }
+
+    /// UX-SAFE-11: the Bin view states how long items stay.
+    #[test]
+    fn bin_retention_note_states_days() {
+        assert!(bin_retention_note(Some(7)).contains("after 7 days"));
+        assert!(bin_retention_note(None).contains("retention period"));
     }
 
     /// Builds a progress value with only the fields a test cares about.
@@ -2824,7 +3020,25 @@ mod tests {
         assert_eq!(
             restore_progress_label(&progress(false, Some(RestoreOutcome::Succeeded), 5, 5))
                 .as_deref(),
-            Some("Restore completed — 5 files")
+            Some("Restore completed — 5 files restored")
+        );
+    }
+
+    /// UX-FILES-01: files skipped because they already existed are reported as
+    /// skipped, never as restored, both while running and at the end.
+    #[test]
+    fn restore_label_reports_skipped_separately() {
+        let mut rp = progress(true, None, 2, 10);
+        rp.skipped_files = 3;
+        assert_eq!(
+            restore_progress_label(&rp).as_deref(),
+            Some("Restore: Restoring — 5 / 10 files (3 skipped, already there)")
+        );
+        let mut done = progress(false, Some(RestoreOutcome::Succeeded), 7, 10);
+        done.skipped_files = 3;
+        assert_eq!(
+            restore_progress_label(&done).as_deref(),
+            Some("Restore completed — 7 files restored, 3 skipped because they already existed")
         );
     }
 

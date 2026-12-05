@@ -5,6 +5,7 @@ pub mod commands;
 pub mod error;
 pub mod google_auth;
 pub mod models;
+pub mod oauth_flow;
 pub mod onedrive_auth;
 
 pub use commands::*;
@@ -104,6 +105,8 @@ pub fn run() {
             reauth_google_drive_storage,
             add_onedrive_storage,
             reauth_onedrive_storage,
+            reopen_oauth_url,
+            cancel_oauth,
             start_backup_command,
             cancel_backup_command,
             cancel_restore_command,
@@ -208,6 +211,7 @@ pub fn run() {
                 pending_recovery: Arc::new(tokio::sync::Mutex::new(None)),
                 active_backups: Default::default(),
                 active_restores: Default::default(),
+                oauth: Default::default(),
             });
 
             // System tray: full menu built at startup with current autostart state.

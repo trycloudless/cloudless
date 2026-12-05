@@ -7,9 +7,12 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 /// Typed error returned by all `tauri_invoke*` helpers.
-/// Mirrors `TauriError` from the Tauri crate (same serde tags).
+/// Mirrors `TauriError` from the Tauri crate. On the wire it is
+/// `{"code", "message", "user_facing"?, "network"?}`; the two flags turn an
+/// `internal` code into [`TauriClientError::UserFacing`] or
+/// [`TauriClientError::Network`] (UX-COPY-01).
 #[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "code", rename_all = "snake_case")]
+#[serde(try_from = "RawTauriError")]
 pub enum TauriClientError {
     NotFound {
         message: String,
@@ -20,6 +23,7 @@ pub enum TauriClientError {
     Validation {
         message: String,
     },
+    /// Unexpected failure with a technical message; never shown verbatim.
     Internal {
         message: String,
     },
@@ -29,7 +33,53 @@ pub enum TauriClientError {
     Conflict {
         message: String,
     },
+    /// A message the Tauri side wrote for the user; shown as-is.
+    UserFacing {
+        message: String,
+    },
+    /// CloudLess or the network could not be reached.
+    Network {
+        message: String,
+    },
 }
+
+/// The flat object the Tauri side sends; see [`TauriClientError`].
+#[derive(Deserialize)]
+struct RawTauriError {
+    code: String,
+    message: String,
+    #[serde(default)]
+    user_facing: bool,
+    #[serde(default)]
+    network: bool,
+}
+
+impl TryFrom<RawTauriError> for TauriClientError {
+    type Error = String;
+
+    /// Maps the wire object to a variant; unknown codes are an error so the
+    /// caller falls back to `Internal` with the raw value.
+    fn try_from(raw: RawTauriError) -> Result<Self, Self::Error> {
+        let message = raw.message;
+        Ok(match raw.code.as_str() {
+            "not_found" => Self::NotFound { message },
+            "unauthorized" => Self::Unauthorized { message },
+            "validation" => Self::Validation { message },
+            "conflict" => Self::Conflict { message },
+            "internal" if raw.user_facing => Self::UserFacing { message },
+            "internal" if raw.network => Self::Network { message },
+            "internal" => Self::Internal { message },
+            other => return Err(format!("unknown error code {other}")),
+        })
+    }
+}
+
+/// Shown for unexpected errors that have no message written for the user (D12).
+pub const GENERIC_ERROR_MESSAGE: &str =
+    "Something went wrong. Try again, and if it keeps happening, contact support.";
+
+/// Shown when CloudLess or the network can't be reached (D12).
+pub const NETWORK_ERROR_MESSAGE: &str = "Can't reach CloudLess \u{2014} check your connection.";
 
 impl fmt::Display for TauriClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -38,29 +88,75 @@ impl fmt::Display for TauriClientError {
             | Self::Unauthorized { message }
             | Self::Validation { message }
             | Self::Internal { message }
-            | Self::Conflict { message } => message,
+            | Self::Conflict { message }
+            | Self::UserFacing { message }
+            | Self::Network { message } => message,
         };
         write!(f, "{}", msg)
     }
 }
 
 impl TauriClientError {
-    /// User-facing message. Internal errors (network failures, serialisation
-    /// issues, unexpected panics) show a generic string instead of raw technical
-    /// details; all other variants expose the server-supplied message directly.
+    /// User-facing message. Internal errors show the generic D12 text and
+    /// network errors the "check your connection" text instead of raw technical
+    /// details; all other variants carry a message meant for the user.
     pub fn user_message(&self) -> &str {
         match self {
-            Self::Internal { .. } => {
-                "Something went wrong. Please check your connection and try again."
-            }
+            Self::Internal { .. } => GENERIC_ERROR_MESSAGE,
+            Self::Network { .. } => NETWORK_ERROR_MESSAGE,
             Self::NotFound { message }
             | Self::Unauthorized { message }
             | Self::Validation { message }
-            | Self::Conflict { message } => message,
+            | Self::Conflict { message }
+            | Self::UserFacing { message } => message,
+        }
+    }
+
+    /// Full sentence for an error signal or toast: what failed (`context`, e.g.
+    /// "Couldn't save the storage") followed by the user message. Use this
+    /// instead of `e.to_string()` so raw technical text never reaches the UI.
+    /// An empty context returns the user message alone.
+    pub fn ui_message(&self, context: &str) -> String {
+        join_context(context, self.user_message())
+    }
+}
+
+/// "Context. Detail" with exactly one full stop between them.
+fn join_context(context: &str, detail: &str) -> String {
+    let context = context.trim().trim_end_matches('.');
+    if context.is_empty() {
+        detail.to_string()
+    } else {
+        format!("{context}. {detail}")
+    }
+}
+
+/// Shown when a submitted form can't be read (should not happen in practice;
+/// replaces the `unwrap()`s the auth forms used to have, UX-AUTH-03).
+pub const FORM_READ_ERROR: &str = "Couldn't read the form. Please try again.";
+
+/// The `FormData` of the form that fired `ev`, or `None` (logged) if the
+/// target isn't a form or the browser refuses to read it.
+pub fn submitted_form_data(ev: &leptos::ev::SubmitEvent) -> Option<web_sys::FormData> {
+    use wasm_bindgen::JsCast;
+    let form = ev
+        .target()
+        .and_then(|t| t.dyn_into::<web_sys::HtmlFormElement>().ok());
+    let Some(form) = form else {
+        leptos::logging::error!("submit event target is not a form");
+        return None;
+    };
+    match web_sys::FormData::new_with_form(&form) {
+        Ok(data) => Some(data),
+        Err(e) => {
+            leptos::logging::error!("couldn't read form data: {:?}", e);
+            None
         }
     }
 }
 
+/// Turns a rejected `invoke` into a typed error. Anything that isn't the Tauri
+/// error object becomes `Internal`, so its raw text is never shown.
 fn parse_tauri_error(e: JsValue) -> TauriClientError {
     serde_wasm_bindgen::from_value::<TauriClientError>(e.clone()).unwrap_or_else(|_| {
         TauriClientError::Internal {
@@ -450,6 +546,70 @@ mod tauri_client_error_tests {
             err.to_string(),
             "Encryption is already set up for this account"
         );
+    }
+
+    /// Map a wire object with the optional flags through the same `TryFrom` serde
+    /// uses (`parse` above covers the path where the flags are absent).
+    fn parse_flags(code: &str, user_facing: bool, network: bool) -> TauriClientError {
+        TauriClientError::try_from(RawTauriError {
+            code: code.to_string(),
+            message: "m".to_string(),
+            user_facing,
+            network,
+        })
+        .expect("known code")
+    }
+
+    /// `internal` + `user_facing` is a curated message and is shown as-is.
+    #[test]
+    fn user_facing_flag_shows_message() {
+        let e = parse_flags("internal", true, false);
+        assert!(matches!(e, TauriClientError::UserFacing { .. }));
+        assert_eq!(e.user_message(), "m");
+    }
+
+    /// `internal` + `network` says "check your connection", never the raw text.
+    #[test]
+    fn network_flag_shows_connection_text() {
+        let e = parse_flags("internal", false, true);
+        assert!(matches!(e, TauriClientError::Network { .. }));
+        assert_eq!(e.user_message(), NETWORK_ERROR_MESSAGE);
+    }
+
+    /// Plain `internal` hides the technical text behind the generic D12 message
+    /// (it used to blame the connection for every internal error).
+    #[test]
+    fn plain_internal_is_generic() {
+        let e = parse_flags("internal", false, false);
+        assert_eq!(e.user_message(), GENERIC_ERROR_MESSAGE);
+        assert!(!e.user_message().contains("connection"));
+    }
+
+    /// Unknown codes are rejected so `parse_tauri_error` falls back to Internal.
+    #[test]
+    fn unknown_code_is_rejected() {
+        assert!(parse("teapot", "x").is_err());
+    }
+
+    /// `ui_message` puts the context first, with one full stop, and never the
+    /// raw text of an Internal error.
+    #[test]
+    fn ui_message_joins_context_and_detail() {
+        let internal = TauriClientError::Internal {
+            message: "sqlx::Error RowNotFound".into(),
+        };
+        assert_eq!(
+            internal.ui_message("Couldn't save the storage"),
+            format!("Couldn't save the storage. {GENERIC_ERROR_MESSAGE}")
+        );
+        let validation = TauriClientError::Validation {
+            message: "Name is too long".into(),
+        };
+        assert_eq!(
+            validation.ui_message("Couldn't rename the folder."),
+            "Couldn't rename the folder. Name is too long"
+        );
+        assert_eq!(validation.ui_message(""), "Name is too long");
     }
 
     /// The existing codes still parse (guards the shared serde tag layout).

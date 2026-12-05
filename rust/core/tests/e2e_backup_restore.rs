@@ -1245,6 +1245,7 @@ async fn e2e_full_backup_and_restore_flow() {
             RestoreResult::Completed {
                 total_files,
                 total_bytes,
+                ..
             } => Some((*total_files, *total_bytes)),
             _ => None,
         })

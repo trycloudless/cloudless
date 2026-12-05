@@ -57,6 +57,17 @@ pub(crate) fn default_restore_options(is_current_device: bool) -> (&'static str,
 /// custom-path field when that field is the cause of the error.
 const RESTORE_ERROR_ID: &str = "restore-modal-error";
 
+/// Shown in the restore dialog while another restore runs (UX-FILES-01). The app
+/// runs one restore at a time; the backend refuses a second one too.
+pub(crate) const RESTORE_RUNNING_NOTE: &str =
+    "A restore is already running. Wait for it to finish or cancel it before starting another.";
+
+/// Whether the dialog may start a restore: not while one is already running
+/// (`rp.is_running`) and not while this dialog's own start request is in flight.
+pub(crate) fn can_start_restore(rp: &RestoreProgress, submitting: bool) -> bool {
+    !rp.is_running && !submitting
+}
+
 /// Two-step restore dialog: choose destination and conflict policy, then confirm.
 /// Built on the shared accessible `Modal` (UX-A11Y-01). Closing (X, Escape,
 /// backdrop or Cancel) calls `on_close(false)`; a started restore calls `on_close(true)`.
@@ -68,7 +79,8 @@ pub fn RestoreModal(
     /// Called with `true` when the restore job successfully starts, `false` when dismissed.
     on_close: Callback<bool>,
 ) -> impl IntoView {
-    let Some((_, set_restore_progress)) = use_context::<RestoreProgressSignal>() else {
+    let Some((restore_progress, set_restore_progress)) = use_context::<RestoreProgressSignal>()
+    else {
         leptos::logging::error!("RestoreModal: RestoreProgressSignal context missing");
         return ().into_any();
     };
@@ -137,7 +149,14 @@ pub fn RestoreModal(
             && custom_path.get().trim().is_empty()
     };
 
+    // Another restore is running: both steps' buttons are disabled and a note says why.
+    let restore_busy = move || restore_progress.with(|rp| rp.is_running);
+
     let do_restore = move || {
+        if !restore_progress.with_untracked(|rp| can_start_restore(rp, submitting.get_untracked()))
+        {
+            return;
+        }
         set_submitting.set(true);
         set_error.set(None);
 
@@ -207,6 +226,11 @@ pub fn RestoreModal(
             max_width="max-w-md"
         >
 
+                {move || restore_busy().then(|| view! {
+                    <p class="mb-4 p-3 rounded-xl bg-warning-tint border border-warning-border text-sm text-text" role="status" data-testid="restore-running-note">
+                        {RESTORE_RUNNING_NOTE}
+                    </p>
+                })}
                 {move || {
                     if confirming.get() {
                         // ── Phase 2: Confirmation Summary ──
@@ -310,7 +334,7 @@ pub fn RestoreModal(
                                         type="submit"
                                         data-testid="confirm-restore-button"
                                         class="btn-gradient text-white px-6 py-2 rounded-xl font-medium text-sm shadow-lg shadow-primary-tint disabled:opacity-50 disabled:cursor-not-allowed"
-                                        disabled=move || submitting.get()
+                                        disabled=move || restore_progress.with(|rp| !can_start_restore(rp, submitting.get()))
                                     >
                                         {move || if submitting.get() { "Restoring..." } else { "Confirm & Restore" }}
                                     </button>
@@ -409,7 +433,7 @@ pub fn RestoreModal(
                                                                 aria-label="Custom restore path"
                                                                 aria-invalid=move || custom_path_invalid().then_some("true")
                                                                 aria-describedby=move || custom_path_invalid().then_some(RESTORE_ERROR_ID)
-                                                                class="flex-1 px-3 py-2 bg-input border border-border rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary-tint"
+                                                                class="flex-1 px-3 py-2 bg-input border border-border rounded-xl text-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                                                                 prop:value=move || custom_path.get()
                                                                 on:input=move |ev| set_custom_path.set(event_target_value(&ev))
                                                             />
@@ -452,7 +476,7 @@ pub fn RestoreModal(
                                                             })}
                                                             <select
                                                                 aria-label="Storage to restore to"
-                                                                class="w-full px-3 py-2 bg-input border border-border rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary-tint"
+                                                                class="w-full px-3 py-2 bg-input border border-border rounded-xl text-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                                                                 prop:value=move || selected_storage_id.get()
                                                                 on:change=move |ev| set_selected_storage_id.set(event_target_value(&ev))
                                                             >
@@ -545,7 +569,8 @@ pub fn RestoreModal(
                                     <button
                                         type="submit"
                                         data-testid="review-restore-button"
-                                        class="btn-gradient text-white px-6 py-2 rounded-xl font-medium text-sm shadow-lg shadow-primary-tint"
+                                        class="btn-gradient text-white px-6 py-2 rounded-xl font-medium text-sm shadow-lg shadow-primary-tint disabled:opacity-50 disabled:cursor-not-allowed"
+                                        disabled=restore_busy
                                     >
                                         "Review & Restore"
                                     </button>
@@ -566,6 +591,28 @@ fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// UX-FILES-01: a restore can't be started from the dialog while another runs
+    /// or while this dialog's own start request is still in flight.
+    #[test]
+    fn restore_cannot_start_while_one_is_running() {
+        use super::{RestoreProgress, can_start_restore};
+        let idle = RestoreProgress::default();
+        assert!(can_start_restore(&idle, false), "nothing running: allowed");
+        assert!(
+            !can_start_restore(&idle, true),
+            "own request in flight: blocked"
+        );
+        let running = RestoreProgress {
+            is_running: true,
+            ..RestoreProgress::default()
+        };
+        assert!(
+            !can_start_restore(&running, false),
+            "another restore running: blocked"
+        );
+        assert!(super::RESTORE_RUNNING_NOTE.contains("already running"));
+    }
+
     use super::*;
 
     /// On this device the restore goes back to where the file came from, but an

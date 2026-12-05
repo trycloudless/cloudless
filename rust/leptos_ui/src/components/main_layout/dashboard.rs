@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use api_types::backup_job::{
     BackupJobSummary, GetLatestBackupJobResponse, ListBackupJobsRequest, ListBackupJobsResponse,
+    display_job_status,
 };
 use api_types::dashboard::GetDashboardStatsResponse;
 use api_types::restore_job::{GetLatestRestoreJobResponse, RestoreJobSummary};
@@ -630,13 +631,7 @@ fn BackupProgressWidget() -> impl IntoView {
                     <div class="text-xs text-text-secondary mb-1">
                         {format!("Encrypting and uploading {} of {} files", bp.completed_files, bp.total_files)}
                     </div>
-                    <div class="h-3 bg-input border border-border rounded-full overflow-hidden"
-                        aria-label={format!("{}% complete", overall_pct as u32)}>
-                        <div
-                            class="h-full bg-gradient-to-r from-accent to-accent-light rounded-full progress-glow transition-all duration-500"
-                            style:width=format!("{}%", overall_pct)
-                        ></div>
-                    </div>
+                    <shared_ui::display::ProgressBar value=overall_pct label="Backup progress" />
                 </div>
 
                 {if bp.is_running && !bp.current_file.is_empty() {
@@ -646,12 +641,7 @@ fn BackupProgressWidget() -> impl IntoView {
                                 title={current_file_full}>
                                 {current_file_basename}
                             </div>
-                            <div class="h-2 bg-input border border-border rounded-full overflow-hidden">
-                                <div
-                                    class="h-full bg-primary-light rounded-full transition-all duration-300"
-                                    style:width=format!("{}%", file_pct)
-                                ></div>
-                            </div>
+                            <shared_ui::display::ProgressBar value=file_pct label="Current file progress" height_class="h-2" fill_class="bg-primary-light transition-all duration-300" />
                         </div>
                     }.into_any()
                 } else {
@@ -789,11 +779,7 @@ fn RestoreProgressWidget() -> impl IntoView {
             }
             RestoreCard::Running | RestoreCard::Succeeded => {
                 let running = card == RestoreCard::Running;
-                let overall_pct = if rp.total_files > 0 {
-                    (rp.completed_files as f64 / rp.total_files as f64 * 100.0).min(100.0)
-                } else {
-                    0.0
-                };
+                let overall_pct = rp.overall_percent();
                 let file_pct = if rp.current_file_size > 0 {
                     (rp.current_file_restored as f64 / rp.current_file_size as f64 * 100.0).min(100.0)
                 } else {
@@ -812,27 +798,17 @@ fn RestoreProgressWidget() -> impl IntoView {
                                 <span role="status" class="font-semibold">{title}</span>
                             </div>
                             <span class="text-sm text-text-secondary">
-                                {format!("{} / {} files", rp.completed_files, rp.total_files)}
+                                {rp.file_count_text()}
                             </span>
                         </div>
                         <div class="mb-4">
                             <div class="text-xs text-text-secondary mb-1">"Overall"</div>
-                            <div class="h-3 bg-input border border-border rounded-full overflow-hidden">
-                                <div
-                                    class="h-full bg-gradient-to-r from-accent to-accent-light rounded-full progress-glow transition-all duration-500"
-                                    style:width=format!("{}%", overall_pct)
-                                ></div>
-                            </div>
+                            <shared_ui::display::ProgressBar value=overall_pct label="Restore progress" />
                         </div>
                         {(running && !rp.current_file.is_empty()).then(|| view! {
                             <div>
                                 <div class="text-xs text-text-secondary mb-1 truncate">{rp.current_file.clone()}</div>
-                                <div class="h-2 bg-input border border-border rounded-full overflow-hidden">
-                                    <div
-                                        class="h-full bg-accent rounded-full transition-all duration-300"
-                                        style:width=format!("{}%", file_pct)
-                                    ></div>
-                                </div>
+                                <shared_ui::display::ProgressBar value=file_pct label="Current file progress" height_class="h-2" fill_class="bg-accent transition-all duration-300" />
                             </div>
                         })}
                         <div class="flex flex-wrap gap-4 md:gap-6 mt-4 text-xs md:text-sm text-text-secondary">
@@ -1133,7 +1109,7 @@ fn RecentActivitySection(
                                     </div>
                                     <div class="flex-1 min-w-0">
                                         <div class="flex items-center gap-2 text-sm">
-                                            <span class="font-medium capitalize">{format!("Backup {}", j.status)}</span>
+                                            <span class="font-medium">{format!("Backup: {}", display_job_status(&j.status))}</span>
                                             <span class="text-text-secondary">"·"</span>
                                             <span class="text-text-secondary">{format!("{} files · {} uploaded", j.total_files, format_bytes(j.uploaded_bytes as u64))}</span>
                                         </div>
@@ -1162,7 +1138,7 @@ fn RecentActivitySection(
                                     </div>
                                     <div class="flex-1 min-w-0">
                                         <div class="flex items-center gap-2 text-sm">
-                                            <span class="font-medium capitalize">{format!("Restore {}", j.status)}</span>
+                                            <span class="font-medium">{format!("Restore: {}", display_job_status(&j.status))}</span>
                                             <span class="text-text-secondary">"·"</span>
                                             <span class="text-text-secondary">{format!("{} files, {}", j.total_files, format_bytes(j.restored_bytes as u64))}</span>
                                         </div>

@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import {
   Selectors,
   Headings,
@@ -261,10 +262,36 @@ describe("Settings", () => {
       );
     });
 
+    // UX-SAFE-12 / N8: cleanup asks first, and Cancel runs nothing.
+    it("should ask before running cleanup, and Cancel runs nothing", async () => {
+      const gcBtn = await $(Selectors.runGcButton);
+      await gcBtn.waitForClickable({ timeout: 10000 });
+      await gcBtn.click();
+
+      const dialog = await $('[role="dialog"]');
+      await dialog.waitForDisplayed({ timeout: 5000 });
+      assert.match(await dialog.getText(), /permanently deletes Bin items/);
+
+      const cancel = await $('//*[@role="dialog"]//button[normalize-space()="Cancel"]');
+      await cancel.click();
+      await dialog.waitForExist({ timeout: 5000, reverse: true });
+
+      // No cleanup ran: no result and no progress appear.
+      await browser.pause(2000);
+      assert.equal(await hasText("Garbage collection complete"), false);
+      assert.equal(await hasText("Running Garbage Collection"), false);
+    });
+
     it("should run garbage collection", async () => {
       const gcBtn = await $(Selectors.runGcButton);
       if (await gcBtn.isExisting() && await gcBtn.isClickable()) {
         await gcBtn.click();
+        // Confirm in the dialog (UX-SAFE-12).
+        const confirm = await $(
+          '//*[@role="dialog"]//button[normalize-space()="Delete permanently"]'
+        );
+        await confirm.waitForClickable({ timeout: 5000 });
+        await confirm.click();
 
         // Wait for GC to complete — may show deleted/freed/completed text
         await browser.waitUntil(

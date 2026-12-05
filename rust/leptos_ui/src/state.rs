@@ -280,6 +280,9 @@ pub struct SessionInfo {
     pub device_platform: String,
     pub local_device_id: Option<Uuid>,
     pub storage_id: Option<Uuid>,
+    /// Name of the storage connected during setup, for the wizard's
+    /// "Connected: ..." view when the user comes back to the Storage step.
+    pub storage_display_name: Option<String>,
     pub config_id: Option<Uuid>,
     pub source_directory: Option<String>,
     pub storage_type: Option<String>,
@@ -315,6 +318,7 @@ impl Default for SessionInfo {
             device_platform: String::new(),
             local_device_id: None,
             storage_id: None,
+            storage_display_name: None,
             config_id: None,
             source_directory: None,
             storage_type: None,
@@ -335,6 +339,9 @@ pub struct RestoreProgress {
     pub current_file: String,
     pub total_files: usize,
     pub completed_files: usize,
+    /// Files left alone because they already existed (`Skip existing`). Not
+    /// counted in `completed_files` (UX-FILES-01).
+    pub skipped_files: usize,
     pub total_bytes: u64,
     pub restored_bytes: u64,
     pub current_file_size: u64,
@@ -344,6 +351,34 @@ pub struct RestoreProgress {
     /// restore, and after the user dismisses it. Replaces matching on
     /// `phase.starts_with("Failed")`.
     pub outcome: Option<RestoreOutcome>,
+}
+
+impl RestoreProgress {
+    /// Files the restore has dealt with so far: restored plus skipped. Drives
+    /// the progress bar, since a skipped file is still one fewer to go.
+    pub fn processed_files(&self) -> usize {
+        self.completed_files + self.skipped_files
+    }
+
+    /// Overall progress in percent (0 until the total is known).
+    pub fn overall_percent(&self) -> f64 {
+        if self.total_files == 0 {
+            0.0
+        } else {
+            (self.processed_files() as f64 / self.total_files as f64 * 100.0).min(100.0)
+        }
+    }
+
+    /// "3 / 5 files", plus how many were skipped when any were, so skipped
+    /// files are never presented as restored (UX-FILES-01).
+    pub fn file_count_text(&self) -> String {
+        let base = format!("{} / {} files", self.processed_files(), self.total_files);
+        if self.skipped_files == 0 {
+            base
+        } else {
+            format!("{base} ({} skipped, already there)", self.skipped_files)
+        }
+    }
 }
 
 /// How a finished restore ended (UX-SAFE-04, D5, D6).
@@ -425,16 +460,19 @@ pub fn apply_restore_event(rp: &mut RestoreProgress, event: RestoreResult) {
             rp.current_file_restored = rp.current_file_size;
         }
         RestoreResult::FileSkipped { .. } => {
-            rp.completed_files += 1;
+            rp.skipped_files += 1;
         }
         RestoreResult::Completed {
             total_files,
             total_bytes,
+            skipped_files,
         } => {
             rp.phase = "Completed".to_string();
-            rp.total_files = total_files;
+            // The selection is everything restored plus everything skipped.
+            rp.total_files = total_files + skipped_files;
             rp.total_bytes = total_bytes;
             rp.completed_files = total_files;
+            rp.skipped_files = skipped_files;
             rp.is_running = false;
             rp.outcome = Some(RestoreOutcome::Succeeded);
         }
@@ -463,6 +501,7 @@ impl Default for RestoreProgress {
             current_file: String::new(),
             total_files: 0,
             completed_files: 0,
+            skipped_files: 0,
             total_bytes: 0,
             restored_bytes: 0,
             current_file_size: 0,
@@ -529,12 +568,14 @@ pub fn push_toast(
     toasts: &mut Vec<shared_ui::display::ToastItem>,
     tone: shared_ui::display::ToastTone,
     message: impl Into<String>,
+    action: Option<shared_ui::display::ToastAction>,
 ) -> u64 {
     let id = toasts.iter().map(|t| t.id).max().map_or(1, |max| max + 1);
     toasts.push(shared_ui::display::ToastItem {
         id,
         tone,
         message: message.into(),
+        action,
     });
     id
 }
@@ -542,6 +583,17 @@ pub fn push_toast(
 /// Show a toast from anywhere under `App`. Logs an error (and shows nothing) if
 /// the context is missing, so a wiring mistake is visible in the console.
 pub fn show_toast(tone: shared_ui::display::ToastTone, message: impl Into<String>) {
+    show_toast_with_action(tone, message, None);
+}
+
+/// [`show_toast`] with an optional button, e.g. "Undo" after a move to the Bin
+/// (UX-SAFE-11). The toast still expires after [`TOAST_TIMEOUT_MS`] unless it is
+/// an error.
+pub fn show_toast_with_action(
+    tone: shared_ui::display::ToastTone,
+    message: impl Into<String>,
+    action: Option<shared_ui::display::ToastAction>,
+) {
     let message = message.into();
     // After an `.await` inside `spawn_local` the reactive owner may be gone, so
     // `use_context` can miss. Fall back to the signal `App` registered.
@@ -551,7 +603,7 @@ pub fn show_toast(tone: shared_ui::display::ToastTone, message: impl Into<String
         return;
     };
     let mut id = 0;
-    toasts.update(|list| id = push_toast(list, tone, message));
+    toasts.update(|list| id = push_toast(list, tone, message, action));
     if tone != shared_ui::display::ToastTone::Error {
         leptos::prelude::set_timeout(
             move || {
@@ -731,6 +783,51 @@ mod tests {
         assert!(!RestoreOutcome::Succeeded.needs_attention());
     }
 
+    /// UX-FILES-01: skipped files advance the progress bar but are counted as
+    /// skipped, not restored; the final event keeps the two numbers apart.
+    #[test]
+    fn skipped_files_are_not_counted_as_restored() {
+        let mut rp = RestoreProgress {
+            is_running: true,
+            total_files: 4,
+            ..RestoreProgress::default()
+        };
+        apply_restore_event(
+            &mut rp,
+            RestoreResult::FileSkipped {
+                file_path: "/a".into(),
+            },
+        );
+        apply_restore_event(
+            &mut rp,
+            RestoreResult::FileCompleted {
+                file_path: "/b".into(),
+                total_chunks: 1,
+                restored_bytes: 10,
+            },
+        );
+        assert_eq!(rp.completed_files, 1);
+        assert_eq!(rp.skipped_files, 1);
+        assert_eq!(rp.overall_percent(), 50.0);
+        assert_eq!(
+            rp.file_count_text(),
+            "2 / 4 files (1 skipped, already there)"
+        );
+
+        apply_restore_event(
+            &mut rp,
+            RestoreResult::Completed {
+                total_files: 2,
+                total_bytes: 20,
+                skipped_files: 2,
+            },
+        );
+        assert_eq!(rp.completed_files, 2);
+        assert_eq!(rp.skipped_files, 2);
+        assert_eq!(rp.total_files, 4, "the selection is restored + skipped");
+        assert_eq!(rp.outcome, Some(RestoreOutcome::Succeeded));
+    }
+
     /// D5: a cancelled backup ends with the Cancelled outcome and stops running.
     #[test]
     fn cancelled_backup_has_cancelled_outcome() {
@@ -749,14 +846,15 @@ mod tests {
     fn push_toast_assigns_unique_ids() {
         use shared_ui::display::ToastTone;
         let mut toasts = Vec::new();
-        let a = push_toast(&mut toasts, ToastTone::Error, "a");
-        let b = push_toast(&mut toasts, ToastTone::Info, "b");
+        let a = push_toast(&mut toasts, ToastTone::Error, "a", None);
+        let b = push_toast(&mut toasts, ToastTone::Info, "b", None);
         assert_eq!((a, b), (1, 2));
         toasts.retain(|t| t.id != a);
-        let c = push_toast(&mut toasts, ToastTone::Success, "c");
+        let c = push_toast(&mut toasts, ToastTone::Success, "c", None);
         assert_eq!(c, 3);
         assert_eq!(toasts.len(), 2);
         assert_eq!(toasts[1].message, "c");
+        assert!(toasts.iter().all(|t| t.action.is_none()));
     }
 
     /// A failed load is never "empty": the empty-state message must not appear.

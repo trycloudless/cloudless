@@ -172,6 +172,10 @@ pub fn LoginFormView(
     }
 }
 
+/// What a password reset does and doesn't do (D12, UX-AUTH-03): users must not
+/// expect it to recover encrypted files.
+pub const RESET_SCOPE_NOTE: &str = "This resets your account password only. It doesn't change your encryption password or unlock your encrypted files.";
+
 /// Shared forgot password form that works in both SSR and CSR modes.
 #[component]
 pub fn ForgotPasswordFormView(
@@ -208,7 +212,8 @@ pub fn ForgotPasswordFormView(
     view! {
         <form method=form_method action=action>
             <h2 class="text-3xl md:text-4xl font-display font-bold gradient-text mb-2">{title}</h2>
-            <p class="text-text-secondary mb-6 md:mb-8">{subtitle}</p>
+            <p class="text-text-secondary mb-3">{subtitle}</p>
+            <p class="text-xs text-text-secondary mb-6 md:mb-8" data-testid="reset-scope-note">{RESET_SCOPE_NOTE}</p>
 
             {move || success.get().map(|msg| view! { <SuccessAlert message=msg /> })}
 
@@ -361,6 +366,15 @@ pub fn SignupFormView(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D12 / UX-AUTH-03: the reset page says the reset covers the account
+    /// password only and can't unlock encrypted files.
+    #[test]
+    fn reset_scope_note_wording() {
+        assert!(RESET_SCOPE_NOTE.contains("account password only"));
+        assert!(RESET_SCOPE_NOTE.contains("doesn't change your encryption password"));
+        assert!(RESET_SCOPE_NOTE.contains("unlock your encrypted files"));
+    }
 
     /// A field without an error has no `aria-invalid` attribute at all (not
     /// "false"), and one with an error is marked "true".

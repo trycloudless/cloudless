@@ -330,7 +330,7 @@ pub fn RecoveryKeyFlow(
                         aria-label="Confirm recovery key"
                         aria-invalid=move || aria_invalid(confirm_error.get().is_some())
                         aria-describedby=move || aria_describedby(confirm_error.get().is_some(), CONFIRM_ERROR_ID)
-                        class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary text-sm font-mono focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all resize-none"
+                        class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary text-sm font-mono focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all resize-none"
                         rows=3
                         placeholder="CLRK-XXXX-XXXX-..."
                         prop:value=move || typed.get()

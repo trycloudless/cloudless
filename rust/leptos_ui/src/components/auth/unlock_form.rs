@@ -33,6 +33,11 @@ struct ChangePasswordAfterRecoveryRequest {
     pub new_password: String,
 }
 
+/// D12 wording shown next to the recovery-key path: neither CloudLess nor a
+/// password reset can recover files without the encryption password or the
+/// recovery key, so users must not be led to believe otherwise.
+pub(crate) const NO_RECOVERY_KEY_WARNING: &str = "Without your encryption password or recovery key, your backed-up files can't be decrypted \u{2014} not even by CloudLess.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnlockMode {
     Password,
@@ -128,8 +133,14 @@ fn configs_load_error_message(e: &TauriClientError) -> String {
 
 #[component]
 pub fn UnlockForm() -> impl IntoView {
-    let (session, set_session) = use_context::<SessionSignal>().unwrap();
-    let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
+    let Some((session, set_session)) = use_context::<SessionSignal>() else {
+        leptos::logging::error!("UnlockForm rendered without SessionSignal context");
+        return ().into_any();
+    };
+    let Some((_, set_phase)) = use_context::<PhaseSignal>() else {
+        leptos::logging::error!("UnlockForm rendered without PhaseSignal context");
+        return ().into_any();
+    };
 
     let (mode, set_mode) = signal(UnlockMode::Password);
     let (password, set_password) = signal(String::new());
@@ -460,7 +471,7 @@ pub fn UnlockForm() -> impl IntoView {
                                 data-testid="unlock-password-input"
                                 aria-label="Unlock Password"
                                 placeholder="Enter your encryption password"
-                                class="w-full bg-input border border-border rounded-xl px-4 py-3 pr-11 text-text-primary focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all"
+                                class="w-full bg-input border border-border rounded-xl px-4 py-3 pr-11 text-text-primary focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
                                 node_ref=password_ref
                                 on:input=move |ev| set_password.set(event_target_value(&ev))
                                 required
@@ -491,6 +502,7 @@ pub fn UnlockForm() -> impl IntoView {
                         >
                             "Forgot password? Use Recovery Key"
                         </button>
+                        <p class="mt-2 text-xs text-text-muted" data-testid="no-recovery-key-warning">{NO_RECOVERY_KEY_WARNING}</p>
                     </div>
                 </form>
             }.into_any(),
@@ -498,7 +510,8 @@ pub fn UnlockForm() -> impl IntoView {
             UnlockMode::RecoveryKey => view! {
                 <form on:submit=on_recovery_submit>
                     <h2 class="text-3xl md:text-4xl font-display font-bold gradient-text mb-2">"Recovery Key"</h2>
-                    <p class="text-text-secondary mb-6 md:mb-8">"Enter your recovery key to unlock your encryption"</p>
+                    <p class="text-text-secondary mb-2">"Enter your recovery key to unlock your encryption"</p>
+                    <p class="text-xs text-text-muted mb-6 md:mb-8" data-testid="no-recovery-key-warning">{NO_RECOVERY_KEY_WARNING}</p>
 
                     <div class="mb-5">
                         <label class="block text-sm font-medium text-text-secondary mb-2" for="recovery-key">"Recovery Key"</label>
@@ -507,7 +520,7 @@ pub fn UnlockForm() -> impl IntoView {
                             aria-label="Recovery Key"
                             placeholder="CLRK-XXXX-XXXX-XXXX-..."
                             rows="3"
-                            class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary font-mono text-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all resize-none"
+                            class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary font-mono text-sm focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all resize-none"
                             on:input=move |ev| set_recovery_key_input.set(event_target_value(&ev))
                             required
                         />
@@ -551,7 +564,7 @@ pub fn UnlockForm() -> impl IntoView {
                                 id="new-password"
                                 aria-label="New Password"
                                 placeholder="Enter new encryption password"
-                                class="w-full bg-input border border-border rounded-xl px-4 py-3 pr-11 text-text-primary focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all"
+                                class="w-full bg-input border border-border rounded-xl px-4 py-3 pr-11 text-text-primary focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
                                 on:input=move |ev| set_new_password.set(event_target_value(&ev))
                                 required
                             />
@@ -566,7 +579,7 @@ pub fn UnlockForm() -> impl IntoView {
                             id="confirm-password"
                             aria-label="Confirm Password"
                             placeholder="Confirm new encryption password"
-                            class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all"
+                            class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
                             on:input=move |ev| set_confirm_password.set(event_target_value(&ev))
                             required
                         />
@@ -586,10 +599,21 @@ pub fn UnlockForm() -> impl IntoView {
 
         }}
     }
+    .into_any()
 }
 
 #[cfg(test)]
 mod tests {
+    /// The D12 warning must keep its exact promise: no recovery without the
+    /// password or recovery key, "not even by CloudLess".
+    #[test]
+    fn no_recovery_key_warning_wording() {
+        assert_eq!(
+            super::NO_RECOVERY_KEY_WARNING,
+            "Without your encryption password or recovery key, your backed-up files can't be decrypted \u{2014} not even by CloudLess."
+        );
+    }
+
     use super::*;
 
     /// UX-AUTH-02: a failed config load is reported on the unlock screen with the

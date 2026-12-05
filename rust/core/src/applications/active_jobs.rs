@@ -67,6 +67,31 @@ impl ActiveJobs {
         }
     }
 
+    /// Registers a job only if none is registered, checking and inserting under one
+    /// lock so two near-simultaneous starts can't both get through. Returns `None`
+    /// when a job is already running. Used for restores, which must not overlap:
+    /// two restores into the same folder would race on the same files.
+    pub fn register_exclusive(
+        &self,
+        subject_id: Uuid,
+        cancel: CancellationToken,
+    ) -> Option<ActiveJobGuard> {
+        let mut jobs = self.lock();
+        if !jobs.is_empty() {
+            return None;
+        }
+        let run_id = Uuid::now_v7();
+        jobs.push(ActiveJob {
+            run_id,
+            subject_id,
+            cancel,
+        });
+        Some(ActiveJobGuard {
+            jobs: self.clone(),
+            run_id,
+        })
+    }
+
     /// Signals every registered job to stop. Returns true if at least one job that
     /// was not already cancelled was signalled, so a second Cancel click reports
     /// "nothing to cancel" instead of pretending to do something.
@@ -105,6 +130,29 @@ impl Drop for ActiveJobGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `register_exclusive` refuses a second job while the first one's guard is
+    /// alive, and accepts a new one again once that guard is dropped (the first
+    /// job ended).
+    #[test]
+    fn register_exclusive_refuses_while_a_job_runs() {
+        let jobs = ActiveJobs::new();
+        let first = jobs
+            .register_exclusive(Uuid::now_v7(), CancellationToken::new())
+            .expect("first job starts");
+        assert!(
+            jobs.register_exclusive(Uuid::now_v7(), CancellationToken::new())
+                .is_none(),
+            "second job refused while the first runs"
+        );
+        assert_eq!(jobs.subject_ids().len(), 1, "the refused job was not added");
+        drop(first);
+        assert!(
+            jobs.register_exclusive(Uuid::now_v7(), CancellationToken::new())
+                .is_some(),
+            "a new job starts once the first has ended"
+        );
+    }
 
     /// Cancel with nothing running reports false: the UI uses this to say there
     /// was nothing to stop.

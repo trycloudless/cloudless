@@ -122,7 +122,7 @@ pub fn SftpStorageForm(
     let (accepted_fingerprint, set_accepted_fingerprint) = signal(Option::<String>::None);
     let (verified_message, set_verified_message) = signal(Option::<String>::None);
 
-    let input_class = "w-full bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all";
+    let input_class = "w-full bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all";
     let label_class = "block text-sm font-medium text-text-secondary mb-1.5";
     let helper_class = "text-xs text-text-secondary mt-1 mb-3";
 

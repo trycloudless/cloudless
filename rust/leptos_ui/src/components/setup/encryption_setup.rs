@@ -72,7 +72,7 @@ pub fn EncryptionSetup() -> impl IntoView {
                         let _ = set_phase.try_set(AppPhase::Auth);
                         return;
                     }
-                    let _ = set_error.try_set(Some(e.to_string()));
+                    let _ = set_error.try_set(Some(e.ui_message("Couldn't set up encryption")));
                 }
             }
             let _ = set_loading.try_set(false);
@@ -170,7 +170,7 @@ pub fn EncryptionSetup() -> impl IntoView {
                                 id="setup-encryption-password"
                                 aria-label="Setup Encryption Password"
                                 placeholder=format!("At least {MIN_PASSWORD_LEN} characters")
-                                class="w-full bg-input border border-border rounded-xl px-4 py-3 pr-11 text-text-primary focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all"
+                                class="w-full bg-input border border-border rounded-xl px-4 py-3 pr-11 text-text-primary focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
                                 on:input=move |ev| set_password.set(event_target_value(&ev))
                                 required
                             />
@@ -220,7 +220,7 @@ pub fn EncryptionSetup() -> impl IntoView {
                                 id="setup-confirm-password"
                                 aria-label="Setup Confirm Password"
                                 placeholder="Re-enter your password"
-                                class="w-full bg-input border border-border rounded-xl px-4 py-3 pr-11 text-text-primary focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all"
+                                class="w-full bg-input border border-border rounded-xl px-4 py-3 pr-11 text-text-primary focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
                                 on:input=move |ev| set_confirm.set(event_target_value(&ev))
                                 required
                             />

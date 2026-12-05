@@ -10,6 +10,13 @@ const API_BASE_URL: &str = match option_env!("API_BASE_URL") {
     None => "http://localhost:9000",
 };
 
+/// Text of a browser/JS failure for the log line in `ForgotPasswordForm`. Never
+/// shown to the user: `reset_request_feedback` maps every error to fixed text.
+fn js_detail(value: &wasm_bindgen::JsValue) -> String {
+    value.as_string().unwrap_or_else(|| format!("{value:?}"))
+}
+
+/// POSTs the reset request; the `Err` text is for logs only.
 async fn request_password_reset(email: &str) -> Result<(), String> {
     let url = format!("{}/password-reset/request", API_BASE_URL);
 
@@ -18,7 +25,7 @@ async fn request_password_reset(email: &str) -> Result<(), String> {
     };
     let body = serde_wasm_bindgen::to_value(&req).map_err(|e| e.to_string())?;
     let body = js_sys::JSON::stringify(&body)
-        .map_err(|e| format!("{:?}", e))?
+        .map_err(|v| js_detail(&v))?
         .as_string()
         .ok_or("Failed to stringify JSON")?;
 
@@ -26,19 +33,19 @@ async fn request_password_reset(email: &str) -> Result<(), String> {
     opts.set_method("POST");
     opts.set_body(&wasm_bindgen::JsValue::from_str(&body));
 
-    let headers = web_sys::Headers::new().map_err(|e| format!("{:?}", e))?;
+    let headers = web_sys::Headers::new().map_err(|v| js_detail(&v))?;
     headers
         .set("Content-Type", "application/json")
-        .map_err(|e| format!("{:?}", e))?;
+        .map_err(|v| js_detail(&v))?;
     opts.set_headers(&headers);
 
     let request =
-        web_sys::Request::new_with_str_and_init(&url, &opts).map_err(|e| format!("{:?}", e))?;
+        web_sys::Request::new_with_str_and_init(&url, &opts).map_err(|v| js_detail(&v))?;
 
     let window = web_sys::window().ok_or("No window")?;
     let resp_value = wasm_bindgen_futures::JsFuture::from(window.fetch_with_request(&request))
         .await
-        .map_err(|e| format!("{:?}", e))?;
+        .map_err(|v| js_detail(&v))?;
 
     let resp: web_sys::Response = resp_value.unchecked_into();
     if !resp.ok() {

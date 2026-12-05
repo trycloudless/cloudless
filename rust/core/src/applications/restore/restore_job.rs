@@ -778,6 +778,9 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
     // ── Restore each file ──────────────────────────────────────
     info!(job_id = %job_id, "Starting file restores");
     let mut completed_files: usize = 0;
+    // Skipped files (already at the destination) are reported separately and
+    // never counted as restored (UX-FILES-01).
+    let mut skipped_files: usize = 0;
     let mut completed_bytes: u64 = 0;
 
     for (selection, job_file_id, chunks) in file_chunks {
@@ -898,7 +901,7 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
                         },
                     )
                     .await?;
-                    completed_files += 1;
+                    skipped_files += 1;
                     let _ = tx
                         .send(RestoreResult::FileSkipped {
                             file_path: selection.file_path.clone(),
@@ -960,7 +963,7 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
                 },
             )
             .await?;
-            completed_files += 1;
+            skipped_files += 1;
             info!(file_path = %selection.file_path, "Destination exists, skipped (SkipIfExists)");
             let _ = tx
                 .send(RestoreResult::FileSkipped {
@@ -1106,7 +1109,7 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
     }
 
     // ── 6. Complete restore job ───────────────────────────────────
-    info!(job_id = %job_id, completed_files, completed_bytes, "Restore job completed");
+    info!(job_id = %job_id, completed_files, skipped_files, completed_bytes, "Restore job completed");
     if let Err(api_err) = env
         .restore_job_api()
         .complete_job(CompleteRestoreJobRequest {
@@ -1123,6 +1126,7 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
         .send(RestoreResult::Completed {
             total_files: completed_files,
             total_bytes: completed_bytes,
+            skipped_files,
         })
         .await;
 
@@ -2270,9 +2274,31 @@ mod tests {
             stored: &[Stored],
             cancel_on_first_file_completed: bool,
         ) -> ManyOutcome {
+            restore_many_with(
+                stored,
+                cancel_on_first_file_completed,
+                OverwriteBehavior::Overwrite,
+                &[],
+            )
+            .await
+        }
+
+        /// Like `restore_many`, but restores with `overwrite` and first writes a
+        /// placeholder at the destination of each (1-based) file number listed in
+        /// `already_present`, as if the user already had those files.
+        async fn restore_many_with(
+            stored: &[Stored],
+            cancel_on_first_file_completed: bool,
+            overwrite: OverwriteBehavior,
+            already_present: &[usize],
+        ) -> ManyOutcome {
             let dek = Dek::generate().expect("dek");
             let storage_dir = tempfile::tempdir().expect("storage dir");
             let dest_dir = tempfile::tempdir().expect("dest dir");
+            for n in already_present {
+                std::fs::write(dest_dir.path().join(format!("file{n}.txt")), b"user copy")
+                    .expect("pre-existing destination file");
+            }
             let storage_id = Uuid::now_v7();
             let storage_config = RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
                 root_path: storage_dir.path().to_string_lossy().to_string(),
@@ -2391,7 +2417,7 @@ mod tests {
                     &source,
                     &files,
                     &destination,
-                    &OverwriteBehavior::Overwrite,
+                    &overwrite,
                     Uuid::now_v7(),
                     &cancel,
                 )
@@ -2481,6 +2507,47 @@ mod tests {
                 out.temp_files_left().is_empty(),
                 "{:?}",
                 out.temp_files_left()
+            );
+        }
+
+        /// UX-FILES-01: with SkipIfExists, files already at the destination are
+        /// skipped and must be reported as skipped, not as restored. Before this,
+        /// the engine counted skips in `total_files` and the UI said "3 files
+        /// restored" when only one was written.
+        ///
+        /// Setup: three good files; file1 and file3 already exist at the destination.
+        /// Expected: `Completed { total_files: 1, skipped_files: 2 }`, the user's
+        /// copies untouched, and file2 restored.
+        #[tokio::test]
+        async fn skipped_files_are_reported_separately_from_restored_files() {
+            let out = restore_many_with(
+                &[Stored::Good, Stored::Good, Stored::Good],
+                false,
+                OverwriteBehavior::SkipIfExists,
+                &[1, 3],
+            )
+            .await;
+            assert!(out.result.is_ok(), "{:?}", out.result);
+
+            match out.events.last() {
+                Some(RestoreResult::Completed {
+                    total_files,
+                    skipped_files,
+                    ..
+                }) => {
+                    assert_eq!(*total_files, 1, "only file2 was actually restored");
+                    assert_eq!(*skipped_files, 2, "file1 and file3 were skipped");
+                }
+                other => panic!("expected Completed, got {other:?}"),
+            }
+            assert_eq!(
+                std::fs::read(out.dest_dir.join("file1.txt")).expect("file1"),
+                b"user copy",
+                "a skipped file is never overwritten"
+            );
+            assert_eq!(
+                std::fs::read(out.dest_dir.join("file2.txt")).expect("file2"),
+                b"content of file 2"
             );
         }
 

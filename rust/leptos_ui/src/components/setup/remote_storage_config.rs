@@ -1,5 +1,8 @@
 use crate::components::common::tauri_invoke;
+use crate::components::common::tauri_invoke_no_args;
 use crate::components::storage::connection_probe::ConnectionProbeResult;
+use crate::components::storage::error_message::storage_error_message;
+use crate::components::storage::oauth_waiting::OAuthWaitingView;
 use crate::components::storage::sftp_storage_form::{
     CreateRemoteStorageResponse as SftpCreateRemoteStorageResponse, SftpStorageForm,
 };
@@ -46,44 +49,56 @@ struct TestS3ConnectionRequest {
     pub s3_bucket: String,
 }
 
-/// Maps raw storage/network error messages to user-friendly, actionable text.
-fn map_storage_error(err: &str) -> String {
-    let lower = err.to_lowercase();
-    if lower.contains("nosuchbucket")
-        || lower.contains("no such bucket")
-        || lower.contains("bucket not found")
-    {
-        "Bucket not found — check the bucket name and region.".to_string()
-    } else if lower.contains("invalidregion")
-        || lower.contains("incorrect region")
-        || lower.contains("redirect")
-    {
-        "Region does not match bucket — check the bucket's actual region.".to_string()
-    } else if lower.contains("accessdenied")
-        || lower.contains("access denied")
-        || lower.contains("forbidden")
-    {
-        "Access denied — verify the access key has s3:GetObject and s3:PutObject permissions."
-            .to_string()
-    } else if lower.contains("invalidsignature")
-        || lower.contains("invalid access key")
-        || lower.contains("invalid secret")
-    {
-        "Invalid credentials — check the access key and secret key.".to_string()
-    } else if lower.contains("timeout")
-        || lower.contains("timed out")
-        || lower.contains("connection refused")
-    {
-        "Connection timed out — check your network connectivity.".to_string()
-    } else {
-        err.to_string()
+/// Storage providers offered in setup: (key, button label).
+const PROVIDERS: &[(&str, &str)] = &[
+    ("s3", "Amazon S3"),
+    ("gdrive", "Google Drive"),
+    ("onedrive", "OneDrive"),
+    ("sftp", "SFTP Server"),
+    ("local", "External Folder"),
+];
+
+/// Who the user signs in with in the browser, and what is connected, for the
+/// providers that use a browser OAuth flow; `None` for the others.
+fn oauth_provider_names(provider: &str) -> Option<(&'static str, &'static str)> {
+    match provider {
+        "gdrive" => Some(("Google", "Google Drive")),
+        "onedrive" => Some(("Microsoft", "OneDrive")),
+        _ => None,
     }
+}
+
+/// Name shown in "Connected: ..." for a storage created in this step: the
+/// name the user typed, or the provider's name when it was left empty.
+pub(crate) fn connected_storage_label(typed_name: &str, provider_label: &str) -> String {
+    let name = typed_name.trim();
+    if name.is_empty() {
+        provider_label.to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// Text of the "already connected" view when the user returns to this step.
+pub(crate) fn connected_storage_text(name: Option<&str>) -> String {
+    format!("Connected: {}", name.unwrap_or("your storage"))
+}
+
+/// Records the storage created in this step in the session, so Back → Continue
+/// reuses it instead of creating a second one (UX-SETUP-04).
+fn record_connected_storage(set_session: WriteSignal<SessionInfo>, id: Uuid, label: String) {
+    set_session.update(|s| {
+        s.storage_id = Some(id);
+        s.storage_display_name = Some(label);
+        // SETUP-01: the dashboard's "not set up" banner reads this.
+        s.storage_configured = true;
+    });
 }
 
 #[component]
 pub fn RemoteStorageConfig() -> impl IntoView {
     let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
-    let (_, set_session) = use_context::<SessionSignal>().unwrap();
+    let (session, set_session) = use_context::<SessionSignal>().unwrap();
     let is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
 
     // Provider selector: "s3", "gdrive", "onedrive", "sftp", or "local"
@@ -99,9 +114,16 @@ pub fn RemoteStorageConfig() -> impl IntoView {
 
     // Google Drive fields
     let (gdrive_name, set_gdrive_name) = signal(String::new());
-    // GDrive OAuth handoff state
-    let (gdrive_awaiting, set_gdrive_awaiting) = signal(false);
-    let (gdrive_timed_out, set_gdrive_timed_out) = signal(false);
+    // Browser OAuth handoff state (Google Drive and OneDrive, UX-SETUP-05).
+    let (oauth_awaiting, set_oauth_awaiting) = signal(false);
+    let (oauth_timed_out, set_oauth_timed_out) = signal(false);
+    // Bumped on every start and on cancel; a result from an older attempt is
+    // ignored, so a cancelled flow's late "cancelled" error never shows.
+    let oauth_attempt = RwSignal::new(0u32);
+
+    // "Use different storage" on the connected view shows the provider forms.
+    let use_different = RwSignal::new(false);
+    let show_connected = move || !use_different.get() && session.with(|s| s.storage_id.is_some());
 
     // Microsoft OneDrive fields
     let (onedrive_name, set_onedrive_name) = signal(String::new());
@@ -137,7 +159,7 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                     let _ = set_s3_probe.try_set(Some(Ok(report)));
                 }
                 Err(e) => {
-                    let _ = set_s3_probe.try_set(Some(Err(map_storage_error(&e.to_string()))));
+                    let _ = set_s3_probe.try_set(Some(Err(storage_error_message(&e))));
                 }
             }
             let _ = set_testing.try_set(false);
@@ -158,7 +180,7 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                     let _ = set_test_status.try_set(Some(Ok("local".to_string())));
                 }
                 Err(e) => {
-                    let _ = set_test_status.try_set(Some(Err(map_storage_error(&e.to_string()))));
+                    let _ = set_test_status.try_set(Some(Err(storage_error_message(&e))));
                 }
             }
             let _ = set_testing.try_set(false);
@@ -171,7 +193,8 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                 Ok(Some(path)) => set_local_path.set(path),
                 Ok(None) => {}
                 Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
+                    let _ =
+                        set_error.try_set(Some(e.ui_message("Couldn't open the folder picker")));
                 }
             }
         });
@@ -199,135 +222,133 @@ pub fn RemoteStorageConfig() -> impl IntoView {
             .await
             {
                 Ok(resp) => {
-                    set_session.update(|s| {
-                        s.storage_id = Some(resp.id);
-                        // SETUP-01: the dashboard's "not set up" banner reads this.
-                        s.storage_configured = true;
-                    });
+                    record_connected_storage(
+                        set_session,
+                        resp.id,
+                        connected_storage_label(&storage_name.get_untracked(), "Amazon S3"),
+                    );
                     set_phase.set(AppPhase::Setup(SetupStep::BackupConfig));
                     return;
                 }
                 Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
+                    let _ = set_error.try_set(Some(e.ui_message("Couldn't save this storage")));
                 }
             }
+            let _ = set_loading.try_set(false);
+        });
+    };
+
+    // Starts the waiting view for a new browser attempt and returns its number.
+    // After 10s with no answer the view switches to "still waiting".
+    let begin_oauth_wait = move || -> u32 {
+        set_loading.set(true);
+        set_error.set(None);
+        set_oauth_awaiting.set(true);
+        set_oauth_timed_out.set(false);
+        oauth_attempt.update(|n| *n = n.wrapping_add(1));
+        let attempt = oauth_attempt.get_untracked();
+        if let Some(window) = web_sys::window() {
+            let cb = Closure::once(move || {
+                if oauth_attempt.try_get_untracked() == Some(attempt)
+                    && oauth_awaiting.try_get_untracked().unwrap_or(false)
+                {
+                    let _ = set_oauth_timed_out.try_set(true);
+                }
+            });
+            if let Err(e) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                cb.as_ref().unchecked_ref(),
+                10_000,
+            ) {
+                leptos::logging::warn!("Couldn't schedule the still-waiting notice: {e:?}");
+            }
+            cb.forget();
+        }
+        attempt
+    };
+
+    // Runs one browser OAuth connect command (`add_google_drive_storage` /
+    // `add_onedrive_storage`) and finishes the step when it succeeds.
+    let run_oauth_connect = move |command: &'static str,
+                                  name: String,
+                                  fallback: &'static str,
+                                  context: &'static str| {
+        let attempt = begin_oauth_wait();
+        spawn_local(async move {
+            let result = tauri_invoke::<_, CreateRemoteStorageResponse>(
+                command,
+                "storage_name",
+                name.clone(),
+            )
+            .await;
+            // Cancelled or replaced by a newer attempt: that one owns the view.
+            if oauth_attempt.try_get_untracked() != Some(attempt) {
+                return;
+            }
+            match result {
+                Ok(resp) => {
+                    record_connected_storage(
+                        set_session,
+                        resp.id,
+                        connected_storage_label(&name, fallback),
+                    );
+                    let _ = set_oauth_awaiting.try_set(false);
+                    set_phase.set(AppPhase::Setup(SetupStep::BackupConfig));
+                    return;
+                }
+                Err(e) => {
+                    let _ = set_error.try_set(Some(e.ui_message(context)));
+                }
+            }
+            let _ = set_oauth_awaiting.try_set(false);
             let _ = set_loading.try_set(false);
         });
     };
 
     let on_submit_gdrive = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
-        set_loading.set(true);
-        set_error.set(None);
-        let _ = set_gdrive_awaiting.try_set(true);
-        let _ = set_gdrive_timed_out.try_set(false);
-
-        // After 10s with no callback, surface the "still waiting" message.
-        if let Some(window) = web_sys::window() {
-            let cb = Closure::once(move || {
-                if gdrive_awaiting.get_untracked() {
-                    let _ = set_gdrive_timed_out.try_set(true);
-                }
-            });
-            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                cb.as_ref().unchecked_ref(),
-                10_000,
-            );
-            cb.forget();
-        }
-
-        spawn_local(async move {
-            match tauri_invoke::<_, CreateRemoteStorageResponse>(
-                "add_google_drive_storage",
-                "storage_name",
-                gdrive_name.get_untracked(),
-            )
-            .await
-            {
-                Ok(resp) => {
-                    set_session.update(|s| {
-                        s.storage_id = Some(resp.id);
-                        // SETUP-01: the dashboard's "not set up" banner reads this.
-                        s.storage_configured = true;
-                    });
-                    set_phase.set(AppPhase::Setup(SetupStep::BackupConfig));
-                    return;
-                }
-                Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
-                }
-            }
-            let _ = set_gdrive_awaiting.try_set(false);
-            let _ = set_loading.try_set(false);
-        });
+        run_oauth_connect(
+            "add_google_drive_storage",
+            gdrive_name.get_untracked(),
+            "Google Drive",
+            "Couldn't connect Google Drive",
+        );
     };
 
     let on_submit_onedrive = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
-        set_loading.set(true);
+        run_oauth_connect(
+            "add_onedrive_storage",
+            onedrive_name.get_untracked(),
+            "OneDrive",
+            "Couldn't connect OneDrive",
+        );
+    };
+
+    // Reopens the same authorization page; the running flow keeps waiting.
+    let reopen_oauth = Callback::new(move |_: ()| {
+        let _ = set_oauth_timed_out.try_set(false);
         set_error.set(None);
-
         spawn_local(async move {
-            match tauri_invoke::<_, CreateRemoteStorageResponse>(
-                "add_onedrive_storage",
-                "storage_name",
-                onedrive_name.get_untracked(),
-            )
-            .await
-            {
-                Ok(resp) => {
-                    set_session.update(|s| {
-                        s.storage_id = Some(resp.id);
-                        // SETUP-01: the dashboard's "not set up" banner reads this.
-                        s.storage_configured = true;
-                    });
-                    set_phase.set(AppPhase::Setup(SetupStep::BackupConfig));
-                    return;
-                }
-                Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
-                }
-            }
-            let _ = set_loading.try_set(false);
-        });
-    };
-
-    // Re-opens the browser authorization page without resetting the awaiting overlay.
-    let retry_gdrive_auth = move |_: leptos::ev::MouseEvent| {
-        let _ = set_gdrive_timed_out.try_set(false);
-        let name = gdrive_name.get_untracked();
-        spawn_local(async move {
-            match tauri_invoke::<_, CreateRemoteStorageResponse>(
-                "add_google_drive_storage",
-                "storage_name",
-                name,
-            )
-            .await
-            {
-                Ok(resp) => {
-                    set_session.update(|s| {
-                        s.storage_id = Some(resp.id);
-                        // SETUP-01: the dashboard's "not set up" banner reads this.
-                        s.storage_configured = true;
-                    });
-                    set_phase.set(AppPhase::Setup(SetupStep::BackupConfig));
-                }
-                Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
-                    let _ = set_gdrive_awaiting.try_set(false);
-                    let _ = set_loading.try_set(false);
-                }
+            if let Err(e) = tauri_invoke_no_args::<()>("reopen_oauth_url").await {
+                let _ = set_error.try_set(Some(e.ui_message("Couldn't open the browser")));
             }
         });
-    };
+    });
 
-    // Cancels the GDrive OAuth wait and returns the user to the provider form.
-    let cancel_gdrive_auth = move |_: leptos::ev::MouseEvent| {
-        let _ = set_gdrive_awaiting.try_set(false);
-        let _ = set_gdrive_timed_out.try_set(false);
+    // Stops waiting and returns to the provider form. The backend wait is
+    // cancelled too, so its listener doesn't linger for 5 minutes.
+    let cancel_oauth = Callback::new(move |_: ()| {
+        oauth_attempt.update(|n| *n = n.wrapping_add(1));
+        let _ = set_oauth_awaiting.try_set(false);
+        let _ = set_oauth_timed_out.try_set(false);
         set_loading.set(false);
         set_error.set(None);
-    };
+        spawn_local(async move {
+            if let Err(e) = tauri_invoke_no_args::<bool>("cancel_oauth").await {
+                show_error_toast(e.ui_message("Couldn't stop waiting for the browser"));
+            }
+        });
+    });
 
     let on_submit_local = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
@@ -348,23 +369,23 @@ pub fn RemoteStorageConfig() -> impl IntoView {
             .await
             {
                 Ok(resp) => {
-                    set_session.update(|s| {
-                        s.storage_id = Some(resp.id);
-                        // SETUP-01: the dashboard's "not set up" banner reads this.
-                        s.storage_configured = true;
-                    });
+                    record_connected_storage(
+                        set_session,
+                        resp.id,
+                        connected_storage_label(&local_name.get_untracked(), "External folder"),
+                    );
                     set_phase.set(AppPhase::Setup(SetupStep::BackupConfig));
                     return;
                 }
                 Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
+                    let _ = set_error.try_set(Some(e.ui_message("Couldn't save this storage")));
                 }
             }
             let _ = set_loading.try_set(false);
         });
     };
 
-    let input_class = "w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all";
+    let input_class = "w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all";
     let label_class = "block text-sm font-medium text-text-secondary mb-1";
     let helper_class = "text-xs text-text-secondary mt-1 mb-3";
 
@@ -376,50 +397,58 @@ pub fn RemoteStorageConfig() -> impl IntoView {
         set_phase.set(AppPhase::Main(MainView::Dashboard));
     };
 
+    let continue_with_connected = move |_: leptos::ev::MouseEvent| {
+        set_phase.set(AppPhase::Setup(SetupStep::BackupConfig));
+    };
+
     view! {
         <div>
             <h2 class="text-2xl md:text-3xl font-display font-bold gradient-text mb-2">"Choose backup storage"</h2>
             <p class="text-text-secondary mb-6 text-sm md:text-base">"Pick where encrypted backups will be stored"</p>
 
-            // Provider selector
+            // Coming back to this step after connecting: reuse that storage
+            // instead of creating a second one (UX-SETUP-04).
+            {move || show_connected().then(|| view! {
+                <div class="mb-6 rounded-xl border border-border bg-input px-4 py-4" data-testid="connected-storage">
+                    <p class="text-sm font-medium text-text-primary">
+                        {move || session.with(|s| connected_storage_text(s.storage_display_name.as_deref()))}
+                    </p>
+                    <div class="flex flex-col sm:flex-row gap-2 mt-4">
+                        <button
+                            type="button"
+                            class="flex-1 btn-gradient text-white py-2.5 rounded-xl font-semibold"
+                            on:click=continue_with_connected
+                        >
+                            "Continue"
+                        </button>
+                        <button
+                            type="button"
+                            class="flex-1 py-2.5 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-bg transition-all"
+                            on:click=move |_| use_different.set(true)
+                        >
+                            "Use different storage"
+                        </button>
+                    </div>
+                </div>
+            })}
+
+            <div class:hidden=show_connected>
+            // Provider selector: one choice out of five (A11Y-04 / A11Y-06).
             <div class="mb-6">
-                <label class=label_class>"Storage provider"</label>
-                <div class="flex gap-2 mt-2">
-                    <button
-                        type="button"
-                        class=move || if provider.get() == "s3" { active_class } else { inactive_class }
-                        on:click=move |_| { set_provider.set("s3".to_string()); set_error.set(None); set_test_status.set(None); set_s3_probe.set(None); }
-                    >
-                        "Amazon S3"
-                    </button>
-                    <button
-                        type="button"
-                        class=move || if provider.get() == "gdrive" { active_class } else { inactive_class }
-                        on:click=move |_| { set_provider.set("gdrive".to_string()); set_error.set(None); set_test_status.set(None); set_s3_probe.set(None); }
-                    >
-                        "Google Drive"
-                    </button>
-                    <button
-                        type="button"
-                        class=move || if provider.get() == "onedrive" { active_class } else { inactive_class }
-                        on:click=move |_| { set_provider.set("onedrive".to_string()); set_error.set(None); set_test_status.set(None); set_s3_probe.set(None); }
-                    >
-                        "OneDrive"
-                    </button>
-                    <button
-                        type="button"
-                        class=move || if provider.get() == "sftp" { active_class } else { inactive_class }
-                        on:click=move |_| { set_provider.set("sftp".to_string()); set_error.set(None); set_test_status.set(None); set_s3_probe.set(None); }
-                    >
-                        "SFTP Server"
-                    </button>
-                    <button
-                        type="button"
-                        class=move || if provider.get() == "local" { active_class } else { inactive_class }
-                        on:click=move |_| { set_provider.set("local".to_string()); set_error.set(None); set_test_status.set(None); set_s3_probe.set(None); }
-                    >
-                        "External Folder"
-                    </button>
+                <p class=label_class id="storage-provider-label">"Storage provider"</p>
+                <div class="flex gap-2 mt-2" role="radiogroup" aria-labelledby="storage-provider-label">
+                    {PROVIDERS.iter().map(|&(key, label)| view! {
+                        <button
+                            type="button"
+                            role="radio"
+                            aria-checked=move || (provider.get() == key).to_string()
+                            class=move || if provider.get() == key { active_class } else { inactive_class }
+                            disabled=move || oauth_awaiting.get()
+                            on:click=move |_| { set_provider.set(key.to_string()); set_error.set(None); set_test_status.set(None); set_s3_probe.set(None); }
+                        >
+                            {label}
+                        </button>
+                    }).collect_view()}
                 </div>
             </div>
 
@@ -530,60 +559,19 @@ pub fn RemoteStorageConfig() -> impl IntoView {
             })}
 
             // ── Google Drive form / OAuth handoff overlay ────────────
-            {move || (provider.get() == "gdrive").then(|| {
-                if gdrive_awaiting.get() {
-                    // OAuth handoff overlay — shown while waiting for the browser callback
-                    view! {
-                        <div class="space-y-5 text-center py-4">
-                            <div class="animate-spin w-10 h-10 border-2 border-primary border-t-transparent rounded-full mx-auto" aria-hidden="true"></div>
+            // Waiting for the browser (Google Drive or OneDrive).
+            {move || oauth_awaiting.get().then(|| oauth_provider_names(&provider.get())).flatten().map(|(company, service)| view! {
+                <OAuthWaitingView
+                    company=company
+                    service=service
+                    timed_out=oauth_timed_out
+                    error=error
+                    on_reopen=reopen_oauth
+                    on_cancel=cancel_oauth
+                />
+            })}
 
-                            // A11Y-01: announced when it appears and when it changes to
-                            // "still waiting", since the user is looking at the browser.
-                            <div role="status" aria-live="polite">
-                            {move || if gdrive_timed_out.get() {
-                                view! {
-                                    <div>
-                                        <p class="font-medium">"Still waiting for authorization"</p>
-                                        <p class="text-sm text-text-secondary mt-1">
-                                            "CloudLess is still waiting for Google to finish connecting this storage."
-                                        </p>
-                                    </div>
-                                }.into_any()
-                            } else {
-                                view! {
-                                    <div>
-                                        <p class="font-medium">"Open Google in your browser"</p>
-                                        <p class="text-sm text-text-secondary mt-1">
-                                            "CloudLess is opening your browser so you can connect Google Drive securely."
-                                        </p>
-                                    </div>
-                                }.into_any()
-                            }}
-                            </div>
-
-                            {move || error.try_get().flatten().map(|e| view! {
-                                <ErrorAlert message=e class="text-left" />
-                            })}
-
-                            <div class="flex flex-col gap-2">
-                                <button
-                                    type="button"
-                                    class="w-full py-2.5 rounded-xl text-sm font-medium border border-primary-glow text-primary hover:bg-primary-tint transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-                                    on:click=retry_gdrive_auth
-                                >
-                                    "Open browser again"
-                                </button>
-                                <button
-                                    type="button"
-                                    class="w-full py-2.5 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-bg transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border"
-                                    on:click=cancel_gdrive_auth
-                                >
-                                    "Use another storage option"
-                                </button>
-                            </div>
-                        </div>
-                    }.into_any()
-                } else {
+            {move || (provider.get() == "gdrive" && !oauth_awaiting.get()).then(|| {
                     // Normal Google Drive form
                     view! {
                         <form on:submit=on_submit_gdrive>
@@ -611,11 +599,10 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                             </button>
                         </form>
                     }.into_any()
-                }
             })}
 
             // ── Microsoft OneDrive form ─────────────────────────────
-            {move || (provider.get() == "onedrive").then(|| view! {
+            {move || (provider.get() == "onedrive" && !oauth_awaiting.get()).then(|| view! {
                 <form on:submit=on_submit_onedrive>
                     <div class="mb-4">
                         <label class=label_class for="onedrive-storage-name">"Storage Name"</label>
@@ -649,11 +636,7 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                     submit_label="Continue"
                     loading_label="Saving..."
                     on_success=Callback::new(move |resp: SftpCreateRemoteStorageResponse| {
-                        set_session.update(|s| {
-                            s.storage_id = Some(resp.id);
-                        // SETUP-01: the dashboard's "not set up" banner reads this.
-                        s.storage_configured = true;
-                        });
+                        record_connected_storage(set_session, resp.id, "SFTP server".to_string());
                         set_phase.set(AppPhase::Setup(SetupStep::BackupConfig));
                     })
                 />
@@ -730,6 +713,8 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                 </form>
             })}
 
+            </div>
+
             <div class="mt-4 text-center">
                 <button
                     type="button"
@@ -740,5 +725,46 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                 </button>
             </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "Connected: ..." uses the typed name, or the provider when none was typed
+    /// (SFTP and an empty field), so the user can recognise what they connected.
+    #[test]
+    fn connected_label_prefers_typed_name() {
+        assert_eq!(
+            connected_storage_label("  Home NAS ", "SFTP server"),
+            "Home NAS"
+        );
+        assert_eq!(connected_storage_label("   ", "Amazon S3"), "Amazon S3");
+        assert_eq!(
+            connected_storage_text(Some("Home NAS")),
+            "Connected: Home NAS"
+        );
+        assert_eq!(connected_storage_text(None), "Connected: your storage");
+    }
+
+    /// Only Google Drive and OneDrive use the browser waiting view.
+    #[test]
+    fn only_browser_providers_wait_for_oauth() {
+        assert_eq!(
+            oauth_provider_names("gdrive"),
+            Some(("Google", "Google Drive"))
+        );
+        assert_eq!(
+            oauth_provider_names("onedrive"),
+            Some(("Microsoft", "OneDrive"))
+        );
+        assert_eq!(oauth_provider_names("s3"), None);
+        assert_eq!(oauth_provider_names("sftp"), None);
+        // Every provider in the selector has a unique key.
+        let mut keys: Vec<&str> = PROVIDERS.iter().map(|(k, _)| *k).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), PROVIDERS.len());
     }
 }

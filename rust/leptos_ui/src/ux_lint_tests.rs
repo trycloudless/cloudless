@@ -22,6 +22,19 @@
 //!    theme tokens, UX-A11Y-03.
 //! 5. The error-box class string only in `shared_ui/src/display.rs`; everything
 //!    else renders `ErrorAlert`, UX-A11Y-05.
+//! 6. No raw error text in the UI, UX-COPY-01: no `Some(e.to_string())` and no
+//!    `format!` that interpolates a bare `e` / `err` / `error`. Use
+//!    `TauriClientError::ui_message(context)` (or `user_message()`) instead.
+//!    `components/common.rs` is exempt: it builds the typed error itself.
+//! 7. No `.unwrap()` in the auth forms (`leptos_ui/src/components/auth/`),
+//!    UX-AUTH-03: a missing context or unreadable form must show an error, not
+//!    panic the WASM app on the sign-in screen.
+//! 8. Every visible `<input` has an accessible name, UX-A11Y-04: an
+//!    `aria-label` / `aria-labelledby`, an `id` that a `for=` in the same file
+//!    points at, or a wrapping `<label>` (D13).
+//! 9. No faint focus ring, UX-A11Y-07: no `ring-primary-tint` /
+//!    `ring-primary-ring` as a focus ring; inputs use
+//!    `focus-visible:ring-2 focus-visible:ring-primary` like `INPUT_CLASS`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -531,6 +544,178 @@ fn if_let_ok_invoke_without_else(code: &str) -> Vec<usize> {
     out
 }
 
+/// The only file allowed to stringify a raw error (it builds `TauriClientError`).
+const ERROR_TYPE_FILE: &str = "leptos_ui/src/components/common.rs";
+/// Names an error binding usually has in a closure or match arm.
+const ERROR_NAMES: &[&str] = &["e", "err", "error"];
+
+/// Rule 6 matcher: offsets of `Some(<err>.to_string())` and of `format!(...)`
+/// calls that interpolate a bare error binding, either as an argument
+/// (`format!("x {}", e)`) or inline (`format!("x {e}")`).
+fn raw_error_text(code: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for name in ERROR_NAMES {
+        out.extend(find_all(code, &format!("Some({name}.to_string())")));
+    }
+    for start in find_all(code, "format!(") {
+        let open = start + "format!".len();
+        let Some(close) = matching_close(code, open) else {
+            continue;
+        };
+        let inner = &code[open + 1..close];
+        let inline = ERROR_NAMES
+            .iter()
+            .any(|n| inner.contains(&format!("{{{n}}}")) || inner.contains(&format!("{{{n}:")));
+        let as_arg = inner
+            .split(',')
+            .skip(1)
+            .any(|arg| ERROR_NAMES.contains(&arg.trim()));
+        if inline || as_arg {
+            out.push(start);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Rule 6 (UX-COPY-01): raw error text never goes into an error signal or toast.
+#[test]
+fn no_raw_error_text_in_ui() {
+    let violations: Vec<String> = leptos_sources()
+        .iter()
+        .filter(|src| src.label != ERROR_TYPE_FILE)
+        .flat_map(|src| {
+            raw_error_text(&src.code)
+                .into_iter()
+                .map(move |p| report(src, p))
+        })
+        .collect();
+    assert_no_violations(
+        "raw error text in the UI (use `e.ui_message(\"Couldn't ...\")`)",
+        &violations,
+    );
+}
+
+/// Value of the attribute `name` in an element's attribute text: the quoted
+/// literal, or the Rust expression up to the next whitespace. The attribute
+/// must start at a word boundary, so `data-testid=` doesn't count as `id=`.
+fn attr_value<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let needle = format!("{name}=");
+    let mut from = 0;
+    while let Some(rel) = tag[from..].find(&needle) {
+        let at = from + rel;
+        let boundary = at == 0 || tag.as_bytes()[at - 1].is_ascii_whitespace();
+        let value_start = at + needle.len();
+        if boundary {
+            let rest = &tag[value_start..];
+            if let Some(stripped) = rest.strip_prefix('"') {
+                return stripped.find('"').map(|end| &stripped[..end]);
+            }
+            let end = rest
+                .find(|c: char| c.is_ascii_whitespace() || c == '/')
+                .unwrap_or(rest.len());
+            return Some(&rest[..end]);
+        }
+        from = value_start;
+    }
+    None
+}
+
+/// Rule 8 matcher: offsets of `<input` tags without an accessible name.
+/// A tag is fine when it has `aria-label`/`aria-labelledby`, is
+/// `type="hidden"`, sits inside an open `<label>`, or has an `id` that some
+/// `for=` in the same file names (literal or the same expression).
+fn unlabelled_inputs(code: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for start in find_all(code, "<input") {
+        let Some(len) = code[start..].find("/>") else {
+            continue;
+        };
+        let tag = &code[start..start + len];
+        if tag.contains("aria-label") || tag.contains("type=\"hidden\"") {
+            continue;
+        }
+        let before = &code[..start];
+        let in_label = before
+            .rfind("<label")
+            .is_some_and(|open| !before[open..].contains("</label>"));
+        if in_label {
+            continue;
+        }
+        let referenced = attr_value(tag, "id").is_some_and(|id| {
+            code.contains(&format!("for=\"{id}\"")) || code.contains(&format!("for={id}"))
+        });
+        if !referenced {
+            out.push(start);
+        }
+    }
+    out
+}
+
+/// Rule 8 (UX-A11Y-04): every visible input has an accessible name.
+#[test]
+fn every_input_has_a_label() {
+    let violations: Vec<String> = leptos_sources()
+        .iter()
+        .chain(shared_ui_sources().iter())
+        .flat_map(|src| {
+            unlabelled_inputs(&src.code)
+                .into_iter()
+                .map(move |p| report(src, p))
+        })
+        .collect();
+    assert_no_violations(
+        "`<input` without aria-label, a matching `for=`, or a wrapping <label>",
+        &violations,
+    );
+}
+
+/// Rule 9 (UX-A11Y-07): focus rings use the solid primary colour. The 20%-alpha
+/// tint/ring colours next to `focus:outline-none` are nearly invisible.
+#[test]
+fn no_faint_focus_ring() {
+    let violations: Vec<String> = leptos_sources()
+        .iter()
+        .chain(shared_ui_sources().iter())
+        .flat_map(|src| {
+            ["focus:ring-primary-tint", "focus:ring-primary-ring"]
+                .into_iter()
+                .flat_map(|needle| find_all(&src.code, needle))
+                .map(move |p| report(src, p))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_no_violations(
+        "faint focus ring (use focus-visible:ring-primary)",
+        &violations,
+    );
+}
+
+/// Directory covered by rule 7 (no `.unwrap()` in the auth forms).
+const AUTH_DIR: &str = "leptos_ui/src/components/auth/";
+
+/// Rule 7 (UX-AUTH-03): the auth forms never `.unwrap()`; they handle the
+/// missing value and show an error instead of panicking.
+#[test]
+fn no_unwrap_in_auth_forms() {
+    let sources = leptos_sources();
+    let auth: Vec<&Source> = sources
+        .iter()
+        .filter(|src| src.label.starts_with(AUTH_DIR))
+        .collect();
+    // Guard against a moved directory making this rule vacuous.
+    assert!(auth.len() >= 4, "expected the auth forms under {AUTH_DIR}");
+    let violations: Vec<String> = auth
+        .iter()
+        .flat_map(|src| {
+            find_all(&src.code, ".unwrap()")
+                .into_iter()
+                .map(move |p| report(src, p))
+        })
+        .collect();
+    assert_no_violations("`.unwrap()` in an auth form", &violations);
+}
+
 /// Rule 1 (UX-A11Y-01): only `Modal` in dialog.rs renders a full-screen overlay.
 #[test]
 fn fixed_inset_0_only_in_dialog() {
@@ -750,4 +935,54 @@ fn invoke_matchers() {
     assert_eq!(if_let_ok_invoke_without_else(handled).len(), 0);
     let unrelated = "if let Ok(v) = parse(s) { set(v); }";
     assert_eq!(if_let_ok_invoke_without_else(unrelated).len(), 0);
+}
+
+/// The raw-error matcher catches both `format!` shapes and `Some(e.to_string())`
+/// but accepts `user_message()` and unrelated names.
+#[test]
+fn raw_error_matcher() {
+    assert_eq!(raw_error_text("set(Some(e.to_string()));").len(), 1);
+    assert_eq!(raw_error_text("format!(\"Failed: {}\", e)").len(), 1);
+    assert_eq!(raw_error_text("format!(\"Failed: {err}\")").len(), 1);
+    assert_eq!(raw_error_text("format!(\"Failed: {e:?}\")").len(), 1);
+    assert_eq!(
+        raw_error_text("format!(\"Failed. {}\", e.user_message())").len(),
+        0
+    );
+    assert_eq!(raw_error_text("format!(\"{} {}\", name, extra)").len(), 0);
+    assert_eq!(raw_error_text("set(Some(rule.to_string()));").len(), 0);
+}
+
+/// Rule 8 matcher: each way of naming an input passes; a bare input and an
+/// `id` nobody points at fail; `data-testid` is not mistaken for `id`.
+#[test]
+fn input_label_matcher() {
+    assert_eq!(
+        unlabelled_inputs(r#"<input type="text" aria-label="Name" />"#),
+        Vec::<usize>::new()
+    );
+    assert_eq!(
+        unlabelled_inputs(r#"<label>"Name" <input type="checkbox" /></label>"#),
+        Vec::<usize>::new()
+    );
+    assert_eq!(
+        unlabelled_inputs(r#"<label for="n">"N"</label><input id="n" />"#),
+        Vec::<usize>::new()
+    );
+    assert_eq!(
+        unlabelled_inputs(r#"<label for=nid.clone()>"N"</label><input id=nid.clone() />"#),
+        Vec::<usize>::new()
+    );
+    assert_eq!(
+        unlabelled_inputs(r#"<input type="hidden" />"#),
+        Vec::<usize>::new()
+    );
+    assert_eq!(unlabelled_inputs(r#"<input type="text" />"#), vec![0]);
+    assert_eq!(unlabelled_inputs(r#"<input data-testid="x" />"#), vec![0]);
+    assert_eq!(unlabelled_inputs(r#"<input id="orphan" />"#), vec![0]);
+    // A closed label before the input doesn't wrap it.
+    assert_eq!(
+        unlabelled_inputs(r#"<label>"A"</label><input type="text" />"#).len(),
+        1
+    );
 }

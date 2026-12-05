@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import {
   Selectors,
   Headings,
@@ -257,6 +258,37 @@ describe("Files — bulk selection", () => {
     expect(bodyText).not.toContain("Thumbs.db");
   });
 
+  // UX-SAFE-11: deleting one version asks first, naming the version and the
+  // Bin retention; Cancel leaves the version where it was.
+  it("asks before moving a single version to the Bin, and Cancel keeps it", async () => {
+    const row = await $('[data-testid="file-row"]');
+    await row.waitForClickable({ timeout: 5000 });
+    await row.click();
+
+    const deleteBtn = await $('button[aria-label^="Move version"]');
+    await deleteBtn.waitForExist({ timeout: 5000 });
+    const label = await deleteBtn.getAttribute("aria-label");
+    await browser.execute((el: HTMLElement) => el.click(), deleteBtn);
+
+    const dialog = await $('[role="dialog"]');
+    await dialog.waitForDisplayed({ timeout: 5000 });
+    const text = await dialog.getText();
+    assert.match(text, /Move version \d+ to Bin\?/);
+    assert.match(text, /permanently deleted after \d+ days?/);
+
+    const cancel = await $('//*[@role="dialog"]//button[normalize-space()="Cancel"]');
+    await cancel.click();
+    await dialog.waitForExist({ timeout: 5000, reverse: true });
+
+    // The same version is still listed, so nothing was moved.
+    const stillThere = await $(`button[aria-label="${label}"]`);
+    assert.equal(await stillThere.isExisting(), true);
+
+    // Collapse the row again for the next tests.
+    await row.click();
+    await browser.pause(300);
+  });
+
   it("should move selected files to bin when Move to Bin is clicked", async () => {
     // Select one file.
     const checkbox = await $(Selectors.fileCheckbox);
@@ -286,6 +318,16 @@ describe("Files — bulk selection", () => {
       },
       { timeout: 15000, timeoutMsg: "Bulk action bar did not disappear after move to bin" }
     );
+  });
+
+  // UX-SAFE-11: the Bin view says how long items stay before deletion.
+  it("states the Bin retention in the Bin view", async () => {
+    const binTab = await $('//button[starts-with(normalize-space(),"Bin")]');
+    await binTab.waitForClickable({ timeout: 5000 });
+    await binTab.click();
+    const note = await $('[data-testid="bin-retention-note"]');
+    await note.waitForDisplayed({ timeout: 5000 });
+    assert.match(await note.getText(), /permanently deleted after \d+ days?/);
   });
 });
 

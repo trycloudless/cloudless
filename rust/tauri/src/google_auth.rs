@@ -4,9 +4,9 @@ use rand::Rng;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
 
 use crate::error::{TauriError, TauriResult};
+use crate::oauth_flow::{accept_callback, bind_loopback, OAuthFlowGuard, OAUTH_CALLBACK_TIMEOUT};
 
 const AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
@@ -115,10 +115,15 @@ fn token_exchange_form<'a>(
 /// OAuth clients, even with PKCE. For installed apps Google does not treat that
 /// secret as confidential, so it is baked into the binary at build time (see
 /// [`google_client_secret`]). It is sent only when configured.
+///
+/// `flow` registers this run as the one OAuth flow (UX-SETUP-05): its URL can be
+/// reopened, and the wait stops when it is cancelled or after
+/// [`OAUTH_CALLBACK_TIMEOUT`].
 pub async fn google_drive_oauth_flow(
     app: &tauri::AppHandle,
     client_id: &str,
     client_secret: Option<&str>,
+    flow: &OAuthFlowGuard,
 ) -> TauriResult<GoogleDriveCredentials> {
     // ── 1. Generate PKCE pair + state ───────────────────────────────
     let code_verifier = random_url_safe(64);
@@ -129,8 +134,7 @@ pub async fn google_drive_oauth_flow(
     let state = random_url_safe(32);
 
     // ── 2. Start local HTTP listener ────────────────────────────────
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| TauriError::from(format!("Failed to bind local listener: {}", e)))?;
+    let listener = bind_loopback("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let redirect_uri = format!("http://localhost:{}/callback", port);
 
@@ -147,6 +151,7 @@ pub async fn google_drive_oauth_flow(
         urlencoded(&state),
     );
 
+    flow.set_auth_url(&auth_url);
     use tauri_plugin_opener::OpenerExt;
     app.opener()
         .open_url(&auth_url, None::<&str>)
@@ -156,35 +161,13 @@ pub async fn google_drive_oauth_flow(
     // Block on a std TCP accept in a spawn_blocking to avoid tying up
     // the async runtime.
     let expected_state = state.clone();
+    let cancel = flow.cancel_token();
     let (auth_code, _) = tokio::task::spawn_blocking(move || -> TauriResult<(String, String)> {
-        // Set a 5-minute timeout so we don't hang forever.
-        listener
-            .set_nonblocking(false)
-            .map_err(|e| TauriError::from(e.to_string()))?;
-        let timeout = std::time::Duration::from_secs(300);
-        listener.set_nonblocking(false).ok();
-
-        // Accept with a timeout loop.
-        let stream = loop {
-            listener
-                .set_nonblocking(true)
-                .map_err(|e| TauriError::from(e.to_string()))?;
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    // Check if we've exceeded the timeout
-                    // For simplicity we use a simple approach below
-                    continue;
-                }
-                Err(e) => return Err(TauriError::from(format!("Accept failed: {}", e))),
-            }
-        };
-
-        // Use a simpler approach: set blocking with SO_RCVTIMEO
+        // Waits at most OAUTH_CALLBACK_TIMEOUT, and stops early on cancel.
+        let stream = accept_callback(&listener, OAUTH_CALLBACK_TIMEOUT, &cancel)?;
         drop(listener); // stop listening after first connection
         stream
-            .set_read_timeout(Some(timeout))
+            .set_read_timeout(Some(OAUTH_CALLBACK_TIMEOUT))
             .map_err(|e| TauriError::from(e.to_string()))?;
 
         let mut reader = BufReader::new(&stream);

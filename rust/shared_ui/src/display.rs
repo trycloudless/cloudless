@@ -149,7 +149,48 @@ pub struct ToastItem {
     pub id: u64,
     pub tone: ToastTone,
     pub message: String,
+    /// Optional button next to the message, e.g. "Undo" after a move to the Bin
+    /// (UX-SAFE-11). Clicking it runs the action and dismisses the toast.
+    pub action: Option<ToastAction>,
 }
+
+/// A labelled button inside a toast. Equality compares the label only, because
+/// closures can't be compared; that is enough for list diffing and tests.
+///
+/// The handler is a plain `Arc` closure rather than a `Callback`, because toasts
+/// are often created after an `.await`, where no reactive owner exists to hold
+/// a `Callback`'s stored value.
+#[derive(Clone)]
+pub struct ToastAction {
+    pub label: &'static str,
+    pub on_click: std::sync::Arc<dyn Fn() + Send + Sync>,
+}
+
+impl ToastAction {
+    /// A toast button labelled `label` that runs `on_click`.
+    pub fn new(label: &'static str, on_click: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            label,
+            on_click: std::sync::Arc::new(on_click),
+        }
+    }
+}
+
+impl std::fmt::Debug for ToastAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToastAction")
+            .field("label", &self.label)
+            .finish()
+    }
+}
+
+impl PartialEq for ToastAction {
+    fn eq(&self, other: &Self) -> bool {
+        self.label == other.label
+    }
+}
+
+impl Eq for ToastAction {}
 
 /// ARIA role for a toast: errors interrupt (`alert`), others wait (`status`).
 pub fn toast_role(tone: ToastTone) -> &'static str {
@@ -185,6 +226,21 @@ pub fn ToastStack(
                             class=format!("pointer-events-auto border rounded-[var(--radius-base)] px-4 py-3 text-sm shadow-lg flex items-start gap-3 bg-surface {tone_class}")
                         >
                             <span class="flex-1">{t.message}</span>
+                            {t.action.map(|action| {
+                                let label = action.label;
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="font-semibold underline underline-offset-2 hover:no-underline"
+                                        on:click=move |_| {
+                                            (action.on_click)();
+                                            on_dismiss.run(id);
+                                        }
+                                    >
+                                        {label}
+                                    </button>
+                                }
+                            })}
                             <button
                                 type="button"
                                 aria-label="Dismiss"
@@ -201,6 +257,50 @@ pub fn ToastStack(
     }
 }
 
+/// Clamps a progress value to 0-100 for the bar width and `aria-valuenow`.
+/// NaN (for example 0/0 from a job with no files) becomes 0, so the bar never
+/// renders an invalid width or overflows its track.
+pub fn clamp_percent(value: f64) -> f64 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(0.0, 100.0)
+    }
+}
+
+/// Horizontal progress bar with `role="progressbar"` (UX-A11Y-06), so screen
+/// readers announce the name and percentage instead of an empty box.
+#[component]
+pub fn ProgressBar(
+    /// Percent complete; clamped to 0-100.
+    value: f64,
+    /// Accessible name, e.g. "Backup progress".
+    #[prop(into)]
+    label: String,
+    /// Track height class.
+    #[prop(default = "h-3")]
+    height_class: &'static str,
+    /// Fill colour and effect classes.
+    #[prop(
+        default = "bg-gradient-to-r from-accent to-accent-light progress-glow transition-all duration-500"
+    )]
+    fill_class: &'static str,
+) -> impl IntoView {
+    let pct = clamp_percent(value);
+    view! {
+        <div
+            class=format!("{height_class} bg-input border border-border rounded-full overflow-hidden")
+            role="progressbar"
+            aria-label=label
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow=format!("{}", pct.round() as u32)
+        >
+            <div class=format!("h-full rounded-full {fill_class}") style:width=format!("{pct}%")></div>
+        </div>
+    }
+}
+
 #[cfg(test)]
 mod toast_tests {
     use super::*;
@@ -211,5 +311,36 @@ mod toast_tests {
         assert_eq!(toast_role(ToastTone::Error), "alert");
         assert_eq!(toast_role(ToastTone::Success), "status");
         assert_eq!(toast_role(ToastTone::Info), "status");
+    }
+
+    /// Toast actions compare by label (closures can't be compared) and run their
+    /// handler when called.
+    #[test]
+    fn toast_action_equality_and_run() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        let undo = ToastAction::new("Undo", move || flag.store(true, Ordering::SeqCst));
+        assert_eq!(undo, ToastAction::new("Undo", || {}));
+        assert_ne!(undo, ToastAction::new("Retry", || {}));
+        (undo.on_click)();
+        assert!(ran.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(test)]
+mod progress_bar_tests {
+    use super::*;
+
+    /// Values outside 0-100 (rounding drift, a file that grew while being read)
+    /// and NaN from 0/0 are pinned to the track, never wider or invalid.
+    #[test]
+    fn progress_value_is_clamped() {
+        assert_eq!(clamp_percent(42.5), 42.5);
+        assert_eq!(clamp_percent(-3.0), 0.0);
+        assert_eq!(clamp_percent(130.0), 100.0);
+        assert_eq!(clamp_percent(f64::NAN), 0.0);
+        assert_eq!(clamp_percent(f64::INFINITY), 100.0);
     }
 }
