@@ -293,14 +293,20 @@ describe("Settings", () => {
         await confirm.waitForClickable({ timeout: 5000 });
         await confirm.click();
 
-        // Wait for GC to complete — may show deleted/freed/completed text
+        // Wait for this run's own outcome: the success panel or an error. Generic
+        // words such as "deleted" or "freed" also appear in the retention hint and
+        // in GC History rows, so matching them let this test pass while the run was
+        // still going, and the next test then saw a "Running" history row.
         await browser.waitUntil(
           async () =>
-            (await hasText("deleted")) ||
-            (await hasText("freed")) ||
-            (await hasText("completed")) ||
-            (await hasText("No expired")),
-          { timeout: 30000, timeoutMsg: "GC did not complete" }
+            (await hasText("Garbage collection complete")) ||
+            (await hasText("Couldn't run cleanup")),
+          { timeout: 90000, timeoutMsg: "GC did not finish" }
+        );
+        assert.equal(
+          await hasText("Couldn't run cleanup"),
+          false,
+          "Garbage collection reported an error"
         );
       }
     });

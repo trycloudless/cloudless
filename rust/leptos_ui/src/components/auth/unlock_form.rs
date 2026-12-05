@@ -45,6 +45,17 @@ enum UnlockMode {
     ChangePassword,
 }
 
+/// Records on the session that encryption is already set up, right after a
+/// successful unlock (password, biometrics or recovery key).
+///
+/// `is_first_time_setup` is set at signup and was never cleared, so after
+/// Lock → Unlock in the same app session the policy gate (which every unlock now
+/// passes through, UX-AUTH-02) sent the user back to the setup wizard. Being able
+/// to unlock proves a stored encryption key exists, so the account is not new.
+fn mark_existing_encryption(session: &mut SessionInfo) {
+    session.is_first_time_setup = false;
+}
+
 fn is_mobile_platform(platform: &str) -> bool {
     platform == "android" || platform == "ios"
 }
@@ -195,6 +206,8 @@ pub fn UnlockForm() -> impl IntoView {
         set_error: WriteSignal<Option<String>>,
         set_loading: WriteSignal<bool>,
     ) {
+        set_session.update(mark_existing_encryption);
+
         // Fire-and-forget: mark any orphaned running jobs as interrupted.
         spawn_local(async move {
             if let Err(e) = tauri_invoke_no_args::<api_types::backup_job::AbandonStaleJobsResponse>(
@@ -625,6 +638,26 @@ mod tests {
         assert!(msg.contains("Device not found."));
         assert!(msg.contains("couldn't load this device's backups"));
         assert!(msg.contains("Press Unlock to try again"));
+    }
+
+    /// Regression (found by navigation.e2e "sign out" after Lock → Unlock): a user
+    /// who signed up in this app session and then locked and unlocked must go on to
+    /// the dashboard, not back into the setup wizard. Unlocking clears the
+    /// first-time flag so the policy gate picks the returning-user route.
+    #[test]
+    fn unlock_clears_first_time_setup_so_policy_gate_skips_wizard() {
+        let mut session = SessionInfo {
+            is_first_time_setup: true,
+            ..Default::default()
+        };
+        mark_existing_encryption(&mut session);
+        assert!(!session.is_first_time_setup);
+        assert_eq!(
+            crate::components::auth::policy_acceptance::phase_after_policies(
+                session.is_first_time_setup
+            ),
+            AppPhase::RecoveryKeyReminder
+        );
     }
 
     /// The change-password-after-recovery form uses the shared 12-character rule
