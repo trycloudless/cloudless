@@ -1,6 +1,6 @@
 # Functional Test Cases
 
-> Last updated: 2026-12-05 (Scheduler start after device resolution: auto-backup no longer starts in `unlock_encryption` but after the device step (`Proceed`), registering this device, replacing a computer or mobile resolution, never while the step is pending or on a restore-only computer (scheduler start-gate tests); Email log opt-in: `EMAIL_PROVIDER=log` never logs recipient addresses and logs bodies only with `EMAIL_LOG_BODY` on, recipient redacted (log email adapter tests); SMALL-1: S3 reconnect with new keys tested before saving (`rekey_s3_credentials`, `reconnect_remote_storage`, redacted request Debug, reconnect form); SMALL-1: a resumed "Keep both" restore recognises a file already written before the drop by its size and per-chunk SHA-256 and records it as skipped instead of writing a `name (n)` duplicate (`already_restored` tests, Keep-both resume tests, network-drop Phase 6); SMALL-1: GC closes the run even when a storage can't be fetched, decrypted or opened, then reports that storage as an error; local-folder delete of an already-missing object succeeds only while the storage folder and the object's folder are present; DEV-1 run 2: desktop device step ("New computer?" / "Replace a computer", replace dialog, replaced-computer screen), restore-only mode, device cards and replaced-folder labels in Files and Settings, `DeviceStep` and restore-only Tauri tests; DEV-1 run 1: replacing a computer: `e2e_replace_device_free_tier_restore`, device and folder limits now 409 Conflict with a message instead of 403, `decide_device_step` table, replace HTTP adapter error mapping, replace application and api_types tests; DEP-1: SFTP backup pipeline now also restores and compares every file; SFTP adaptor tests for OpenSSH host-key fingerprints and private key formats; UX-2 GC fix: a GC run with nothing to collect, or whose storage deletes all fail, is still confirmed and ends completed; a failed confirm is an error; restore-resume integration test counts skipped files; run 5: compact dates in job tables, update banner in the page flow, add-folder buttons open the Backups wizard, no unwrap/expect in leptos_ui, CloudLess spelling lint, plain job report errors with technical details, Name required only after touch, restore file count hidden until known; run 4: friendly error text with user-facing Tauri errors, Bin confirmation with Undo and retention note, cleanup confirmation and retention warning, wizard Back/Continue reusing the connected storage and Sign out, one OAuth wait at a time with timeout and cancel, labelled inputs and search fields, `aria-current` navigation, Settings tabs, switch and progress bar roles, visible focus rings, plan name in the checkout modal, skipped files reported apart from restored and one restore at a time, factual security summary; run 3: accessible dialogs on shared `Modal` with a11y-modals e2e, disable/bin/discard/sign-out confirmations, Lock and Sign out clear the session, cancel backup and restore, resumable restore failures, Keep both by default, first-backup choice after setup, storage probe steps, forgot-password errors, plan check errors, UX lints and token contrast; run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
+> Last updated: 2026-12-05 (FIX-1: restore job writes check the ids they reference: a restore job only for the caller's own backup config, a restore job file only for the caller's own file version, otherwise NotFound; the owner can still restore an older version of a single file, and another of the user's devices can restore a device's backups (`e2e_restore_job_writes_check_ownership`, `e2e_concurrent_devices_restore_other_device_backup`); FIX-1: backup job writes check ownership: creating a job, adding or completing a job file, completing a job and logging cleanup files are NotFound for another user's job or config and still work for the owner, including retried completions (`e2e_backup_job_writes_check_ownership`, `require_affected` now shared in `infra/psql/mod.rs`); FIX-1: closing backup jobs an earlier app run left 'running' is per device: only the resolved device's own jobs, only for a device the user owns, once per device per app process (`e2e_concurrent_devices_stale_backup_cleanup_is_per_device`, stale-job cleanup unit tests, `require_owned_device`, api_types request tests); Settings e2e reads the Original data and Storage used values from their own rows instead of matching page text; Scheduler start after device resolution: auto-backup no longer starts in `unlock_encryption` but after the device step (`Proceed`), registering this device, replacing a computer or mobile resolution, never while the step is pending or on a restore-only computer (scheduler start-gate tests); Email log opt-in: `EMAIL_PROVIDER=log` never logs recipient addresses and logs bodies only with `EMAIL_LOG_BODY` on, recipient redacted (log email adapter tests); SMALL-1: S3 reconnect with new keys tested before saving (`rekey_s3_credentials`, `reconnect_remote_storage`, redacted request Debug, reconnect form); SMALL-1: a resumed "Keep both" restore recognises a file already written before the drop by its size and per-chunk SHA-256 and records it as skipped instead of writing a `name (n)` duplicate (`already_restored` tests, Keep-both resume tests, network-drop Phase 6); SMALL-1: GC closes the run even when a storage can't be fetched, decrypted or opened, then reports that storage as an error; local-folder delete of an already-missing object succeeds only while the storage folder and the object's folder are present; DEV-1 run 2: desktop device step ("New computer?" / "Replace a computer", replace dialog, replaced-computer screen), restore-only mode, device cards and replaced-folder labels in Files and Settings, `DeviceStep` and restore-only Tauri tests; DEV-1 run 1: replacing a computer: `e2e_replace_device_free_tier_restore`, device and folder limits now 409 Conflict with a message instead of 403, `decide_device_step` table, replace HTTP adapter error mapping, replace application and api_types tests; DEP-1: SFTP backup pipeline now also restores and compares every file; SFTP adaptor tests for OpenSSH host-key fingerprints and private key formats; UX-2 GC fix: a GC run with nothing to collect, or whose storage deletes all fail, is still confirmed and ends completed; a failed confirm is an error; restore-resume integration test counts skipped files; run 5: compact dates in job tables, update banner in the page flow, add-folder buttons open the Backups wizard, no unwrap/expect in leptos_ui, CloudLess spelling lint, plain job report errors with technical details, Name required only after touch, restore file count hidden until known; run 4: friendly error text with user-facing Tauri errors, Bin confirmation with Undo and retention note, cleanup confirmation and retention warning, wizard Back/Continue reusing the connected storage and Sign out, one OAuth wait at a time with timeout and cancel, labelled inputs and search fields, `aria-current` navigation, Settings tabs, switch and progress bar roles, visible focus rings, plan name in the checkout modal, skipped files reported apart from restored and one restore at a time, factual security summary; run 3: accessible dialogs on shared `Modal` with a11y-modals e2e, disable/bin/discard/sign-out confirmations, Lock and Sign out clear the session, cancel backup and restore, resumable restore failures, Keep both by default, first-backup choice after setup, storage probe steps, forgot-password errors, plan check errors, UX lints and token contrast; run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
 > All test suites listed by layer and file. Update this file whenever tests are added or removed.
 
 ---
@@ -33,6 +33,9 @@ This section maps supported product features to the tests that currently protect
 | Backup page run action | Covered | `backup.e2e.ts` |
 | Incremental backup and deduplication | Covered | `e2e_full_backup_and_restore_flow`, `test_backup_resumption`, file backup unit tests |
 | Backup resumption and resumable job lookup | Partial | `test_backup_resumption` verifies changed-file behavior; resumable job APIs exist |
+| Backup job writes refused for another user's job or config | Covered | `e2e_backup_job_writes_check_ownership`, `require_affected` unit tests |
+| Restore job writes refused for another user's backup config or file version | Covered | `e2e_restore_job_writes_check_ownership`, `e2e_concurrent_devices_restore_other_device_backup`, `e2e_replace_device_free_tier_restore` |
+| Closing backup jobs left running by an earlier app run (per device) | Covered (core and server); the Tauri call sites are not covered by an automated test | `e2e_concurrent_devices_stale_backup_cleanup_is_per_device`, stale-job cleanup unit tests, `require_owned_device` unit tests |
 | Backup reports and job details | Covered | `backup.e2e.ts`, backup job API application functions |
 | Display-friendly backup status labels | Covered | `backup.e2e.ts`, `rust/api_types/src/backup_job.rs` |
 | System file filtering | Covered | backup E2E, files E2E, restore report E2E, `rust/api_types/src/file_filter.rs` |
@@ -179,7 +182,7 @@ This section maps supported product features to the tests that currently protect
 
 #### Security Tab
 - **should display encryption info section**: "AES-256-GCM" / "Encryption" text present
-- **should show non-zero byte metrics when files have been backed up**: Original data and Storage used are non-zero
+- **should show non-zero byte metrics when files have been backed up**: the value cells next to the Original data and Storage used labels each parse as a byte size above 0 (a missing row, "--" or "0 B" fails; other page text, such as a hostname ending in "0B", cannot match)
 - **should mask device IDs (not show full UUIDs in primary view)**: masked format (…) used for device IDs
 - **should offer Replace (not Show) for the wizard-created recovery key**: Replace Recovery Key shown; Create and Show absent
 - **should display the Change Password button**: change password button rendered
@@ -295,6 +298,32 @@ A restore that loses the network now ends `Interrupted` (resumable) instead of f
   - both configs restore at the same time, each to its own folder: no failures, byte-identical files including the shared ones and each `notes.txt`, no `.cloudless.tmp`
   - the shared files change in both folders and both back up at the same time again, then both restore: only the changed files are backed up, and every file restores to its new content
   - Regression check: without the per-chunk lock this failed every run, because restoring a shared file gave "Encryption failed"
+
+- **e2e_concurrent_devices_stale_backup_cleanup_is_per_device** (`#[ignore]`; two backup configs for one user, so it runs on the `BILLING_MODE=disabled` server with the other `e2e_concurrent` tests): one user, devices A and B, one config and one 'running' backup job each
+  - A's cleanup fails exactly A's job, with the "interrupted when the app closed" message; B's job stays running and is still B's resumable job
+  - A second cleanup of A in the same process sends nothing
+  - B's cleanup then fails B's job
+  - Asking about another user's device is NotFound, and that user's running job is untouched
+  - Regression check: with the endpoint on the old user-wide query, A's cleanup closed 2 jobs (A's and B's) and the test failed
+
+- **e2e_concurrent_devices_restore_other_device_backup** (`#[ignore]`; two active devices for one user, so it runs on the `BILLING_MODE=disabled` server with the other `e2e_concurrent` tests): device A backs up 5 test files to local storage, then device B, still active, restores A's folder; integrity scan finds 0 missing chunks and every file matches byte for byte
+
+### Backup Job Ownership (`e2e_backup_restore.rs`)
+- **e2e_backup_job_writes_check_ownership**: two users with one device and one backup config each (runs on the default `BILLING_MODE=enforce` server). The owner starts a job and adds a file; the other user then tries every backup job write on those ids
+  - creating a job on the owner's config, adding a file to the owner's job, completing the owner's job file, completing the owner's job and logging cleanup files are each 404 NotFound
+  - nothing changed: the other user has no job, the owner's job is still running with one file, still 'uploading' with 0 bytes uploaded
+  - the owner's own writes succeed, and repeating a file or job completion succeeds too (clients retry completions)
+  - completing an id that exists nowhere is NotFound for the owner as well
+  - cleanup totals are not readable through the API, so cleanup logging checks the refusal only
+
+### Restore Job Ownership (`e2e_backup_restore.rs`)
+- **e2e_restore_job_writes_check_ownership**: two users with one device and one backup config each (runs on the default `BILLING_MODE=enforce` server). The owner backs up `a.txt` twice, so it has versions 1 and 2
+  - the other user creating a restore job on the owner's config is 404 NotFound, and the other user still has no restore job
+  - the other user adding the owner's file version to its own restore job is 404 NotFound, and that job still has no file
+  - the owner creates a restore job and adds version 1 (an older version)
+  - the owner restores only `a.txt` at version 1: the restore completes with one file holding version 1's bytes
+  - Regression check: against a server built from the previous commit, both refusals were accepted and the test failed
+  - Restoring a replaced (retired) computer's backups stays covered by `e2e_replace_device_free_tier_restore`; resuming an interrupted restore by `e2e_network_drop_backup_rerun_and_restore_resume`
 
 ### SFTP Storage (`e2e_backup_restore.rs`, `sftp_storage_adaptor.rs`)
 CI starts an `atmoz/sftp` container on 127.0.0.1:2223 (ed25519 client key) and sets `CLOUDLESS_SFTP_TEST_*`; without that env the tests skip.
@@ -558,6 +587,13 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **dropping_guard_unregisters_only_its_job**: a finished job leaves the registry without touching others
 - **register_exclusive_refuses_while_a_job_runs**: a second exclusive registration is refused while the first job runs, and allowed once it ends
 
+#### Stale Backup Job Cleanup (`rust/core/src/applications/backup/stale_jobs.rs`)
+- **sends_the_resolved_device_and_returns_the_count**: the request names only the resolved device
+- **runs_only_once_per_device_per_process**: a second resolution of the same device (Lock, then unlock) sends nothing, so a live backup is never failed
+- **another_device_gets_its_own_cleanup**: another device id in the same process still gets its cleanup
+- **failure_is_reported_and_retried_next_time**: a failed call (old server, network) reaches the caller and is retried at the next resolution
+- **claim_is_exclusive_per_device**: concurrent resolutions of one device send one request
+
 #### Backup Cancel (`rust/core/src/applications/backup/backup_job.rs`)
 - **backup_cancelled_after_first_file_ends_failed_with_cancelled_message**: cancelling after the first file stops the job and records it as cancelled
 
@@ -724,7 +760,11 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **test_replace_device_of_another_user_is_not_found**: another user's device is NotFound
 - **test_replace_without_physical_device_id_is_rejected_before_repo**: an empty machine id is a validation error and never reaches the repo
 
-#### Restore Job Repository (`rust/api_server/src/infra/psql/pg_restore_job_repo.rs`)
+#### Backup Job Repository (`rust/api_server/src/infra/psql/pg_backup_job_repo.rs`)
+- **require_owned_device_ok_for_own_device**: cleanup goes ahead for a device the user owns
+- **require_owned_device_not_found_otherwise**: a device that doesn't exist or belongs to another user is NotFound
+
+#### Job Write Row Check (`rust/api_server/src/infra/psql/mod.rs`, used by the backup and restore job repositories)
 - **require_affected_ok_when_a_row_matched**: a write that matched a row succeeds
 - **require_affected_not_found_when_nothing_matched**: a write that matched nothing (unknown id, or another user's job) is NotFound, never a silent success
 
@@ -1045,6 +1085,8 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **file_status_display_labels**: raw file status tokens map to display-friendly labels
 - **file_status_skipped_has_a_label**: a skipped restore file reads "Skipped"
 - **version_status_labels_are_plain_text** (`remote_file_version.rs`): version statuses have plain labels
+- **abandon_stale_request_requires_device_id**: the per-device cleanup request cannot be sent or parsed without a device id
+- **abandon_stale_for_device_path_differs_from_the_old_path**: the per-device cleanup has its own path, so an old server answers 404 instead of failing every device's jobs
 
 ### Shared UI
 

@@ -1,9 +1,9 @@
 use api_types::backup_job::{
-    AbandonStaleJobsResponse, CompleteBackupJobFileRequest, CompleteBackupJobRequest,
-    CreateBackupJobFileRequest, CreateBackupJobFileResponse, CreateBackupJobRequest,
-    CreateBackupJobResponse, GetBackupJobDetailResponse, GetLatestBackupJobResponse,
-    GetResumableBackupJobRequest, GetResumableBackupJobResponse, ListBackupJobsRequest,
-    ListBackupJobsResponse, LogCleanupFilesRequest,
+    AbandonStaleBackupJobsRequest, AbandonStaleJobsResponse, CompleteBackupJobFileRequest,
+    CompleteBackupJobRequest, CreateBackupJobFileRequest, CreateBackupJobFileResponse,
+    CreateBackupJobRequest, CreateBackupJobResponse, GetBackupJobDetailResponse,
+    GetLatestBackupJobResponse, GetResumableBackupJobRequest, GetResumableBackupJobResponse,
+    ListBackupJobsRequest, ListBackupJobsResponse, LogCleanupFilesRequest,
 };
 use uuid::Uuid;
 
@@ -80,9 +80,24 @@ pub async fn log_cleanup_files<E: BackupJobEnv>(
     env.backup_job_repo().log_cleanup_files(user_id, req).await
 }
 
+/// Legacy, user-wide cleanup for apps from before the device-scoped endpoint. See
+/// [`BackupJobRepo::abandon_stale_jobs`]: it can fail another device's live backup.
 pub async fn abandon_stale_jobs<E: BackupJobEnv>(
     env: E,
     user_id: Uuid,
 ) -> CoreResult<AbandonStaleJobsResponse> {
     env.backup_job_repo().abandon_stale_jobs(user_id).await
+}
+
+/// Fails the backup jobs one device left 'running' when its app last closed or
+/// crashed. Scoped to that device so that starting or unlocking the app on one
+/// computer never fails a backup still running on another.
+pub async fn abandon_stale_device_jobs<E: BackupJobEnv>(
+    env: E,
+    user_id: Uuid,
+    req: AbandonStaleBackupJobsRequest,
+) -> CoreResult<AbandonStaleJobsResponse> {
+    env.backup_job_repo()
+        .abandon_stale_device_jobs(user_id, req)
+        .await
 }

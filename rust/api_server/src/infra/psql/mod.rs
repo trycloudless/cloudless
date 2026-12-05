@@ -28,6 +28,20 @@ pub fn map_sqlx_error(error: sqlx::Error) -> CoreError {
     CoreError::database(error)
 }
 
+/// Turns "the UPDATE/INSERT matched no row" into NotFound.
+///
+/// Why: job and job-file writes are filtered by the authenticated user, so a zero
+/// row count means the id doesn't exist *or belongs to someone else*. Both fail the
+/// same way (the caller can't tell which), and loudly: a silent success would hide
+/// lost progress or a write aimed at another user's row.
+pub fn require_affected(rows_affected: u64, what: &str) -> CoreResult<()> {
+    if rows_affected == 0 {
+        Err(CoreError::not_found(format!("{what} not found")))
+    } else {
+        Ok(())
+    }
+}
+
 /// Maps a foreign-key violation on a `*_owned_by_user` composite FK to
 /// CoreError::Forbidden: the caller supplied a foreign id that exists but
 /// belongs to a different user — an authz failure, not an infra error.
@@ -56,4 +70,24 @@ pub fn fingerprint_request<T: serde::Serialize>(value: &T) -> CoreResult<Vec<u8>
         )
     })?;
     Ok(Sha256::digest(&bytes).to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A write that matched a row succeeds.
+    #[test]
+    fn require_affected_ok_when_a_row_matched() {
+        assert!(require_affected(1, "restore job").is_ok());
+    }
+
+    /// A write that matched nothing (unknown id, or another user's job) is NotFound,
+    /// never a silent success.
+    #[test]
+    fn require_affected_not_found_when_nothing_matched() {
+        let err = require_affected(0, "restore job file").expect_err("must fail");
+        assert!(matches!(err, CoreError::NotFound { .. }), "got {err:?}");
+        assert!(err.to_string().contains("restore job file not found"));
+    }
 }

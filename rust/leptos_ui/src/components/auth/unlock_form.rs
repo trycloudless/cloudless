@@ -298,17 +298,9 @@ pub fn UnlockForm() -> impl IntoView {
     ) {
         set_session.update(mark_existing_encryption);
 
-        // Fire-and-forget: mark any orphaned running jobs as interrupted.
-        spawn_local(async move {
-            if let Err(e) = tauri_invoke_no_args::<api_types::backup_job::AbandonStaleJobsResponse>(
-                "abandon_stale_backup_jobs",
-            )
-            .await
-            {
-                // Leftover jobs stay 'running' until the next unlock tries again.
-                leptos::logging::warn!("Couldn't close leftover backup jobs: {e:?}");
-            }
-        });
+        // Backup jobs left 'running' by an earlier app run are closed by the Tauri
+        // device-resolution commands below, once this device is known; closing them
+        // here, before that, used to fail every device's running backups (FIX-1).
 
         let platform = session.get_untracked().device_platform.clone();
 

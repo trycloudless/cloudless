@@ -1,9 +1,10 @@
 use api_types::backup_job::{
-    AbandonStaleJobsResponse, CompleteBackupJobFileRequest, CompleteBackupJobRequest,
-    CreateBackupJobFileRequest, CreateBackupJobFileResponse, CreateBackupJobRequest,
-    CreateBackupJobResponse, GetBackupJobDetailRequest, GetBackupJobDetailResponse,
-    GetLatestBackupJobResponse, GetResumableBackupJobRequest, GetResumableBackupJobResponse,
-    ListBackupJobsRequest, ListBackupJobsResponse, LogCleanupFilesRequest,
+    ABANDON_STALE_FOR_DEVICE_PATH, AbandonStaleBackupJobsRequest, AbandonStaleJobsResponse,
+    CompleteBackupJobFileRequest, CompleteBackupJobRequest, CreateBackupJobFileRequest,
+    CreateBackupJobFileResponse, CreateBackupJobRequest, CreateBackupJobResponse,
+    GetBackupJobDetailRequest, GetBackupJobDetailResponse, GetLatestBackupJobResponse,
+    GetResumableBackupJobRequest, GetResumableBackupJobResponse, ListBackupJobsRequest,
+    ListBackupJobsResponse, LogCleanupFilesRequest,
 };
 use async_trait::async_trait;
 
@@ -88,9 +89,15 @@ impl BackupJobApiPort for HttpBackupJobApi {
         self.api.send_with_auth(request).await
     }
 
-    async fn abandon_stale_jobs(&self) -> ApiResult<AbandonStaleJobsResponse> {
-        let url = self.api.get_url("api/backup_job/abandon_stale")?;
-        let request = self.api.client.post(url);
+    /// Posts to the device-scoped path, never the old user-wide one: a server from
+    /// before the fix answers the new path with 404 (logged by the caller, nothing
+    /// is failed) instead of failing every device's running backups.
+    async fn abandon_stale_jobs(
+        &self,
+        req: AbandonStaleBackupJobsRequest,
+    ) -> ApiResult<AbandonStaleJobsResponse> {
+        let url = self.api.get_url(ABANDON_STALE_FOR_DEVICE_PATH)?;
+        let request = self.api.client.post(url).json(&req);
         self.api.send_with_auth(request).await
     }
 }

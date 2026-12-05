@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE backup_jobs\n            SET cleanup_files_deleted = cleanup_files_deleted + $2,\n                cleanup_bytes_freed   = cleanup_bytes_freed   + $3\n            WHERE id = $1 AND user_id = $4\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fc698745099ff346ae3d2c093ade052cb7b924c8e26f6fdebbb34bacfda2c63f"
+}

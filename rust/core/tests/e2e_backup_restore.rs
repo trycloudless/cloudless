@@ -3868,8 +3868,9 @@ fn assert_restore_completed(
 /// Default API server for the concurrent-jobs test (billing disabled).
 const CONCURRENT_DEFAULT_API: &str = "http://localhost:9097";
 
-/// The concurrent-jobs test needs its own server, started with
-/// `BILLING_MODE=disabled`, because it creates two backup configs for a free user.
+/// The `e2e_concurrent*` tests need their own server, started with
+/// `BILLING_MODE=disabled`, because they create two backup configs (or two devices)
+/// for a free user.
 /// The main server keeps billing enforced for `e2e_tier_gate_enforcement`.
 /// Read from `CONCURRENT_API_BASE_URL`, default `localhost:9097`.
 fn concurrent_api_base_url() -> url::Url {
@@ -4075,4 +4076,803 @@ async fn e2e_concurrent_backup_jobs_share_storage_then_restore_both() {
     restore_both(files_a, files_b).await;
 
     println!("Concurrent backup/restore test PASSED ✓");
+}
+
+/// FIX-1: closing the backup jobs an earlier app run left 'running' is per device.
+///
+/// One user, two computers A and B, one backup config each, and a 'running' job on
+/// each (as if both were backing up right now). When A's app starts and cleans up,
+/// only A's job may be failed; B's backup is live on B and must stay 'running'.
+/// Before the fix the cleanup failed every running job of the user, so B's job
+/// ended up 'failed' ("interrupted when the app closed") while B was still working.
+///
+/// | Step | What | Expected |
+/// |---|---|---|
+/// | 1 | A cleans up | A's job failed with the interrupted message; B's job still running and still resumable |
+/// | 2 | A cleans up again in the same process | Nothing sent, B untouched (once per device per process) |
+/// | 3 | B cleans up | B's job failed |
+/// | 4 | A asks to clean up another user's device | 404 NotFound; that user's running job untouched |
+///
+/// Needs two devices for one fresh user, which the free tier does not allow when
+/// billing is enforced, so it runs against the billing-disabled server like
+/// `e2e_concurrent_backup_jobs_share_storage_then_restore_both` (same `e2e_concurrent`
+/// filter, see that test's doc comment). No S3 needed: storage is a local folder,
+/// and no file is uploaded.
+#[tokio::test]
+#[ignore = "needs an API server with BILLING_MODE=disabled; see doc comment"]
+async fn e2e_concurrent_devices_stale_backup_cleanup_is_per_device() {
+    use api_types::{
+        backup_job::{
+            AbandonStaleBackupJobsRequest, CreateBackupJobRequest, GetBackupJobDetailRequest,
+            GetResumableBackupJobRequest,
+        },
+        error::ApiError,
+    };
+    use cloudless_core::{
+        applications::backup::stale_jobs::{StaleBackupJobCleanup, abandon_stale_backup_jobs_once},
+        ports::api::{ApiClientError, backup_job_api_port::BackupJobApiPort},
+    };
+
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    // ── One user signed in on two computers ──────────────────────────────────
+    let index_a = TempDir::new().expect("index dir A");
+    let index_b = TempDir::new().expect("index dir B");
+    let env_a = AppEnv::new(
+        concurrent_api_base_url(),
+        SqliteLocalIndex::open(&index_a.path().join(".cloudless_index.db"))
+            .await
+            .expect("SQLite index A"),
+    );
+    let env_b = AppEnv::new(
+        concurrent_api_base_url(),
+        SqliteLocalIndex::open(&index_b.path().join(".cloudless_index.db"))
+            .await
+            .expect("SQLite index B"),
+    );
+    let password = "stale-cleanup-test-password!";
+    let email = format!("stale-cleanup-{}@cloudless.test", Uuid::now_v7());
+    user_app::create_user(
+        &env_a,
+        UserCreateRequest {
+            name: "Stale Cleanup Test".to_string(),
+            email: email.clone(),
+            password: password.to_string(),
+        },
+    )
+    .await
+    .expect("User creation failed");
+    for env in [&env_a, &env_b] {
+        user_app::login(
+            env,
+            LoginRequest {
+                email: email.clone(),
+                password: password.to_string(),
+            },
+        )
+        .await
+        .expect("Login failed");
+    }
+    let dek = Dek::generate().expect("DEK generation failed");
+    user_app::update_dek(&env_a, dek.clone(), password, DekKeyType::Password)
+        .await
+        .expect("DEK storage failed");
+    let derived_keys = DerivedKeys::derive(&dek).expect("DerivedKeys derivation failed");
+
+    let mut device_ids = Vec::new();
+    for (env, label) in [(&env_a, "A"), (&env_b, "B")] {
+        let device = config_app::get_or_create_local_device(
+            env,
+            GetOrCreateLocalDeviceRequest {
+                physical_device_id: format!("stale-cleanup-{label}-{}", Uuid::now_v7()),
+                display_name: Some(format!("Computer {label}")),
+                platform: "test".to_string(),
+            },
+        )
+        .await
+        .expect("Device registration failed");
+        device_ids.push(device.id);
+    }
+    let (device_a, device_b) = (device_ids[0], device_ids[1]);
+
+    // One storage, one backup config per computer (each backs up its own folder).
+    let storage_dir = TempDir::new().expect("storage dir");
+    let source_a = TempDir::new().expect("source dir A");
+    let source_b = TempDir::new().expect("source dir B");
+    let storage_id = register_storage(
+        &env_a,
+        &dek,
+        "E2E Stale Cleanup Storage",
+        RemoteStorageType::LocalFilesystem,
+        RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+            root_path: storage_dir.path().to_string_lossy().to_string(),
+        }),
+    )
+    .await;
+    let config_a = create_backup_config_on_storage(
+        &env_a,
+        &derived_keys,
+        device_a,
+        &source_a.path().to_string_lossy(),
+        storage_id,
+        "Computer A folder",
+    )
+    .await;
+    let config_b = create_backup_config_on_storage(
+        &env_b,
+        &derived_keys,
+        device_b,
+        &source_b.path().to_string_lossy(),
+        storage_id,
+        "Computer B folder",
+    )
+    .await;
+
+    // A 'running' job on each computer, as the backup pipeline creates them.
+    let start_job = |env: AppEnv, config_id: Uuid| async move {
+        env.backup_job_api()
+            .create_job(CreateBackupJobRequest {
+                backup_config_id: config_id,
+                started_at: chrono::Utc::now(),
+            })
+            .await
+            .expect("create backup job")
+            .id
+    };
+    let job_a = start_job(env_a.clone(), config_a).await;
+    let job_b = start_job(env_b.clone(), config_b).await;
+
+    // Reads a job's status and error message as stored on the server.
+    let job_state = |env: AppEnv, id: Uuid| async move {
+        let job = env
+            .backup_job_api()
+            .get_job_detail(GetBackupJobDetailRequest { id })
+            .await
+            .expect("get job detail")
+            .job;
+        (job.status, job.error_message)
+    };
+    assert_eq!(job_state(env_a.clone(), job_a).await.0, "running");
+    assert_eq!(job_state(env_b.clone(), job_b).await.0, "running");
+
+    // ── 1. A starts up and closes its leftover jobs ──────────────────────────
+    let cleanup_a = StaleBackupJobCleanup::default();
+    let closed = abandon_stale_backup_jobs_once(env_a.backup_job_api(), &cleanup_a, device_a)
+        .await
+        .expect("A's cleanup succeeds");
+    assert_eq!(closed, Some(1), "exactly A's one running job is closed");
+
+    let (status_a, message_a) = job_state(env_a.clone(), job_a).await;
+    assert_eq!(status_a, "failed", "A's leftover job is failed");
+    assert_eq!(
+        message_a.as_deref(),
+        Some("Backup was interrupted when the app closed")
+    );
+    let (status_b, message_b) = job_state(env_b.clone(), job_b).await;
+    assert_eq!(
+        status_b, "running",
+        "B's backup is live on computer B; A's cleanup must not fail it (got message {message_b:?})"
+    );
+    // B's scheduler and resume still see its job in progress.
+    let resumable_b = env_b
+        .backup_job_api()
+        .get_resumable_job(GetResumableBackupJobRequest {
+            backup_config_id: config_b,
+        })
+        .await
+        .expect("resumable lookup for B");
+    assert_eq!(resumable_b.job.map(|j| j.job.id), Some(job_b));
+
+    // ── 2. Same process, same device again (Lock, unlock): no second cleanup ──
+    let again = abandon_stale_backup_jobs_once(env_a.backup_job_api(), &cleanup_a, device_a)
+        .await
+        .expect("second call is a no-op");
+    assert_eq!(again, None);
+    assert_eq!(job_state(env_b.clone(), job_b).await.0, "running");
+
+    // ── 3. B's own cleanup closes B's job ───────────────────────────────────
+    let cleanup_b = StaleBackupJobCleanup::default();
+    let closed_b = abandon_stale_backup_jobs_once(env_b.backup_job_api(), &cleanup_b, device_b)
+        .await
+        .expect("B's cleanup succeeds");
+    assert_eq!(closed_b, Some(1));
+    assert_eq!(job_state(env_b.clone(), job_b).await.0, "failed");
+
+    // ── 4. Another user's device is refused, and their job is untouched ──────
+    let other_index = TempDir::new().expect("other index dir");
+    let other_storage_dir = TempDir::new().expect("other storage dir");
+    let other_source = TempDir::new().expect("other source dir");
+    let env_other = AppEnv::new(
+        concurrent_api_base_url(),
+        SqliteLocalIndex::open(&other_index.path().join(".cloudless_index.db"))
+            .await
+            .expect("other SQLite index"),
+    );
+    let (other_dek, other_keys, other_device) =
+        setup_e2e_user_dek_and_device(&env_other, "stale_cleanup_other").await;
+    let other_config = register_storage_and_create_backup_config(
+        &env_other,
+        &other_dek,
+        &other_keys,
+        other_device,
+        &other_source.path().to_string_lossy(),
+        "E2E Other User Storage",
+        RemoteStorageType::LocalFilesystem,
+        RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+            root_path: other_storage_dir.path().to_string_lossy().to_string(),
+        }),
+    )
+    .await;
+    let other_job = start_job(env_other.clone(), other_config).await;
+
+    let refused = env_a
+        .backup_job_api()
+        .abandon_stale_jobs(AbandonStaleBackupJobsRequest {
+            device_id: other_device,
+        })
+        .await;
+    assert!(
+        matches!(refused, Err(ApiClientError::Api(ApiError::NotFound { .. }))),
+        "another user's device must be NotFound, got {refused:?}"
+    );
+    assert_eq!(job_state(env_other.clone(), other_job).await.0, "running");
+
+    println!("Per-device stale backup cleanup test PASSED ✓");
+}
+
+/// Backup job writes check ownership: each write is refused for another user's job
+/// (or config, or job file) and still works for the owner.
+///
+/// Two users, each with one device and one backup config (the free tier allows
+/// that, so this runs against the default `BILLING_MODE=enforce` server). The owner
+/// starts a job and adds one file to it; the other user then tries every backup job
+/// write on those ids.
+///
+/// | Step | Other user tries | Expected |
+/// |---|---|---|
+/// | 1 | create a job on the owner's config | NotFound; the other user has no job |
+/// | 2 | add a file to the owner's job | NotFound; the job still has one file |
+/// | 3 | complete the owner's job file | NotFound; the file is still 'uploading' with 0 bytes |
+/// | 4 | complete the owner's job | NotFound; the job is still 'running' |
+/// | 5 | log cleanup files on the owner's job | NotFound |
+/// | 6 | owner does steps 2-5 itself, and repeats the completions | Each succeeds (a retried completion is not refused) |
+///
+/// Cleanup totals are not readable through the API, so step 5 checks the refusal
+/// only; the server writes nothing before the ownership check fails.
+/// No S3 needed: storage is a local folder and no file is uploaded.
+#[tokio::test]
+async fn e2e_backup_job_writes_check_ownership() {
+    use api_types::{
+        backup_job::{
+            CleanupFileEntry, CompleteBackupJobFileRequest, CompleteBackupJobRequest,
+            CreateBackupJobFileRequest, CreateBackupJobRequest, GetBackupJobDetailRequest,
+            ListBackupJobsRequest, LogCleanupFilesRequest,
+        },
+        error::ApiError,
+    };
+    use cloudless_core::ports::api::{
+        ApiClientError, ApiResult, backup_job_api_port::BackupJobApiPort,
+    };
+
+    /// Asserts that a write was refused with the not-found error other endpoints use.
+    fn assert_not_found<T: std::fmt::Debug>(result: ApiResult<T>, what: &str) {
+        assert!(
+            matches!(result, Err(ApiClientError::Api(ApiError::NotFound { .. }))),
+            "{what}: another user's write must be NotFound, got {result:?}"
+        );
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    // ── Two users, one device and one backup config each ──────────────────────
+    let dirs: Vec<TempDir> = (0..6).map(|_| TempDir::new().expect("temp dir")).collect();
+    let mut envs = Vec::new();
+    let mut configs = Vec::new();
+    for (i, label) in ["job_owner", "job_other"].into_iter().enumerate() {
+        let (index_dir, storage_dir, source_dir) =
+            (&dirs[i * 3], &dirs[i * 3 + 1], &dirs[i * 3 + 2]);
+        let env = AppEnv::new(
+            api_base_url(),
+            SqliteLocalIndex::open(&index_dir.path().join(".cloudless_index.db"))
+                .await
+                .expect("SQLite index"),
+        );
+        let (dek, keys, device) = setup_e2e_user_dek_and_device(&env, label).await;
+        let config = register_storage_and_create_backup_config(
+            &env,
+            &dek,
+            &keys,
+            device,
+            &source_dir.path().to_string_lossy(),
+            &format!("E2E {label} Storage"),
+            RemoteStorageType::LocalFilesystem,
+            RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+                root_path: storage_dir.path().to_string_lossy().to_string(),
+            }),
+        )
+        .await;
+        envs.push(env);
+        configs.push(config);
+    }
+    let (owner, other) = (envs[0].backup_job_api(), envs[1].backup_job_api());
+    let owner_config = configs[0];
+
+    // The owner's running job with one file being uploaded.
+    let job_id = owner
+        .create_job(CreateBackupJobRequest {
+            backup_config_id: owner_config,
+            started_at: chrono::Utc::now(),
+        })
+        .await
+        .expect("owner creates a job")
+        .id;
+    let new_file = |job_id: Uuid| CreateBackupJobFileRequest {
+        job_id,
+        encrypted_name: vec![1; 32],
+        name_nonce: vec![2; 12],
+        blind_index: vec![3; 32],
+        original_size: 100,
+    };
+    let file_id = owner
+        .create_job_file(new_file(job_id))
+        .await
+        .expect("owner adds a file")
+        .id;
+    let complete_file = |status: &str| CompleteBackupJobFileRequest {
+        id: file_id,
+        uploaded_size: 60,
+        deduplicated_size: 40,
+        total_chunks: 1,
+        deduplicated_chunks: 0,
+        status: status.to_string(),
+        error_message: None,
+    };
+    let complete_job = |status: &str| CompleteBackupJobRequest {
+        id: job_id,
+        status: status.to_string(),
+        error_message: None,
+    };
+    let cleanup = || LogCleanupFilesRequest {
+        job_id,
+        files: vec![CleanupFileEntry {
+            encrypted_name: vec![4; 32],
+            name_nonce: vec![5; 12],
+            blind_index: vec![6; 32],
+            size: 100,
+        }],
+    };
+    // The owner's view of the job: status and its files.
+    let owner_detail = || async {
+        owner
+            .get_job_detail(GetBackupJobDetailRequest { id: job_id })
+            .await
+            .expect("owner reads the job")
+            .job
+    };
+
+    // ── 1-5. The other user is refused everywhere, and nothing changes ────────
+    assert_not_found(
+        other
+            .create_job(CreateBackupJobRequest {
+                backup_config_id: owner_config,
+                started_at: chrono::Utc::now(),
+            })
+            .await,
+        "create job on another user's config",
+    );
+    let other_jobs = other
+        .list_jobs(ListBackupJobsRequest {
+            page: 1,
+            page_size: 10,
+        })
+        .await
+        .expect("other user lists jobs");
+    assert_eq!(other_jobs.total_count, 0, "no job was created");
+
+    assert_not_found(
+        other.create_job_file(new_file(job_id)).await,
+        "create job file",
+    );
+    assert_not_found(
+        other.complete_job_file(complete_file("completed")).await,
+        "complete job file",
+    );
+    assert_not_found(
+        other.complete_job(complete_job("completed")).await,
+        "complete job",
+    );
+    assert_not_found(
+        other.log_cleanup_files(cleanup()).await,
+        "log cleanup files",
+    );
+
+    let job = owner_detail().await;
+    assert_eq!(job.status, "running", "the job was not completed");
+    assert_eq!(job.files.len(), 1, "no file was added");
+    assert_eq!(
+        job.files[0].status, "uploading",
+        "the file was not completed"
+    );
+    assert_eq!(job.files[0].uploaded_size, 0);
+
+    // ── 6. The owner's own writes work, and retried completions too ──────────
+    owner
+        .create_job_file(new_file(job_id))
+        .await
+        .expect("owner adds a second file");
+    for attempt in 1..=2 {
+        owner
+            .complete_job_file(complete_file("completed"))
+            .await
+            .unwrap_or_else(|e| panic!("owner completes the file (attempt {attempt}): {e:?}"));
+    }
+    owner
+        .log_cleanup_files(cleanup())
+        .await
+        .expect("owner logs cleanup files");
+    for attempt in 1..=2 {
+        owner
+            .complete_job(complete_job("completed"))
+            .await
+            .unwrap_or_else(|e| panic!("owner completes the job (attempt {attempt}): {e:?}"));
+    }
+    let job = owner_detail().await;
+    assert_eq!(job.status, "completed");
+    assert_eq!(job.files.len(), 2);
+    let file = job
+        .files
+        .iter()
+        .find(|f| f.id == file_id)
+        .expect("first file listed");
+    assert_eq!(file.status, "completed");
+    assert_eq!(file.uploaded_size, 60);
+
+    // An id that exists nowhere is NotFound for the owner too, not a silent success.
+    assert_not_found(
+        owner
+            .complete_job(CompleteBackupJobRequest {
+                id: Uuid::now_v7(),
+                status: "completed".to_string(),
+                error_message: None,
+            })
+            .await,
+        "complete an unknown job",
+    );
+
+    println!("Backup job ownership test PASSED ✓");
+}
+
+/// Restore job writes check the ids they reference: a restore job may only be
+/// created for the caller's own backup config, and a restore job file may only
+/// point at the caller's own file version. The owner's restores keep working,
+/// including a single file at an older version.
+///
+/// Two users, one device and one backup config each (free tier, so this runs
+/// against the default `BILLING_MODE=enforce` server). The owner backs up a folder
+/// twice, so `a.txt` has versions 1 and 2. The other user has no backups.
+///
+/// | Step | Who | What | Expected |
+/// |---|---|---|---|
+/// | 1 | other | create a restore job on the owner's config | NotFound; the other user still has no restore job |
+/// | 2 | other | add the owner's file version to the other user's own job | NotFound; that job still has no file |
+/// | 3 | owner | create a job and add `a.txt` version 1 (an older version) | Succeeds |
+/// | 4 | owner | restore only `a.txt` version 1 | Completes; the file has version 1's bytes |
+///
+/// Restoring another device's backups is covered by
+/// `e2e_concurrent_devices_restore_other_device_backup` (two active devices) and
+/// `e2e_replace_device_free_tier_restore` (a replaced, retired computer).
+/// No S3 needed: storage is a local folder.
+#[tokio::test]
+async fn e2e_restore_job_writes_check_ownership() {
+    use api_types::{
+        error::ApiError,
+        restore_job::{
+            CreateRestoreJobFileRequest, CreateRestoreJobRequest, GetRestoreJobDetailRequest,
+            ListRestoreJobsRequest,
+        },
+    };
+    use cloudless_core::{
+        applications::restore::env::RestoreEnv,
+        ports::api::{ApiClientError, ApiResult},
+    };
+
+    /// Asserts that a write was refused with the not-found error other endpoints use.
+    fn assert_not_found<T: std::fmt::Debug>(result: ApiResult<T>, what: &str) {
+        assert!(
+            matches!(result, Err(ApiClientError::Api(ApiError::NotFound { .. }))),
+            "{what}: must be NotFound, got {result:?}"
+        );
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    // ── Two users, one device and one backup config each ──────────────────────
+    let dirs: Vec<TempDir> = (0..6).map(|_| TempDir::new().expect("temp dir")).collect();
+    let mut users = Vec::new();
+    for (i, label) in ["restore_owner", "restore_other"].into_iter().enumerate() {
+        let (index_dir, storage_dir, source_dir) =
+            (&dirs[i * 3], &dirs[i * 3 + 1], &dirs[i * 3 + 2]);
+        let env = AppEnv::new(
+            api_base_url(),
+            SqliteLocalIndex::open(&index_dir.path().join(".cloudless_index.db"))
+                .await
+                .expect("SQLite index"),
+        );
+        let (dek, keys, device) = setup_e2e_user_dek_and_device(&env, label).await;
+        let config = register_storage_and_create_backup_config(
+            &env,
+            &dek,
+            &keys,
+            device,
+            &source_dir.path().to_string_lossy(),
+            &format!("E2E {label} Storage"),
+            RemoteStorageType::LocalFilesystem,
+            RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+                root_path: storage_dir.path().to_string_lossy().to_string(),
+            }),
+        )
+        .await;
+        users.push((env, dek, keys, device, config));
+    }
+    let (owner_env, owner_dek, owner_keys, owner_device, owner_config) = users[0].clone();
+    let (other_env, _, _, other_device, other_config) = users[1].clone();
+    let owner_source = dirs[2].path();
+
+    // ── The owner backs up twice: a.txt gets versions 1 and 2 ────────────────
+    let v1_content = format!("version one {}", Uuid::now_v7()).into_bytes();
+    let v2_content = format!("version two {}", Uuid::now_v7()).into_bytes();
+    for content in [&v1_content, &v2_content] {
+        write_file(owner_source, "a.txt", content);
+        let rx = start_backup(
+            owner_env.clone(),
+            owner_dek.clone(),
+            owner_keys.clone(),
+            owner_device,
+            owner_config,
+            CancellationToken::new(),
+        );
+        assert_no_backup_failures(&drain_backup_results(rx).await);
+        // A later mtime, so the second run sees a changed file.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+    }
+    let browse = list_backed_up_files(&owner_env, owner_config, None, 50, &owner_keys)
+        .await
+        .expect("list_backed_up_files failed");
+    assert_eq!(browse.files.len(), 1, "only a.txt was backed up");
+    let a_file = &browse.files[0];
+    let a_path = decrypt_backed_up_path(a_file, &owner_keys);
+    let version = |n: u32| {
+        a_file
+            .versions
+            .iter()
+            .find(|v| v.version == n)
+            .unwrap_or_else(|| panic!("a.txt has version {n}"))
+            .clone()
+    };
+    let (v1, v2) = (version(1), version(2));
+
+    let new_job = |config: Uuid, device: Uuid| CreateRestoreJobRequest {
+        backup_config_id: config,
+        overwrite_behavior: OverwriteBehavior::Overwrite,
+        destination_type: "custom_path".to_string(),
+        destination_storage_id: None,
+        destination_prefix: Some("/tmp/restore".to_string()),
+        started_at: chrono::Utc::now(),
+        device_id: Some(device),
+    };
+    let new_file = |job_id: Uuid, version_id: Uuid| CreateRestoreJobFileRequest {
+        job_id,
+        remote_file_version_id: version_id,
+        encrypted_name: vec![1; 32],
+        name_nonce: vec![2; 12],
+        blind_index: vec![3; 32],
+        original_size: 10,
+    };
+    let other = other_env.restore_job_api();
+    let owner = owner_env.restore_job_api();
+
+    // ── 1. Another user can't create a restore job on the owner's config ─────
+    assert_not_found(
+        other.create_job(new_job(owner_config, other_device)).await,
+        "create restore job on another user's config",
+    );
+    let other_jobs = other
+        .list_jobs(ListRestoreJobsRequest {
+            page: 1,
+            page_size: 10,
+        })
+        .await
+        .expect("other user lists restore jobs");
+    assert_eq!(other_jobs.total_count, 0, "no restore job was created");
+
+    // ── 2. ...nor add the owner's file version to its own job ────────────────
+    let other_job = other
+        .create_job(new_job(other_config, other_device))
+        .await
+        .expect("other user creates a restore job on its own config")
+        .id;
+    assert_not_found(
+        other
+            .create_job_file(new_file(other_job, v2.version_id))
+            .await,
+        "add another user's file version",
+    );
+    let detail = other
+        .get_job_detail(GetRestoreJobDetailRequest { id: other_job })
+        .await
+        .expect("other user reads its job");
+    assert!(detail.job.files.is_empty(), "no file was added");
+
+    // ── 3. The owner can, including an older version ─────────────────────────
+    let owner_job = owner
+        .create_job(new_job(owner_config, owner_device))
+        .await
+        .expect("owner creates a restore job")
+        .id;
+    owner
+        .create_job_file(new_file(owner_job, v1.version_id))
+        .await
+        .expect("owner adds its older file version");
+
+    // ── 4. A real single-file restore of the older version ───────────────────
+    let restore_dir = TempDir::new().expect("restore dir");
+    let rx = start_restore(
+        owner_env.clone(),
+        owner_dek.clone(),
+        owner_device,
+        owner_config,
+        vec![RestoreFileSelection {
+            version_id: v1.version_id,
+            file_path: a_path.clone(),
+            size: v1.size,
+            version: v1.version,
+        }],
+        RestoreDestination::CustomPath(restore_dir.path().to_string_lossy().to_string()),
+        OverwriteBehavior::Overwrite,
+        CancellationToken::new(),
+    );
+    let results = drain_restore_results(rx).await;
+    assert_no_restore_failures(&results);
+    assert!(
+        results
+            .iter()
+            .any(|r| matches!(r, RestoreResult::Completed { total_files: 1, .. })),
+        "restore completed with one file: {results:?}"
+    );
+    assert_file_content(&restore_dir.path().join("a.txt"), &v1_content);
+
+    println!("Restore job ownership test PASSED ✓");
+}
+
+/// One user, two active computers: B restores the folder A backed up.
+///
+/// Restore across devices is read-only and must keep working now that restore
+/// job writes check that the backup config and file versions are the caller's
+/// (they are: same user, different device). Byte-for-byte check of every file.
+///
+/// Needs two devices for one fresh user, so it runs against the billing-disabled
+/// server like the other `e2e_concurrent` tests (see
+/// `e2e_concurrent_backup_jobs_share_storage_then_restore_both`). No S3 needed.
+#[tokio::test]
+#[ignore = "needs an API server with BILLING_MODE=disabled; see doc comment"]
+async fn e2e_concurrent_devices_restore_other_device_backup() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    // ── One user signed in on two computers ──────────────────────────────────
+    let index_a = TempDir::new().expect("index dir A");
+    let index_b = TempDir::new().expect("index dir B");
+    let env_a = AppEnv::new(
+        concurrent_api_base_url(),
+        SqliteLocalIndex::open(&index_a.path().join(".cloudless_index.db"))
+            .await
+            .expect("SQLite index A"),
+    );
+    let env_b = AppEnv::new(
+        concurrent_api_base_url(),
+        SqliteLocalIndex::open(&index_b.path().join(".cloudless_index.db"))
+            .await
+            .expect("SQLite index B"),
+    );
+    let password = "cross-device-restore-password!";
+    let email = format!("cross-device-restore-{}@cloudless.test", Uuid::now_v7());
+    user_app::create_user(
+        &env_a,
+        UserCreateRequest {
+            name: "Cross Device Restore Test".to_string(),
+            email: email.clone(),
+            password: password.to_string(),
+        },
+    )
+    .await
+    .expect("User creation failed");
+    for env in [&env_a, &env_b] {
+        user_app::login(
+            env,
+            LoginRequest {
+                email: email.clone(),
+                password: password.to_string(),
+            },
+        )
+        .await
+        .expect("Login failed");
+    }
+    let dek = Dek::generate().expect("DEK generation failed");
+    user_app::update_dek(&env_a, dek.clone(), password, DekKeyType::Password)
+        .await
+        .expect("DEK storage failed");
+    let derived_keys = DerivedKeys::derive(&dek).expect("DerivedKeys derivation failed");
+
+    let mut device_ids = Vec::new();
+    for (env, label) in [(&env_a, "A"), (&env_b, "B")] {
+        let device = config_app::get_or_create_local_device(
+            env,
+            GetOrCreateLocalDeviceRequest {
+                physical_device_id: format!("cross-device-restore-{label}-{}", Uuid::now_v7()),
+                display_name: Some(format!("Computer {label}")),
+                platform: "test".to_string(),
+            },
+        )
+        .await
+        .expect("Device registration failed");
+        device_ids.push(device.id);
+    }
+    let (device_a, device_b) = (device_ids[0], device_ids[1]);
+
+    // ── A backs up its folder ────────────────────────────────────────────────
+    let storage_dir = TempDir::new().expect("storage dir");
+    let source_a = TempDir::new().expect("source dir A");
+    let source_path = source_a.path().to_string_lossy().to_string();
+    let original_files = create_test_files(source_a.path());
+    let config_a = register_storage_and_create_backup_config(
+        &env_a,
+        &dek,
+        &derived_keys,
+        device_a,
+        &source_path,
+        "E2E Cross Device Restore Storage",
+        RemoteStorageType::LocalFilesystem,
+        RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+            root_path: storage_dir.path().to_string_lossy().to_string(),
+        }),
+    )
+    .await;
+    assert_backup_config_initial_run(
+        env_a.clone(),
+        dek.clone(),
+        derived_keys.clone(),
+        device_a,
+        config_a,
+        original_files.len(),
+    )
+    .await;
+
+    // ── B, still active, restores A's folder ─────────────────────────────────
+    assert_restore_all_matches_originals(
+        &env_b,
+        &dek,
+        &derived_keys,
+        device_b,
+        config_a,
+        &source_path,
+        &original_files,
+    )
+    .await;
+
+    println!("Cross-device restore test PASSED ✓");
 }

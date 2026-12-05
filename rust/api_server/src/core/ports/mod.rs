@@ -121,9 +121,23 @@ pub trait BackupJobRepo {
         req: api_types::backup_job::LogCleanupFilesRequest,
     ) -> CoreResult<()>;
 
+    /// Legacy, user-wide: fails every 'running' backup job of the user, on all of
+    /// their devices. Kept only for apps from before the device-scoped cleanup,
+    /// which call `POST /api/backup_job/abandon_stale` without a body. It can fail a
+    /// backup that is live on another device; new clients use
+    /// [`BackupJobRepo::abandon_stale_device_jobs`].
     async fn abandon_stale_jobs(
         &self,
         user_id: Uuid,
+    ) -> CoreResult<api_types::backup_job::AbandonStaleJobsResponse>;
+
+    /// Fails the 'running' backup jobs of one device of the user (its jobs are those
+    /// of its backup configs). Returns NotFound if the device isn't the user's.
+    /// Other devices' jobs are never touched: they may be running right now.
+    async fn abandon_stale_device_jobs(
+        &self,
+        user_id: Uuid,
+        req: api_types::backup_job::AbandonStaleBackupJobsRequest,
     ) -> CoreResult<api_types::backup_job::AbandonStaleJobsResponse>;
 }
 

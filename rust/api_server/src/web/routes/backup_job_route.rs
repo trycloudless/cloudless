@@ -4,11 +4,12 @@ use crate::{
     web::{routes::AuthContext, web_app_error::WebAppResult},
 };
 use api_types::backup_job::{
-    AbandonStaleJobsResponse, CompleteBackupJobFileRequest, CompleteBackupJobRequest,
-    CreateBackupJobFileRequest, CreateBackupJobFileResponse, CreateBackupJobRequest,
-    CreateBackupJobResponse, GetBackupJobDetailRequest, GetBackupJobDetailResponse,
-    GetLatestBackupJobResponse, GetResumableBackupJobRequest, GetResumableBackupJobResponse,
-    ListBackupJobsRequest, ListBackupJobsResponse, LogCleanupFilesRequest,
+    AbandonStaleBackupJobsRequest, AbandonStaleJobsResponse, CompleteBackupJobFileRequest,
+    CompleteBackupJobRequest, CreateBackupJobFileRequest, CreateBackupJobFileResponse,
+    CreateBackupJobRequest, CreateBackupJobResponse, GetBackupJobDetailRequest,
+    GetBackupJobDetailResponse, GetLatestBackupJobResponse, GetResumableBackupJobRequest,
+    GetResumableBackupJobResponse, ListBackupJobsRequest, ListBackupJobsResponse,
+    LogCleanupFilesRequest,
 };
 use axum::{
     Extension, Json, Router,
@@ -28,6 +29,7 @@ pub fn create_router() -> Router<AppEnv> {
         .route("/latest", get(get_latest_job))
         .route("/resumable", post(get_resumable_job))
         .route("/abandon_stale", post(abandon_stale_jobs))
+        .route("/abandon_stale_for_device", post(abandon_stale_device_jobs))
 }
 
 async fn create_job(
@@ -110,10 +112,23 @@ async fn log_cleanup_files(
     Ok(Json(()))
 }
 
+/// Legacy, user-wide cleanup called without a body by apps from before the
+/// device-scoped endpoint. It can fail a backup live on another device.
 async fn abandon_stale_jobs(
     State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
 ) -> WebAppResult<Json<AbandonStaleJobsResponse>> {
     let response = application::abandon_stale_jobs(env, ctx.user_id).await?;
+    Ok(Json(response))
+}
+
+/// Fails only the given device's leftover 'running' backup jobs (404 if the device
+/// isn't the caller's). Called by the app once its current device is known.
+async fn abandon_stale_device_jobs(
+    State(env): State<AppEnv>,
+    Extension(ctx): Extension<AuthContext>,
+    Json(payload): Json<AbandonStaleBackupJobsRequest>,
+) -> WebAppResult<Json<AbandonStaleJobsResponse>> {
+    let response = application::abandon_stale_device_jobs(env, ctx.user_id, payload).await?;
     Ok(Json(response))
 }
