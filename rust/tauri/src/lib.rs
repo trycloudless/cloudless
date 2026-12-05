@@ -99,6 +99,7 @@ pub fn run() {
             add_remote_storage,
             complete_storage_setup,
             test_s3_connection,
+            reconnect_s3_storage,
             add_local_storage,
             test_local_connection,
             test_sftp_connection,

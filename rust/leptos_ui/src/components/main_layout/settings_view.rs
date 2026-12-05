@@ -7,6 +7,7 @@ use crate::components::device_card::{DeviceCard, ReplaceComputerDialog, device_n
 use crate::components::main_layout::checkout_policy_modal::CheckoutPolicyModal;
 use crate::components::recovery_key_flow::RecoveryKeyFlow;
 use crate::components::storage::connection_probe::ConnectionProbeResult;
+use crate::components::storage::s3_reconnect_form::S3ReconnectForm;
 use crate::components::storage::sftp_storage_form::{
     CreateRemoteStorageResponse as SftpCreateRemoteStorageResponse, SftpStorageForm,
 };
@@ -3283,6 +3284,7 @@ fn StorageSection() -> impl IntoView {
                                     let is_google_drive = matches!(s.storage_type, RemoteStorageType::GoogleDrive);
                                     let is_onedrive = matches!(s.storage_type, RemoteStorageType::OneDrive);
                                     let is_oauth_storage = is_google_drive || is_onedrive;
+                                    let is_s3 = matches!(s.storage_type, RemoteStorageType::Aws);
                                     let storage_id = s.id;
 
                                     // Border and icon styling changes for expired storages
@@ -3390,6 +3392,25 @@ fn StorageSection() -> impl IntoView {
                                                         </button>
                                                     </div>
                                                 }
+                                            })}
+
+                                            // S3: replace the access keys (tested before saving; bucket
+                                            // and region stay fixed). Offered whenever, since S3 keys can
+                                            // be rotated or revoked without the storage being flagged.
+                                            {is_s3.then(|| view! {
+                                                <S3ReconnectForm
+                                                    storage_id=storage_id
+                                                    on_saved=Callback::new(move |_| {
+                                                        spawn_local(async move {
+                                                            match tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await {
+                                                                Ok(resp) => {
+                                                                    let _ = set_storages.try_set(resp.list);
+                                                                }
+                                                                Err(e) => report_refresh_failure("your storage locations", &e),
+                                                            }
+                                                        });
+                                                    })
+                                                />
                                             })}
                                         </div>
                                     }

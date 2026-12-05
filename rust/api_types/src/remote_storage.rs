@@ -278,6 +278,21 @@ mod tests {
     use super::*;
     use std::str::FromStr;
 
+    /// The reconnect request carries new S3 keys; its Debug output must never
+    /// contain them, because requests are easy to log by accident.
+    #[test]
+    fn reconnect_s3_request_debug_redacts_keys() {
+        let req = ReconnectS3StorageRequest {
+            storage_id: Uuid::nil(),
+            s3_access_key: "AKIAEXAMPLEKEY".into(),
+            s3_secret: "very-secret-value".into(),
+        };
+        let printed = format!("{req:?}");
+        assert!(!printed.contains("AKIAEXAMPLEKEY"));
+        assert!(!printed.contains("very-secret-value"));
+        assert!(printed.contains("<redacted>"));
+    }
+
     /// UX-SETUP-03: write and read decide whether backups can run; a failed delete
     /// is a warning, not a blocker.
     #[test]
@@ -457,4 +472,36 @@ pub struct ReauthRemoteStorageRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReauthRemoteStorageResponse {
     pub success: bool,
+}
+
+/// Desktop request to reconnect an existing S3 storage with new access keys.
+///
+/// Only the keys can change: bucket and region stay as stored in the encrypted
+/// config, so a reconnect can never point the storage record at different data.
+/// `Debug` is written by hand so the keys never reach a log line.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ReconnectS3StorageRequest {
+    pub storage_id: Uuid,
+    pub s3_access_key: String,
+    pub s3_secret: String,
+}
+
+impl std::fmt::Debug for ReconnectS3StorageRequest {
+    /// Prints the storage id only; both keys are redacted.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReconnectS3StorageRequest")
+            .field("storage_id", &self.storage_id)
+            .field("s3_access_key", &"<redacted>")
+            .field("s3_secret", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Result of an S3 reconnect: the connection test run with the new keys, and
+/// whether the new keys were saved. Keys are saved only when the test shows
+/// backups can run (`probe.can_back_up()`); otherwise the old config is kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconnectS3StorageResponse {
+    pub saved: bool,
+    pub probe: ConnectionProbeReport,
 }

@@ -16,6 +16,8 @@ use api_types::{
     },
     remote_storage::{
         CreateRemoteStorageRequest, CreateRemoteStorageResponse, ListRemoteStoragesResponse,
+        ReauthRemoteStorageRequest, ReauthRemoteStorageResponse, RemoteStorageConfig,
+        S3Credentials,
     },
     subscription::TierLimits,
 };
@@ -50,6 +52,54 @@ pub async fn register_remote_storage<E: ConfigEnv>(
     let remote_storage_api = env.remote_storage_api();
     let response = remote_storage_api.create(request).await?;
     info!(storage_id = %response.id, name = %name, storage_type = ?storage_type, "Remote storage registered");
+    Ok(response)
+}
+
+/// Build the S3 credentials for reconnecting an existing S3 storage with new keys.
+///
+/// Only the access key and secret are replaced. Bucket and region are copied from
+/// the stored (decrypted) config, so a reconnect can never point the storage
+/// record at a different bucket, i.e. at different data. Fails with
+/// `AppError::Validation` when the stored config is not S3 or a key is blank.
+/// Keys are trimmed because pasted keys often carry a stray space or newline.
+pub fn rekey_s3_credentials(
+    existing: RemoteStorageConfig,
+    access_key: &str,
+    secret: &str,
+) -> AppResult<S3Credentials> {
+    let RemoteStorageConfig::Aws(stored) = existing else {
+        return Err(AppError::Validation {
+            message: "This storage is not Amazon S3, so its access keys can't be updated here."
+                .to_string(),
+            source: None,
+        });
+    };
+    let access_key = access_key.trim();
+    let secret = secret.trim();
+    if access_key.is_empty() || secret.is_empty() {
+        return Err(AppError::Validation {
+            message: "Enter both the access key ID and the secret access key.".to_string(),
+            source: None,
+        });
+    }
+    Ok(S3Credentials {
+        access_key: access_key.to_string(),
+        secret: secret.to_string(),
+        region: stored.region,
+        bucket: stored.bucket,
+    })
+}
+
+/// Replace the encrypted config of an existing storage through the server's
+/// reauth endpoint (which also resets its status to Active). The caller has
+/// already verified the new credentials; the config stays encrypted end to end.
+pub async fn reconnect_remote_storage<E: ConfigEnv>(
+    env: &E,
+    request: ReauthRemoteStorageRequest,
+) -> AppResult<ReauthRemoteStorageResponse> {
+    let storage_id = request.id;
+    let response = env.remote_storage_api().reauth(request).await?;
+    info!(storage_id = %storage_id, "Remote storage credentials replaced");
     Ok(response)
 }
 
@@ -296,9 +346,9 @@ mod tests {
         common::{Base64EncryptedData, EncryptionAlgorithm},
         local_device::DeviceSummary,
         remote_storage::{
-            GetRemoteStorageRequest, GetRemoteStorageResponse, ReauthRemoteStorageRequest,
-            ReauthRemoteStorageResponse, RemoteStorageStatus, RemoteStorageSummary,
-            RemoteStorageType, UpdateRemoteStorageStatusRequest, UpdateRemoteStorageStatusResponse,
+            GetRemoteStorageRequest, GetRemoteStorageResponse, LocalFilesystemConfig,
+            RemoteStorageStatus, RemoteStorageSummary, RemoteStorageType,
+            UpdateRemoteStorageStatusRequest, UpdateRemoteStorageStatusResponse,
         },
     };
 
@@ -467,7 +517,10 @@ mod tests {
             &self,
             _req: ReauthRemoteStorageRequest,
         ) -> ApiResult<ReauthRemoteStorageResponse> {
-            unimplemented!()
+            if self.should_fail {
+                return Err(ApiClientError::InvalidUrl("reauth failed".into()));
+            }
+            Ok(ReauthRemoteStorageResponse { success: true })
         }
     }
 
@@ -1167,5 +1220,89 @@ mod tests {
         assert!(
             matches!(step, DeviceStep::ChooseNewOrReplace { replaceable } if replaceable.len() == 10)
         );
+    }
+
+    // --- Tests: S3 reconnect (new keys, same bucket) ---
+
+    /// Stored S3 config used by the reconnect tests.
+    fn stored_s3() -> RemoteStorageConfig {
+        RemoteStorageConfig::Aws(S3Credentials {
+            access_key: "OLDKEY".into(),
+            secret: "old-secret".into(),
+            region: "eu-west-1".into(),
+            bucket: "my-backups".into(),
+        })
+    }
+
+    /// Reconnecting swaps only the keys: bucket and region come from the stored
+    /// config, so the record keeps pointing at the same data.
+    #[test]
+    fn rekey_s3_keeps_bucket_and_region() {
+        let creds = rekey_s3_credentials(stored_s3(), "NEWKEY", "new-secret").expect("rekey");
+        assert_eq!(creds.access_key, "NEWKEY");
+        assert_eq!(creds.secret, "new-secret");
+        assert_eq!(creds.region, "eu-west-1");
+        assert_eq!(creds.bucket, "my-backups");
+    }
+
+    /// Pasted keys often carry whitespace or a newline; trim before saving.
+    #[test]
+    fn rekey_s3_trims_pasted_keys() {
+        let creds =
+            rekey_s3_credentials(stored_s3(), "  NEWKEY\n", "\tnew-secret ").expect("rekey");
+        assert_eq!(creds.access_key, "NEWKEY");
+        assert_eq!(creds.secret, "new-secret");
+    }
+
+    /// Blank keys are rejected before any connection test runs.
+    #[test]
+    fn rekey_s3_rejects_blank_keys() {
+        let err = rekey_s3_credentials(stored_s3(), "  ", "secret").unwrap_err();
+        assert!(matches!(err, AppError::Validation { .. }));
+        let err = rekey_s3_credentials(stored_s3(), "KEY", "").unwrap_err();
+        assert!(matches!(err, AppError::Validation { .. }));
+    }
+
+    /// A non-S3 storage can't be "reconnected" with S3 keys: that would replace
+    /// its config with one for a different backend.
+    #[test]
+    fn rekey_s3_rejects_non_s3_storage() {
+        let local = RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+            root_path: "/mnt/backup".into(),
+        });
+        let err = rekey_s3_credentials(local, "KEY", "secret").unwrap_err();
+        assert!(matches!(err, AppError::Validation { .. }));
+    }
+
+    /// The reconnect call forwards to the server's reauth endpoint.
+    #[tokio::test]
+    async fn reconnect_remote_storage_calls_reauth() {
+        let env = MockConfigEnv::new();
+        let response = reconnect_remote_storage(
+            &env,
+            ReauthRemoteStorageRequest {
+                id: Uuid::now_v7(),
+                config: dummy_encrypted_data(),
+            },
+        )
+        .await
+        .expect("reconnect");
+        assert!(response.success);
+    }
+
+    /// A server failure is surfaced, not swallowed: the user must not be told the
+    /// keys were saved when they were not.
+    #[tokio::test]
+    async fn reconnect_remote_storage_surfaces_server_error() {
+        let env = MockConfigEnv::with_storage_failure();
+        let result = reconnect_remote_storage(
+            &env,
+            ReauthRemoteStorageRequest {
+                id: Uuid::now_v7(),
+                config: dummy_encrypted_data(),
+            },
+        )
+        .await;
+        assert!(result.is_err());
     }
 }

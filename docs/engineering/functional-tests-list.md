@@ -1,6 +1,6 @@
 # Functional Test Cases
 
-> Last updated: 2026-12-05 (DEV-1 run 2: desktop device step ("New computer?" / "Replace a computer", replace dialog, replaced-computer screen), restore-only mode, device cards and replaced-folder labels in Files and Settings, `DeviceStep` and restore-only Tauri tests; DEV-1 run 1: replacing a computer: `e2e_replace_device_free_tier_restore`, device and folder limits now 409 Conflict with a message instead of 403, `decide_device_step` table, replace HTTP adapter error mapping, replace application and api_types tests; DEP-1: SFTP backup pipeline now also restores and compares every file; SFTP adaptor tests for OpenSSH host-key fingerprints and private key formats; UX-2 GC fix: a GC run with nothing to collect, or whose storage deletes all fail, is still confirmed and ends completed; a failed confirm is an error; restore-resume integration test counts skipped files; run 5: compact dates in job tables, update banner in the page flow, add-folder buttons open the Backups wizard, no unwrap/expect in leptos_ui, CloudLess spelling lint, plain job report errors with technical details, Name required only after touch, restore file count hidden until known; run 4: friendly error text with user-facing Tauri errors, Bin confirmation with Undo and retention note, cleanup confirmation and retention warning, wizard Back/Continue reusing the connected storage and Sign out, one OAuth wait at a time with timeout and cancel, labelled inputs and search fields, `aria-current` navigation, Settings tabs, switch and progress bar roles, visible focus rings, plan name in the checkout modal, skipped files reported apart from restored and one restore at a time, factual security summary; run 3: accessible dialogs on shared `Modal` with a11y-modals e2e, disable/bin/discard/sign-out confirmations, Lock and Sign out clear the session, cancel backup and restore, resumable restore failures, Keep both by default, first-backup choice after setup, storage probe steps, forgot-password errors, plan check errors, UX lints and token contrast; run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
+> Last updated: 2026-12-05 (SMALL-1: S3 reconnect with new keys tested before saving (`rekey_s3_credentials`, `reconnect_remote_storage`, redacted request Debug, reconnect form); DEV-1 run 2: desktop device step ("New computer?" / "Replace a computer", replace dialog, replaced-computer screen), restore-only mode, device cards and replaced-folder labels in Files and Settings, `DeviceStep` and restore-only Tauri tests; DEV-1 run 1: replacing a computer: `e2e_replace_device_free_tier_restore`, device and folder limits now 409 Conflict with a message instead of 403, `decide_device_step` table, replace HTTP adapter error mapping, replace application and api_types tests; DEP-1: SFTP backup pipeline now also restores and compares every file; SFTP adaptor tests for OpenSSH host-key fingerprints and private key formats; UX-2 GC fix: a GC run with nothing to collect, or whose storage deletes all fail, is still confirmed and ends completed; a failed confirm is an error; restore-resume integration test counts skipped files; run 5: compact dates in job tables, update banner in the page flow, add-folder buttons open the Backups wizard, no unwrap/expect in leptos_ui, CloudLess spelling lint, plain job report errors with technical details, Name required only after touch, restore file count hidden until known; run 4: friendly error text with user-facing Tauri errors, Bin confirmation with Undo and retention note, cleanup confirmation and retention warning, wizard Back/Continue reusing the connected storage and Sign out, one OAuth wait at a time with timeout and cancel, labelled inputs and search fields, `aria-current` navigation, Settings tabs, switch and progress bar roles, visible focus rings, plan name in the checkout modal, skipped files reported apart from restored and one restore at a time, factual security summary; run 3: accessible dialogs on shared `Modal` with a11y-modals e2e, disable/bin/discard/sign-out confirmations, Lock and Sign out clear the session, cancel backup and restore, resumable restore failures, Keep both by default, first-backup choice after setup, storage probe steps, forgot-password errors, plan check errors, UX lints and token contrast; run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
 > All test suites listed by layer and file. Update this file whenever tests are added or removed.
 
 ---
@@ -22,6 +22,7 @@ This section maps supported product features to the tests that currently protect
 | Mobile device resolution and confirmation | Not covered | Tauri commands exist; no automated tests listed |
 | Remote storage registration | Covered | signup wizard E2E, config application tests |
 | AWS S3 storage | Covered | full Rust backup and restore integration flow uses S3 when configured; S3 connection is exposed through Tauri |
+| AWS S3 reconnect (new access keys) | Partial | core `rekey_s3_credentials` / `reconnect_remote_storage` unit tests (bucket and region kept, blank and non-S3 rejected), redacted request Debug, leptos_ui reconnect form tests; the probe-then-save Tauri command needs real S3, so no integration or WebDriver test |
 | Local filesystem storage | Covered | `local-storage-wizard.e2e.ts`, local filesystem adapter tests |
 | Google Drive storage and reauth | Not covered | Tauri commands and adapter exist; OAuth flow is not automated |
 | Backup config creation | Covered | signup wizard E2E, config application tests, API backup config limit tests |
@@ -427,6 +428,10 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **test_validate_cleanup_type_no_cleanup_is_always_ok**: NoCleanup needs no days check
 - **test_create_backup_config_rejects_invalid_cleanup_days_before_api**: an out-of-range value is rejected before the server is called
 - **test_update_cleanup_type_validates_days**: editing the policy uses the same rule
+- **rekey_s3_keeps_bucket_and_region**: reconnecting S3 swaps only the keys; bucket and region come from the stored config
+- **rekey_s3_trims_pasted_keys / rekey_s3_rejects_blank_keys**: pasted whitespace is trimmed; blank keys are rejected before any test runs
+- **rekey_s3_rejects_non_s3_storage**: S3 keys can't replace the config of a non-S3 storage
+- **reconnect_remote_storage_calls_reauth / reconnect_remote_storage_surfaces_server_error**: saving goes through the reauth endpoint and a server failure is an error, never "saved"
 
 #### User Application (`rust/core/src/applications/user/application.rs`)
 - **test_create_user_success / failure**: user creation happy/sad path
@@ -551,6 +556,7 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **read_mismatch_fails_read_and_still_deletes / write_failure_skips_read_and_delete**: each failing step is reported, and cleanup still runs where possible
 - **delete_failure_still_allows_backups_with_safe_message**: a failed delete is a warning, not a failure
 - **probe_keys_are_unique_and_prefixed / probe_report_rules**: test object keys and report rules
+- **reconnect_s3_request_debug_redacts_keys**: the S3 reconnect request never prints its keys in Debug output
 
 ### Restore Module
 
@@ -872,6 +878,10 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 #### Storage Probe and SFTP (`storage/connection_probe.rs`, `storage/sftp_storage_form.rs`)
 - **step_labels_and_tones / delete_warning_mentions_clean_up**: write, read and delete steps are shown with their result; a failed delete warns that a test file may need cleaning up
 - **known_errors_are_mapped / unknown_error_uses_fallback_not_raw_text**: SFTP errors are explained in plain words
+
+#### S3 Reconnect Form (`storage/s3_reconnect_form.rs`)
+- **submit_requires_both_keys_and_idle**: "Test and save" needs both keys and no request in flight
+- **outcome_text_matches_saved_flag**: saved keys read as success; a failed test says nothing was changed
 
 #### Dashboard Paging (`main_layout/dashboard.rs`)
 - **resolved_within_first_page_is_healthy / folder_needing_second_page_is_resolved_after_it**: older pages are loaded until every active folder is resolved

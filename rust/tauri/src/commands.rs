@@ -38,8 +38,9 @@ use api_types::{
         ConnectionProbeReport, CreateRemoteStorageRequest, CreateRemoteStorageResponse,
         GetRemoteStorageRequest, GoogleDriveCredentials, ListRemoteStoragesResponse,
         LocalFilesystemConfig, OneDriveCredentials, ReauthRemoteStorageRequest,
-        ReauthRemoteStorageResponse, RemoteStorageConfig, RemoteStorageType, S3Credentials,
-        SftpAuthConfig, SftpCredentials, SftpHostKeyPolicy,
+        ReauthRemoteStorageResponse, ReconnectS3StorageRequest, ReconnectS3StorageResponse,
+        RemoteStorageConfig, RemoteStorageType, S3Credentials, SftpAuthConfig, SftpCredentials,
+        SftpHostKeyPolicy,
     },
     restore_job::{
         DecryptedRestoreJobDetailResponse, GetLatestRestoreJobResponse, GetRestoreJobDetailRequest,
@@ -1006,6 +1007,85 @@ pub async fn test_s3_connection(
         "S3 connection probe finished"
     );
     Ok(report)
+}
+
+/// Reconnects an existing S3 storage with new access keys (e.g. after the old keys
+/// were rotated or revoked).
+///
+/// 1. Fetches and decrypts the stored config; only the keys are replaced, bucket and
+///    region stay as stored so the record can't be pointed at different data.
+/// 2. Runs the write/read/delete connection test with the new keys.
+/// 3. Saves (encrypted, via the server's reauth endpoint) only when the test shows
+///    backups can run; otherwise returns the report with `saved: false` and the old
+///    config is left untouched.
+///
+/// The request is skipped in tracing and the keys are never logged or returned.
+#[tauri::command]
+#[tracing::instrument(skip(state, request), fields(storage_id = %request.storage_id))]
+pub async fn reconnect_s3_storage(
+    state: State<'_, AppState>,
+    request: ReconnectS3StorageRequest,
+) -> TauriResult<ReconnectS3StorageResponse> {
+    tracing::info!("Starting S3 storage reconnect");
+    let dek = state
+        .dek_cache
+        .read()
+        .await
+        .clone()
+        .ok_or(TauriError::not_unlocked())?;
+
+    let storage_response = RestoreEnv::remote_storage_api(&*state.env)
+        .get_by_id(GetRemoteStorageRequest {
+            id: request.storage_id,
+        })
+        .await
+        .map_err(|e| TauriError::from(format!("Failed to fetch storage: {}", e)))?;
+    let encrypted_data: cloudless_core::model::base::EncryptedData = storage_response
+        .storage
+        .config
+        .try_into()
+        .map_err(|e| TauriError::from(format!("Failed to parse encrypted config: {}", e)))?;
+    let encryptor = AesGcmEncryptor::new(&dek)?;
+    let existing_config: RemoteStorageConfig =
+        serde_json::from_slice(&encryptor.decrypt(&encrypted_data)?)?;
+
+    let new_creds = cloudless_core::applications::config::application::rekey_s3_credentials(
+        existing_config,
+        &request.s3_access_key,
+        &request.s3_secret,
+    )?;
+
+    // Test the new keys against the stored bucket before anything is saved.
+    let storage = S3StorageAdaptor::new(new_creds.clone()).await?;
+    let probe = cloudless_core::services::storage_probe::probe_storage_connection(&storage).await;
+    if !probe.can_back_up() {
+        tracing::warn!(
+            write = probe.write.passed(),
+            read = probe.read.passed(),
+            "S3 reconnect: connection test failed, keeping the stored keys"
+        );
+        return Ok(ReconnectS3StorageResponse {
+            saved: false,
+            probe,
+        });
+    }
+
+    let config_json = serde_json::to_vec(&RemoteStorageConfig::Aws(new_creds))?;
+    let encrypted_config = encryptor.encrypt(&config_json)?;
+    cloudless_core::applications::config::application::reconnect_remote_storage(
+        &*state.env,
+        ReauthRemoteStorageRequest {
+            id: request.storage_id,
+            config: encrypted_config.into(),
+        },
+    )
+    .await?;
+
+    tracing::info!(
+        delete = probe.delete.passed(),
+        "S3 reconnect: new keys tested and saved"
+    );
+    Ok(ReconnectS3StorageResponse { saved: true, probe })
 }
 
 // ── Local filesystem storage ──────────────────────────────────────
