@@ -1,7 +1,7 @@
 use api_types::local_device::DeviceSummary;
 use cloudless_core::{
     app_env::AppEnv,
-    applications::backup::scheduler::SchedulerConfig,
+    applications::{active_jobs::ActiveJobs, backup::scheduler::SchedulerConfig},
     domain::{dek::Dek, derived_keys::DerivedKeys},
 };
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,24 @@ pub struct AppState {
     /// Set once this process has marked the device's leftover 'running' restore jobs
     /// as interrupted. Doing that again later could flag a restore that is live now.
     pub restore_stale_jobs_abandoned: Arc<AtomicBool>,
+    /// Recovery key shown to the user but not yet confirmed. It lives only in memory
+    /// and is stored on the server only by `confirm_recovery_key`, after the user has
+    /// typed it back correctly. Until then the account's existing key is untouched.
+    pub pending_recovery: Arc<tokio::sync::Mutex<Option<PendingRecoveryKey>>>,
+    /// Backups running right now (manual, tray and scheduled), so the user can
+    /// cancel them and Lock / Sign out can stop them.
+    pub active_backups: ActiveJobs,
+    /// Restores running right now (new and resumed), for the same reasons.
+    pub active_restores: ActiveJobs,
+    /// The one browser OAuth flow (Google Drive / OneDrive) waiting for its
+    /// redirect, so the UI can reopen its URL or cancel it (UX-SETUP-05).
+    pub oauth: crate::oauth_flow::OAuthFlows,
+}
+
+/// A generated recovery secret waiting for the user to confirm they saved it.
+pub struct PendingRecoveryKey {
+    pub secret: cloudless_core::domain::recovery_key::RecoverySecret,
+    pub mode: api_types::encryption::RecoveryKeyMode,
 }
 
 /// Handle to control the running auto-backup scheduler.
@@ -189,11 +207,6 @@ pub struct UnlockWithRecoveryKeyRequest {
 #[derive(Debug, Deserialize)]
 pub struct ChangePasswordAfterRecoveryRequest {
     pub new_password: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ExportRecoveryKeyResponse {
-    pub recovery_key: String,
 }
 
 #[derive(Debug, Deserialize)]

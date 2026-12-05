@@ -52,7 +52,9 @@ async fn reconcile_handler(
 ) -> WebAppResult<StatusCode> {
     let caller = env.user_repo.find_by_id(ctx.user_id).await?;
     if caller.role != UserRole::SuperAdmin {
-        return Err(crate::core::CoreError::forbidden("Super admin access required").into());
+        return Err(crate::core::CoreError::forbidden(
+            "Super admin access required",
+        ));
     }
     payment_application::reconcile_subscription(&env, user_id).await?;
     Ok(StatusCode::OK)

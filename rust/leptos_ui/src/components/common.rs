@@ -7,15 +7,79 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 /// Typed error returned by all `tauri_invoke*` helpers.
-/// Mirrors `TauriError` from the Tauri crate (same serde tags).
+/// Mirrors `TauriError` from the Tauri crate. On the wire it is
+/// `{"code", "message", "user_facing"?, "network"?}`; the two flags turn an
+/// `internal` code into [`TauriClientError::UserFacing`] or
+/// [`TauriClientError::Network`] (UX-COPY-01).
 #[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "code", rename_all = "snake_case")]
+#[serde(try_from = "RawTauriError")]
 pub enum TauriClientError {
-    NotFound { message: String },
-    Unauthorized { message: String },
-    Validation { message: String },
-    Internal { message: String },
+    NotFound {
+        message: String,
+    },
+    Unauthorized {
+        message: String,
+    },
+    Validation {
+        message: String,
+    },
+    /// Unexpected failure with a technical message; never shown verbatim.
+    Internal {
+        message: String,
+    },
+    /// The request clashed with existing state, e.g. encryption is already set up or
+    /// a recovery key already exists. Callers usually route the user somewhere
+    /// else rather than showing a retry.
+    Conflict {
+        message: String,
+    },
+    /// A message the Tauri side wrote for the user; shown as-is.
+    UserFacing {
+        message: String,
+    },
+    /// CloudLess or the network could not be reached.
+    Network {
+        message: String,
+    },
 }
+
+/// The flat object the Tauri side sends; see [`TauriClientError`].
+#[derive(Deserialize)]
+struct RawTauriError {
+    code: String,
+    message: String,
+    #[serde(default)]
+    user_facing: bool,
+    #[serde(default)]
+    network: bool,
+}
+
+impl TryFrom<RawTauriError> for TauriClientError {
+    type Error = String;
+
+    /// Maps the wire object to a variant; unknown codes are an error so the
+    /// caller falls back to `Internal` with the raw value.
+    fn try_from(raw: RawTauriError) -> Result<Self, Self::Error> {
+        let message = raw.message;
+        Ok(match raw.code.as_str() {
+            "not_found" => Self::NotFound { message },
+            "unauthorized" => Self::Unauthorized { message },
+            "validation" => Self::Validation { message },
+            "conflict" => Self::Conflict { message },
+            "internal" if raw.user_facing => Self::UserFacing { message },
+            "internal" if raw.network => Self::Network { message },
+            "internal" => Self::Internal { message },
+            other => return Err(format!("unknown error code {other}")),
+        })
+    }
+}
+
+/// Shown for unexpected errors that have no message written for the user (D12).
+pub const GENERIC_ERROR_MESSAGE: &str =
+    "Something went wrong. Try again, and if it keeps happening, contact support.";
+
+/// Shown when CloudLess or the network can't be reached (D12).
+pub const NETWORK_ERROR_MESSAGE: &str = "Can't reach CloudLess \u{2014} check your connection.";
 
 impl fmt::Display for TauriClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -23,28 +87,76 @@ impl fmt::Display for TauriClientError {
             Self::NotFound { message }
             | Self::Unauthorized { message }
             | Self::Validation { message }
-            | Self::Internal { message } => message,
+            | Self::Internal { message }
+            | Self::Conflict { message }
+            | Self::UserFacing { message }
+            | Self::Network { message } => message,
         };
         write!(f, "{}", msg)
     }
 }
 
 impl TauriClientError {
-    /// User-facing message. Internal errors (network failures, serialisation
-    /// issues, unexpected panics) show a generic string instead of raw technical
-    /// details; all other variants expose the server-supplied message directly.
+    /// User-facing message. Internal errors show the generic D12 text and
+    /// network errors the "check your connection" text instead of raw technical
+    /// details; all other variants carry a message meant for the user.
     pub fn user_message(&self) -> &str {
         match self {
-            Self::Internal { .. } => {
-                "Something went wrong. Please check your connection and try again."
-            }
+            Self::Internal { .. } => GENERIC_ERROR_MESSAGE,
+            Self::Network { .. } => NETWORK_ERROR_MESSAGE,
             Self::NotFound { message }
             | Self::Unauthorized { message }
-            | Self::Validation { message } => message,
+            | Self::Validation { message }
+            | Self::Conflict { message }
+            | Self::UserFacing { message } => message,
+        }
+    }
+
+    /// Full sentence for an error signal or toast: what failed (`context`, e.g.
+    /// "Couldn't save the storage") followed by the user message. Use this
+    /// instead of `e.to_string()` so raw technical text never reaches the UI.
+    /// An empty context returns the user message alone.
+    pub fn ui_message(&self, context: &str) -> String {
+        join_context(context, self.user_message())
+    }
+}
+
+/// "Context. Detail" with exactly one full stop between them.
+fn join_context(context: &str, detail: &str) -> String {
+    let context = context.trim().trim_end_matches('.');
+    if context.is_empty() {
+        detail.to_string()
+    } else {
+        format!("{context}. {detail}")
+    }
+}
+
+/// Shown when a submitted form can't be read (should not happen in practice;
+/// replaces the `unwrap()`s the auth forms used to have, UX-AUTH-03).
+pub const FORM_READ_ERROR: &str = "Couldn't read the form. Please try again.";
+
+/// The `FormData` of the form that fired `ev`, or `None` (logged) if the
+/// target isn't a form or the browser refuses to read it.
+pub fn submitted_form_data(ev: &leptos::ev::SubmitEvent) -> Option<web_sys::FormData> {
+    use wasm_bindgen::JsCast;
+    let form = ev
+        .target()
+        .and_then(|t| t.dyn_into::<web_sys::HtmlFormElement>().ok());
+    let Some(form) = form else {
+        leptos::logging::error!("submit event target is not a form");
+        return None;
+    };
+    match web_sys::FormData::new_with_form(&form) {
+        Ok(data) => Some(data),
+        Err(e) => {
+            leptos::logging::error!("couldn't read form data: {:?}", e);
+            None
         }
     }
 }
 
+/// Turns a rejected `invoke` into a typed error. Anything that isn't the Tauri
+/// error object becomes `Internal`, so its raw text is never shown.
 fn parse_tauri_error(e: JsValue) -> TauriClientError {
     serde_wasm_bindgen::from_value::<TauriClientError>(e.clone()).unwrap_or_else(|_| {
         TauriClientError::Internal {
@@ -134,10 +246,16 @@ fn local_utc_offset_secs() -> i32 {
     -js_offset_minutes * 60 // convert to east-of-UTC seconds
 }
 
+/// The user's local offset as a `FixedOffset`, falling back to UTC if the JS
+/// offset is out of range (no `unwrap`, UX-CODE-01).
+fn local_offset() -> chrono::FixedOffset {
+    chrono::FixedOffset::east_opt(local_utc_offset_secs())
+        .unwrap_or_else(|| chrono::Offset::fix(&Utc))
+}
+
 /// Formats a `DateTime<Utc>` as a date string (`YYYY-MM-DD`) in the user's local timezone.
 pub fn format_local_date(dt: &DateTime<Utc>) -> String {
-    let offset = chrono::FixedOffset::east_opt(local_utc_offset_secs())
-        .unwrap_or(chrono::FixedOffset::east_opt(0).unwrap());
+    let offset = local_offset();
     dt.with_timezone(&offset).format("%Y-%m-%d").to_string()
 }
 
@@ -153,8 +271,7 @@ fn is_24h_format() -> bool {
 /// Formats a `DateTime<Utc>` as a date+time string in the user's local timezone.
 /// Respects the 12h/24h preference stored in localStorage.
 pub fn format_local_datetime(dt: &DateTime<Utc>) -> String {
-    let offset = chrono::FixedOffset::east_opt(local_utc_offset_secs())
-        .unwrap_or(chrono::FixedOffset::east_opt(0).unwrap());
+    let offset = local_offset();
     let local = dt.with_timezone(&offset);
     if is_24h_format() {
         local.format("%Y-%m-%d %H:%M").to_string()
@@ -166,14 +283,31 @@ pub fn format_local_datetime(dt: &DateTime<Utc>) -> String {
 /// Formats a `DateTime<Utc>` as a date+time+seconds string in the user's local timezone.
 /// Respects the 12h/24h preference stored in localStorage.
 pub fn format_local_datetime_sec(dt: &DateTime<Utc>) -> String {
-    let offset = chrono::FixedOffset::east_opt(local_utc_offset_secs())
-        .unwrap_or(chrono::FixedOffset::east_opt(0).unwrap());
+    let offset = local_offset();
     let local = dt.with_timezone(&offset);
     if is_24h_format() {
         local.format("%Y-%m-%d %H:%M:%S").to_string()
     } else {
         local.format("%Y-%m-%d %I:%M:%S %p").to_string()
     }
+}
+
+/// Compact date and time for narrow table cells, e.g. "Dec 04, 13:30" or
+/// "Dec 04, 01:30 PM" (UX-LAYOUT-01). Pure so it can be unit-tested; the full
+/// date belongs in the cell's `title`.
+pub fn compact_datetime_label(local: &DateTime<chrono::FixedOffset>, use_24h: bool) -> String {
+    if use_24h {
+        local.format("%b %d, %H:%M").to_string()
+    } else {
+        local.format("%b %d, %I:%M %p").to_string()
+    }
+}
+
+/// Formats a `DateTime<Utc>` with [`compact_datetime_label`] in the user's local
+/// timezone and 12h/24h preference. Used in report tables, where the full
+/// `format_local_datetime` string does not fit the column.
+pub fn format_local_datetime_compact(dt: &DateTime<Utc>) -> String {
+    compact_datetime_label(&dt.with_timezone(&local_offset()), is_24h_format())
 }
 
 /// Returns a human-readable relative time string, e.g. "just now", "5 minutes ago", "2 hours ago", "yesterday".
@@ -207,6 +341,12 @@ pub fn format_relative_time(dt: &DateTime<Utc>) -> String {
     }
 }
 
+/// Subscribe to a Tauri event and call `callback` with each decoded payload.
+///
+/// Failures are logged to the browser console with `console.error` (UX-FAIL-01):
+/// a failed `listen` means progress events will never arrive, and a payload
+/// that doesn't decode means the UI and backend disagree on the event shape.
+/// Both used to be dropped silently, leaving progress bars frozen.
 pub fn tauri_listen_event<R, F>(event_name: &'static str, callback: F)
 where
     R: for<'de> Deserialize<'de> + 'static,
@@ -214,18 +354,48 @@ where
 {
     spawn_local(async move {
         let cb = Closure::new(move |val: JsValue| {
-            if let Ok(payload) = js_sys::Reflect::get(&val, &JsValue::from_str("payload")) {
-                if let Ok(data) = serde_wasm_bindgen::from_value::<R>(payload) {
-                    callback(data);
+            let payload = match js_sys::Reflect::get(&val, &JsValue::from_str("payload")) {
+                Ok(payload) => payload,
+                Err(e) => {
+                    web_sys::console::error_2(
+                        &JsValue::from_str(&format!("Event {event_name}: no payload")),
+                        &e,
+                    );
+                    return;
                 }
+            };
+            match serde_wasm_bindgen::from_value::<R>(payload) {
+                Ok(data) => callback(data),
+                Err(e) => web_sys::console::error_1(&JsValue::from_str(&format!(
+                    "Event {event_name}: couldn't decode payload: {e}"
+                ))),
             }
         });
-        let _ = listen(event_name, &cb).await;
+        if let Err(e) = listen(event_name, &cb).await {
+            web_sys::console::error_2(
+                &JsValue::from_str(&format!("Couldn't listen to event {event_name}")),
+                &e,
+            );
+        }
         cb.forget();
     });
 }
 
 // ── Shared UI Helpers ──────────────────────────────────────────────
+
+/// Reads `checked` from the checkbox that fired `ev`. Returns `None` (and logs)
+/// if the event has no input target, so the handler leaves its state alone
+/// instead of panicking the WASM app (UX-CODE-01).
+pub fn event_checked(ev: &web_sys::Event) -> Option<bool> {
+    let checked = ev
+        .target()
+        .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
+        .map(|input| input.checked());
+    if checked.is_none() {
+        leptos::logging::error!("change event without a checkbox target");
+    }
+    checked
+}
 
 /// Formats byte count into human-readable string (delegates to shared_ui).
 pub fn format_bytes(bytes: u64) -> String {
@@ -341,38 +511,171 @@ pub fn file_type_icon(filename: &str) -> &'static str {
         .to_ascii_lowercase();
     match ext.as_str() {
         "pdf" => {
-            r#"<svg class="w-4 h-4 text-red-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>"#
+            r#"<svg class="w-4 h-4 text-error flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>"#
         }
         "jpg" | "jpeg" | "png" | "gif" | "svg" | "webp" | "bmp" | "ico" | "heic" => {
-            r#"<svg class="w-4 h-4 text-blue-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>"#
+            r#"<svg class="w-4 h-4 text-info flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>"#
         }
         "mp4" | "mov" | "avi" | "mkv" | "webm" => {
-            r#"<svg class="w-4 h-4 text-purple-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="2" y1="7" x2="7" y2="7"/><line x1="2" y1="17" x2="7" y2="17"/><line x1="17" y1="7" x2="22" y2="7"/><line x1="17" y1="17" x2="22" y2="17"/></svg>"#
+            r#"<svg class="w-4 h-4 text-accent flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="2" y1="7" x2="7" y2="7"/><line x1="2" y1="17" x2="7" y2="17"/><line x1="17" y1="7" x2="22" y2="7"/><line x1="17" y1="17" x2="22" y2="17"/></svg>"#
         }
         "mp3" | "wav" | "flac" | "aac" | "ogg" => {
-            r#"<svg class="w-4 h-4 text-pink-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>"#
+            r#"<svg class="w-4 h-4 text-primary-light flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>"#
         }
         "zip" | "tar" | "gz" | "rar" | "7z" | "bz2" | "xz" => {
-            r#"<svg class="w-4 h-4 text-yellow-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 00-1-1.73l-7-4a2 2 0 00-2 0l-7 4A2 2 0 003 8v8a2 2 0 001 1.73l7 4a2 2 0 002 0l7-4A2 2 0 0021 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>"#
+            r#"<svg class="w-4 h-4 text-warning flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 00-1-1.73l-7-4a2 2 0 00-2 0l-7 4A2 2 0 003 8v8a2 2 0 001 1.73l7 4a2 2 0 002 0l7-4A2 2 0 0021 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>"#
         }
         "rs" | "js" | "ts" | "tsx" | "jsx" | "py" | "go" | "java" | "c" | "cpp" | "h" | "hpp"
         | "html" | "css" | "scss" | "sh" | "rb" | "swift" | "kt" => {
-            r#"<svg class="w-4 h-4 text-green-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>"#
+            r#"<svg class="w-4 h-4 text-success flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>"#
         }
         "json" | "yaml" | "yml" | "toml" | "xml" | "csv" | "ini" | "env" => {
-            r#"<svg class="w-4 h-4 text-cyan-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><circle cx="10" cy="13" r="2"/><path d="M20 17l-2-2"/></svg>"#
+            r#"<svg class="w-4 h-4 text-info flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><circle cx="10" cy="13" r="2"/><path d="M20 17l-2-2"/></svg>"#
         }
         "doc" | "docx" | "txt" | "rtf" | "md" | "odt" => {
-            r#"<svg class="w-4 h-4 text-blue-300 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><line x1="10" y1="9" x2="8" y2="9"/></svg>"#
+            r#"<svg class="w-4 h-4 text-primary flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><line x1="10" y1="9" x2="8" y2="9"/></svg>"#
         }
         "xls" | "xlsx" | "ods" => {
-            r#"<svg class="w-4 h-4 text-emerald-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><rect x="8" y="12" width="8" height="6"/><line x1="12" y1="12" x2="12" y2="18"/><line x1="8" y1="15" x2="16" y2="15"/></svg>"#
+            r#"<svg class="w-4 h-4 text-success flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><rect x="8" y="12" width="8" height="6"/><line x1="12" y1="12" x2="12" y2="18"/><line x1="8" y1="15" x2="16" y2="15"/></svg>"#
         }
         "ppt" | "pptx" | "odp" => {
-            r#"<svg class="w-4 h-4 text-orange-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><rect x="8" y="12" width="8" height="6" rx="1"/></svg>"#
+            r#"<svg class="w-4 h-4 text-warning flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><rect x="8" y="12" width="8" height="6" rx="1"/></svg>"#
         }
         _ => {
             r#"<svg class="w-4 h-4 text-text-secondary flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>"#
         }
+    }
+}
+
+#[cfg(test)]
+mod compact_datetime_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    /// UX-LAYOUT-01: the table date is short enough for the 132 px "Started"
+    /// column in both clock styles, and keeps month, day, hour and minute.
+    #[test]
+    fn compact_label_is_short_in_both_clock_styles() {
+        let offset = chrono::FixedOffset::east_opt(0).unwrap();
+        let dt = offset.with_ymd_and_hms(2026, 12, 4, 13, 30, 0).unwrap();
+        assert_eq!(compact_datetime_label(&dt, true), "Dec 04, 13:30");
+        assert_eq!(compact_datetime_label(&dt, false), "Dec 04, 01:30 PM");
+        // The old full format was "2026-12-04 01:30 PM" (19 chars) and overflowed.
+        assert!(compact_datetime_label(&dt, false).chars().count() <= 16);
+    }
+}
+
+#[cfg(test)]
+mod tauri_client_error_tests {
+    use super::*;
+    use serde::Deserialize;
+    use serde::de::value::{Error as ValueError, MapDeserializer};
+
+    /// Deserialize an error the same way `parse_tauri_error` does, from the
+    /// `{code, message}` object the Tauri side sends.
+    fn parse(code: &str, message: &str) -> Result<TauriClientError, ValueError> {
+        let pairs = vec![("code", code), ("message", message)];
+        TauriClientError::deserialize(MapDeserializer::new(pairs.into_iter()))
+    }
+
+    /// `{"code":"conflict"}` must become the Conflict variant. Before it existed,
+    /// conflicts fell back to Internal and showed "check your connection".
+    #[test]
+    fn conflict_code_parses_to_conflict_variant() {
+        let err = parse("conflict", "x");
+        assert!(matches!(err, Ok(TauriClientError::Conflict { ref message }) if message == "x"));
+    }
+
+    /// A conflict's message is meant for the user, so it is shown as-is.
+    #[test]
+    fn conflict_user_message_is_the_server_message() {
+        let err = TauriClientError::Conflict {
+            message: "Encryption is already set up for this account".to_string(),
+        };
+        assert_eq!(
+            err.user_message(),
+            "Encryption is already set up for this account"
+        );
+        assert_eq!(
+            err.to_string(),
+            "Encryption is already set up for this account"
+        );
+    }
+
+    /// Map a wire object with the optional flags through the same `TryFrom` serde
+    /// uses (`parse` above covers the path where the flags are absent).
+    fn parse_flags(code: &str, user_facing: bool, network: bool) -> TauriClientError {
+        TauriClientError::try_from(RawTauriError {
+            code: code.to_string(),
+            message: "m".to_string(),
+            user_facing,
+            network,
+        })
+        .expect("known code")
+    }
+
+    /// `internal` + `user_facing` is a curated message and is shown as-is.
+    #[test]
+    fn user_facing_flag_shows_message() {
+        let e = parse_flags("internal", true, false);
+        assert!(matches!(e, TauriClientError::UserFacing { .. }));
+        assert_eq!(e.user_message(), "m");
+    }
+
+    /// `internal` + `network` says "check your connection", never the raw text.
+    #[test]
+    fn network_flag_shows_connection_text() {
+        let e = parse_flags("internal", false, true);
+        assert!(matches!(e, TauriClientError::Network { .. }));
+        assert_eq!(e.user_message(), NETWORK_ERROR_MESSAGE);
+    }
+
+    /// Plain `internal` hides the technical text behind the generic D12 message
+    /// (it used to blame the connection for every internal error).
+    #[test]
+    fn plain_internal_is_generic() {
+        let e = parse_flags("internal", false, false);
+        assert_eq!(e.user_message(), GENERIC_ERROR_MESSAGE);
+        assert!(!e.user_message().contains("connection"));
+    }
+
+    /// Unknown codes are rejected so `parse_tauri_error` falls back to Internal.
+    #[test]
+    fn unknown_code_is_rejected() {
+        assert!(parse("teapot", "x").is_err());
+    }
+
+    /// `ui_message` puts the context first, with one full stop, and never the
+    /// raw text of an Internal error.
+    #[test]
+    fn ui_message_joins_context_and_detail() {
+        let internal = TauriClientError::Internal {
+            message: "sqlx::Error RowNotFound".into(),
+        };
+        assert_eq!(
+            internal.ui_message("Couldn't save the storage"),
+            format!("Couldn't save the storage. {GENERIC_ERROR_MESSAGE}")
+        );
+        let validation = TauriClientError::Validation {
+            message: "Name is too long".into(),
+        };
+        assert_eq!(
+            validation.ui_message("Couldn't rename the folder."),
+            "Couldn't rename the folder. Name is too long"
+        );
+        assert_eq!(validation.ui_message(""), "Name is too long");
+    }
+
+    /// The existing codes still parse (guards the shared serde tag layout).
+    #[test]
+    fn existing_codes_still_parse() {
+        assert!(matches!(
+            parse("validation", "v"),
+            Ok(TauriClientError::Validation { .. })
+        ));
+        assert!(matches!(
+            parse("not_found", "n"),
+            Ok(TauriClientError::NotFound { .. })
+        ));
     }
 }

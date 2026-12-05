@@ -1,6 +1,7 @@
 use crate::components::common::tauri_invoke;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
+use shared_ui::display::ErrorAlert;
 use uuid::Uuid;
 use wasm_bindgen_futures::spawn_local;
 
@@ -43,7 +44,13 @@ struct TestSftpConnectionResponse {
     pub root_writable: bool,
 }
 
-pub fn map_sftp_storage_error(err: &str) -> String {
+/// Turn an SFTP error into advice the user can act on.
+///
+/// `err` is the raw error text from the desktop app; known failure kinds
+/// (authentication, timeout, host key, permissions, ...) are matched on it and
+/// replaced with a short explanation. Anything unrecognised shows `fallback`
+/// (the error's `user_message()`), never the raw technical text (UX-COPY-01).
+pub fn map_sftp_storage_error(err: &str, fallback: &str) -> String {
     let lower = err.to_lowercase();
     if lower.contains("authentication failed")
         || lower.contains("permission denied")
@@ -86,7 +93,7 @@ pub fn map_sftp_storage_error(err: &str) -> String {
     } else if lower.contains("sftp") {
         "SFTP connection failed - check the server details and try again.".to_string()
     } else {
-        err.to_string()
+        fallback.to_string()
     }
 }
 
@@ -115,7 +122,7 @@ pub fn SftpStorageForm(
     let (accepted_fingerprint, set_accepted_fingerprint) = signal(Option::<String>::None);
     let (verified_message, set_verified_message) = signal(Option::<String>::None);
 
-    let input_class = "w-full bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all";
+    let input_class = "w-full bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all";
     let label_class = "block text-sm font-medium text-text-secondary mb-1.5";
     let helper_class = "text-xs text-text-secondary mt-1 mb-3";
 
@@ -225,7 +232,10 @@ pub fn SftpStorageForm(
                     }
                 }
                 Err(e) => {
-                    let _ = set_error.try_set(Some(map_sftp_storage_error(&e.to_string())));
+                    let _ = set_error.try_set(Some(map_sftp_storage_error(
+                        &e.to_string(),
+                        e.user_message(),
+                    )));
                 }
             }
             let _ = set_testing.try_set(false);
@@ -288,7 +298,10 @@ pub fn SftpStorageForm(
             {
                 Ok(resp) => on_success.run(resp),
                 Err(e) => {
-                    let _ = set_error.try_set(Some(map_sftp_storage_error(&e.to_string())));
+                    let _ = set_error.try_set(Some(map_sftp_storage_error(
+                        &e.to_string(),
+                        e.user_message(),
+                    )));
                     let _ = set_loading.try_set(false);
                 }
             }
@@ -404,6 +417,8 @@ pub fn SftpStorageForm(
                             <button
                                 type="button"
                                 class="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-text-secondary hover:text-text-primary"
+                                aria-pressed=move || if show_password.get() { "true" } else { "false" }
+                                aria-label=move || if show_password.get() { "Hide password" } else { "Show password" }
                                 on:click=move |_| set_show_password.set(!show_password.get_untracked())
                             >
                                 {move || if show_password.get() { "Hide" } else { "Show" }}
@@ -441,6 +456,8 @@ pub fn SftpStorageForm(
                                 <button
                                     type="button"
                                     class="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-text-secondary hover:text-text-primary"
+                                    aria-pressed=move || if show_passphrase.get() { "true" } else { "false" }
+                                    aria-label=move || if show_passphrase.get() { "Hide passphrase" } else { "Show passphrase" }
                                     on:click=move |_| set_show_passphrase.set(!show_passphrase.get_untracked())
                                 >
                                     {move || if show_passphrase.get() { "Hide" } else { "Show" }}
@@ -507,16 +524,14 @@ pub fn SftpStorageForm(
             })}
 
             {move || verified_message.get().map(|message| view! {
-                <div class="space-y-1">
+                <div role="status" class="space-y-1">
                     {message.lines().map(|line| view! {
                         <p class="text-xs text-accent">{line.to_string()}</p>
                     }).collect_view()}
                 </div>
             })}
 
-            {move || error.get().map(|e| view! {
-                <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm">{e}</div>
-            })}
+            {move || error.get().map(|e| view! { <ErrorAlert message=e class="" /> })}
 
             <button
                 type="submit"
@@ -526,5 +541,36 @@ pub fn SftpStorageForm(
                 {move || if loading.get() { loading_label } else { submit_label }}
             </button>
         </form>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Known SFTP failure kinds become actionable advice, whatever the fallback.
+    #[test]
+    fn known_errors_are_mapped() {
+        assert!(
+            map_sftp_storage_error("ssh: Authentication failed", "generic")
+                .starts_with("Authentication failed")
+        );
+        assert!(
+            map_sftp_storage_error("operation timed out", "generic")
+                .starts_with("Connection timed out")
+        );
+        assert!(
+            map_sftp_storage_error("Connection refused (os error 61)", "generic")
+                .starts_with("Connection refused")
+        );
+    }
+
+    /// UX-COPY-01: an unrecognised error shows the friendly fallback, not the raw
+    /// technical text from the desktop app.
+    #[test]
+    fn unknown_error_uses_fallback_not_raw_text() {
+        let shown = map_sftp_storage_error("ENOTSOCK 0x2f weird", "Something went wrong.");
+        assert_eq!(shown, "Something went wrong.");
+        assert!(!shown.contains("ENOTSOCK"));
     }
 }

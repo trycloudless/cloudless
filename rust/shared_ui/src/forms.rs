@@ -1,4 +1,7 @@
-use crate::{display::SuccessAlert, styles};
+use crate::{
+    display::{ErrorAlert, SuccessAlert},
+    styles,
+};
 use leptos::prelude::*;
 
 // ── SVG icons for password toggle ──────────────────────────────────
@@ -7,7 +10,34 @@ const EYE_ICON: &str = r#"<svg class="w-5 h-5" fill="none" stroke="currentColor"
 
 const EYE_OFF_ICON: &str = r#"<svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0112 20c-7 0-11-8-11-8a18.45 18.45 0 015.06-5.94M9.9 4.24A9.12 9.12 0 0112 4c7 0 11 8 11 8a18.5 18.5 0 01-2.16 3.19m-6.72-1.07a3 3 0 01-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>"#;
 
+/// Value of `aria-invalid` for a form field: `Some("true")` while the field shows an
+/// error, `None` (attribute removed) otherwise, so screen readers announce the
+/// field as invalid only when it is (UX-A11Y-05).
+pub fn aria_invalid(invalid: bool) -> Option<&'static str> {
+    invalid.then_some("true")
+}
+
+/// Value of `aria-describedby` for a form field: the id of its error message while
+/// the error is shown, so the message is read together with the field.
+pub fn aria_describedby(invalid: bool, error_id: &'static str) -> Option<&'static str> {
+    invalid.then_some(error_id)
+}
+
+/// Accessible name of the password visibility toggle. It names the action the
+/// button performs next, and `aria-pressed` carries the current state (UX-A11Y-02).
+pub fn password_toggle_label(visible: bool) -> &'static str {
+    if visible {
+        "Hide password"
+    } else {
+        "Show password"
+    }
+}
+
 /// Reusable password input with a visibility toggle button.
+///
+/// The toggle is keyboard reachable (no `tabindex=-1`) and reports its state with
+/// `aria-pressed`. When `invalid` is true the input gets `aria-invalid="true"` and,
+/// if `error_id` is given, `aria-describedby` pointing at the caller's error text.
 #[component]
 pub fn PasswordInput(
     /// The `id` attribute for the input element.
@@ -25,6 +55,12 @@ pub fn PasswordInput(
     /// Optional input callback for parent-level validation.
     #[prop(optional)]
     on_input: Option<Callback<String>>,
+    /// Whether the caller currently shows an error for this field.
+    #[prop(optional, into)]
+    invalid: Signal<bool>,
+    /// Id of the caller's error message element, for `aria-describedby`.
+    #[prop(optional)]
+    error_id: Option<&'static str>,
 ) -> impl IntoView {
     let (visible, set_visible) = signal(false);
     let resolved_aria = aria_label.unwrap_or_else(|| label.to_string());
@@ -38,6 +74,8 @@ pub fn PasswordInput(
                     id=id
                     name=name
                     aria-label=resolved_aria
+                    aria-invalid=move || aria_invalid(invalid.get())
+                    aria-describedby=move || error_id.and_then(|eid| aria_describedby(invalid.get(), eid))
                     placeholder=placeholder
                     class=styles::INPUT_CLASS
                     style="padding-right: 2.75rem;"
@@ -50,9 +88,9 @@ pub fn PasswordInput(
                 />
                 <button
                     type="button"
-                    tabindex=-1
                     class="absolute right-3 top-1/2 -translate-y-1/2 text-text-secondary hover:text-text-primary transition-colors"
-                    aria-label="Toggle password visibility"
+                    aria-label=move || password_toggle_label(visible.get())
+                    aria-pressed=move || if visible.get() { "true" } else { "false" }
                     on:click=move |ev: leptos::ev::MouseEvent| {
                         ev.prevent_default();
                         set_visible.update(|v| *v = !*v);
@@ -119,9 +157,7 @@ pub fn LoginFormView(
 
             <PasswordInput id="login-password" name="password" label="Password" aria_label="Login Password".to_string() />
 
-            {move || error.get().map(|e| view! {
-                <div class="bg-error-tint border border-error-border text-error rounded-[var(--radius-base)] px-4 py-3 text-sm mb-5">{e}</div>
-            })}
+            {move || error.get().map(|e| view! { <ErrorAlert message=e /> })}
 
             {children.map(|c| c())}
 
@@ -135,6 +171,10 @@ pub fn LoginFormView(
         </form>
     }
 }
+
+/// What a password reset does and doesn't do (D12, UX-AUTH-03): users must not
+/// expect it to recover encrypted files.
+pub const RESET_SCOPE_NOTE: &str = "This resets your account password only. It doesn't change your encryption password or unlock your encrypted files.";
 
 /// Shared forgot password form that works in both SSR and CSR modes.
 #[component]
@@ -172,13 +212,12 @@ pub fn ForgotPasswordFormView(
     view! {
         <form method=form_method action=action>
             <h2 class="text-3xl md:text-4xl font-display font-bold gradient-text mb-2">{title}</h2>
-            <p class="text-text-secondary mb-6 md:mb-8">{subtitle}</p>
+            <p class="text-text-secondary mb-3">{subtitle}</p>
+            <p class="text-xs text-text-secondary mb-6 md:mb-8" data-testid="reset-scope-note">{RESET_SCOPE_NOTE}</p>
 
             {move || success.get().map(|msg| view! { <SuccessAlert message=msg /> })}
 
-            {move || error.get().map(|e| view! {
-                <div class="bg-error-tint border border-error-border text-error rounded-[var(--radius-base)] px-4 py-3 text-sm mb-5">{e}</div>
-            })}
+            {move || error.get().map(|e| view! { <ErrorAlert message=e /> })}
 
             <div class="mb-5">
                 <label class=styles::LABEL_CLASS for="forgot-email">"Email"</label>
@@ -204,6 +243,18 @@ pub fn ForgotPasswordFormView(
             {children.map(|c| c())}
         </form>
     }
+}
+
+/// Id of the signup email field's error text (target of `aria-describedby`).
+pub const SIGNUP_EMAIL_ERROR_ID: &str = "signup-email-error";
+/// Id of the signup password field's error text (target of `aria-describedby`).
+pub const SIGNUP_PASSWORD_ERROR_ID: &str = "signup-password-error";
+
+/// Whether the signup form shows "Name is required": only once the user has
+/// touched the field (typed or left it) and it is still blank. Showing it on
+/// first render read as an error before the user did anything (UX-COPY-05).
+pub fn name_error_visible(value: &str, touched: bool) -> bool {
+    touched && value.trim().is_empty()
 }
 
 /// Shared signup form that works in both SSR and CSR modes.
@@ -242,7 +293,8 @@ pub fn SignupFormView(
     let (name_value, set_name_value) = signal(String::new());
     let (email_value, set_email_value) = signal(String::new());
     let (password_value, set_password_value) = signal(String::new());
-    let name_invalid = move || name_value.get().trim().is_empty();
+    let (name_touched, set_name_touched) = signal(false);
+    let name_invalid = move || name_error_visible(&name_value.get(), name_touched.get());
     let email_invalid = move || {
         let email = email_value.get();
         !email.is_empty() && !(email.contains('@') && email.contains('.'))
@@ -264,11 +316,15 @@ pub fn SignupFormView(
                     aria-label="Signup Name"
                     placeholder="John Doe"
                     class=styles::INPUT_CLASS
-                    on:input=move |ev| set_name_value.set(event_target_value(&ev))
+                    on:input=move |ev| {
+                        set_name_touched.set(true);
+                        set_name_value.set(event_target_value(&ev));
+                    }
+                    on:blur=move |_| set_name_touched.set(true)
                     required
                 />
                 {move || name_invalid().then(|| view! {
-                    <p class="text-xs text-text-secondary mt-1">"Name is required"</p>
+                    <p class="text-xs text-text-secondary mt-1" data-testid="signup-name-required">"Name is required"</p>
                 })}
             </div>
 
@@ -279,13 +335,15 @@ pub fn SignupFormView(
                     id="signup-email"
                     name="email"
                     aria-label="Signup Email"
+                    aria-invalid=move || aria_invalid(email_invalid())
+                    aria-describedby=move || aria_describedby(email_invalid(), SIGNUP_EMAIL_ERROR_ID)
                     placeholder="john@example.com"
                     class=styles::INPUT_CLASS
                     on:input=move |ev| set_email_value.set(event_target_value(&ev))
                     required
                 />
                 {move || email_invalid().then(|| view! {
-                    <p class="text-xs text-error mt-1">"Enter a valid email address"</p>
+                    <p id=SIGNUP_EMAIL_ERROR_ID class="text-xs text-error mt-1">"Enter a valid email address"</p>
                 })}
             </div>
 
@@ -295,14 +353,14 @@ pub fn SignupFormView(
                 label="Password"
                 aria_label="Signup Password".to_string()
                 on_input=Callback::new(move |value| set_password_value.set(value))
+                invalid=Signal::derive(password_invalid)
+                error_id=SIGNUP_PASSWORD_ERROR_ID
             />
             {move || password_invalid().then(|| view! {
-                <p class="text-xs text-error -mt-3 mb-5">"Use at least 8 characters"</p>
+                <p id=SIGNUP_PASSWORD_ERROR_ID class="text-xs text-error -mt-3 mb-5">"Use at least 8 characters"</p>
             })}
 
-            {move || error.get().map(|e| view! {
-                <div class="bg-error-tint border border-error-border text-error rounded-[var(--radius-base)] px-4 py-3 text-sm mb-5">{e}</div>
-            })}
+            {move || error.get().map(|e| view! { <ErrorAlert message=e /> })}
 
             {children.map(|c| c())}
 
@@ -314,5 +372,62 @@ pub fn SignupFormView(
                 {move || if loading.get() { button_loading_text } else { button_text }}
             </button>
         </form>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// D12 / UX-AUTH-03: the reset page says the reset covers the account
+    /// password only and can't unlock encrypted files.
+    #[test]
+    fn reset_scope_note_wording() {
+        assert!(RESET_SCOPE_NOTE.contains("account password only"));
+        assert!(RESET_SCOPE_NOTE.contains("doesn't change your encryption password"));
+        assert!(RESET_SCOPE_NOTE.contains("unlock your encrypted files"));
+    }
+
+    /// A field without an error has no `aria-invalid` attribute at all (not
+    /// "false"), and one with an error is marked "true".
+    #[test]
+    fn aria_invalid_only_when_invalid() {
+        assert_eq!(aria_invalid(false), None);
+        assert_eq!(aria_invalid(true), Some("true"));
+    }
+
+    /// `aria-describedby` points at the error text only while it is shown; a
+    /// dangling id would make screen readers read nothing or the wrong thing.
+    #[test]
+    fn aria_describedby_only_when_invalid() {
+        assert_eq!(aria_describedby(false, SIGNUP_EMAIL_ERROR_ID), None);
+        assert_eq!(
+            aria_describedby(true, SIGNUP_EMAIL_ERROR_ID),
+            Some("signup-email-error")
+        );
+    }
+
+    /// UX-A11Y-02: the toggle's name says what pressing it will do.
+    #[test]
+    fn password_toggle_label_names_the_next_action() {
+        assert_eq!(password_toggle_label(false), "Show password");
+        assert_eq!(password_toggle_label(true), "Hide password");
+    }
+
+    /// UX-COPY-05: "Name is required" is hidden on first render (untouched),
+    /// shown once the user leaves the field blank, and hidden again once a
+    /// name is typed. Whitespace alone still counts as blank.
+    #[test]
+    fn name_error_only_after_the_field_is_touched() {
+        assert!(!name_error_visible("", false));
+        assert!(name_error_visible("", true));
+        assert!(name_error_visible("   ", true));
+        assert!(!name_error_visible("Ada", true));
+    }
+
+    /// The error ids are distinct so two fields never describe each other.
+    #[test]
+    fn signup_error_ids_are_distinct() {
+        assert_ne!(SIGNUP_EMAIL_ERROR_ID, SIGNUP_PASSWORD_ERROR_ID);
     }
 }

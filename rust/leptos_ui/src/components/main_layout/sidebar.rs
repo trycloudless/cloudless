@@ -44,26 +44,103 @@ const NAV_ITEMS: &[NavItem] = &[
     },
 ];
 
+/// Whether a nav item is the current page. Backup reports are part of the
+/// Backup section, so the Backup item stays current there. Drives both the
+/// highlight and `aria-current="page"` (UX-A11Y-06).
+fn nav_item_is_active(active_view: MainView, item_view: MainView) -> bool {
+    active_view == item_view
+        || (item_view == MainView::Backup && active_view == MainView::BackupReports)
+}
+
+/// Text of the sidebar status line, from the live backup and restore state.
+///
+/// Pure so the rules are unit-tested. A restore that was cancelled or interrupted
+/// is resumable but still needs the user (they have to resume it from Files), so
+/// it counts as "Action needed" just like a failed one (RestoreOutcome::needs_attention).
+fn sidebar_status(bp: &BackupProgress, rp: &RestoreProgress, signed_in: bool) -> SidebarStatus {
+    if bp.is_running {
+        SidebarStatus::BackupRunning
+    } else if rp.is_running {
+        SidebarStatus::RestoreRunning
+    } else if !signed_in {
+        SidebarStatus::WaitingForSignIn
+    } else if matches!(
+        bp.outcome,
+        Some(BackupOutcome::Failed(_) | BackupOutcome::CompletedWithErrors { .. })
+    ) || rp
+        .outcome
+        .as_ref()
+        .is_some_and(RestoreOutcome::needs_attention)
+    {
+        SidebarStatus::ActionNeeded
+    } else {
+        SidebarStatus::Ready
+    }
+}
+
+/// States of the sidebar status line (see [`sidebar_status`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarStatus {
+    BackupRunning,
+    RestoreRunning,
+    WaitingForSignIn,
+    ActionNeeded,
+    Ready,
+}
+
+impl SidebarStatus {
+    /// Dot class, label class and label text for this state.
+    fn classes_and_label(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            SidebarStatus::BackupRunning => {
+                ("bg-accent animate-pulse", "text-accent", "Backup running")
+            }
+            SidebarStatus::RestoreRunning => {
+                ("bg-accent animate-pulse", "text-accent", "Restore running")
+            }
+            SidebarStatus::WaitingForSignIn => {
+                ("bg-warning", "text-warning", "Waiting for sign-in")
+            }
+            SidebarStatus::ActionNeeded => ("bg-warning", "text-warning", "Action needed"),
+            SidebarStatus::Ready => ("bg-text-secondary", "text-text-secondary", "Ready"),
+        }
+    }
+}
+
+/// App navigation (desktop sidebar, mobile top bar and bottom nav) with the
+/// session controls. Lock is immediate (D8: nothing is lost, the backend keeps
+/// the login); Sign out asks first because it forgets the login on this device.
 #[component]
 pub fn Sidebar(active_view: MainView) -> impl IntoView {
-    let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
-    let (_, set_auth_mode) = use_context::<AuthModeSignal>().unwrap();
-    let (session, set_session) = use_context::<SessionSignal>().unwrap();
-    let (backup_progress, _) = use_context::<BackupProgressSignal>().unwrap();
-    let (restore_progress, _) = use_context::<RestoreProgressSignal>().unwrap();
-    let is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
-
-    let on_lock = move |_: leptos::ev::MouseEvent| {
-        is_unlocked.set(false);
-        set_auth_mode.set(AuthMode::UnlockEncryption);
-        set_phase.set(AppPhase::Auth);
+    let Some((_, set_phase)) = use_context::<PhaseSignal>() else {
+        leptos::logging::error!("Sidebar rendered without PhaseSignal context");
+        return ().into_any();
+    };
+    let Some((session, _)) = use_context::<SessionSignal>() else {
+        leptos::logging::error!("Sidebar rendered without SessionSignal context");
+        return ().into_any();
+    };
+    let Some((backup_progress, _)) = use_context::<BackupProgressSignal>() else {
+        leptos::logging::error!("Sidebar rendered without BackupProgressSignal context");
+        return ().into_any();
+    };
+    let Some((restore_progress, _)) = use_context::<RestoreProgressSignal>() else {
+        leptos::logging::error!("Sidebar rendered without RestoreProgressSignal context");
+        return ().into_any();
     };
 
-    let on_logout = move |_: leptos::ev::MouseEvent| {
-        set_session.set(SessionInfo::default());
-        set_auth_mode.set(AuthMode::Login);
-        set_phase.set(AppPhase::Auth);
-    };
+    // Lock: no confirmation, the backend forgets the keys and the UI shows Unlock.
+    let session_controls = SessionControls::from_context();
+    let on_lock = move |_: leptos::ev::MouseEvent| session_controls.lock();
+
+    // Sign out: confirm first (D8), then the backend clears tokens and keys.
+    let confirm_sign_out = RwSignal::new(false);
+    let on_logout = move |_: leptos::ev::MouseEvent| confirm_sign_out.set(true);
+    let do_sign_out = Callback::new(move |_: ()| {
+        confirm_sign_out.set(false);
+        session_controls.sign_out();
+    });
+    let cancel_sign_out = Callback::new(move |_: ()| confirm_sign_out.set(false));
 
     view! {
         // Desktop sidebar — hidden on mobile
@@ -73,16 +150,16 @@ pub fn Sidebar(active_view: MainView) -> impl IntoView {
                 <p class="text-xs text-text-secondary mt-1">"Private backup you control"</p>
             </div>
 
-            <nav class="flex-1 px-3 py-4 space-y-1">
+            <nav class="flex-1 px-3 py-4 space-y-1" aria-label="Main">
                 {NAV_ITEMS.iter().map(|item| {
-                    let is_active = active_view == item.view
-                        || (item.view == MainView::Backup && active_view == MainView::BackupReports);
+                    let is_active = nav_item_is_active(active_view, item.view);
                     let target_view = item.view;
                     let label = item.label;
                     let icon = item.icon;
 
                     view! {
                         <button
+                            aria-current=is_active.then_some("page")
                             class=move || if is_active {
                                 "w-full flex items-center gap-3 px-3 py-2.5 rounded-lg bg-primary-tint text-primary-light font-medium text-sm transition-all"
                             } else {
@@ -102,17 +179,8 @@ pub fn Sidebar(active_view: MainView) -> impl IntoView {
                     let bp = backup_progress.get();
                     let rp = restore_progress.get();
                     let signed_in = session.get().user_id.is_some();
-                    let (dot_class, label_class, label) = if bp.is_running {
-                        ("bg-accent animate-pulse", "text-accent", "Backup running")
-                    } else if rp.is_running {
-                        ("bg-accent animate-pulse", "text-accent", "Restore running")
-                    } else if !signed_in {
-                        ("bg-warning", "text-warning", "Waiting for sign-in")
-                    } else if bp.phase.starts_with("Failed") || rp.phase.starts_with("Failed") {
-                        ("bg-warning", "text-warning", "Action needed")
-                    } else {
-                        ("bg-text-secondary", "text-text-secondary", "Ready")
-                    };
+                    let (dot_class, label_class, label) =
+                        sidebar_status(&bp, &rp, signed_in).classes_and_label();
                         view! {
                             <div class="flex items-center gap-2 text-sm">
                                 <div class={format!("w-2 h-2 rounded-full {}", dot_class)}></div>
@@ -172,11 +240,11 @@ pub fn Sidebar(active_view: MainView) -> impl IntoView {
         // Mobile bottom nav — hidden on desktop
         // env(safe-area-inset-bottom) works on iOS; Android WebView returns 0 so we use a fallback
         <nav class="fixed bottom-0 left-0 right-0 md:hidden bg-sidebar border-t border-border z-50"
+             aria-label="Main"
              style="padding-bottom: env(safe-area-inset-bottom, 16px)">
             <div class="flex items-center justify-around h-14">
                 {NAV_ITEMS.iter().map(|item| {
-                    let is_active = active_view == item.view
-                        || (item.view == MainView::Backup && active_view == MainView::BackupReports);
+                    let is_active = nav_item_is_active(active_view, item.view);
                     let target_view = item.view;
                     let label = item.label;
                     let icon = item.icon;
@@ -184,6 +252,7 @@ pub fn Sidebar(active_view: MainView) -> impl IntoView {
                     view! {
                         <button
                             aria-label=label
+                            aria-current=is_active.then_some("page")
                             class=move || if is_active {
                                 "flex flex-col items-center justify-center gap-0.5 px-3 py-1 text-primary-light"
                             } else {
@@ -198,5 +267,114 @@ pub fn Sidebar(active_view: MainView) -> impl IntoView {
                 }).collect_view()}
             </div>
         </nav>
+
+        {move || confirm_sign_out.get().then(|| view! {
+            <shared_ui::dialog::ConfirmDialog
+                title="Sign out?"
+                body="CloudLess will stop backing up this device until you sign in again. Your backups stay safe in your storage."
+                confirm_label="Sign out"
+                on_confirm=do_sign_out
+                on_cancel=cancel_sign_out
+            />
+        })}
+    }
+    .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Exactly one nav item is current for every view; the reports page counts
+    /// as Backup so screen readers and the highlight agree on where the user is.
+    #[test]
+    fn exactly_one_nav_item_is_current() {
+        for view in [
+            MainView::Dashboard,
+            MainView::Files,
+            MainView::Backup,
+            MainView::BackupReports,
+            MainView::Settings,
+        ] {
+            let current: Vec<&str> = NAV_ITEMS
+                .iter()
+                .filter(|item| nav_item_is_active(view, item.view))
+                .map(|item| item.label)
+                .collect();
+            assert_eq!(current.len(), 1, "{view:?} -> {current:?}");
+        }
+        assert!(nav_item_is_active(
+            MainView::BackupReports,
+            MainView::Backup
+        ));
+    }
+
+    /// Running work wins over everything else, backup first.
+    #[test]
+    fn running_backup_or_restore_is_shown_first() {
+        let running = BackupProgress {
+            is_running: true,
+            ..BackupProgress::default()
+        };
+        let rp = RestoreProgress::default();
+        assert_eq!(
+            sidebar_status(&running, &rp, true),
+            SidebarStatus::BackupRunning
+        );
+        let restoring = RestoreProgress {
+            is_running: true,
+            ..RestoreProgress::default()
+        };
+        assert_eq!(
+            sidebar_status(&BackupProgress::default(), &restoring, true),
+            SidebarStatus::RestoreRunning
+        );
+    }
+
+    /// The restore badge comes from the structured outcome, not the phase text:
+    /// failed, interrupted and cancelled restores all need the user; success does not.
+    #[test]
+    fn restore_outcome_drives_action_needed() {
+        let bp = BackupProgress::default();
+        for outcome in [
+            RestoreOutcome::Failed("Hash mismatch".into()),
+            RestoreOutcome::Interrupted("Network error".into()),
+            RestoreOutcome::Cancelled,
+        ] {
+            let rp = RestoreProgress {
+                outcome: Some(outcome.clone()),
+                ..RestoreProgress::default()
+            };
+            assert_eq!(
+                sidebar_status(&bp, &rp, true),
+                SidebarStatus::ActionNeeded,
+                "{outcome:?} must ask for action"
+            );
+        }
+        let ok = RestoreProgress {
+            outcome: Some(RestoreOutcome::Succeeded),
+            // A phase string that merely looks like a failure must not matter.
+            phase: "Failed: old text".into(),
+            ..RestoreProgress::default()
+        };
+        assert_eq!(sidebar_status(&bp, &ok, true), SidebarStatus::Ready);
+    }
+
+    /// Signed-out state and a failed backup.
+    #[test]
+    fn signed_out_and_failed_backup() {
+        let rp = RestoreProgress::default();
+        assert_eq!(
+            sidebar_status(&BackupProgress::default(), &rp, false),
+            SidebarStatus::WaitingForSignIn
+        );
+        let failed = BackupProgress {
+            outcome: Some(BackupOutcome::Failed("disk".into())),
+            ..BackupProgress::default()
+        };
+        assert_eq!(
+            sidebar_status(&failed, &rp, true),
+            SidebarStatus::ActionNeeded
+        );
     }
 }

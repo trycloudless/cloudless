@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import {
   Selectors,
   Headings,
@@ -5,6 +6,7 @@ import {
   hasText,
   navigateTo,
   clickButton,
+  fillField,
 } from "../helpers/selectors";
 
 // Runs after files.e2e.ts in the same session.
@@ -133,10 +135,14 @@ describe("Settings", () => {
       }
     });
 
-    it("should display the Save Recovery Key button", async () => {
-      const btn = await $(Selectors.exportRecoveryKeyButton);
+    it("should offer Replace (not Show) for the wizard-created recovery key", async () => {
+      // The wizard created and confirmed a recovery key, so Settings offers Replace.
+      // There is no way to show an existing key again.
+      const btn = await $(Selectors.replaceRecoveryKeyButton);
       await btn.waitForExist({ timeout: 10000 });
       expect(await btn.isDisplayed()).toBe(true);
+      expect(await (await $(Selectors.createRecoveryKeyButton)).isExisting()).toBe(false);
+      expect(await (await $("button=Show Recovery Key")).isExisting()).toBe(false);
     });
 
     it("should display the Change Password button", async () => {
@@ -144,38 +150,57 @@ describe("Settings", () => {
       expect(await btn.isExisting()).toBe(true);
     });
 
-    it("should open and close export recovery key modal", async () => {
-      const btn = await $(Selectors.exportRecoveryKeyButton);
-      await btn.click();
+    it("should ask before replacing the recovery key, and cancel keeps it", async () => {
+      await (await $(Selectors.replaceRecoveryKeyButton)).click();
 
-      // Modal should show the recovery key display
+      // Confirmation dialog first; nothing has been generated yet.
       await browser.waitUntil(
-        async () => (await hasText("recovery key")) || (await hasText("Recovery Key")),
-        { timeout: 10000, timeoutMsg: "Recovery key modal did not appear" }
+        async () => await hasText("Replace recovery key?"),
+        { timeout: 10000, timeoutMsg: "Replace confirmation did not appear" }
+      );
+      const dialog = await $('[role="dialog"]');
+      expect(await dialog.getAttribute("aria-modal")).toBe("true");
+      await clickButton("Cancel");
+
+      // Still offered Replace: the existing key was not touched.
+      const btn = await $(Selectors.replaceRecoveryKeyButton);
+      await btn.waitForExist({ timeout: 10000 });
+    });
+
+    it("should show a new key but store nothing until it is retyped", async () => {
+      await (await $(Selectors.replaceRecoveryKeyButton)).click();
+      await clickButton("Continue");
+
+      // The new key is displayed with copy and download.
+      const keyEl = await $(Selectors.recoveryKeyValue);
+      await keyEl.waitForDisplayed({ timeout: 15000, timeoutMsg: "New recovery key was not shown" });
+      expect((await keyEl.getText()).trim().startsWith("CLRK-")).toBe(true);
+      expect(await (await $("button=Download .txt")).isExisting()).toBe(true);
+
+      // Continue stays disabled until both acknowledgements are ticked.
+      const continueBtn = await $(Selectors.recoveryContinueButton);
+      expect(await continueBtn.getAttribute("disabled")).not.toBeNull();
+      await (await $(Selectors.recoveryAckCannotRecover)).click();
+      expect(await continueBtn.getAttribute("disabled")).not.toBeNull();
+      await (await $(Selectors.recoveryAckCannotReset)).click();
+      expect(await continueBtn.getAttribute("disabled")).toBeNull();
+      await continueBtn.click();
+
+      // A wrong key is rejected inline and nothing is stored.
+      await fillField(Selectors.recoveryConfirmInput, "CLRK-WRONG-KEY");
+      await clickButton("Confirm and save");
+      await browser.waitUntil(
+        async () => await hasText("does not match"),
+        { timeout: 10000, timeoutMsg: "Mismatch error was not shown" }
       );
 
-      // Wait for the key to be generated (Display phase)
+      // Escape closes the dialog and drops the pending key; the old key still works.
+      await browser.keys("Escape");
       await browser.waitUntil(
-        async () => (await hasText("Copy to Clipboard")) || (await hasText("Download .txt")),
-        { timeout: 15000, timeoutMsg: "Recovery key Display phase did not appear" }
+        async () => !(await (await $('[role="dialog"]')).isExisting()),
+        { timeout: 10000, timeoutMsg: "Recovery key dialog did not close on Escape" }
       );
-
-      // The acknowledgment checkbox must be present before continuing.
-      const ackCheckbox = await $("input[type='checkbox']");
-      expect(await ackCheckbox.isExisting()).toBe(true);
-
-      // The Download .txt button must be present.
-      const downloadBtn = await $("button=Download .txt");
-      expect(await downloadBtn.isExisting()).toBe(true);
-
-      // The "I've saved it" continue button must be disabled until checkbox is checked.
-      const continueBtn = await $("button=I've saved it — Continue");
-      if (await continueBtn.isExisting()) {
-        const isDisabled = await continueBtn.getAttribute("disabled");
-        expect(isDisabled).not.toBeNull();
-      }
-
-      await closeModal();
+      await (await $(Selectors.replaceRecoveryKeyButton)).waitForExist({ timeout: 10000 });
     });
 
     it("should open and close change password dialog", async () => {
@@ -237,19 +262,51 @@ describe("Settings", () => {
       );
     });
 
+    // UX-SAFE-12 / N8: cleanup asks first, and Cancel runs nothing.
+    it("should ask before running cleanup, and Cancel runs nothing", async () => {
+      const gcBtn = await $(Selectors.runGcButton);
+      await gcBtn.waitForClickable({ timeout: 10000 });
+      await gcBtn.click();
+
+      const dialog = await $('[role="dialog"]');
+      await dialog.waitForDisplayed({ timeout: 5000 });
+      assert.match(await dialog.getText(), /permanently deletes Bin items/);
+
+      const cancel = await $('//*[@role="dialog"]//button[normalize-space()="Cancel"]');
+      await cancel.click();
+      await dialog.waitForExist({ timeout: 5000, reverse: true });
+
+      // No cleanup ran: no result and no progress appear.
+      await browser.pause(2000);
+      assert.equal(await hasText("Garbage collection complete"), false);
+      assert.equal(await hasText("Running Garbage Collection"), false);
+    });
+
     it("should run garbage collection", async () => {
       const gcBtn = await $(Selectors.runGcButton);
       if (await gcBtn.isExisting() && await gcBtn.isClickable()) {
         await gcBtn.click();
+        // Confirm in the dialog (UX-SAFE-12).
+        const confirm = await $(
+          '//*[@role="dialog"]//button[normalize-space()="Delete permanently"]'
+        );
+        await confirm.waitForClickable({ timeout: 5000 });
+        await confirm.click();
 
-        // Wait for GC to complete — may show deleted/freed/completed text
+        // Wait for this run's own outcome: the success panel or an error. Generic
+        // words such as "deleted" or "freed" also appear in the retention hint and
+        // in GC History rows, so matching them let this test pass while the run was
+        // still going, and the next test then saw a "Running" history row.
         await browser.waitUntil(
           async () =>
-            (await hasText("deleted")) ||
-            (await hasText("freed")) ||
-            (await hasText("completed")) ||
-            (await hasText("No expired")),
-          { timeout: 30000, timeoutMsg: "GC did not complete" }
+            (await hasText("Garbage collection complete")) ||
+            (await hasText("Couldn't run cleanup")),
+          { timeout: 90000, timeoutMsg: "GC did not finish" }
+        );
+        assert.equal(
+          await hasText("Couldn't run cleanup"),
+          false,
+          "Garbage collection reported an error"
         );
       }
     });

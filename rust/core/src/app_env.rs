@@ -37,6 +37,9 @@ pub struct AppEnv {
     policy_api: HttpPolicyApi,
     gc_api: HttpGcApi,
     file_writer: LocalFsRestoreFileWriter,
+    /// The shared HTTP client every adapter above was built from; kept so sign-out
+    /// can clear the tokens they all share.
+    http_api: HttpApi,
 }
 
 impl AppEnv {
@@ -73,7 +76,14 @@ impl AppEnv {
             policy_api,
             gc_api,
             file_writer: LocalFsRestoreFileWriter,
+            http_api,
         }
+    }
+
+    /// Signs every API adapter out by clearing the shared in-memory tokens. The
+    /// tokens are never written to disk, so nothing else needs deleting.
+    pub async fn clear_tokens(&self) {
+        self.http_api.clear_tokens().await;
     }
 
     pub fn subscription_api(&self) -> &HttpSubscriptionApi {

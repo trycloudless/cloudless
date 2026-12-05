@@ -58,12 +58,24 @@ export const Selectors = {
   tabPreferences: "button=Preferences",
 
   // ── Settings — Security ───────────────────────────────────────────
-  exportRecoveryKeyButton: "button=Save Recovery Key",
-  rotateRecoveryKeyButton: "button=Rotate Recovery Key",
+  // Only one of these is shown: Create when the account has no recovery key,
+  // Replace when it has one. There is no "Show" action.
+  createRecoveryKeyButton: "button=Create Recovery Key",
+  replaceRecoveryKeyButton: "button=Replace Recovery Key",
+
+  // ── Recovery key flow (setup wizard, unlock nudge, Settings) ──────
+  recoveryKeyValue: '[data-testid="recovery-key-value"]',
+  recoveryAckCannotRecover: 'input[aria-label="I understand that CloudLess cannot recover this key"]',
+  recoveryAckCannotReset: 'input[aria-label="I understand that CloudLess cannot reset my encryption password"]',
+  recoveryContinueButton: "button=I've saved it, continue",
+  recoveryConfirmInput: 'textarea[aria-label="Confirm recovery key"]',
+  recoveryConfirmSubmit: "button=Confirm and save",
   changePasswordButton: "button=Change Password",
 
   // ── Settings — Data (Retention & GC) ──────────────────────────────
-  runGcButton: "button=Run Garbage Collection",
+  // Partial match: the label is "Run Garbage Collection Now" (an exact match
+  // never found it, so the GC test silently skipped).
+  runGcButton: "button*=Run Garbage Collection",
 
   // ── Backup view tabs ──────────────────────────────────────────────
   tabBackups: "button=Backups",
@@ -97,6 +109,7 @@ export const Headings = {
   // Setup wizard
   beforeYouContinue: "Before you continue",
   setEncryptionPassword: "Set Encryption Password",
+  saveRecoveryKey: "Save Your Recovery Key",
   encryptionReady: "Encryption is ready on this device.",
   registerDevice: "Register Device",
   configureStorage: "Choose backup storage",
@@ -296,6 +309,38 @@ export async function acceptPendingPoliciesIfShown(timeout = 60000): Promise<voi
 }
 
 /**
+ * Completes the recovery key flow shown on screen: reads the key from
+ * `[data-testid=recovery-key-value]`, ticks both acknowledgements, types the key
+ * back and confirms. Returns the key so a spec can use it later (e.g. recovery unlock).
+ * The key is stored only after this confirmation, never when it is first shown.
+ */
+export async function completeRecoveryKeyFlow(): Promise<string> {
+  const keyEl = await $(Selectors.recoveryKeyValue);
+  await keyEl.waitForDisplayed({ timeout: 30000, timeoutMsg: "Recovery key was not shown" });
+  const recoveryKey = (await keyEl.getText()).trim();
+
+  // Continue stays disabled until both acknowledgements are ticked.
+  await (await $(Selectors.recoveryAckCannotRecover)).click();
+  await (await $(Selectors.recoveryAckCannotReset)).click();
+  await clickButton("I've saved it, continue");
+
+  await fillField(Selectors.recoveryConfirmInput, recoveryKey);
+  await clickButton("Confirm and save");
+
+  // Success screen, then Done moves on.
+  await clickButton("Done");
+  return recoveryKey;
+}
+
+/**
+ * Setup wizard step 2: wait for the recovery key step and complete it.
+ */
+export async function completeRecoveryKeyStep(): Promise<string> {
+  await waitForHeading(Headings.saveRecoveryKey);
+  return completeRecoveryKeyFlow();
+}
+
+/**
  * Click a button by its text content.
  */
 export async function clickButton(text: string): Promise<void> {
@@ -357,4 +402,77 @@ export function uniqueEmail(): string {
   const ts = Date.now();
   const rand = Math.random().toString(36).substring(2, 8);
   return `test-${ts}-${rand}@example.com`;
+}
+
+// ── Dialog accessibility helpers (a11y-modals.e2e.ts) ───────────────
+
+/** Selector of an open accessible dialog rendered by shared_ui `Modal`. */
+export const DialogSelector = '[role="dialog"]';
+
+/**
+ * Wait until exactly one accessible dialog is open and return it. Fails loudly
+ * (timeout) if none appears, so a modal that lost its role can't pass silently.
+ */
+export async function waitForDialog(timeout = 10000): Promise<WebdriverIO.Element> {
+  await browser.waitUntil(
+    async () => (await browser.execute((sel: string) => document.querySelectorAll(sel).length, DialogSelector)) === 1,
+    { timeout, timeoutMsg: `Expected exactly one ${DialogSelector} within ${timeout}ms` }
+  );
+  return await $(DialogSelector);
+}
+
+/** Wait until no accessible dialog is open (e.g. after Escape). */
+export async function waitForNoDialog(timeout = 10000): Promise<void> {
+  await browser.waitUntil(
+    async () => (await browser.execute((sel: string) => document.querySelectorAll(sel).length, DialogSelector)) === 0,
+    { timeout, timeoutMsg: `${DialogSelector} was still open after ${timeout}ms` }
+  );
+}
+
+/**
+ * Accessible name of the open dialog, resolved the way assistive technology
+ * does for these dialogs: the text of the `aria-labelledby` targets, else
+ * `aria-label`. Returns "" when neither resolves.
+ */
+export async function dialogAccessibleName(): Promise<string> {
+  return browser.execute((sel: string) => {
+    const dialog = document.querySelector(sel);
+    if (!dialog) return "";
+    const ids = (dialog.getAttribute("aria-labelledby") ?? "").split(/\s+/).filter(Boolean);
+    const fromIds = ids
+      .map((id) => (document.getElementById(id)?.textContent ?? "").trim())
+      .filter(Boolean)
+      .join(" ");
+    if (fromIds) return fromIds;
+    return (dialog.getAttribute("aria-label") ?? "").trim();
+  }, DialogSelector);
+}
+
+/** Whether keyboard focus is currently inside the open dialog. */
+export async function focusIsInsideDialog(): Promise<boolean> {
+  return browser.execute((sel: string) => {
+    const dialog = document.querySelector(sel);
+    const active = document.activeElement;
+    return !!dialog && !!active && dialog.contains(active);
+  }, DialogSelector);
+}
+
+/**
+ * Focus `el` and activate it, as a keyboard user would (focus, then Enter).
+ * Uses JS so it also works for buttons that are visually hidden until hover,
+ * and so the opener definitely holds focus before the dialog opens.
+ */
+export async function focusAndActivate(el: WebdriverIO.Element): Promise<void> {
+  await browser.execute((node: HTMLElement) => {
+    node.focus();
+    node.click();
+  }, el);
+}
+
+/** Whether `el` is the element that currently has keyboard focus. */
+export async function isFocused(el: WebdriverIO.Element): Promise<boolean> {
+  return browser.execute(
+    (node: HTMLElement) => document.activeElement === node,
+    el
+  );
 }

@@ -16,6 +16,70 @@ pub enum CleanupType {
     DaysAfterLastBackup(u16),
 }
 
+/// Smallest allowed "delete after N days" value for local cleanup.
+pub const MIN_CLEANUP_DAYS: u16 = 1;
+
+/// Largest allowed "delete after N days" value for local cleanup (about ten years).
+pub const MAX_CLEANUP_DAYS: u16 = 3650;
+
+/// Why a proposed "delete after N days" value was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupDaysRuleError {
+    /// The value is outside [`MIN_CLEANUP_DAYS`]..=[`MAX_CLEANUP_DAYS`].
+    OutOfRange {
+        /// The value that was proposed.
+        actual: u16,
+        /// Smallest allowed value.
+        min: u16,
+        /// Largest allowed value.
+        max: u16,
+    },
+}
+
+impl std::fmt::Display for CleanupDaysRuleError {
+    /// User-facing message, shown as-is by the UI and returned by core as a
+    /// validation error.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CleanupDaysRuleError::OutOfRange { min, max, .. } => {
+                write!(f, "Delete-after days must be between {min} and {max}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CleanupDaysRuleError {}
+
+/// Check a proposed "delete after N days" value against the shared rule.
+///
+/// Lives in `api_types` so core and the Leptos UI (which does not depend on core)
+/// share one definition. Zero is rejected because it would delete files the moment
+/// they are backed up, leaving no time to notice a bad backup.
+pub fn validate_cleanup_days(days: u16) -> Result<(), CleanupDaysRuleError> {
+    if !(MIN_CLEANUP_DAYS..=MAX_CLEANUP_DAYS).contains(&days) {
+        return Err(CleanupDaysRuleError::OutOfRange {
+            actual: days,
+            min: MIN_CLEANUP_DAYS,
+            max: MAX_CLEANUP_DAYS,
+        });
+    }
+    Ok(())
+}
+
+impl CleanupType {
+    /// Validate the cleanup setting: `NoCleanup` is always valid, and
+    /// `DaysAfterLastBackup(n)` must pass [`validate_cleanup_days`].
+    ///
+    /// The day count only exists when cleanup is enabled, so the toggle and the value
+    /// cannot disagree and there is nothing to check for `NoCleanup`.
+    pub fn validate(&self) -> Result<(), CleanupDaysRuleError> {
+        match self {
+            CleanupType::NoCleanup => Ok(()),
+            CleanupType::DaysAfterLastBackup(days) => validate_cleanup_days(*days),
+        }
+    }
+}
+
 // ── Exclusion types ───────────────────────────────────────────────────────────
 
 /// The full exclusion config for a backup — a flat list of entries.
@@ -385,6 +449,45 @@ pub struct DecryptedBackupConfigWithRemoteStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cleanup-days rule accepts exactly 1..=3650: the boundaries are inclusive,
+    /// zero (delete immediately) and anything above ten years are rejected.
+    #[test]
+    fn validate_cleanup_days_accepts_bounds_and_rejects_outside() {
+        assert!(validate_cleanup_days(1).is_ok(), "1 day is the minimum");
+        assert!(
+            validate_cleanup_days(3650).is_ok(),
+            "3650 days is the maximum"
+        );
+        assert_eq!(
+            validate_cleanup_days(0),
+            Err(CleanupDaysRuleError::OutOfRange {
+                actual: 0,
+                min: 1,
+                max: 3650
+            })
+        );
+        assert!(validate_cleanup_days(3651).is_err(), "above the maximum");
+    }
+
+    /// The error text is shown to users verbatim, so pin it down.
+    #[test]
+    fn cleanup_days_error_message_is_user_facing() {
+        let err = validate_cleanup_days(0).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Delete-after days must be between 1 and 3650"
+        );
+    }
+
+    /// `NoCleanup` has no day count and is always valid; `DaysAfterLastBackup`
+    /// delegates to the day rule.
+    #[test]
+    fn cleanup_type_validate_only_checks_days_when_enabled() {
+        assert!(CleanupType::NoCleanup.validate().is_ok());
+        assert!(CleanupType::DaysAfterLastBackup(30).validate().is_ok());
+        assert!(CleanupType::DaysAfterLastBackup(0).validate().is_err());
+    }
 
     #[test]
     fn exclusion_config_default_is_empty() {

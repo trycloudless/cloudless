@@ -1,10 +1,11 @@
 use api_types::{
     backup_config::{
-        CreateBackupConfigRequest, CreateBackupConfigResponse, ListAllBackupConfigsResponse,
-        ListBackupConfigWithRemoteStorageRequest, ListBackupConfigWithRemoteStorageResponse,
-        RenameBackupConfigRequest, RenameBackupConfigResponse, ToggleBackupConfigRequest,
-        ToggleBackupConfigResponse, UpdateCleanupTypeRequest, UpdateCleanupTypeResponse,
-        UpdateExclusionConfigRequest, UpdateExclusionConfigResponse,
+        CleanupType, CreateBackupConfigRequest, CreateBackupConfigResponse,
+        ListAllBackupConfigsResponse, ListBackupConfigWithRemoteStorageRequest,
+        ListBackupConfigWithRemoteStorageResponse, RenameBackupConfigRequest,
+        RenameBackupConfigResponse, ToggleBackupConfigRequest, ToggleBackupConfigResponse,
+        UpdateCleanupTypeRequest, UpdateCleanupTypeResponse, UpdateExclusionConfigRequest,
+        UpdateExclusionConfigResponse,
     },
     local_device::{
         CreateLocalDeviceRequest, CreateLocalDeviceResponse, GetLocalDeviceByPhysicalIdRequest,
@@ -21,7 +22,7 @@ use tracing::{debug, info};
 
 use crate::{
     applications::config::env::ConfigEnv,
-    model::base::AppResult,
+    model::{app_error::AppError, base::AppResult},
     ports::api::{
         backup_config_api_port::BackupConfigApiPort, local_device_api_port::LocalDeviceApiPort,
         remote_storage_api_port::RemoteStorageApiPort,
@@ -50,10 +51,36 @@ pub async fn register_remote_storage<E: ConfigEnv>(
     Ok(response)
 }
 
+/// Validate a "delete after N days" value against the shared rule in `api_types`
+/// (`MIN_CLEANUP_DAYS..=MAX_CLEANUP_DAYS`) and map a violation to
+/// `AppError::Validation` carrying the user-facing message.
+pub fn validate_cleanup_days(days: u16) -> AppResult<()> {
+    api_types::backup_config::validate_cleanup_days(days).map_err(|e| AppError::Validation {
+        message: e.to_string(),
+        source: None,
+    })
+}
+
+/// Validate a cleanup setting before it is sent to the server.
+///
+/// The day count only exists inside `CleanupType::DaysAfterLastBackup`, so it is only
+/// checked when cleanup is enabled; `NoCleanup` is always accepted.
+pub fn validate_cleanup_type(cleanup_type: &CleanupType) -> AppResult<()> {
+    cleanup_type.validate().map_err(|e| AppError::Validation {
+        message: e.to_string(),
+        source: None,
+    })
+}
+
+/// Create a backup config on the server.
+///
+/// The cleanup setting is validated first so an out-of-range "delete after" value
+/// never reaches the server.
 pub async fn create_backup_config<E: ConfigEnv>(
     env: &E,
     request: CreateBackupConfigRequest,
 ) -> AppResult<CreateBackupConfigResponse> {
+    validate_cleanup_type(&request.cleanup_type)?;
     let backup_config_api = env.backup_config_api();
     let response = backup_config_api.create(request).await?;
     info!(config_id = %response.id, "Backup config created");
@@ -151,10 +178,15 @@ pub async fn rename_backup_config<E: ConfigEnv>(
     Ok(response)
 }
 
+/// Change a backup config's local cleanup setting.
+///
+/// Validated before the API call so an out-of-range "delete after" value is rejected
+/// locally with a user-facing message.
 pub async fn update_cleanup_type<E: ConfigEnv>(
     env: &E,
     request: UpdateCleanupTypeRequest,
 ) -> AppResult<UpdateCleanupTypeResponse> {
+    validate_cleanup_type(&request.cleanup_type)?;
     let backup_config_api = env.backup_config_api();
     let response = backup_config_api.update_cleanup_type(request).await?;
     info!(config_id = %response.id, "Backup config cleanup type updated");
@@ -587,6 +619,76 @@ mod tests {
         };
         let result = create_backup_config(&env, req).await;
         assert!(result.is_err());
+    }
+
+    // --- Tests: cleanup days validation ---
+
+    /// The core wrapper accepts the inclusive bounds 1 and 3650 and rejects 0 and
+    /// 3651 with a Validation error whose message is shown to the user as-is.
+    #[test]
+    fn test_validate_cleanup_days_bounds() {
+        assert!(validate_cleanup_days(1).is_ok());
+        assert!(validate_cleanup_days(3650).is_ok());
+        for bad in [0u16, 3651] {
+            match validate_cleanup_days(bad) {
+                Err(AppError::Validation { message, .. }) => {
+                    assert_eq!(message, "Delete-after days must be between 1 and 3650");
+                }
+                other => panic!("expected Validation error for {bad}, got {other:?}"),
+            }
+        }
+    }
+
+    /// With cleanup disabled there is no day count, so nothing to reject.
+    #[test]
+    fn test_validate_cleanup_type_no_cleanup_is_always_ok() {
+        assert!(validate_cleanup_type(&CleanupType::NoCleanup).is_ok());
+        assert!(validate_cleanup_type(&CleanupType::DaysAfterLastBackup(7)).is_ok());
+        assert!(validate_cleanup_type(&CleanupType::DaysAfterLastBackup(0)).is_err());
+    }
+
+    /// An invalid cleanup value on create is rejected before the API is called.
+    /// The env's API is set to fail, so getting a Validation error (not the API's
+    /// Internal error) proves the request never left the device.
+    #[tokio::test]
+    async fn test_create_backup_config_rejects_invalid_cleanup_days_before_api() {
+        let env = MockConfigEnv::with_config_failure();
+        let req = CreateBackupConfigRequest {
+            storage_id: Uuid::now_v7(),
+            display_name: "Daily Backup".into(),
+            local_device_id: Uuid::now_v7(),
+            encrypted_source_dir: vec![1, 2, 3],
+            source_dir_nonce: vec![4, 5, 6],
+            source_dir_blind_index: vec![7, 8, 9],
+            cleanup_type: CleanupType::DaysAfterLastBackup(0),
+            encrypted_exclusion_config: None,
+            exclusion_config_nonce: None,
+        };
+        let result = create_backup_config(&env, req).await;
+        assert!(matches!(result, Err(AppError::Validation { .. })));
+    }
+
+    /// Same as above for updating the cleanup setting: 3651 days is rejected
+    /// locally, and a valid value still goes through to the API.
+    #[tokio::test]
+    async fn test_update_cleanup_type_validates_days() {
+        let failing = MockConfigEnv::with_config_failure();
+        let bad = UpdateCleanupTypeRequest {
+            id: Uuid::now_v7(),
+            cleanup_type: CleanupType::DaysAfterLastBackup(3651),
+        };
+        assert!(matches!(
+            update_cleanup_type(&failing, bad).await,
+            Err(AppError::Validation { .. })
+        ));
+
+        let env = MockConfigEnv::new();
+        let good = UpdateCleanupTypeRequest {
+            id: Uuid::now_v7(),
+            cleanup_type: CleanupType::DaysAfterLastBackup(3650),
+        };
+        let response = update_cleanup_type(&env, good).await;
+        assert!(response.is_ok(), "valid value must reach the API");
     }
 
     // --- Tests: get_local_device ---

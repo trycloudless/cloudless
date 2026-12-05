@@ -108,6 +108,7 @@ export const config: Options.Testrunner = {
       "./specs/restore.e2e.ts",
       "./specs/settings.e2e.ts",
       "./specs/backup-config-management.e2e.ts",
+      "./specs/a11y-modals.e2e.ts",
       "./specs/navigation.e2e.ts",
     ],
     // Local filesystem wizard — gets its own fresh app (no S3 credentials needed)

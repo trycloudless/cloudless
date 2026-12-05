@@ -14,7 +14,10 @@ use crate::core::{
         CreateCheckoutSessionRecord, RecordWebhookEventParams, SubscriptionChangeParams,
         SubscriptionRepo,
         payment_provider::{CreateCheckoutParams, PaymentProvider},
-        payment_webhook::{PaymentEvent, PaymentWebhookVerifier, VerifiedPaymentEvent, WebhookPaymentData, WebhookSubscriptionData},
+        payment_webhook::{
+            PaymentEvent, PaymentWebhookVerifier, VerifiedPaymentEvent, WebhookPaymentData,
+            WebhookSubscriptionData,
+        },
     },
     subscription::env::{PaymentEnv, SubscriptionEnv},
 };
@@ -47,12 +50,12 @@ where
     // Uses effective_tier() rather than raw status so that a Canceled user who
     // still has paid access within their current_period_end is correctly blocked
     // from purchasing the same plan again and creating a duplicate subscription.
-    if let Some(existing) = env.subscription_repo().get_by_user_id(user_id).await? {
-        if existing.effective_tier().rank() >= requested_tier.rank() {
-            return Err(CoreError::validation(
-                "You already have an equal or higher active subscription",
-            ));
-        }
+    if let Some(existing) = env.subscription_repo().get_by_user_id(user_id).await?
+        && existing.effective_tier().rank() >= requested_tier.rank()
+    {
+        return Err(CoreError::validation(
+            "You already have an equal or higher active subscription",
+        ));
     }
 
     // Map tier → configured product ID; fail early if unconfigured
@@ -259,11 +262,7 @@ where
 ///
 /// All provider-specific parsing has already happened; this function only
 /// contains state-machine logic and repository calls.
-async fn process_webhook_event<E>(
-    env: &E,
-    webhook_id: &str,
-    event: PaymentEvent,
-) -> CoreResult<()>
+async fn process_webhook_event<E>(env: &E, webhook_id: &str, event: PaymentEvent) -> CoreResult<()>
 where
     E: SubscriptionEnv + PaymentEnv,
 {
@@ -388,15 +387,14 @@ where
 
     // Mark the originating checkout session complete. Non-fatal: entitlement is
     // already committed above; this is ops visibility only.
-    if let Some(checkout_id) = parse_checkout_id_from_metadata(&data.metadata) {
-        if let Err(e) = env
+    if let Some(checkout_id) = parse_checkout_id_from_metadata(&data.metadata)
+        && let Err(e) = env
             .subscription_repo()
             .complete_checkout_session_by_id(checkout_id)
             .await
-        {
-            tracing::warn!(webhook_id, %checkout_id, error = %e,
+    {
+        tracing::warn!(webhook_id, %checkout_id, error = %e,
                 "Failed to mark checkout session complete — non-fatal");
-        }
     }
 
     Ok(())
@@ -579,15 +577,14 @@ where
     .await?;
 
     // Mark the originating checkout session complete. Non-fatal.
-    if let Some(checkout_id) = parse_checkout_id_from_metadata(&data.metadata) {
-        if let Err(e) = env
+    if let Some(checkout_id) = parse_checkout_id_from_metadata(&data.metadata)
+        && let Err(e) = env
             .subscription_repo()
             .complete_checkout_session_by_id(checkout_id)
             .await
-        {
-            tracing::warn!(webhook_id, %checkout_id, error = %e,
+    {
+        tracing::warn!(webhook_id, %checkout_id, error = %e,
                 "Failed to mark checkout session complete — non-fatal");
-        }
     }
 
     Ok(())
@@ -605,15 +602,14 @@ where
 
     // Mark the associated checkout session as failed so ops can distinguish
     // abandoned/failed purchases from still-processing ones.
-    if let Some(checkout_id) = parse_checkout_id_from_metadata(&data.metadata) {
-        if let Err(e) = env
+    if let Some(checkout_id) = parse_checkout_id_from_metadata(&data.metadata)
+        && let Err(e) = env
             .subscription_repo()
             .fail_checkout_session_by_id(checkout_id)
             .await
-        {
-            tracing::warn!(webhook_id, %checkout_id, error = %e,
+    {
+        tracing::warn!(webhook_id, %checkout_id, error = %e,
                 "Failed to mark checkout session as failed — non-fatal");
-        }
     }
 
     Ok(())
@@ -706,16 +702,13 @@ fn parse_checkout_id_from_metadata(
 }
 
 fn tier_from_product_id<E: PaymentEnv>(env: &E, product_id: &str) -> Option<SubscriptionTier> {
-    for tier in [
+    [
         SubscriptionTier::Starter,
         SubscriptionTier::Pro,
         SubscriptionTier::Lifetime,
-    ] {
-        if env.product_id_for_tier(tier).as_deref() == Some(product_id) {
-            return Some(tier);
-        }
-    }
-    None
+    ]
+    .into_iter()
+    .find(|&tier| env.product_id_for_tier(tier).as_deref() == Some(product_id))
 }
 
 fn parse_user_id_from_metadata(
@@ -1328,8 +1321,7 @@ mod tests {
         let repo = MockWebhookRepo::new(sub, "sub_001");
         let env = MockWebhookEnv::new(repo.clone());
 
-        let event =
-            PaymentEvent::SubscriptionActive(sub_event_data("prod_unknown_xyz", "sub_001"));
+        let event = PaymentEvent::SubscriptionActive(sub_event_data("prod_unknown_xyz", "sub_001"));
         let result = process_webhook_event(&env, "wh_002", event).await;
 
         assert!(result.is_err(), "unknown product_id should return Err");
@@ -1420,8 +1412,7 @@ mod tests {
         let repo = MockWebhookRepo::new(sub, "");
         let env = MockWebhookEnv::new(repo.clone());
 
-        let event =
-            PaymentEvent::PaymentSucceeded(payment_succeeded_data(None, user_id, false));
+        let event = PaymentEvent::PaymentSucceeded(payment_succeeded_data(None, user_id, false));
         let result = process_webhook_event(&env, "wh_007", event).await;
 
         assert!(
@@ -1580,17 +1571,16 @@ mod tests {
             1,
             "drift should trigger an entitlement update"
         );
-        assert_eq!(
+        assert!(
             repo.last_cancel_at_period_end().unwrap(),
-            true,
             "cancel_at_period_end must be true so effective_tier() retains paid access until period_end"
         );
     }
 
     /// Cancelled subscription with a past period_end must set cancel_at_period_end=false.
     #[tokio::test]
-    async fn test_reconciliation_cancelled_without_future_period_end_sets_cancel_at_period_end_false(
-    ) {
+    async fn test_reconciliation_cancelled_without_future_period_end_sets_cancel_at_period_end_false()
+     {
         let user_id = Uuid::now_v7();
         let sub = test_subscription(user_id, SubscriptionTier::Pro);
         let mut repo = MockWebhookRepo::new(sub, "sub_test");
@@ -1611,9 +1601,8 @@ mod tests {
         let result = reconcile_subscription(&env, user_id).await;
         assert!(result.is_ok());
         assert_eq!(repo.atomic_calls(), 1);
-        assert_eq!(
-            repo.last_cancel_at_period_end().unwrap(),
-            false,
+        assert!(
+            !repo.last_cancel_at_period_end().unwrap(),
             "cancel_at_period_end should be false when the grace period has elapsed"
         );
     }

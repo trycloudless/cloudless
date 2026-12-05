@@ -27,8 +27,8 @@ use api_server::{
     },
     web::{self, RouterOptions},
 };
-use std::sync::Arc;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[tokio::main]

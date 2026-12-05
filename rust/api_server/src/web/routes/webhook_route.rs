@@ -8,10 +8,7 @@ use axum::{
     routing::post,
 };
 
-use crate::{
-    app_env::AppEnv,
-    core::subscription::payment_application,
-};
+use crate::{app_env::AppEnv, core::subscription::payment_application};
 
 /// Public routes — no JWT auth middleware.
 ///

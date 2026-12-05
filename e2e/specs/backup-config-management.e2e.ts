@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import {
   Headings,
   waitForHeading,
@@ -7,7 +8,7 @@ import {
 } from "../helpers/selectors";
 
 // Runs after settings.e2e.ts in the same session. App is already on Settings page.
-// Tests inline rename, two-step toggle, and cleanup policy editing on the backup config card.
+// Tests inline rename, the disable confirmation dialog, and cleanup policy editing on the backup config card.
 
 describe("Backup Config Management", () => {
   before(async () => {
@@ -51,37 +52,92 @@ describe("Backup Config Management", () => {
     }
   });
 
-  it("should toggle a backup config off then back on", async () => {
-    // First click on "Disable" starts the two-step confirm flow
+  it("should ask before disabling, and do nothing on Cancel", async () => {
+    // UX-SAFE-06b: "Disable" opens a confirmation dialog instead of acting at once.
     const disableBtn = await $("//button[normalize-space()='Disable']");
-    if (!(await disableBtn.isExisting())) return; // config already disabled — skip
-
+    await disableBtn.waitForClickable({ timeout: 10000 });
     await disableBtn.click();
-    await browser.pause(300);
 
-    // Second click confirms
-    const confirmDisableBtn = await $("//button[contains(normalize-space(),'Confirm Disable')]");
-    if (await confirmDisableBtn.isExisting()) {
-      await confirmDisableBtn.click();
-      await browser.pause(500);
+    const dialog = await $('[role="dialog"]');
+    await dialog.waitForDisplayed({ timeout: 5000 });
+    assert.ok((await dialog.getText()).includes("Disable this backup?"), "Disable dialog has the wrong title");
 
-      await browser.waitUntil(
-        async () => await hasText("Disabled"),
-        { timeout: 10000, timeoutMsg: "Config did not show Disabled badge after toggle" }
-      );
+    // Cancel closes the dialog and leaves the backup enabled.
+    await (await dialog.$("button=Cancel")).click();
+    await dialog.waitForExist({ reverse: true, timeout: 5000 });
+    assert.equal(await hasText("Disabled"), false, "Cancel must leave the backup enabled");
+  });
 
-      // Re-enable so subsequent tests aren't affected
-      const enableBtn = await $("//button[normalize-space()='Enable']");
-      if (await enableBtn.isExisting()) {
-        await enableBtn.click();
-        await browser.pause(300);
-        const confirmEnableBtn = await $("//button[contains(normalize-space(),'Confirm Enable')]");
-        if (await confirmEnableBtn.isExisting()) {
-          await confirmEnableBtn.click();
-          await browser.pause(500);
-        }
-      }
-    }
+  it("should disable after confirming, then re-enable", async () => {
+    const disableBtn = await $("//button[normalize-space()='Disable']");
+    await disableBtn.waitForClickable({ timeout: 10000 });
+    await disableBtn.click();
+
+    // Confirm in the dialog ("Disable backup").
+    const confirmBtn = await $('//*[@role="dialog"]//button[normalize-space()="Disable backup"]');
+    await confirmBtn.waitForClickable({ timeout: 5000 });
+    await confirmBtn.click();
+
+    await browser.waitUntil(
+      async () => await hasText("Disabled"),
+      { timeout: 10000, timeoutMsg: "Config did not show Disabled badge after confirming" }
+    );
+
+    // Enabling is immediate (no confirmation); re-enable so later tests run on an enabled config.
+    const enableBtn = await $("//button[normalize-space()='Enable']");
+    await enableBtn.waitForClickable({ timeout: 5000 });
+    await enableBtn.click();
+    await browser.waitUntil(
+      async () => (await $("//button[normalize-space()='Disable']")).isExisting(),
+      { timeout: 10000, timeoutMsg: "Config did not return to enabled after Enable" }
+    );
+  });
+
+  // UX-NAV-01: "Add Folder to Protect" lands on Settings > Backups with the
+  // add-folder wizard open, even when Settings was last left on another tab.
+  // The Files view shows that button only when no backup is active, so the
+  // config is disabled first and re-enabled at the end.
+  it("should open the add-folder wizard on the Backups tab from Files", async () => {
+    const disableBtn = await $("//button[normalize-space()='Disable']");
+    await disableBtn.waitForClickable({ timeout: 10000 });
+    await disableBtn.click();
+    const confirmBtn = await $('//*[@role="dialog"]//button[normalize-space()="Disable backup"]');
+    await confirmBtn.waitForClickable({ timeout: 5000 });
+    await confirmBtn.click();
+    await browser.waitUntil(async () => await hasText("Disabled"), {
+      timeout: 10000,
+      timeoutMsg: "Config did not show Disabled badge after confirming",
+    });
+
+    // Leave Settings on the Security tab.
+    await (await $('[role="tab"][id="settings-tab-security"]')).click();
+    await browser.waitUntil(
+      async () => (await (await $('[id="settings-tab-security"]')).getAttribute("aria-selected")) === "true",
+      { timeout: 5000, timeoutMsg: "Security tab was not selected" },
+    );
+
+    await navigateTo("Files");
+    const addFolder = await $('[data-testid="add-folder-to-protect"]');
+    await addFolder.waitForClickable({ timeout: 10000 });
+    await addFolder.click();
+
+    await waitForHeading(Headings.settings);
+    await browser.waitUntil(
+      async () => (await (await $('[id="settings-tab-system"]')).getAttribute("aria-selected")) === "true",
+      { timeout: 5000, timeoutMsg: "Add Folder to Protect did not select the Backups tab" },
+    );
+    await (await $('[data-testid="config-wizard"]')).waitForDisplayed({ timeout: 5000 });
+
+    // Close the wizard and re-enable the config for the next tests.
+    await clickButton("Cancel");
+    await (await $('[data-testid="config-wizard"]')).waitForExist({ reverse: true, timeout: 5000 });
+    const enableBtn = await $("//button[normalize-space()='Enable']");
+    await enableBtn.waitForClickable({ timeout: 5000 });
+    await enableBtn.click();
+    await browser.waitUntil(
+      async () => (await $("//button[normalize-space()='Disable']")).isExisting(),
+      { timeout: 10000, timeoutMsg: "Config did not return to enabled after Enable" },
+    );
   });
 
   it("should update the cleanup policy on a backup config", async () => {
@@ -107,6 +163,15 @@ describe("Backup Config Management", () => {
     await saveBtn.waitForClickable({ timeout: 5000 });
     await saveBtn.click();
     await browser.pause(500);
+
+    // Turning cleanup on (or shortening it) asks for confirmation first, naming the
+    // folder whose local copies will be deleted. Raising the delay saves directly.
+    const confirmBtn = await $("button=Confirm cleanup");
+    if (await confirmBtn.isExisting()) {
+      await confirmBtn.waitForClickable({ timeout: 5000 });
+      await confirmBtn.click();
+      await browser.pause(500);
+    }
 
     await browser.waitUntil(
       async () => (await hasText("7 days")) || (await hasText("Delete after")),

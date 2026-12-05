@@ -1,13 +1,16 @@
+use super::backup_outcome_panel::{
+    BackupOutcomePanel, CancelBackupButton, PanelState, panel_state, start_backup,
+};
 use crate::components::common::{
-    file_basename, format_local_datetime, format_local_datetime_sec, tauri_invoke,
-    tauri_invoke_no_args, tauri_invoke_with_args,
+    file_basename, format_local_datetime, format_local_datetime_compact, format_local_datetime_sec,
+    tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args,
 };
 use crate::state::*;
 use api_types::backup_config::DecryptedBackupConfigWithRemoteStorage;
 use api_types::backup_job::{
     BackupJobSummary, DecryptedBackupJobDetail, DecryptedBackupJobDetailResponse,
-    GetBackupJobDetailRequest, GetResumableBackupJobRequest, GetResumableBackupJobResponse,
-    ListBackupJobsRequest, ListBackupJobsResponse, display_file_status, display_job_status,
+    GetBackupJobDetailRequest, ListBackupJobsRequest, ListBackupJobsResponse, display_file_status,
+    display_job_status,
 };
 use api_types::file_filter::is_system_file;
 use api_types::remote_storage::RemoteStorageType;
@@ -17,14 +20,10 @@ use api_types::restore_job::{
 };
 use leptos::prelude::*;
 use serde::Serialize;
+use shared_ui::display::{ErrorAlert, LoadError};
 use uuid::Uuid;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
-
-#[derive(Debug, Clone, Serialize)]
-struct StartBackupRequest {
-    pub config_id: Uuid,
-}
 
 #[derive(Debug, Clone, Serialize)]
 struct OpenRestoredFileArgs {
@@ -205,28 +204,41 @@ pub fn BackupView(#[prop(default = "backups")] initial_tab: &'static str) -> imp
 
     let configs: RwSignal<Vec<DecryptedBackupConfigWithRemoteStorage>> = RwSignal::new(Vec::new());
     let loading: RwSignal<bool> = RwSignal::new(true);
+    // Set when the config load fails, so the tab shows the error with Retry instead
+    // of "No folders are being protected yet".
+    let load_error: RwSignal<Option<String>> = RwSignal::new(None);
 
-    // Fetch all backup configs for the user
+    // Fetch all backup configs for the user (on unlock and on Retry).
+    let load_configs = move || {
+        loading.set(true);
+        load_error.set(None);
+        spawn_local(async move {
+            let result = tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
+                "list_all_backup_configs",
+            )
+            .await;
+            match LoadState::from_result(result.map_err(|e| {
+                leptos::logging::warn!("BackupView: failed to load configs: {}", e);
+                format!("Couldn't load your backups. {}", e.user_message())
+            })) {
+                LoadState::Ready(resp) => {
+                    let _ = configs.try_set(resp);
+                }
+                LoadState::Failed(message) => {
+                    let _ = load_error.try_set(Some(message));
+                }
+                LoadState::Loading => {}
+            }
+            let _ = loading.try_set(false);
+        });
+    };
     Effect::new(move || {
         if !is_unlocked.get() {
             return;
         }
-        spawn_local(async move {
-            match tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
-                "list_all_backup_configs",
-            )
-            .await
-            {
-                Ok(resp) => {
-                    configs.set(resp);
-                }
-                Err(e) => {
-                    leptos::logging::warn!("BackupView: failed to load configs: {}", e);
-                }
-            }
-            loading.set(false);
-        });
+        load_configs();
     });
+    let retry_configs = Callback::new(move |_: ()| load_configs());
 
     let tabs = vec![("backups", "Backups"), ("reports", "Reports")];
 
@@ -256,7 +268,7 @@ pub fn BackupView(#[prop(default = "backups")] initial_tab: &'static str) -> imp
             // Tab content
             {move || match active_tab.get() {
                 "reports" => view! { <ReportsTab configs=configs /> }.into_any(),
-                _ => view! { <BackupsTab configs=configs loading=loading session=session /> }.into_any(),
+                _ => view! { <BackupsTab configs=configs loading=loading load_error=load_error on_retry=retry_configs session=session /> }.into_any(),
             }}
         </div>
     }
@@ -268,22 +280,20 @@ pub fn BackupView(#[prop(default = "backups")] initial_tab: &'static str) -> imp
 fn BackupsTab(
     configs: RwSignal<Vec<DecryptedBackupConfigWithRemoteStorage>>,
     loading: RwSignal<bool>,
+    /// Why the config load failed, if it did.
+    load_error: RwSignal<Option<String>>,
+    /// Reload the configs after a failure.
+    on_retry: Callback<()>,
     session: ReadSignal<SessionInfo>,
 ) -> impl IntoView {
     let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
-    let (backup_progress, _) = use_context::<BackupProgressSignal>().unwrap();
+    // UX-NAV-01: "Add folder" goes to Settings > Backups with the wizard open.
+    let add_folder = AddFolderNav::from_context();
 
     view! {
         <div>
-            // Show backup progress panel while running or just completed
-            {move || {
-                let bp = backup_progress.get();
-                if bp.is_running || bp.phase == "Completed" {
-                    view! { <BackupProgressPanel /> }.into_any()
-                } else {
-                    ().into_any()
-                }
-            }}
+            // Live progress while running; the result panel after it ends (until dismissed).
+            <BackupProgressPanel />
 
             // Config cards — show ALL configs (active + disabled)
             {move || {
@@ -306,14 +316,20 @@ fn BackupsTab(
                     }.into_any();
                 }
 
+                if let Some(message) = load_error.get() {
+                    return view! { <LoadError message=message on_retry=on_retry /> }.into_any();
+                }
+
                 let mut cfgs = configs.get();
                 if cfgs.is_empty() {
                     return view! {
                         <div class="glass bg-surface border border-border rounded-2xl p-6 md:p-8 flex flex-col items-center gap-4">
                             <p class="text-text-secondary">"No folders are being protected yet."</p>
                             <button
+                                type="button"
+                                data-testid="add-folder-to-protect"
                                 class="px-4 py-2 bg-primary text-white rounded-lg text-sm font-medium hover:bg-primary-light transition-colors"
-                                on:click=move |_| set_phase.set(AppPhase::Main(MainView::Settings))
+                                on:click=move |_| go_to_add_folder(add_folder, set_phase)
                             >
                                 "Add Folder to Protect"
                             </button>
@@ -418,6 +434,8 @@ fn BackupJobsList(
     let (total_count, set_total_count) = signal(0i64);
     let (page, set_page) = signal(1i64);
     let (loading, set_loading) = signal(true);
+    // Why the list failed to load, shown with Retry instead of "No jobs found".
+    let load_error: RwSignal<Option<String>> = RwSignal::new(None);
     let search_query: RwSignal<String> = RwSignal::new(String::new());
     let status_filter: RwSignal<ReportStatusFilter> = RwSignal::new(ReportStatusFilter::All);
     let (backup_progress, _) = use_context::<BackupProgressSignal>().unwrap();
@@ -426,6 +444,7 @@ fn BackupJobsList(
 
     let fetch_jobs = move || {
         set_loading.set(true);
+        load_error.set(None);
         let current_page = page.get_untracked();
         spawn_local(async move {
             let req = ListBackupJobsRequest {
@@ -439,7 +458,13 @@ fn BackupJobsList(
                     set_jobs.set(resp.jobs);
                     set_total_count.set(resp.total_count);
                 }
-                Err(e) => leptos::logging::warn!("Failed to list backup jobs: {}", e),
+                Err(e) => {
+                    leptos::logging::warn!("Failed to list backup jobs: {}", e);
+                    let _ = load_error.try_set(Some(format!(
+                        "Couldn't load your backup reports. {}",
+                        e.user_message()
+                    )));
+                }
             }
             set_loading.set(false);
         });
@@ -477,6 +502,12 @@ fn BackupJobsList(
                     }.into_any();
                 }
 
+                if let Some(message) = load_error.get() {
+                    return view! {
+                        <LoadError message=message on_retry=Callback::new(move |_| fetch_jobs()) />
+                    }.into_any();
+                }
+
                 let job_list = jobs.get();
                 if job_list.is_empty() {
                     return view! {
@@ -510,14 +541,17 @@ fn BackupJobsList(
                                     <line x1="21" y1="21" x2="16.65" y2="16.65" />
                                 </svg>
                                 <input
-                                    type="text"
-                                    class="w-full bg-input border border-border rounded-lg pl-9 pr-8 py-2 text-sm focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary-tint transition-all"
-                                    placeholder="Search backup reports..."
+                                    type="search"
+                                    aria-label="Search this page"
+                                    class="w-full bg-input border border-border rounded-lg pl-9 pr-8 py-2 text-sm focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
+                                    placeholder="Search this page"
                                     prop:value=move || search_query.get()
                                     on:input=move |ev| search_query.set(event_target_value(&ev))
                                 />
                                 {move || (!search_query.get().is_empty()).then(|| view! {
                                     <button
+                                        type="button"
+                                        aria-label="Clear search"
                                         class="absolute right-2 top-1/2 -translate-y-1/2 w-5 h-5 flex items-center justify-center rounded-full text-text-secondary hover:text-text-primary hover:bg-bg transition-colors"
                                         on:click=move |_| search_query.set(String::new())
                                     >
@@ -575,7 +609,8 @@ fn BackupJobsList(
                                             "completed_with_errors" => "bg-warning-tint text-warning",
                                             _ => "bg-warning-tint text-warning",
                                         };
-                                        let started = format_local_datetime(&job.started_at);
+                                        let started = format_local_datetime_compact(&job.started_at);
+                                        let started_full = format_local_datetime(&job.started_at);
                                         let display_total_files = if is_running { bp.total_files } else { job.total_files as usize };
                                         let display_uploaded_bytes = if is_running { bp.uploaded_bytes } else { job.uploaded_bytes as u64 };
                                         let savings = if is_running {
@@ -585,26 +620,31 @@ fn BackupJobsList(
                                         };
                                         let duration = report_duration_label(job.started_at, job.completed_at);
                                         view! {
-                                            <tr
-                                                data-testid="backup-report-row"
-                                                class="border-b border-border-alpha hover:bg-bg/30 cursor-pointer transition-colors"
-                                                on:click=move |_| on_select.run(job_id)
-                                            >
-                                                <td class="p-2 whitespace-nowrap overflow-hidden">
-                                                    <span class={format!("px-2 py-0.5 rounded-full text-xs font-medium {}", status_class)}>
+                                            <tr class="border-b border-border-alpha hover:bg-bg/30 transition-colors">
+                                                <td class="p-2">
+                                                    <span class={format!("inline-block px-2 py-0.5 rounded-full text-xs font-medium {}", status_class)}>
                                                         {display_job_status(job.status.as_str())}
                                                     </span>
                                                 </td>
                                                 <td class="p-2 min-w-0">
-                                                    <div class="font-medium truncate">{identity.display_name}</div>
+                                                    // UX-A11Y-02: the report opens from a real button
+                                                    // (focusable, Enter/Space), not a clickable row.
+                                                    <button
+                                                        type="button"
+                                                        data-testid="backup-report-row"
+                                                        class="block w-full text-left font-medium truncate hover:text-primary-light focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded"
+                                                        on:click=move |_| on_select.run(job_id)
+                                                    >
+                                                        {identity.display_name}
+                                                    </button>
                                                     <div class="text-xs text-text-secondary truncate" title={identity.source_directory.clone()}>
                                                         {format!("{} -> {}", short_path(&identity.source_directory), identity.storage_label)}
                                                     </div>
                                                 </td>
-                                                <td class="p-2 whitespace-nowrap">{started}</td>
+                                                <td class="p-2 whitespace-nowrap" title=started_full>{started}</td>
                                                 <td class="p-2 text-right whitespace-nowrap">{display_total_files}</td>
                                                 <td class="p-2 text-right whitespace-nowrap">{format_bytes(display_uploaded_bytes)}</td>
-                                                <td class="p-2 text-right whitespace-nowrap text-green-400">{savings}</td>
+                                                <td class="p-2 text-right whitespace-nowrap text-success">{savings}</td>
                                                 <td class="hidden lg:table-cell p-2 text-right whitespace-nowrap">{duration}</td>
                                                 <td class="hidden xl:table-cell p-2 text-right whitespace-nowrap text-text-secondary">{short_job_id(job.id)}</td>
                                             </tr>
@@ -650,7 +690,7 @@ fn BackupJobsList(
                                         <div class="flex items-center flex-wrap gap-x-3 gap-y-1 text-xs text-text-secondary mt-1.5">
                                             <span>{format!("{} files", display_total_files)}</span>
                                             <span>{format!("{} stored", format_bytes(display_uploaded_bytes))}</span>
-                                            <span class="text-green-400">{savings}</span>
+                                            <span class="text-success">{savings}</span>
                                             <span>{format!("Job {}", short_job_id(job.id))}</span>
                                         </div>
                                     </button>
@@ -729,10 +769,10 @@ fn file_parent_dir(path: &str) -> String {
         let parent = parts[1];
         // Abbreviate home prefix
         for prefix in &["/Users/", "/home/"] {
-            if let Some(rest) = parent.strip_prefix(prefix) {
-                if let Some(slash) = rest.find('/') {
-                    return format!("~/…/{}", rest[slash + 1..].rsplit('/').next().unwrap_or(""));
-                }
+            if let Some(rest) = parent.strip_prefix(prefix)
+                && let Some(slash) = rest.find('/')
+            {
+                return format!("~/…/{}", rest[slash + 1..].rsplit('/').next().unwrap_or(""));
             }
         }
         // Fallback: just show the last directory component
@@ -750,10 +790,11 @@ fn BackupJobDetailView<F: Fn() + 'static>(
 ) -> impl IntoView {
     let (detail, set_detail) = signal(Option::<DecryptedBackupJobDetail>::None);
     let (loading, set_loading) = signal(true);
+    // Why the detail failed to load; shown instead of "Job not found."
+    let load_error: RwSignal<Option<String>> = RwSignal::new(None);
     let show_system = RwSignal::new(false);
     let file_status_filter = RwSignal::new(FileStatusFilter::All);
     let (backup_progress, _) = use_context::<BackupProgressSignal>().unwrap();
-    let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
 
     // Fetch job detail on mount and refresh every 5 s while the job is running.
     // This keeps the file table up to date without requiring per-file event tracking.
@@ -784,19 +825,36 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                     // Without this guard, a job stuck in "running" state (e.g. after the
                     // app was force-killed) causes infinite polling on every open.
                     if still_running && backup_progress.get_untracked().is_running {
-                        let window = web_sys::window().unwrap();
-                        let cb = wasm_bindgen::closure::Closure::once(move || {
-                            refresh_tick.update(|n| *n += 1);
-                        });
-                        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                            cb.as_ref().unchecked_ref(),
-                            5_000,
-                        );
-                        cb.forget();
+                        // No window means no poll; log it instead of panicking (UX-CODE-01).
+                        if let Some(window) = web_sys::window() {
+                            let cb = wasm_bindgen::closure::Closure::once(move || {
+                                refresh_tick.update(|n| *n += 1);
+                            });
+                            if window
+                                .set_timeout_with_callback_and_timeout_and_arguments_0(
+                                    cb.as_ref().unchecked_ref(),
+                                    5_000,
+                                )
+                                .is_err()
+                            {
+                                leptos::logging::error!(
+                                    "backup report: couldn't schedule the next refresh"
+                                );
+                            }
+                            cb.forget();
+                        } else {
+                            leptos::logging::error!(
+                                "backup report: no window, progress won't refresh"
+                            );
+                        }
                     }
                 }
                 Err(e) => {
                     leptos::logging::warn!("Failed to get job detail: {}", e);
+                    let _ = load_error.try_set(Some(format!(
+                        "Couldn't load this report. {}",
+                        e.user_message()
+                    )));
                     if tick == 0 {
                         set_loading.set(false);
                     }
@@ -820,14 +878,14 @@ fn BackupJobDetailView<F: Fn() + 'static>(
         let bp = backup_progress.get();
         let previously_running = backup_was_running.get_value();
         backup_was_running.set_value(bp.is_running);
-        if previously_running && !bp.is_running {
-            if detail
+        if previously_running
+            && !bp.is_running
+            && detail
                 .get_untracked()
                 .map(|j| matches!(j.status.as_str(), "in_progress" | "running" | "queued"))
                 .unwrap_or(false)
-            {
-                refresh_tick.update(|n| *n += 1);
-            }
+        {
+            refresh_tick.update(|n| *n += 1);
         }
     });
 
@@ -860,9 +918,12 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                 }
 
                 match detail.get() {
-                    None => view! {
-                        <div class="text-text-secondary text-sm">"Job not found."</div>
-                    }.into_any(),
+                    None => match load_error.get() {
+                        Some(message) => view! { <ErrorAlert message=message /> }.into_any(),
+                        None => view! {
+                            <div class="text-text-secondary text-sm">"Job not found."</div>
+                        }.into_any(),
+                    },
                     Some(job) => {
                         let status_class = match job.status.as_str() {
                             "completed" => "bg-success-tint text-success",
@@ -874,7 +935,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                         let completed_label = if is_running {
                             "In progress".to_string()
                         } else {
-                            job.completed_at.as_ref().map(|t| format_local_datetime_sec(t)).unwrap_or_else(|| "—".to_string())
+                            job.completed_at.as_ref().map(format_local_datetime_sec).unwrap_or_else(|| "—".to_string())
                         };
                         let total_files_succeeded = job.total_files_succeeded;
                         let total_files_failed = job.total_files_failed;
@@ -905,8 +966,6 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                         let job_short_id = short_job_id(job.id);
                         let device_short_label = short_device_label(&identity.device_label);
 
-                        let is_interrupted = job.status == "interrupted";
-
                         view! {
                             <div>
                                 <div class="mb-5">
@@ -933,18 +992,10 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                         <span class={format!("px-2.5 py-1 rounded-full text-xs font-medium {}", status_class)}>
                                             {display_job_status(job.status.as_str())}
                                         </span>
-                                        {job.error_message.clone().map(|e| view! {
-                                            <span class="text-sm text-red-400">{e}</span>
-                                        })}
-                                        {is_interrupted.then(|| view! {
-                                            <button
-                                                class="ml-auto text-xs font-medium px-3 py-1.5 rounded-lg bg-warning-tint text-warning border border-warning-border hover:bg-warning/10 transition-colors"
-                                                on:click=move |_| set_phase.set(AppPhase::Main(MainView::Backup))
-                                            >
-                                                "Resume Backup"
-                                            </button>
-                                        })}
                                     </div>
+                                    {job.error_message.clone().map(|raw| view! {
+                                        <ReportErrorNote kind=ReportKind::Backup status=job.status.clone() raw=raw />
+                                    })}
 
                                     // Default KPIs — simple and user-facing
                                     <div class="grid grid-cols-2 md:grid-cols-3 gap-4 text-sm">
@@ -1002,7 +1053,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                         </div>
                                         <div>
                                             <div class="text-text-secondary text-xs mb-1">"Storage saved"</div>
-                                            <div class="text-green-400">{move || if is_live.get() {
+                                            <div class="text-success">{move || if is_live.get() {
                                                 let bp = backup_progress.get();
                                                 if bp.completed_original_bytes > 0 {
                                                     let saved = bp.completed_original_bytes.saturating_sub(bp.uploaded_bytes);
@@ -1036,7 +1087,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                         {if has_dedup { view! {
                                             <div class="mt-3 text-sm">
                                                 <div class="text-text-secondary text-xs mb-1">"Skipped (already stored)"</div>
-                                                <div class="text-green-400">{move || if is_live.get() {
+                                                <div class="text-success">{move || if is_live.get() {
                                                     format_bytes(backup_progress.get().deduplicated_bytes)
                                                 } else {
                                                     skipped_label.clone()
@@ -1124,9 +1175,9 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                                     <tbody>
                                                         {files.iter().map(|f| {
                                                             let file_status_class = match f.status.as_str() {
-                                                                "completed" => "text-green-400",
-                                                                "failed" => "text-red-400",
-                                                                _ => "text-yellow-400",
+                                                                "completed" => "text-success",
+                                                                "failed" => "text-error",
+                                                                _ => "text-warning",
                                                             };
                                                             let row_class = if f.status == "failed" {
                                                                 "border-b border-border-alpha bg-error-tint/20"
@@ -1145,7 +1196,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                                                     </td>
                                                                     <td class="p-3 text-right whitespace-nowrap">{format_bytes(f.original_size as u64)}</td>
                                                                     <td class="p-3 text-right whitespace-nowrap">{format_bytes(f.uploaded_size as u64)}</td>
-                                                                    <td class="p-3 text-right whitespace-nowrap text-green-400">{format_bytes((f.original_size - f.uploaded_size).max(0) as u64)}</td>
+                                                                    <td class="p-3 text-right whitespace-nowrap text-success">{format_bytes((f.original_size - f.uploaded_size).max(0) as u64)}</td>
                                                                     <td class="p-3 text-right whitespace-nowrap" title="Reused from store / total chunks">
                                                                         {format!("{}/{}", f.deduplicated_chunks, f.total_chunks)}
                                                                     </td>
@@ -1163,9 +1214,9 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                             <div class="md:hidden divide-y divide-border-alpha">
                                                 {files.into_iter().map(|f| {
                                                     let file_status_class = match f.status.as_str() {
-                                                        "completed" => "text-green-400",
-                                                        "failed" => "text-red-400",
-                                                        _ => "text-yellow-400",
+                                                        "completed" => "text-success",
+                                                        "failed" => "text-error",
+                                                        _ => "text-warning",
                                                     };
                                                     let basename = file_basename(&f.file_path);
                                                     let parent = file_parent_dir(&f.file_path);
@@ -1180,7 +1231,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                                                     {display_file_status(f.status.as_str())}
                                                                 </span>
                                                                 <span>{format!("{} → {}", format_bytes(f.original_size as u64), format_bytes(f.uploaded_size as u64))}</span>
-                                                                <span class="text-green-400">{format!("saved {}", format_bytes((f.original_size - f.uploaded_size).max(0) as u64))}</span>
+                                                                <span class="text-success">{format!("saved {}", format_bytes((f.original_size - f.uploaded_size).max(0) as u64))}</span>
                                                                 <span>{format!("{} reused / {} chunks", f.deduplicated_chunks, f.total_chunks)}</span>
                                                             </div>
                                                         </div>
@@ -1203,33 +1254,16 @@ fn BackupJobDetailView<F: Fn() + 'static>(
 
 #[component]
 fn BackupProgressPanel() -> impl IntoView {
-    let (backup_progress, _) = use_context::<BackupProgressSignal>().unwrap();
+    let Some((backup_progress, _)) = use_context::<BackupProgressSignal>() else {
+        leptos::logging::error!("BackupProgressPanel rendered without BackupProgressSignal");
+        return ().into_any();
+    };
 
-    move || {
+    (move || {
         let bp = backup_progress.get();
-        if !bp.is_running && bp.phase != "Completed" {
-            return ().into_any();
-        }
-
-        // Completed with zero files — show a clean "up to date" message instead
-        // of an empty progress bar with 0/0 stats
-        if !bp.is_running && bp.phase == "Completed" && bp.total_files == 0 {
-            return view! {
-                <div class="glass bg-surface border border-border rounded-2xl p-4 md:p-6 mb-6">
-                    <div class="flex items-center gap-3">
-                        <div class="w-10 h-10 rounded-xl bg-success-tint flex items-center justify-center flex-shrink-0">
-                            <svg class="w-5 h-5 text-success" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                <path d="M22 11.08V12a10 10 0 11-5.93-9.14"/>
-                                <polyline points="22 4 12 14.01 9 11.01"/>
-                            </svg>
-                        </div>
-                        <div>
-                            <span class="font-semibold">"All files are up to date"</span>
-                            <p class="text-xs text-text-secondary">"No new or modified files found since the last backup."</p>
-                        </div>
-                    </div>
-                </div>
-            }.into_any();
+        // Anything but a running backup is the result panel's job (or nothing).
+        if panel_state(&bp) != PanelState::Running {
+            return view! { <BackupOutcomePanel /> }.into_any();
         }
 
         let overall_pct = if bp.total_files > 0 {
@@ -1248,8 +1282,9 @@ fn BackupProgressPanel() -> impl IntoView {
 
         view! {
             <div class="glass bg-surface border border-border rounded-2xl p-4 md:p-6 mb-6">
-                <div class="flex items-center justify-between mb-3">
-                    <span class="font-semibold">{bp.phase.clone()}</span>
+                <div class="flex items-center justify-between gap-3 mb-3">
+                    <span role="status" class="font-semibold">{bp.phase.clone()}</span>
+                    <CancelBackupButton />
                 </div>
 
                 // Overall progress with file count caption
@@ -1257,12 +1292,7 @@ fn BackupProgressPanel() -> impl IntoView {
                     <div class="text-xs text-text-secondary mb-1">
                         {format!("Encrypting and uploading {} of {} files", bp.completed_files, bp.total_files)}
                     </div>
-                    <div class="h-3 bg-input border border-border rounded-full overflow-hidden" aria-label={format!("{}% complete", overall_pct as u32)}>
-                        <div
-                            class="h-full bg-gradient-to-r from-accent to-accent-light rounded-full progress-glow transition-all duration-500"
-                            style:width=format!("{}%", overall_pct)
-                        ></div>
-                    </div>
+                    <shared_ui::display::ProgressBar value=overall_pct label="Backup progress" />
                 </div>
 
                 // Current file progress — show basename, full path on hover
@@ -1275,12 +1305,7 @@ fn BackupProgressPanel() -> impl IntoView {
                             >
                                 {current_file_basename}
                             </div>
-                            <div class="h-2 bg-input border border-border rounded-full overflow-hidden">
-                                <div
-                                    class="h-full bg-primary-light rounded-full transition-all duration-300"
-                                    style:width=format!("{}%", file_pct)
-                                ></div>
-                            </div>
+                            <shared_ui::display::ProgressBar value=file_pct label="Current file progress" height_class="h-2" fill_class="bg-primary-light transition-all duration-300" />
                         </div>
                     }.into_any()
                 } else {
@@ -1295,7 +1320,8 @@ fn BackupProgressPanel() -> impl IntoView {
             </div>
         }
         .into_any()
-    }
+    })
+    .into_any()
 }
 
 // ── Backup Config Card (Job Card) ──────────────────────────────────
@@ -1329,7 +1355,6 @@ fn BackupConfigCard(
     let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
     let (error, set_error) = signal(Option::<String>::None);
     let (btn_loading, set_btn_loading) = signal(false);
-    let (has_interrupted_job, set_has_interrupted_job) = signal(false);
 
     let config_id = config.config_id;
     let display_name = config.display_name.clone();
@@ -1342,66 +1367,16 @@ fn BackupConfigCard(
         .clone()
         .unwrap_or_else(|| "Unknown device".to_string());
 
-    // On mount, check for a running job for this config.
-    let is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
-    if is_current_device && is_active {
-        Effect::new(move || {
-            if !is_unlocked.get() {
-                return;
-            }
-            spawn_local(async move {
-                let req = GetResumableBackupJobRequest {
-                    backup_config_id: config_id,
-                };
-                if let Ok(resp) = tauri_invoke::<_, GetResumableBackupJobResponse>(
-                    "get_resumable_job_for_config",
-                    "request",
-                    req,
-                )
-                .await
-                {
-                    if resp
-                        .job
-                        .as_ref()
-                        .map_or(false, |j| j.job.status == "interrupted")
-                    {
-                        let _ = set_has_interrupted_job.try_set(true);
-                    }
-                }
-            });
-        });
-    }
-
     let on_start = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
         set_btn_loading.set(true);
         set_error.set(None);
-
-        let req = StartBackupRequest { config_id };
-
         spawn_local(async move {
-            match tauri_invoke::<_, ()>("start_backup_command", "request", req).await {
-                Ok(_) => {
-                    set_backup_progress.update(|bp| {
-                        bp.is_running = true;
-                        bp.active_config_id = Some(config_id);
-                        bp.phase = "Starting...".to_string();
-                        bp.total_files = 0;
-                        bp.total_bytes = 0;
-                        bp.completed_files = 0;
-                        bp.failed_files = 0;
-                        bp.uploaded_bytes = 0;
-                        bp.deduplicated_bytes = 0;
-                        bp.completed_bytes = 0;
-                        bp.completed_original_bytes = 0;
-                        bp.current_file = String::new();
-                        bp.current_file_size = 0;
-                        bp.current_file_uploaded = 0;
-                    });
-                }
-                Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
-                }
+            if let Err(e) = start_backup(config_id, set_backup_progress).await {
+                let _ = set_error.try_set(Some(format!(
+                    "Couldn't start the backup. {}",
+                    e.user_message()
+                )));
             }
             let _ = set_btn_loading.try_set(false);
         });
@@ -1412,12 +1387,6 @@ fn BackupConfigCard(
 
     view! {
         <div class={format!("glass bg-elevation-1 border border-elevation-1-border shadow-elevation-1 rounded-2xl p-4 md:p-5 hover-lift {}", card_opacity)}>
-            // Interrupted job warning strip
-            {move || has_interrupted_job.get().then(|| view! {
-                <div class="flex items-center gap-2 mb-3 px-3 py-2 rounded-xl bg-warning-tint border border-warning-border text-warning text-xs font-medium">
-                    <span>"Last backup was interrupted"</span>
-                </div>
-            })}
             // Header row: icon, name, status badge
             <div class="flex items-start gap-3">
                 // Storage type icon
@@ -1472,7 +1441,7 @@ fn BackupConfigCard(
                     view! {
                         <div>
                             {move || error.get().map(|e| view! {
-                                <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm mb-2">{e}</div>
+                                <ErrorAlert message=e class="mb-2" />
                             })}
                             <form on:submit=on_start class="inline">
                                 {move || {
@@ -1506,8 +1475,6 @@ fn BackupConfigCard(
                                                 {move || {
                                                     if btn_loading.try_get().unwrap_or(false) {
                                                         "Starting..."
-                                                    } else if has_interrupted_job.get() {
-                                                        "Resume"
                                                     } else {
                                                         "Run Now"
                                                     }
@@ -1552,6 +1519,8 @@ fn RestoreJobsList(
     let (total_count, set_total_count) = signal(0i64);
     let (page, set_page) = signal(1i64);
     let (loading, set_loading) = signal(true);
+    // Why the list failed to load, shown with Retry instead of "No jobs found".
+    let load_error: RwSignal<Option<String>> = RwSignal::new(None);
     let search_query: RwSignal<String> = RwSignal::new(String::new());
     let status_filter: RwSignal<ReportStatusFilter> = RwSignal::new(ReportStatusFilter::All);
     let is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
@@ -1559,6 +1528,7 @@ fn RestoreJobsList(
 
     let fetch_jobs = move || {
         set_loading.set(true);
+        load_error.set(None);
         let current_page = page.get_untracked();
         spawn_local(async move {
             let req = ListRestoreJobsRequest {
@@ -1572,7 +1542,13 @@ fn RestoreJobsList(
                     set_jobs.set(resp.jobs);
                     set_total_count.set(resp.total_count);
                 }
-                Err(e) => leptos::logging::warn!("Failed to list restore jobs: {}", e),
+                Err(e) => {
+                    leptos::logging::warn!("Failed to list restore jobs: {}", e);
+                    let _ = load_error.try_set(Some(format!(
+                        "Couldn't load your restore reports. {}",
+                        e.user_message()
+                    )));
+                }
             }
             set_loading.set(false);
         });
@@ -1609,6 +1585,12 @@ fn RestoreJobsList(
                     }.into_any();
                 }
 
+                if let Some(message) = load_error.get() {
+                    return view! {
+                        <LoadError message=message on_retry=Callback::new(move |_| fetch_jobs()) />
+                    }.into_any();
+                }
+
                 let job_list = jobs.get();
                 if job_list.is_empty() {
                     return view! {
@@ -1641,14 +1623,17 @@ fn RestoreJobsList(
                                     <line x1="21" y1="21" x2="16.65" y2="16.65" />
                                 </svg>
                                 <input
-                                    type="text"
-                                    class="w-full bg-input border border-border rounded-lg pl-9 pr-8 py-2 text-sm focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary-tint transition-all"
-                                    placeholder="Search restore reports..."
+                                    type="search"
+                                    aria-label="Search this page"
+                                    class="w-full bg-input border border-border rounded-lg pl-9 pr-8 py-2 text-sm focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
+                                    placeholder="Search this page"
                                     prop:value=move || search_query.get()
                                     on:input=move |ev| search_query.set(event_target_value(&ev))
                                 />
                                 {move || (!search_query.get().is_empty()).then(|| view! {
                                     <button
+                                        type="button"
+                                        aria-label="Clear search"
                                         class="absolute right-2 top-1/2 -translate-y-1/2 w-5 h-5 flex items-center justify-center rounded-full text-text-secondary hover:text-text-primary hover:bg-bg transition-colors"
                                         on:click=move |_| search_query.set(String::new())
                                     >
@@ -1704,26 +1689,32 @@ fn RestoreJobsList(
                                             "completed_with_errors" => "bg-warning-tint text-warning",
                                             _ => "bg-warning-tint text-warning",
                                         };
-                                        let started = format_local_datetime(&job.started_at);
+                                        let started = format_local_datetime_compact(&job.started_at);
+                                        let started_full = format_local_datetime(&job.started_at);
                                         let duration = report_duration_label(job.started_at, job.completed_at);
                                         view! {
-                                            <tr
-                                                data-testid="restore-report-row"
-                                                class="border-b border-border-alpha hover:bg-bg/30 cursor-pointer transition-colors"
-                                                on:click=move |_| on_select.run(job_id)
-                                            >
-                                                <td class="p-2 whitespace-nowrap overflow-hidden">
-                                                    <span class={format!("px-2 py-0.5 rounded-full text-xs font-medium {}", status_class)}>
+                                            <tr class="border-b border-border-alpha hover:bg-bg/30 transition-colors">
+                                                <td class="p-2">
+                                                    <span class={format!("inline-block px-2 py-0.5 rounded-full text-xs font-medium {}", status_class)}>
                                                         {display_job_status(job.status.as_str())}
                                                     </span>
                                                 </td>
                                                 <td class="p-2 min-w-0">
-                                                    <div class="font-medium truncate">{identity.display_name}</div>
+                                                    // UX-A11Y-02: the report opens from a real button
+                                                    // (focusable, Enter/Space), not a clickable row.
+                                                    <button
+                                                        type="button"
+                                                        data-testid="restore-report-row"
+                                                        class="block w-full text-left font-medium truncate hover:text-primary-light focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded"
+                                                        on:click=move |_| on_select.run(job_id)
+                                                    >
+                                                        {identity.display_name}
+                                                    </button>
                                                     <div class="text-xs text-text-secondary truncate" title={identity.source_directory.clone()}>
                                                         {format!("{} -> {}", short_path(&identity.source_directory), identity.storage_label)}
                                                     </div>
                                                 </td>
-                                                <td class="p-2 whitespace-nowrap">{started}</td>
+                                                <td class="p-2 whitespace-nowrap" title=started_full>{started}</td>
                                                 <td class="p-2 text-right whitespace-nowrap">{job.total_files}</td>
                                                 <td class="p-2 text-right whitespace-nowrap">{format_bytes(job.restored_bytes as u64)}</td>
                                                 <td class="hidden lg:table-cell p-2 text-right whitespace-nowrap">{duration}</td>
@@ -1832,6 +1823,8 @@ fn RestoreJobDetailView<F: Fn() + 'static>(
 ) -> impl IntoView {
     let (detail, set_detail) = signal(Option::<DecryptedRestoreJobDetail>::None);
     let (loading, set_loading) = signal(true);
+    // Why the detail failed to load; shown instead of "Job not found."
+    let load_error: RwSignal<Option<String>> = RwSignal::new(None);
     let show_system = RwSignal::new(false);
     let is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
 
@@ -1849,7 +1842,13 @@ fn RestoreJobDetailView<F: Fn() + 'static>(
             .await
             {
                 Ok(resp) => set_detail.set(Some(resp.job)),
-                Err(e) => leptos::logging::warn!("Failed to get restore job detail: {}", e),
+                Err(e) => {
+                    leptos::logging::warn!("Failed to get restore job detail: {}", e);
+                    let _ = load_error.try_set(Some(format!(
+                        "Couldn't load this report. {}",
+                        e.user_message()
+                    )));
+                }
             }
             set_loading.set(false);
         });
@@ -1875,9 +1874,12 @@ fn RestoreJobDetailView<F: Fn() + 'static>(
                 }
 
                 match detail.get() {
-                    None => view! {
-                        <div class="text-text-secondary text-sm">"Job not found."</div>
-                    }.into_any(),
+                    None => match load_error.get() {
+                        Some(message) => view! { <ErrorAlert message=message /> }.into_any(),
+                        None => view! {
+                            <div class="text-text-secondary text-sm">"Job not found."</div>
+                        }.into_any(),
+                    },
                     Some(job) => {
                         let status_class = match job.status.as_str() {
                             "completed" => "bg-success-tint text-success",
@@ -1885,7 +1887,7 @@ fn RestoreJobDetailView<F: Fn() + 'static>(
                             _ => "bg-warning-tint text-warning",
                         };
                         let started = format_local_datetime_sec(&job.started_at);
-                        let completed = job.completed_at.as_ref().map(|t| format_local_datetime_sec(t)).unwrap_or_else(|| "--".to_string());
+                        let completed = job.completed_at.as_ref().map(format_local_datetime_sec).unwrap_or_else(|| "--".to_string());
                         let identity = backup_report_identity(&configs.get(), job.backup_config_id);
                         let job_short_id = short_job_id(job.id);
                         let device_short_label = short_device_label(&identity.device_label);
@@ -1916,10 +1918,10 @@ fn RestoreJobDetailView<F: Fn() + 'static>(
                                         <span class={format!("px-2.5 py-1 rounded-full text-xs font-medium {}", status_class)}>
                                             {display_job_status(job.status.as_str())}
                                         </span>
-                                        {job.error_message.clone().map(|e| view! {
-                                            <span class="text-sm text-red-400">{e}</span>
-                                        })}
                                     </div>
+                                    {job.error_message.clone().map(|raw| view! {
+                                        <ReportErrorNote kind=ReportKind::Restore status=job.status.clone() raw=raw />
+                                    })}
 
                                     <div class="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
                                         <div>
@@ -1991,9 +1993,9 @@ fn RestoreJobDetailView<F: Fn() + 'static>(
                                             <div>
                                                 {files.into_iter().map(|f| {
                                                     let file_status_class = match f.status.as_str() {
-                                                        "completed" => "text-green-400",
-                                                        "failed" => "text-red-400",
-                                                        _ => "text-yellow-400",
+                                                        "completed" => "text-success",
+                                                        "failed" => "text-error",
+                                                        _ => "text-warning",
                                                     };
                                                     let file_path_full = f.file_path.clone();
                                                     let file_path_short = short_path(&f.file_path);
@@ -2036,7 +2038,9 @@ fn RestoreJobDetailView<F: Fn() + 'static>(
                                                                         move |_| {
                                                                             let args = args.clone();
                                                                             spawn_local(async move {
-                                                                                let _ = tauri_invoke_with_args::<_, ()>("open_restored_file", &args).await;
+                                                                                if let Err(e) = tauri_invoke_with_args::<_, ()>("open_restored_file", &args).await {
+                                                                                    show_error_toast(format!("Couldn't open the restored file. {}", e.user_message()));
+                                                                                }
                                                                             });
                                                                         }
                                                                     }
@@ -2067,6 +2071,49 @@ fn RestoreJobDetailView<F: Fn() + 'static>(
     }
 }
 
+/// Which report a [`ReportErrorNote`] belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReportKind {
+    Backup,
+    Restore,
+}
+
+/// Plain sentence for a job that stored an error message, chosen by status, so
+/// the report never leads with the raw engine text (UX-COPY-01, run 4 note).
+pub(crate) fn report_error_summary(kind: ReportKind, status: &str) -> &'static str {
+    match (kind, status) {
+        (ReportKind::Backup, "completed_with_errors") => {
+            "Some files couldn't be backed up. The rest were saved."
+        }
+        (ReportKind::Restore, "completed_with_errors") => {
+            "Some files couldn't be restored. The rest were restored."
+        }
+        (ReportKind::Backup, "interrupted") => "The backup stopped before it finished.",
+        (ReportKind::Restore, "interrupted") => {
+            "The restore stopped before it finished. You can resume it."
+        }
+        (ReportKind::Backup, "failed") => "The backup stopped because of an error.",
+        (ReportKind::Restore, "failed") => "The restore stopped because of an error.",
+        (ReportKind::Backup, _) => "Something went wrong during this backup.",
+        (ReportKind::Restore, _) => "Something went wrong during this restore.",
+    }
+}
+
+/// Error note in a job report: a plain summary, with the stored engine message
+/// kept under a collapsed "Technical details" for support.
+#[component]
+fn ReportErrorNote(kind: ReportKind, status: String, raw: String) -> impl IntoView {
+    view! {
+        <div class="mb-4 text-sm" role="note" data-testid="report-error-note">
+            <p class="text-error">{report_error_summary(kind, &status)}</p>
+            <details class="mt-1 text-xs text-text-secondary">
+                <summary class="cursor-pointer select-none">"Technical details"</summary>
+                <p class="mt-1 break-words font-mono">{raw}</p>
+            </details>
+        </div>
+    }
+}
+
 fn format_bytes(bytes: u64) -> String {
     shared_ui::utils::format_bytes(bytes)
 }
@@ -2074,6 +2121,25 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run 4 note / UX-COPY-01: a report with a stored engine error leads with a
+    /// plain sentence that matches the status; the raw text is only in the
+    /// collapsed details. Restore wording mentions Resume only when it applies.
+    #[test]
+    fn report_error_summary_is_plain_and_matches_status() {
+        assert_eq!(
+            report_error_summary(ReportKind::Backup, "completed_with_errors"),
+            "Some files couldn't be backed up. The rest were saved."
+        );
+        assert_eq!(
+            report_error_summary(ReportKind::Backup, "failed"),
+            "The backup stopped because of an error."
+        );
+        assert!(report_error_summary(ReportKind::Restore, "interrupted").contains("resume"));
+        assert!(!report_error_summary(ReportKind::Restore, "failed").contains("resume"));
+        // Unknown statuses still get a plain sentence, never an empty string.
+        assert!(!report_error_summary(ReportKind::Restore, "weird").is_empty());
+    }
     use api_types::{
         backup_config::CleanupType,
         common::{Base64EncryptedData, EncryptionAlgorithm},

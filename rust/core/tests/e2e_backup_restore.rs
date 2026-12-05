@@ -48,7 +48,7 @@ use api_types::{
     backup::BackupResult,
     backup_config::BackupExclusionConfig,
     encrypted_dek::DekKeyType,
-    gc::UpdateRetentionSettingsRequest,
+    gc::{GcRunStatus, ListGcRunsRequest, UpdateRetentionSettingsRequest},
     local_device::GetOrCreateLocalDeviceRequest,
     remote_file_version::MoveVersionToBinRequest,
     remote_storage::{
@@ -95,6 +95,7 @@ use cloudless_core::{
 use rand::RngCore;
 use tempfile::TempDir;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 // ─── Helpers ──────────────────────────────────────────────────────
@@ -193,11 +194,16 @@ fn assert_no_backup_failures(results: &[BackupResult]) {
     );
 }
 
-/// Asserts that a restore produced no `Failed` events.
+/// Asserts that a restore produced no `Failed` or `Interrupted` events.
 fn assert_no_restore_failures(results: &[RestoreResult]) {
     let failures: Vec<_> = results
         .iter()
-        .filter(|r| matches!(r, RestoreResult::Failed { .. }))
+        .filter(|r| {
+            matches!(
+                r,
+                RestoreResult::Failed { .. } | RestoreResult::Interrupted { .. }
+            )
+        })
         .collect();
     assert!(
         failures.is_empty(),
@@ -302,6 +308,10 @@ async fn setup_e2e_user_dek_and_device(env: &AppEnv, label: &str) -> (Dek, Deriv
 
 /// Registers a storage (config encrypted with the DEK, as the app does) and creates
 /// one backup config on it. Returns the backup config id.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "test helper mirroring the app's setup steps"
+)]
 async fn register_storage_and_create_backup_config(
     env: &AppEnv,
     dek: &Dek,
@@ -389,7 +399,14 @@ async fn assert_backup_config_initial_run(
     config_id: Uuid,
     expected_file_count: usize,
 ) {
-    let rx = start_backup(env.clone(), dek, derived_keys.clone(), device_id, config_id);
+    let rx = start_backup(
+        env.clone(),
+        dek,
+        derived_keys.clone(),
+        device_id,
+        config_id,
+        CancellationToken::new(),
+    );
     let results = drain_backup_results(rx).await;
     assert_no_backup_failures(&results);
 
@@ -515,6 +532,62 @@ async fn local_filesystem_backup_config_pipeline() {
         stored_objects > 0,
         "Expected local filesystem storage to contain uploaded chunk objects"
     );
+}
+
+/// A GC run that finds nothing to collect must still end "completed" on the server.
+///
+/// Regression test for runs stuck as "Running" in GC history: `run_gc` used to return
+/// early when collect found no orphaned chunks and never sent the confirm call, which
+/// is what closes the run server-side. A fresh user has no versions or chunks, so
+/// this exercises exactly that path against a real API server. No storage needed.
+#[tokio::test]
+async fn e2e_gc_with_nothing_to_collect_marks_run_completed() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    let index_dir = TempDir::new().expect("Failed to create temp index dir");
+    let local_index = SqliteLocalIndex::open(&index_dir.path().join(".cloudless_index.db"))
+        .await
+        .expect("SQLite index creation failed");
+    let env = AppEnv::new(api_base_url(), local_index);
+    let (dek, _derived_keys, _device_id) =
+        setup_e2e_user_dek_and_device(&env, "gc_nothing_to_collect").await;
+
+    let summary = gc_app::run_gc(&env, &dek)
+        .await
+        .expect("run_gc with nothing to collect should succeed");
+    assert_eq!(
+        summary.versions_deleted, 0,
+        "fresh user has no expired versions"
+    );
+    assert_eq!(
+        summary.chunks_deleted, 0,
+        "fresh user has no orphaned chunks"
+    );
+
+    // The server's history is the source of truth for the run's state.
+    let runs = gc_app::list_gc_runs(&env, ListGcRunsRequest { limit: Some(10) })
+        .await
+        .expect("list_gc_runs failed")
+        .runs;
+    let run = runs
+        .iter()
+        .find(|r| r.id == summary.gc_run_id)
+        .expect("the GC run just started should be in the history");
+    assert_eq!(
+        run.status,
+        GcRunStatus::Completed,
+        "a GC run with nothing to collect must not stay Running"
+    );
+    assert!(
+        run.completed_at.is_some(),
+        "a completed run has a completion time"
+    );
+    assert_eq!(run.chunks_deleted, 0);
+    assert_eq!(run.storage_freed_bytes, 0);
 }
 
 #[tokio::test]
@@ -740,6 +813,7 @@ async fn e2e_full_backup_and_restore_flow() {
         derived_keys.clone(),
         device.id,
         config_id,
+        CancellationToken::new(),
     );
     let results = drain_backup_results(rx).await;
     assert_no_backup_failures(&results);
@@ -880,6 +954,7 @@ async fn e2e_full_backup_and_restore_flow() {
         derived_keys.clone(),
         device.id,
         config_id,
+        CancellationToken::new(),
     );
     let results = drain_backup_results(rx).await;
     assert_no_backup_failures(&results);
@@ -934,6 +1009,7 @@ async fn e2e_full_backup_and_restore_flow() {
         derived_keys.clone(),
         device.id,
         config_id,
+        CancellationToken::new(),
     );
     let results = drain_backup_results(rx).await;
     assert_no_backup_failures(&results);
@@ -996,6 +1072,7 @@ async fn e2e_full_backup_and_restore_flow() {
         derived_keys.clone(),
         device.id,
         config_id,
+        CancellationToken::new(),
     );
     let results = drain_backup_results(rx).await;
     assert_no_backup_failures(&results);
@@ -1114,6 +1191,7 @@ async fn e2e_full_backup_and_restore_flow() {
         derived_keys.clone(),
         device.id,
         config_id,
+        CancellationToken::new(),
     );
     let results = drain_backup_results(rx).await;
     assert_no_backup_failures(&results);
@@ -1195,6 +1273,7 @@ async fn e2e_full_backup_and_restore_flow() {
         selections,
         RestoreDestination::CustomPath(restore_dir_single.path().to_string_lossy().to_string()),
         OverwriteBehavior::Overwrite,
+        CancellationToken::new(),
     );
     let results = drain_restore_results(rx).await;
     assert_no_restore_failures(&results);
@@ -1226,6 +1305,7 @@ async fn e2e_full_backup_and_restore_flow() {
             RestoreResult::Completed {
                 total_files,
                 total_bytes,
+                ..
             } => Some((*total_files, *total_bytes)),
             _ => None,
         })
@@ -1281,6 +1361,7 @@ async fn e2e_full_backup_and_restore_flow() {
         docs_selections.clone(),
         RestoreDestination::CustomPath(restore_dir_folder.path().to_string_lossy().to_string()),
         OverwriteBehavior::Overwrite,
+        CancellationToken::new(),
     );
     let results = drain_restore_results(rx).await;
     assert_no_restore_failures(&results);
@@ -1383,6 +1464,7 @@ async fn e2e_full_backup_and_restore_flow() {
         selections_v1,
         RestoreDestination::CustomPath(restore_dir_original.path().to_string_lossy().to_string()),
         OverwriteBehavior::Overwrite,
+        CancellationToken::new(),
     );
     let results = drain_restore_results(rx).await;
     assert_no_restore_failures(&results);
@@ -1432,6 +1514,7 @@ async fn e2e_full_backup_and_restore_flow() {
         new_file_selections,
         RestoreDestination::CustomPath(restore_dir_new.path().to_string_lossy().to_string()),
         OverwriteBehavior::Overwrite,
+        CancellationToken::new(),
     );
     let results = drain_restore_results(rx).await;
     assert_no_restore_failures(&results);
@@ -1656,6 +1739,7 @@ async fn e2e_full_backup_and_restore_flow() {
         derived_keys.clone(),
         device.id,
         config_id,
+        CancellationToken::new(),
     );
     let results_after_rebuild = drain_backup_results(rx_after_rebuild).await;
     assert_no_backup_failures(&results_after_rebuild);
@@ -1787,6 +1871,7 @@ async fn test_backup_resumption() {
         derived_keys.clone(),
         device.id,
         config_id,
+        CancellationToken::new(),
     );
     let initial_results = drain_backup_results(rx).await;
     assert_no_backup_failures(&initial_results);
@@ -1819,6 +1904,7 @@ async fn test_backup_resumption() {
         derived_keys.clone(),
         device.id,
         config_id,
+        CancellationToken::new(),
     );
     let second_results = drain_backup_results(rx2).await;
     assert_no_backup_failures(&second_results);
@@ -2228,6 +2314,7 @@ async fn e2e_large_file_backup_restore_streams_within_memory_budget() {
         derived_keys.clone(),
         device_id,
         config_id,
+        CancellationToken::new(),
     );
     let backup_results = drain_backup_results(rx).await;
     assert_no_backup_failures(&backup_results);
@@ -2270,6 +2357,7 @@ async fn e2e_large_file_backup_restore_streams_within_memory_budget() {
         }],
         RestoreDestination::CustomPath(restore_dir.path().to_string_lossy().to_string()),
         OverwriteBehavior::Overwrite,
+        CancellationToken::new(),
     );
     let restore_results = drain_restore_results(rx).await;
     assert_no_restore_failures(&restore_results);
@@ -2507,6 +2595,7 @@ async fn e2e_network_drop_backup_rerun_and_restore_resume() {
         derived_keys.clone(),
         device_id,
         config_id,
+        CancellationToken::new(),
     );
     let results = drain_cutting_when(rx, &proxy, |r| {
         matches!(r, BackupResult::FileCompleted { .. })
@@ -2544,6 +2633,7 @@ async fn e2e_network_drop_backup_rerun_and_restore_resume() {
         derived_keys.clone(),
         device_id,
         config_id,
+        CancellationToken::new(),
     );
     let results = drain_backup_results(rx).await;
     assert_no_backup_failures(&results);
@@ -2601,6 +2691,7 @@ async fn e2e_network_drop_backup_rerun_and_restore_resume() {
         selections.clone(),
         destination.clone(),
         OverwriteBehavior::SkipIfExists,
+        CancellationToken::new(),
     );
     let results = drain_cutting_when(rx, &proxy, |r| {
         matches!(r, RestoreResult::FileCompleted { .. })
@@ -2609,8 +2700,8 @@ async fn e2e_network_drop_backup_rerun_and_restore_resume() {
     assert!(
         results
             .iter()
-            .any(|r| matches!(r, RestoreResult::Failed { .. })),
-        "A network drop mid-restore must be reported: {results:?}"
+            .any(|r| matches!(r, RestoreResult::Interrupted { .. })),
+        "A network drop mid-restore must be reported as resumable (Interrupted): {results:?}"
     );
     assert!(
         !results
@@ -2672,20 +2763,62 @@ async fn e2e_network_drop_backup_rerun_and_restore_resume() {
         "Pending files must be exactly those the job had not recorded as done"
     );
 
-    let rx = resume_restore(env.clone(), dek.clone(), device_id, summary.job_id);
+    let rx = resume_restore(
+        env.clone(),
+        dek.clone(),
+        device_id,
+        summary.job_id,
+        CancellationToken::new(),
+    );
     let results = drain_restore_results(rx).await;
     assert_no_restore_failures(&results);
-    let total = results
+    // Since UX-FILES-01, `total_files` counts only files actually written and
+    // `skipped_files` counts files left alone because they already existed.
+    let (restored, skipped) = results
         .iter()
         .find_map(|r| match r {
-            RestoreResult::Completed { total_files, .. } => Some(*total_files),
+            RestoreResult::Completed {
+                total_files,
+                skipped_files,
+                ..
+            } => Some((*total_files, *skipped_files)),
             _ => None,
         })
         .expect("Expected Completed event on resume");
+    // Every pending file is accounted for exactly once: written or skipped.
     assert_eq!(
-        total, summary.pending_files,
-        "Resume must process exactly the pending files"
+        restored + skipped,
+        summary.pending_files,
+        "Resume must process exactly the pending files (restored {restored} + skipped {skipped})"
     );
+    // A pending file is skipped only if it was already on disk: the drop can cut
+    // the network after a file was renamed into place but before the server
+    // recorded it. Those are exactly the files present but not recorded.
+    let present_but_unrecorded = present.len() - recorded_before_drop;
+    assert_eq!(
+        skipped, present_but_unrecorded,
+        "Only files written before the drop but never recorded may be skipped on resume"
+    );
+    let skipped_paths: Vec<&str> = results
+        .iter()
+        .filter_map(|r| match r {
+            RestoreResult::FileSkipped { file_path } => Some(relative(file_path, &source_path)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        skipped_paths.len(),
+        skipped,
+        "One FileSkipped event per skipped file"
+    );
+    for rel in &skipped_paths {
+        // A skipped file must be one that was already on disk after the drop, and
+        // (checked for all files just below) hold the original content.
+        assert!(
+            present.contains(rel),
+            "Skipped {rel}, which was not on disk before the resume"
+        );
+    }
 
     for (rel, content) in &originals {
         assert_file_content(&restore_dir.path().join(rel), content);
@@ -2713,7 +2846,13 @@ async fn e2e_network_drop_backup_rerun_and_restore_resume() {
     );
 
     // Claiming is atomic: resuming the same job again is refused, not run twice.
-    let rx = resume_restore(env.clone(), dek.clone(), device_id, summary.job_id);
+    let rx = resume_restore(
+        env.clone(),
+        dek.clone(),
+        device_id,
+        summary.job_id,
+        CancellationToken::new(),
+    );
     let results = drain_restore_results(rx).await;
     assert!(
         results
@@ -2732,6 +2871,7 @@ async fn e2e_network_drop_backup_rerun_and_restore_resume() {
         selections.clone(),
         destination,
         OverwriteBehavior::SkipIfExists,
+        CancellationToken::new(),
     );
     let results = drain_restore_results(rx).await;
     assert_no_restore_failures(&results);
@@ -2966,6 +3106,7 @@ async fn e2e_token_expiry_backup_and_restore_span_refreshes() {
         derived_keys.clone(),
         device_id,
         config_id,
+        CancellationToken::new(),
     );
     // While the backup runs, a second task polls the API like the dashboard does.
     // Both share one token store, so their refreshes can collide.
@@ -3049,6 +3190,7 @@ async fn e2e_token_expiry_backup_and_restore_span_refreshes() {
         selections.clone(),
         destination.clone(),
         OverwriteBehavior::Overwrite,
+        CancellationToken::new(),
     );
     let results = drain_restore_results(rx).await;
     let restore_refreshes = proxy.refreshes() - before;
@@ -3081,6 +3223,7 @@ async fn e2e_token_expiry_backup_and_restore_span_refreshes() {
         selections,
         destination,
         OverwriteBehavior::Overwrite,
+        CancellationToken::new(),
     );
     let results = drain_restore_results(rx).await;
     assert_no_restore_failures(&results);
@@ -3315,8 +3458,22 @@ async fn e2e_concurrent_backup_jobs_share_storage_then_restore_both() {
     let backup_both = |expected_a: usize, expected_b: usize| {
         let (env, dek, dk) = (env.clone(), dek.clone(), derived_keys.clone());
         async move {
-            let rx_a = start_backup(env.clone(), dek.clone(), dk.clone(), device_id, config_a);
-            let rx_b = start_backup(env.clone(), dek.clone(), dk.clone(), device_id, config_b);
+            let rx_a = start_backup(
+                env.clone(),
+                dek.clone(),
+                dk.clone(),
+                device_id,
+                config_a,
+                CancellationToken::new(),
+            );
+            let rx_b = start_backup(
+                env.clone(),
+                dek.clone(),
+                dk.clone(),
+                device_id,
+                config_b,
+                CancellationToken::new(),
+            );
             let (results_a, results_b) =
                 tokio::join!(drain_backup_results(rx_a), drain_backup_results(rx_b));
             assert_backup_completed("photos", &results_a, expected_a);
@@ -3341,6 +3498,7 @@ async fn e2e_concurrent_backup_jobs_share_storage_then_restore_both() {
                 sel_a,
                 RestoreDestination::CustomPath(out_a.path().to_string_lossy().to_string()),
                 OverwriteBehavior::Overwrite,
+                CancellationToken::new(),
             );
             let rx_b = start_restore(
                 env.clone(),
@@ -3350,6 +3508,7 @@ async fn e2e_concurrent_backup_jobs_share_storage_then_restore_both() {
                 sel_b,
                 RestoreDestination::CustomPath(out_b.path().to_string_lossy().to_string()),
                 OverwriteBehavior::Overwrite,
+                CancellationToken::new(),
             );
             let (results_a, results_b) =
                 tokio::join!(drain_restore_results(rx_a), drain_restore_results(rx_b));

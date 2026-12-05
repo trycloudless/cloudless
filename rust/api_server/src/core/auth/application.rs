@@ -10,7 +10,10 @@ use crate::core::{
         refresh::{generate_refresh_token, hash_refresh_token},
     },
     ports::{AuthRepo, RefreshTokenRepo},
-    subscription::{application as subscription_app, env::{PaymentEnv, SubscriptionEnv}},
+    subscription::{
+        application as subscription_app,
+        env::{PaymentEnv, SubscriptionEnv},
+    },
 };
 
 pub async fn login<E: AuthEnv + SubscriptionEnv + PaymentEnv>(

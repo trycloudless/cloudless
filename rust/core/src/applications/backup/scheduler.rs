@@ -12,14 +12,18 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
-    applications::backup::{backup_job::start_backup, env::BackupEnv},
+    applications::{
+        active_jobs::ActiveJobs,
+        backup::{backup_job::start_backup, env::BackupEnv},
+    },
     domain::{dek::Dek, derived_keys::DerivedKeys},
     ports::api::{
         backup_config_api_port::BackupConfigApiPort, backup_job_api_port::BackupJobApiPort,
     },
 };
 use api_types::{
-    backup::BackupResult, backup_config::ListBackupConfigWithRemoteStorageRequest,
+    backup::{BACKUP_CANCELLED_MESSAGE, BackupResult},
+    backup_config::ListBackupConfigWithRemoteStorageRequest,
     backup_job::GetResumableBackupJobRequest,
 };
 
@@ -45,6 +49,11 @@ pub struct SchedulerConfig {
 ///
 /// The `config` watch channel allows dynamic reconfiguration (interval changes,
 /// enable/disable) without restarting the loop.
+///
+/// Each scheduled backup runs with a child of `cancel` and is registered in
+/// `active_backups`, so stopping the scheduler (Lock, Sign out) or Cancel in the
+/// UI also stops a scheduled backup that is mid-run.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_scheduler_loop<E: BackupEnv + Send + Sync + 'static>(
     env: E,
     dek: Dek,
@@ -54,6 +63,7 @@ pub async fn run_scheduler_loop<E: BackupEnv + Send + Sync + 'static>(
     mut config_rx: watch::Receiver<SchedulerConfig>,
     event_tx: mpsc::Sender<SchedulerEvent>,
     cancel: CancellationToken,
+    active_backups: ActiveJobs,
 ) {
     info!("Auto-backup scheduler started");
 
@@ -112,6 +122,8 @@ pub async fn run_scheduler_loop<E: BackupEnv + Send + Sync + 'static>(
             device_id,
             &physical_device_id,
             &event_tx,
+            &cancel,
+            &active_backups,
         )
         .await;
     }
@@ -120,6 +132,11 @@ pub async fn run_scheduler_loop<E: BackupEnv + Send + Sync + 'static>(
 }
 
 /// Runs one cycle: lists configs, runs backups sequentially.
+///
+/// Every backup gets a child token of `cancel` and is registered in `active`
+/// while it runs. Once `cancel` fires, the backup in progress stops and the
+/// remaining configs are not started.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_backup_cycle<E: BackupEnv + Send + Sync + 'static>(
     env: &E,
     dek: &Dek,
@@ -127,6 +144,8 @@ pub async fn run_backup_cycle<E: BackupEnv + Send + Sync + 'static>(
     device_id: Uuid,
     physical_device_id: &str,
     event_tx: &mpsc::Sender<SchedulerEvent>,
+    cancel: &CancellationToken,
+    active: &ActiveJobs,
 ) {
     info!("Scheduler: starting backup cycle");
 
@@ -158,6 +177,10 @@ pub async fn run_backup_cycle<E: BackupEnv + Send + Sync + 'static>(
     );
 
     for config in active_configs {
+        if cancel.is_cancelled() {
+            info!("Scheduler: cycle cancelled, not starting remaining backups");
+            break;
+        }
         let config_id = config.config_id;
         let config_name = config.display_name.clone();
 
@@ -203,16 +226,20 @@ pub async fn run_backup_cycle<E: BackupEnv + Send + Sync + 'static>(
         let env_clone = env.clone_env();
         let dek_clone = dek.clone();
         let derived_keys_clone = derived_keys.clone();
+        let backup_cancel = cancel.child_token();
+        // Registered for the whole drain below; unregistered when the guard drops.
+        let _guard = active.register(config_id, backup_cancel.clone());
         let mut rx = start_backup(
             env_clone,
             dek_clone,
             derived_keys_clone,
             device_id,
             config_id,
+            backup_cancel,
         );
 
         // Drain all events to completion
-        let mut failed = false;
+        let mut failure: Option<String> = None;
         while let Some(event) = rx.recv().await {
             match &event {
                 BackupResult::Failed { reason, .. } => {
@@ -220,7 +247,11 @@ pub async fn run_backup_cycle<E: BackupEnv + Send + Sync + 'static>(
                         "Scheduler: backup failed for config {}: {}",
                         config_id, reason
                     );
-                    failed = true;
+                    failure = Some("Backup failed".to_string());
+                }
+                BackupResult::Cancelled { .. } => {
+                    info!("Scheduler: backup cancelled for config {}", config_id);
+                    failure = Some(BACKUP_CANCELLED_MESSAGE.to_string());
                 }
                 BackupResult::Completed { .. } => {
                     info!("Scheduler: backup completed for config {}", config_id);
@@ -229,12 +260,9 @@ pub async fn run_backup_cycle<E: BackupEnv + Send + Sync + 'static>(
             }
         }
 
-        if failed {
+        if let Some(reason) = failure {
             let _ = event_tx
-                .send(SchedulerEvent::BackupFailed {
-                    config_id,
-                    reason: "Backup failed".to_string(),
-                })
+                .send(SchedulerEvent::BackupFailed { config_id, reason })
                 .await;
         } else {
             let _ = event_tx

@@ -107,10 +107,13 @@ pub async fn bootstrap_test_data(env: &AppEnv) {
     // 5. Create remote storage with encrypted S3 config
     // Set BOOTSTRAP_AWS_* env vars before running; placeholders are used otherwise.
     let s3_creds = S3Credentials {
-        access_key: std::env::var("BOOTSTRAP_AWS_ACCESS_KEY").unwrap_or_else(|_| "YOUR_AWS_ACCESS_KEY".to_string()),
-        secret: std::env::var("BOOTSTRAP_AWS_SECRET_KEY").unwrap_or_else(|_| "YOUR_AWS_SECRET_KEY".to_string()),
+        access_key: std::env::var("BOOTSTRAP_AWS_ACCESS_KEY")
+            .unwrap_or_else(|_| "YOUR_AWS_ACCESS_KEY".to_string()),
+        secret: std::env::var("BOOTSTRAP_AWS_SECRET_KEY")
+            .unwrap_or_else(|_| "YOUR_AWS_SECRET_KEY".to_string()),
         region: std::env::var("BOOTSTRAP_AWS_REGION").unwrap_or_else(|_| "ap-south-1".to_string()),
-        bucket: std::env::var("BOOTSTRAP_S3_BUCKET").unwrap_or_else(|_| "your-dev-backup-bucket".to_string()),
+        bucket: std::env::var("BOOTSTRAP_S3_BUCKET")
+            .unwrap_or_else(|_| "your-dev-backup-bucket".to_string()),
     };
     let config = RemoteStorageConfig::Aws(s3_creds);
     let config_json = match serde_json::to_vec(&config) {

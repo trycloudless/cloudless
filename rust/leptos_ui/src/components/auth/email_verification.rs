@@ -3,6 +3,7 @@ use crate::state::*;
 use api_types::auth::{LoginRequest, LoginResponse};
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
+use shared_ui::display::{ErrorAlert, SuccessAlert, ToastTone};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
@@ -28,14 +29,48 @@ struct ResendVerificationResponse {
     pub message: String,
 }
 
+/// Notice shown on the Login screen when the code was accepted but the automatic
+/// sign-in that follows failed.
+pub const VERIFIED_PLEASE_SIGN_IN: &str = "Email verified — please sign in";
+
+/// Where the verification screen goes once the code was accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AfterVerify<T> {
+    /// The automatic sign-in worked: continue to policy acceptance and setup.
+    Continue(T),
+    /// The email is verified but signing in failed (network, server, or the
+    /// password was lost on restart). Showing an error here would suggest the code
+    /// was wrong and invite another attempt that can't succeed; instead send the
+    /// user to Login with this notice.
+    SignIn { notice: &'static str },
+}
+
+/// Decides the next step after a successful verification from the result of the
+/// follow-up login (UX-AUTH-01). Pure so the rule is unit-tested.
+pub fn after_verify<T, E>(login: Result<T, E>) -> AfterVerify<T> {
+    match login {
+        Ok(resp) => AfterVerify::Continue(resp),
+        Err(_) => AfterVerify::SignIn {
+            notice: VERIFIED_PLEASE_SIGN_IN,
+        },
+    }
+}
+
 /// Email verification screen shown after signup.
 ///
 /// Displays a 6-digit code input field and a resend button. On successful
 /// verification, transitions to the Setup phase.
 #[component]
 pub fn EmailVerification() -> impl IntoView {
-    let (phase, set_phase) = use_context::<PhaseSignal>().unwrap();
-    let (session, set_session) = use_context::<SessionSignal>().unwrap();
+    let Some((_, set_phase)) = use_context::<PhaseSignal>() else {
+        leptos::logging::error!("EmailVerification: PhaseSignal context missing");
+        return ().into_any();
+    };
+    let Some((session, set_session)) = use_context::<SessionSignal>() else {
+        leptos::logging::error!("EmailVerification: SessionSignal context missing");
+        return ().into_any();
+    };
+    let set_auth_mode = use_context::<AuthModeSignal>().map(|(_, set)| set);
 
     let (error, set_error) = signal(Option::<String>::None);
     let (success, set_success) = signal(Option::<String>::None);
@@ -50,14 +85,19 @@ pub fn EmailVerification() -> impl IntoView {
         set_loading.set(true);
         set_error.set(None);
 
-        let form: web_sys::HtmlFormElement = ev.target().unwrap().unchecked_into();
-        let form_data = web_sys::FormData::new_with_form(&form).unwrap();
-        let code = form_data
-            .get("code")
-            .as_string()
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        let Some(code) = ev
+            .target()
+            .map(|t| t.unchecked_into::<web_sys::HtmlFormElement>())
+            .and_then(|form| web_sys::FormData::new_with_form(&form).ok())
+            .and_then(|data| data.get("code").as_string())
+            .map(|c| c.trim().to_string())
+        else {
+            set_error.set(Some(
+                "Couldn't read the code. Please try again.".to_string(),
+            ));
+            set_loading.set(false);
+            return;
+        };
 
         let user_email = session.get_untracked().user_email.clone();
 
@@ -74,8 +114,13 @@ pub fn EmailVerification() -> impl IntoView {
                         email: user_email,
                         password: pending_password,
                     };
-                    match tauri_invoke::<_, LoginResponse>("login", "request", login_req).await {
-                        Ok(login_resp) => {
+                    let login =
+                        tauri_invoke::<_, LoginResponse>("login", "request", login_req).await;
+                    if let Err(e) = &login {
+                        leptos::logging::warn!("Login after email verification failed: {e:?}");
+                    }
+                    match after_verify(login) {
+                        AfterVerify::Continue(login_resp) => {
                             set_session.update(|s| {
                                 s.user_id = Some(login_resp.user_id);
                                 s.user_name = login_resp.name.clone();
@@ -84,11 +129,15 @@ pub fn EmailVerification() -> impl IntoView {
                             });
                             set_phase.set(AppPhase::PolicyAcceptance);
                         }
-                        Err(e) => {
-                            let _ = set_error.try_set(Some(e.user_message().to_string()));
+                        AfterVerify::SignIn { notice } => {
+                            set_session.update(|s| s.pending_password = String::new());
+                            if let Some(set_mode) = set_auth_mode {
+                                set_mode.set(AuthMode::Login);
+                            }
+                            set_phase.set(AppPhase::Auth);
+                            show_toast(ToastTone::Success, notice);
                         }
                     }
-                    return;
                 }
                 Ok(_) => {
                     let _ = set_error.try_set(Some("Verification failed. Try again.".to_string()));
@@ -146,11 +195,11 @@ pub fn EmailVerification() -> impl IntoView {
                 </div>
 
                 {move || error.get().map(|e| view! {
-                    <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-4">{e}</div>
+                    <ErrorAlert message=e class="mb-4" />
                 })}
 
                 {move || success.get().map(|msg| view! {
-                    <div class="bg-accent-tint border border-accent text-accent rounded-xl px-4 py-3 text-sm mb-4">{msg}</div>
+                    <SuccessAlert message=msg class="mb-4" />
                 })}
 
                 <form on:submit=on_submit class="space-y-5">
@@ -167,7 +216,7 @@ pub fn EmailVerification() -> impl IntoView {
                             inputmode="numeric"
                             autocomplete="one-time-code"
                             placeholder="000000"
-                            class="w-full bg-input border border-border rounded-xl px-4 py-4 text-text-primary text-center text-2xl font-mono tracking-[0.5em] focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all"
+                            class="w-full bg-input border border-border rounded-xl px-4 py-4 text-text-primary text-center text-2xl font-mono tracking-[0.5em] focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
                             required
                         />
                     </div>
@@ -204,5 +253,29 @@ pub fn EmailVerification() -> impl IntoView {
                 </div>
             </div>
         </div>
+    }
+    .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Login after verification worked: carry on into setup with its response.
+    #[test]
+    fn verified_and_signed_in_continues() {
+        assert_eq!(after_verify::<u32, String>(Ok(7)), AfterVerify::Continue(7));
+    }
+
+    /// Login after verification failed: the code was right, so no error on the
+    /// verification screen; go to Login with "Email verified — please sign in".
+    #[test]
+    fn verified_but_sign_in_failed_goes_to_login_with_notice() {
+        assert_eq!(
+            after_verify::<u32, String>(Err("offline".into())),
+            AfterVerify::SignIn {
+                notice: VERIFIED_PLEASE_SIGN_IN
+            }
+        );
     }
 }

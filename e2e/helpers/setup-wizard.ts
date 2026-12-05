@@ -11,6 +11,7 @@ import {
   waitForHeading,
   clickButton,
   acceptPendingPoliciesIfShown,
+  completeRecoveryKeyStep,
   uniqueEmail,
 } from "./selectors";
 
@@ -46,32 +47,51 @@ export async function completeSignupWizard(): Promise<{ email: string }> {
   await fillField(Selectors.encryptionConfirm, TEST_ENCRYPTION_PASSWORD);
   await submitForm();
 
-  // Step 2: Register Device
+  // Step 2: Save the recovery key (cannot be skipped; stored only after retyping)
+  await completeRecoveryKeyStep();
+
+  // Step 3: Register Device
   await waitForHeading(Headings.registerDevice);
   // Wait for hostname to be auto-filled before submitting (fetched asynchronously).
   await browser.waitUntil(
     async () => {
       const input = await $(Selectors.deviceName);
-      return (await input.getValue()).length > 0;
+      const value = await input.getValue();
+      return typeof value === "string" && value.length > 0;
     },
     { timeout: 10000, timeoutMsg: "Device name was not auto-filled within 10s" }
   );
   await submitForm();
 
-  // Step 3: Configure Storage — External Folder
+  // Step 4: Configure Storage — External Folder
   await waitForHeading(Headings.configureStorage);
   await clickButton("External Folder");
   await fillField("#local-storage-name", "E2E Test Storage");
   await fillField("#local-root-path", LOCAL_STORAGE_DIR);
   await submitForm();
 
-  // Step 4: Configure Backup
+  // Step 5: Configure Backup
   await waitForHeading(Headings.configureBackup);
   await fillField(Selectors.sourceDirectory, TEST_BACKUP_DIR);
   await submitForm();
+
+  // Step 6: "Start first backup now" / "Later" (D10). Specs start backups
+  // themselves, so finish without one.
+  await finishFirstBackupStepLater();
 
   // Wait for dashboard to load
   await waitForHeading(Headings.dashboard);
 
   return { email };
+}
+
+/**
+ * On the last setup step, after the folder is saved, CloudLess offers
+ * "Start first backup now" or "Later" (D10). Choose "Later" so the spec
+ * decides when the first backup runs.
+ */
+export async function finishFirstBackupStepLater(): Promise<void> {
+  const choice = await $('[data-testid="first-backup-choice"]');
+  await choice.waitForDisplayed({ timeout: 60000 });
+  await clickButton("Later");
 }

@@ -36,7 +36,7 @@ pub async fn update_chunk_storage_meta<E: ChunkEnv>(
 mod tests {
     use super::*;
     use crate::core::CoreError;
-    use api_types::chunk::{ChunkStatusWithTime, ChunkStorageMeta, ChunkObjectStoreMeta};
+    use api_types::chunk::{ChunkObjectStoreMeta, ChunkStatusWithTime, ChunkStorageMeta};
     use async_trait::async_trait;
     use std::sync::{Arc, Mutex};
 
@@ -163,7 +163,10 @@ mod tests {
         assert!(!result.unwrap().existed_in_db);
         let captured = repo.captured_create.lock().unwrap();
         assert_eq!(
-            captured.as_ref().expect("repo.create was not called").chunk_index,
+            captured
+                .as_ref()
+                .expect("repo.create was not called")
+                .chunk_index,
             expected_index
         );
     }
@@ -206,7 +209,10 @@ mod tests {
         assert!(result.is_ok());
         let captured = repo.captured_get_chunks.lock().unwrap();
         assert_eq!(
-            captured.as_ref().expect("repo.get_chunks_for_version was not called").version_id,
+            captured
+                .as_ref()
+                .expect("repo.get_chunks_for_version was not called")
+                .version_id,
             request.version_id
         );
     }
@@ -230,7 +236,10 @@ mod tests {
         assert!(result.is_ok());
         let captured = repo.captured_update_meta.lock().unwrap();
         assert_eq!(
-            captured.as_ref().expect("repo.update_storage_meta was not called").chunk_id,
+            captured
+                .as_ref()
+                .expect("repo.update_storage_meta was not called")
+                .chunk_id,
             request.chunk_id
         );
     }

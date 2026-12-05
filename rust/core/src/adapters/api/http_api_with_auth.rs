@@ -39,10 +39,9 @@ impl HttpApi {
     }
 
     pub fn get_url(&self, uri: &str) -> ApiResult<reqwest::Url> {
-        Ok(self
-            .base_url
+        self.base_url
             .join(uri)
-            .map_err(|e| ApiClientError::InvalidUrl(e.to_string()))?)
+            .map_err(|e| ApiClientError::InvalidUrl(e.to_string()))
     }
 
     /// Reads the access and refresh token together, so a caller always holds a
@@ -62,6 +61,14 @@ impl HttpApi {
             refresh_token,
         })
         .await;
+    }
+
+    /// Forgets the access and refresh tokens (sign out). Every clone shares the
+    /// same store, so all API adapters built from this client become
+    /// unauthenticated at once. Tokens live only in memory, so this is the whole of
+    /// sign-out on the client side.
+    pub async fn clear_tokens(&self) {
+        *self.inner.write().await = None;
     }
 
     /// Creates a new `HttpApi` that shares the same HTTP client and base URL
@@ -236,21 +243,21 @@ impl HttpApi {
         }
 
         // On 401, attempt token refresh and retry once
-        if res.status() == reqwest::StatusCode::UNAUTHORIZED {
-            if let Some(retry) = retry_request {
-                tracing::debug!("Got 401, attempting token refresh");
-                self.refresh_access_token(&tokens.refresh_token).await?;
-                let new_tokens = self
-                    .get_tokens()
-                    .await
-                    .ok_or_else(|| ApiClientError::InvalidUrl("Not authenticated".to_string()))?;
-                let res = retry.bearer_auth(&new_tokens.access_token).send().await?;
-                if res.status().is_success() {
-                    return Self::parse_response(res).await;
-                }
-                let api_err = res.json::<ApiError>().await?;
-                return Err(ApiClientError::Api(api_err));
+        if res.status() == reqwest::StatusCode::UNAUTHORIZED
+            && let Some(retry) = retry_request
+        {
+            tracing::debug!("Got 401, attempting token refresh");
+            self.refresh_access_token(&tokens.refresh_token).await?;
+            let new_tokens = self
+                .get_tokens()
+                .await
+                .ok_or_else(|| ApiClientError::InvalidUrl("Not authenticated".to_string()))?;
+            let res = retry.bearer_auth(&new_tokens.access_token).send().await?;
+            if res.status().is_success() {
+                return Self::parse_response(res).await;
             }
+            let api_err = res.json::<ApiError>().await?;
+            return Err(ApiClientError::Api(api_err));
         }
 
         let api_err = res.json::<ApiError>().await?;
@@ -498,6 +505,30 @@ mod tests {
         assert!(
             matches!(err, ApiClientError::Api(ApiError::Unauthorized)),
             "got: {err:?}"
+        );
+    }
+
+    /// Sign out: clearing tokens on one handle clears them for every clone (each
+    /// API adapter holds a clone), and leaves isolated `with_tokens` stores alone.
+    #[tokio::test]
+    async fn clear_tokens_clears_every_shared_clone() {
+        let api = HttpApi::new(reqwest::Url::parse("http://localhost:1/").unwrap());
+        api.set_tokens("access".to_string(), "refresh".to_string())
+            .await;
+        let adapter_copy = api.clone();
+        let isolated = api.with_tokens("other".to_string(), "other-refresh".to_string());
+        assert!(adapter_copy.get_tokens().await.is_some());
+
+        api.clear_tokens().await;
+
+        assert!(api.get_tokens().await.is_none());
+        assert!(
+            adapter_copy.get_tokens().await.is_none(),
+            "clones share the token store, so they are signed out too"
+        );
+        assert!(
+            isolated.get_tokens().await.is_some(),
+            "a separate token store is not affected"
         );
     }
 }

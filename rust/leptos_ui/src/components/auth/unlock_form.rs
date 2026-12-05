@@ -4,10 +4,12 @@ use crate::components::common::{
 };
 use crate::state::*;
 use api_types::backup_config::DecryptedBackupConfigWithRemoteStorage;
+use api_types::encryption::validate_new_encryption_password;
 use api_types::local_device::GetOrCreateLocalDeviceResponse;
-use api_types::policy::GetPendingPoliciesResponse;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
+use shared_ui::display::ErrorAlert;
+use shared_ui::forms::password_toggle_label;
 use wasm_bindgen_futures::spawn_local;
 
 /// Mirrors the Tauri BiometricStatusResponse for deserialization.
@@ -31,11 +33,27 @@ struct ChangePasswordAfterRecoveryRequest {
     pub new_password: String,
 }
 
+/// D12 wording shown next to the recovery-key path: neither CloudLess nor a
+/// password reset can recover files without the encryption password or the
+/// recovery key, so users must not be led to believe otherwise.
+pub(crate) const NO_RECOVERY_KEY_WARNING: &str = "Without your encryption password or recovery key, your backed-up files can't be decrypted \u{2014} not even by CloudLess.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnlockMode {
     Password,
     RecoveryKey,
     ChangePassword,
+}
+
+/// Records on the session that encryption is already set up, right after a
+/// successful unlock (password, biometrics or recovery key).
+///
+/// `is_first_time_setup` is set at signup and was never cleared, so after
+/// Lock → Unlock in the same app session the policy gate (which every unlock now
+/// passes through, UX-AUTH-02) sent the user back to the setup wizard. Being able
+/// to unlock proves a stored encryption key exists, so the account is not new.
+fn mark_existing_encryption(session: &mut SessionInfo) {
+    session.is_first_time_setup = false;
 }
 
 fn is_mobile_platform(platform: &str) -> bool {
@@ -53,66 +71,87 @@ struct SetTrayConfigsArgs {
     configs: Vec<TrayConfigItemDto>,
 }
 
-/// Fetches backup configs for the given device and applies them to session state.
-/// Then checks for pending policy acceptances before navigating.
+/// Fetches backup configs for the given device and applies them to session state,
+/// then always hands over to the policy gate (which continues by itself when nothing
+/// is pending).
+///
+/// If the configs cannot be loaded, the unlock screen shows the error instead of
+/// carrying on as if the device had no backups (which would offer setup again).
+/// Submitting the form again retries.
 async fn load_configs_and_navigate(
     physical_device_id: String,
     set_session: WriteSignal<SessionInfo>,
     set_phase: WriteSignal<AppPhase>,
-    is_unlocked: IsUnlockedSignal,
+    set_error: WriteSignal<Option<String>>,
+    set_loading: WriteSignal<bool>,
 ) {
-    if let Ok(configs) = tauri_invoke::<_, Vec<DecryptedBackupConfigWithRemoteStorage>>(
+    let configs = match tauri_invoke::<_, Vec<DecryptedBackupConfigWithRemoteStorage>>(
         "list_backup_configs",
         "physical_device_id",
         physical_device_id,
     )
     .await
     {
-        // Populate tray menu with config names (fire-and-forget; failure is non-critical).
-        let tray_items: Vec<TrayConfigItemDto> = configs
-            .iter()
-            .map(|c| TrayConfigItemDto {
-                id: c.config_id,
-                name: c.display_name.clone(),
-            })
-            .collect();
-        let _ = tauri_invoke_with_args::<_, ()>(
-            "set_tray_configs",
-            &SetTrayConfigsArgs {
-                configs: tray_items,
-            },
-        )
-        .await;
-
-        if let Some(first) = configs.first() {
-            set_session.update(|s| {
-                s.config_id = Some(first.config_id);
-                s.source_directory = Some(first.source_directory.clone());
-                s.storage_type = Some(first.storage_type.to_string());
-                s.storage_configured = true;
-            });
-        }
-    }
-
-    // Check for pending policy acceptances before proceeding
-    if let Ok(pending) =
-        tauri_invoke_no_args::<GetPendingPoliciesResponse>("get_pending_policies").await
-    {
-        if !pending.list.is_empty() {
-            set_phase.set(AppPhase::PolicyAcceptance);
+        Ok(configs) => configs,
+        Err(e) => {
+            let _ = set_error.try_set(Some(configs_load_error_message(&e)));
+            let _ = set_loading.try_set(false);
             return;
         }
+    };
+
+    // Populate tray menu with config names (fire-and-forget; failure is non-critical).
+    let tray_items: Vec<TrayConfigItemDto> = configs
+        .iter()
+        .map(|c| TrayConfigItemDto {
+            id: c.config_id,
+            name: c.display_name.clone(),
+        })
+        .collect();
+    if let Err(e) = tauri_invoke_with_args::<_, ()>(
+        "set_tray_configs",
+        &SetTrayConfigsArgs {
+            configs: tray_items,
+        },
+    )
+    .await
+    {
+        // Only the tray menu lacks the folder names; the app itself is unaffected.
+        leptos::logging::warn!("Couldn't update the tray menu: {e:?}");
     }
 
-    is_unlocked.set(true);
-    set_phase.set(AppPhase::Main(MainView::Dashboard));
+    if let Some(first) = configs.first() {
+        set_session.update(|s| {
+            s.config_id = Some(first.config_id);
+            s.source_directory = Some(first.source_directory.clone());
+            s.storage_type = Some(first.storage_type.to_string());
+            s.storage_configured = true;
+        });
+    }
+
+    // UX-AUTH-02: always pass through the policy gate. It used to be skipped
+    // whenever loading the pending policies failed.
+    set_phase.set(AppPhase::PolicyAcceptance);
+}
+
+/// Message shown on the unlock screen when the device's backup configs fail to load.
+fn configs_load_error_message(e: &TauriClientError) -> String {
+    format!(
+        "Unlocked, but couldn't load this device's backups. {} Press Unlock to try again.",
+        e.user_message()
+    )
 }
 
 #[component]
 pub fn UnlockForm() -> impl IntoView {
-    let (session, set_session) = use_context::<SessionSignal>().unwrap();
-    let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
-    let is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
+    let Some((session, set_session)) = use_context::<SessionSignal>() else {
+        leptos::logging::error!("UnlockForm rendered without SessionSignal context");
+        return ().into_any();
+    };
+    let Some((_, set_phase)) = use_context::<PhaseSignal>() else {
+        leptos::logging::error!("UnlockForm rendered without PhaseSignal context");
+        return ().into_any();
+    };
 
     let (mode, set_mode) = signal(UnlockMode::Password);
     let (password, set_password) = signal(String::new());
@@ -127,9 +166,15 @@ pub fn UnlockForm() -> impl IntoView {
     let (biometric_loading, set_biometric_loading) = signal(false);
     let password_ref = NodeRef::<leptos::html::Input>::new();
 
+    // One-shot notice left by another screen (e.g. setup found encryption already
+    // set up). Shown once, then cleared from the session.
+    let notice = session.get_untracked().unlock_notice;
+    if notice.is_some() {
+        set_session.update(|s| s.unlock_notice = None);
+    }
+
     // Check biometric availability + enabled state on mount
     spawn_local({
-        let set_biometric_ready = set_biometric_ready.clone();
         async move {
             // Both conditions must be true: hardware available AND user opted in
             let available =
@@ -160,14 +205,19 @@ pub fn UnlockForm() -> impl IntoView {
         set_phase: WriteSignal<AppPhase>,
         set_error: WriteSignal<Option<String>>,
         set_loading: WriteSignal<bool>,
-        is_unlocked: IsUnlockedSignal,
     ) {
+        set_session.update(mark_existing_encryption);
+
         // Fire-and-forget: mark any orphaned running jobs as interrupted.
         spawn_local(async move {
-            let _ = tauri_invoke_no_args::<api_types::backup_job::AbandonStaleJobsResponse>(
+            if let Err(e) = tauri_invoke_no_args::<api_types::backup_job::AbandonStaleJobsResponse>(
                 "abandon_stale_backup_jobs",
             )
-            .await;
+            .await
+            {
+                // Leftover jobs stay 'running' until the next unlock tries again.
+                leptos::logging::warn!("Couldn't close leftover backup jobs: {e:?}");
+            }
         });
 
         let platform = session.get_untracked().device_platform.clone();
@@ -185,7 +235,8 @@ pub fn UnlockForm() -> impl IntoView {
                         device.physical_device_id,
                         set_session,
                         set_phase,
-                        is_unlocked,
+                        set_error,
+                        set_loading,
                     )
                     .await;
                 }
@@ -234,8 +285,14 @@ pub fn UnlockForm() -> impl IntoView {
                 s.physical_device_id = dev.physical_device_id.clone();
             });
 
-            load_configs_and_navigate(dev.physical_device_id, set_session, set_phase, is_unlocked)
-                .await;
+            load_configs_and_navigate(
+                dev.physical_device_id,
+                set_session,
+                set_phase,
+                set_error,
+                set_loading,
+            )
+            .await;
         }
     }
 
@@ -260,15 +317,8 @@ pub fn UnlockForm() -> impl IntoView {
                 return;
             }
 
-            post_unlock_navigate(
-                session,
-                set_session,
-                set_phase,
-                set_error,
-                set_loading,
-                is_unlocked,
-            )
-            .await;
+            // The recovery key reminder (D2b) runs after the policy gate.
+            post_unlock_navigate(session, set_session, set_phase, set_error, set_loading).await;
         });
     };
 
@@ -284,15 +334,8 @@ pub fn UnlockForm() -> impl IntoView {
                 return;
             }
 
-            post_unlock_navigate(
-                session,
-                set_session,
-                set_phase,
-                set_error,
-                set_loading,
-                is_unlocked,
-            )
-            .await;
+            // The recovery key reminder (D2b) runs after the policy gate.
+            post_unlock_navigate(session, set_session, set_phase, set_error, set_loading).await;
             let _ = set_biometric_loading.try_set(false);
         });
     };
@@ -332,8 +375,9 @@ pub fn UnlockForm() -> impl IntoView {
             return;
         }
 
-        if new_pw.len() < 8 {
-            set_error.set(Some("Password must be at least 8 characters.".to_string()));
+        // Same rule as initial setup: the new password replaces the old one.
+        if let Err(rule) = validate_new_encryption_password(&new_pw) {
+            set_error.set(Some(rule.to_string()));
             return;
         }
 
@@ -353,22 +397,15 @@ pub fn UnlockForm() -> impl IntoView {
                 return;
             }
 
-            post_unlock_navigate(
-                session,
-                set_session,
-                set_phase,
-                set_error,
-                set_loading,
-                is_unlocked,
-            )
-            .await;
+            // The recovery key reminder (D2b) runs after the policy gate.
+            post_unlock_navigate(session, set_session, set_phase, set_error, set_loading).await;
         });
     };
 
     let error_view = move || {
         error.try_get().flatten().map(|e| {
             view! {
-                <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-5">{e}</div>
+                <ErrorAlert message=e />
             }
         })
     };
@@ -377,9 +414,9 @@ pub fn UnlockForm() -> impl IntoView {
         view! {
             <button
                 type="button"
-                tabindex=-1
                 class="absolute right-3 top-1/2 -translate-y-1/2 text-text-secondary hover:text-text-primary transition-colors"
-                aria-label="Toggle password visibility"
+                aria-label=move || password_toggle_label(show_password.get())
+                aria-pressed=move || show_password.get().to_string()
                 on:click=move |ev: leptos::ev::MouseEvent| {
                     ev.prevent_default();
                     set_show_password.update(|v| *v = !*v);
@@ -400,6 +437,10 @@ pub fn UnlockForm() -> impl IntoView {
                 <form on:submit=on_password_submit>
                     <h2 class="text-3xl md:text-4xl font-display font-bold gradient-text mb-2">"Unlock Encryption"</h2>
                     <p class="text-text-secondary mb-6 md:mb-8">"Enter your encryption password to access your data"</p>
+
+                    {notice.clone().map(|n| view! {
+                        <div role="status" class="bg-primary-tint border border-primary-glow text-text-primary rounded-xl px-4 py-3 text-sm mb-5">{n}</div>
+                    })}
 
                     // Biometric unlock button (shown only when available + enabled)
                     {move || biometric_ready.get().then(|| view! {
@@ -442,7 +483,7 @@ pub fn UnlockForm() -> impl IntoView {
                                 data-testid="unlock-password-input"
                                 aria-label="Unlock Password"
                                 placeholder="Enter your encryption password"
-                                class="w-full bg-input border border-border rounded-xl px-4 py-3 pr-11 text-text-primary focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all"
+                                class="w-full bg-input border border-border rounded-xl px-4 py-3 pr-11 text-text-primary focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
                                 node_ref=password_ref
                                 on:input=move |ev| set_password.set(event_target_value(&ev))
                                 required
@@ -473,6 +514,7 @@ pub fn UnlockForm() -> impl IntoView {
                         >
                             "Forgot password? Use Recovery Key"
                         </button>
+                        <p class="mt-2 text-xs text-text-muted" data-testid="no-recovery-key-warning">{NO_RECOVERY_KEY_WARNING}</p>
                     </div>
                 </form>
             }.into_any(),
@@ -480,7 +522,8 @@ pub fn UnlockForm() -> impl IntoView {
             UnlockMode::RecoveryKey => view! {
                 <form on:submit=on_recovery_submit>
                     <h2 class="text-3xl md:text-4xl font-display font-bold gradient-text mb-2">"Recovery Key"</h2>
-                    <p class="text-text-secondary mb-6 md:mb-8">"Enter your recovery key to unlock your encryption"</p>
+                    <p class="text-text-secondary mb-2">"Enter your recovery key to unlock your encryption"</p>
+                    <p class="text-xs text-text-muted mb-6 md:mb-8" data-testid="no-recovery-key-warning">{NO_RECOVERY_KEY_WARNING}</p>
 
                     <div class="mb-5">
                         <label class="block text-sm font-medium text-text-secondary mb-2" for="recovery-key">"Recovery Key"</label>
@@ -489,7 +532,7 @@ pub fn UnlockForm() -> impl IntoView {
                             aria-label="Recovery Key"
                             placeholder="CLRK-XXXX-XXXX-XXXX-..."
                             rows="3"
-                            class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary font-mono text-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all resize-none"
+                            class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary font-mono text-sm focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all resize-none"
                             on:input=move |ev| set_recovery_key_input.set(event_target_value(&ev))
                             required
                         />
@@ -533,7 +576,7 @@ pub fn UnlockForm() -> impl IntoView {
                                 id="new-password"
                                 aria-label="New Password"
                                 placeholder="Enter new encryption password"
-                                class="w-full bg-input border border-border rounded-xl px-4 py-3 pr-11 text-text-primary focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all"
+                                class="w-full bg-input border border-border rounded-xl px-4 py-3 pr-11 text-text-primary focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
                                 on:input=move |ev| set_new_password.set(event_target_value(&ev))
                                 required
                             />
@@ -548,7 +591,7 @@ pub fn UnlockForm() -> impl IntoView {
                             id="confirm-password"
                             aria-label="Confirm Password"
                             placeholder="Confirm new encryption password"
-                            class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all"
+                            class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
                             on:input=move |ev| set_confirm_password.set(event_target_value(&ev))
                             required
                         />
@@ -565,6 +608,63 @@ pub fn UnlockForm() -> impl IntoView {
                     </button>
                 </form>
             }.into_any(),
+
         }}
+    }
+    .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    /// The D12 warning must keep its exact promise: no recovery without the
+    /// password or recovery key, "not even by CloudLess".
+    #[test]
+    fn no_recovery_key_warning_wording() {
+        assert_eq!(
+            super::NO_RECOVERY_KEY_WARNING,
+            "Without your encryption password or recovery key, your backed-up files can't be decrypted \u{2014} not even by CloudLess."
+        );
+    }
+
+    use super::*;
+
+    /// UX-AUTH-02: a failed config load is reported on the unlock screen with the
+    /// reason and how to retry, instead of silently continuing with no backups.
+    #[test]
+    fn configs_load_error_names_reason_and_retry() {
+        let msg = configs_load_error_message(&TauriClientError::Validation {
+            message: "Device not found.".to_string(),
+        });
+        assert!(msg.contains("Device not found."));
+        assert!(msg.contains("couldn't load this device's backups"));
+        assert!(msg.contains("Press Unlock to try again"));
+    }
+
+    /// Regression (found by navigation.e2e "sign out" after Lock → Unlock): a user
+    /// who signed up in this app session and then locked and unlocked must go on to
+    /// the dashboard, not back into the setup wizard. Unlocking clears the
+    /// first-time flag so the policy gate picks the returning-user route.
+    #[test]
+    fn unlock_clears_first_time_setup_so_policy_gate_skips_wizard() {
+        let mut session = SessionInfo {
+            is_first_time_setup: true,
+            ..Default::default()
+        };
+        mark_existing_encryption(&mut session);
+        assert!(!session.is_first_time_setup);
+        assert_eq!(
+            crate::components::auth::policy_acceptance::phase_after_policies(
+                session.is_first_time_setup
+            ),
+            AppPhase::RecoveryKeyReminder
+        );
+    }
+
+    /// The change-password-after-recovery form uses the shared 12-character rule
+    /// (it used to accept 8).
+    #[test]
+    fn change_password_after_recovery_uses_shared_rule() {
+        assert!(validate_new_encryption_password("eightchr").is_err());
+        assert!(validate_new_encryption_password("twelve-chars").is_ok());
     }
 }

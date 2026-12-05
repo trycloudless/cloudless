@@ -19,16 +19,16 @@
 
     --color-primary: #4f46e5;
     --color-primary-hover: #4338ca;
-    --color-primary-light: #818cf8;
+    --color-primary-light: #4338ca;
     --color-focus: #818cf8;
 
-    --color-accent: #10b981;
-    --color-accent-light: #34d399;
+    --color-accent: #047857;
+    --color-accent-light: #059669;
 
     --color-error: #dc2626;
-    --color-warning: #f59e0b;
-    --color-success: #16a34a;
-    --color-info: #06b6d4;
+    --color-warning: #b45309;
+    --color-success: #15803d;
+    --color-info: #0e7490;
 
     --color-surface-alpha: rgba(255, 255, 255, 0.6);
     --color-border-alpha: rgba(0, 0, 0, 0.08);
@@ -42,7 +42,9 @@
     --color-error-tint: rgba(220, 38, 38, 0.1);
     --color-error-border: rgba(220, 38, 38, 0.2);
     --color-warning-tint: rgba(245, 158, 11, 0.1);
+    --color-warning-border: rgba(180, 83, 9, 0.3);
     --color-success-tint: rgba(22, 163, 74, 0.1);
+    --color-info-tint: rgba(14, 116, 144, 0.1);
 }
 
 /* ── Dark Theme ──────────────────────────────────────────────── */
@@ -81,7 +83,9 @@
     --color-error-tint: rgba(239, 68, 68, 0.1);
     --color-error-border: rgba(239, 68, 68, 0.2);
     --color-warning-tint: rgba(245, 158, 11, 0.1);
+    --color-warning-border: rgba(245, 158, 11, 0.3);
     --color-success-tint: rgba(22, 163, 74, 0.1);
+    --color-info-tint: rgba(6, 182, 212, 0.1);
 }
 
 /* ── Elevation Levels ────────────────────────────────────────── */

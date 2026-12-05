@@ -1,7 +1,5 @@
 use crate::core::ports::{
-    self,
-    payment_provider::PaymentProvider,
-    payment_webhook::PaymentWebhookVerifier,
+    self, payment_provider::PaymentProvider, payment_webhook::PaymentWebhookVerifier,
 };
 
 /// Repository access for subscription operations.

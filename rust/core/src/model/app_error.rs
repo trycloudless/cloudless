@@ -61,6 +61,17 @@ pub enum AppError {
     /// and surface a reauth prompt to the user.
     #[error("Auth token expired for storage {storage_id}")]
     AuthTokenExpired { storage_id: Uuid },
+
+    /// Restored data failed verification: a hash mismatch, a chunk that would not
+    /// decrypt or decompress, or a file whose length is wrong. Retrying cannot fix
+    /// it, so a restore that hits this ends `failed` (not resumable) and says so
+    /// loudly, instead of retrying corrupt data in a loop.
+    #[error("Integrity check failed: {message}")]
+    Integrity {
+        message: String,
+        #[source]
+        source: Option<Box<dyn Error + Send + Sync>>,
+    },
 }
 
 impl From<std::io::Error> for AppError {

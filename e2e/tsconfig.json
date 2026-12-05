@@ -12,7 +12,7 @@
     "declarationMap": true,
     "sourceMap": true,
     "outDir": "./dist",
-    "types": ["node", "@wdio/mocha-framework"]
+    "types": ["node", "@wdio/mocha-framework", "@wdio/globals/types"]
   },
   "include": ["specs/**/*.ts", "helpers/**/*.ts", "wdio.conf.ts"]
 }

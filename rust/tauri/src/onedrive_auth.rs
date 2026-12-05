@@ -5,9 +5,11 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::error::{TauriError, TauriResult};
+use crate::oauth_flow::{accept_callback, bind_loopback, OAuthFlowGuard, OAUTH_CALLBACK_TIMEOUT};
+use tokio_util::sync::CancellationToken;
 
 const AUTH_BASE: &str = "https://login.microsoftonline.com";
 const TOKEN_BASE: &str = "https://login.microsoftonline.com";
@@ -41,6 +43,7 @@ pub async fn onedrive_oauth_flow(
     client_id: &str,
     tenant: &str,
     redirect_uri: &str,
+    flow: &OAuthFlowGuard,
 ) -> TauriResult<OneDriveCredentials> {
     let tenant = normalize_tenant(tenant);
     let redirect_uri = parse_loopback_redirect_uri(redirect_uri)?;
@@ -52,8 +55,7 @@ pub async fn onedrive_oauth_flow(
     let state = random_url_safe(32);
 
     let bind_port = redirect_uri.registered_port.unwrap_or(0);
-    let listener = TcpListener::bind(("127.0.0.1", bind_port))
-        .map_err(|e| TauriError::from(format!("Failed to bind local listener: {}", e)))?;
+    let listener = bind_loopback(("127.0.0.1", bind_port)).await?;
     let runtime_port = listener.local_addr()?.port();
     let runtime_redirect_uri = redirect_uri.runtime_uri(runtime_port)?;
 
@@ -66,14 +68,16 @@ pub async fn onedrive_oauth_flow(
         &code_challenge,
     );
 
+    flow.set_auth_url(&auth_url);
     use tauri_plugin_opener::OpenerExt;
     app.opener()
         .open_url(&auth_url, None::<&str>)
         .map_err(|e| TauriError::from(format!("Failed to open browser: {}", e)))?;
 
     let expected_state = state.clone();
+    let cancel = flow.cancel_token();
     let (auth_code, _) = tokio::task::spawn_blocking(move || {
-        wait_for_oauth_callback(listener, &expected_state, Duration::from_secs(300))
+        wait_for_oauth_callback(listener, &expected_state, OAUTH_CALLBACK_TIMEOUT, &cancel)
     })
     .await
     .map_err(|e| TauriError::from(format!("OAuth callback task failed: {}", e)))??;
@@ -193,31 +197,16 @@ fn build_authorization_url(
     )
 }
 
-/// Waits for the loopback OAuth redirect and validates the CSRF state.
+/// Waits for the loopback OAuth redirect and validates the CSRF state. Gives
+/// up after `timeout` or when `cancel` fires (shared accept loop, UX-SETUP-05).
 fn wait_for_oauth_callback(
     listener: TcpListener,
     expected_state: &str,
     timeout: Duration,
+    cancel: &CancellationToken,
 ) -> TauriResult<(String, String)> {
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| TauriError::from(e.to_string()))?;
-    let start = Instant::now();
-
-    let stream = loop {
-        match listener.accept() {
-            Ok((stream, _)) => break stream,
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if start.elapsed() > timeout {
-                    return Err(TauriError::from(
-                        "Timed out waiting for Microsoft OAuth callback",
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(e) => return Err(TauriError::from(format!("Accept failed: {}", e))),
-        }
-    };
+    let stream = accept_callback(&listener, timeout, cancel)?;
+    drop(listener);
 
     stream
         .set_read_timeout(Some(timeout))

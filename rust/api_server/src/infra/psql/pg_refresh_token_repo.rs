@@ -56,7 +56,7 @@ impl RefreshTokenRepo for PgRefreshTokenRepo {
             id: r.id,
             user_id: r.user_id,
             token_hash: r.token_hash,
-            expires_at: r.expires_at.into(),
+            expires_at: r.expires_at,
             revoked: r.revoked,
         }))
     }

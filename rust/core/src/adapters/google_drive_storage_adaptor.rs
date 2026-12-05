@@ -485,7 +485,10 @@ impl GoogleDriveStorageAdaptor {
         F: Fn(String) -> Fut,
         Fut: std::future::Future<Output = Result<T, GDriveBackendError>>,
     {
-        retry_cloud_drive(GDriveBackendError::is_transient, || self.with_auth_refresh(&f)).await
+        retry_cloud_drive(GDriveBackendError::is_transient, || {
+            self.with_auth_refresh(&f)
+        })
+        .await
     }
 
     /// One attempt of an operation, refreshing the access token once on 401.
@@ -927,7 +930,12 @@ mod tests {
     /// reauth prompts and real errors surface without a 15s delay.
     #[test]
     fn google_drive_is_transient_classifies_errors() {
-        assert!(super::GDriveBackendError::UserFacing { message: "rate limited".into() }.is_transient());
+        assert!(
+            super::GDriveBackendError::UserFacing {
+                message: "rate limited".into()
+            }
+            .is_transient()
+        );
         assert!(super::GDriveBackendError::Network { source: None }.is_transient());
         assert!(!super::GDriveBackendError::Auth { source: None }.is_transient());
         assert!(!super::GDriveBackendError::NotFound { source: None }.is_transient());

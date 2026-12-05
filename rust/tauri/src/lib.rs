@@ -1,8 +1,11 @@
 pub mod bootstrap;
+#[cfg(test)]
+mod command_args_lint;
 pub mod commands;
 pub mod error;
 pub mod google_auth;
 pub mod models;
+pub mod oauth_flow;
 pub mod onedrive_auth;
 
 pub use commands::*;
@@ -102,7 +105,13 @@ pub fn run() {
             reauth_google_drive_storage,
             add_onedrive_storage,
             reauth_onedrive_storage,
+            reopen_oauth_url,
+            cancel_oauth,
             start_backup_command,
+            cancel_backup_command,
+            cancel_restore_command,
+            lock_app,
+            sign_out,
             list_backed_up_files,
             move_version_to_bin,
             move_all_versions_to_bin,
@@ -137,8 +146,9 @@ pub fn run() {
             get_pending_policies,
             accept_policy,
             skip_policy,
-            export_recovery_key,
-            rotate_recovery_key,
+            begin_recovery_key,
+            confirm_recovery_key,
+            cancel_recovery_key,
             has_recovery_key,
             unlock_with_recovery_key,
             change_password_after_recovery,
@@ -198,6 +208,10 @@ pub fn run() {
                 device_id_cache: Arc::new(RwLock::new(None)),
                 scheduler_handle: Arc::new(RwLock::new(None)),
                 restore_stale_jobs_abandoned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                pending_recovery: Arc::new(tokio::sync::Mutex::new(None)),
+                active_backups: Default::default(),
+                active_restores: Default::default(),
+                oauth: Default::default(),
             });
 
             // System tray: full menu built at startup with current autostart state.
@@ -263,6 +277,8 @@ pub fn run() {
                                         device_id,
                                         &physical_device_id,
                                         &event_tx,
+                                        &tokio_util::sync::CancellationToken::new(),
+                                        &state.active_backups,
                                     )
                                     .await;
                                 });

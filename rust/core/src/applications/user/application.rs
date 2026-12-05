@@ -1,6 +1,8 @@
 use api_types::{
     auth::{LoginRequest, LoginResponse},
     encrypted_dek::{DekKeyType, GetEncryptedDekRequest, StoreEncryptedDekRequest},
+    encryption::validate_new_encryption_password,
+    error::ApiError,
     user::{UserCreateRequest, UserCreateResponse},
 };
 use argon2::password_hash::{SaltString, rand_core::OsRng};
@@ -13,8 +15,13 @@ use crate::{
         kek::Kek,
         recovery_key::{RecoveryKey, RecoverySecret},
     },
-    model::base::{AppResult, EncryptedData},
-    ports::api::{encrypted_dek_api_port::EncryptedDekApiPort, user_api_port::UserApiPort},
+    model::{
+        app_error::AppError,
+        base::{AppResult, EncryptedData},
+    },
+    ports::api::{
+        ApiClientError, encrypted_dek_api_port::EncryptedDekApiPort, user_api_port::UserApiPort,
+    },
 };
 
 pub async fn create_user<E: UserEnv>(
@@ -77,26 +84,150 @@ pub async fn unlock_dek<E: UserEnv>(
     Ok(dek)
 }
 
-/// Generate a recovery key, encrypt the DEK with it, and store on the server.
+/// Salt sentinel stored alongside the recovery-encrypted DEK. HKDF does not use a
+/// salt, but the server column is required, so a fixed marker is stored instead.
+const RECOVERY_SALT_SENTINEL: &str = "recovery";
+
+/// How [`store_recovery_key`] treats a recovery key that already exists on the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryKeyStoreMode {
+    /// Only store when the account has no recovery key yet. If one exists, return
+    /// [`AppError::Conflict`] and store nothing, so a saved key is never replaced by
+    /// accident (for example by a stale "Create" screen or a double submit).
+    CreateOnly,
+    /// Replace the existing recovery key. The server write is an upsert, so the old
+    /// key stays valid until the new one has been stored.
+    Replace,
+}
+
+/// Generate a fresh recovery secret in memory.
 ///
-/// Returns the recovery secret as a display string (CLRK-XXXX-...) for the user to save.
-/// The salt field is set to "recovery" as a sentinel since HKDF does not use a salt.
-pub async fn generate_recovery_key<E: UserEnv>(env: &E, dek: &Dek) -> AppResult<String> {
-    let rs = RecoverySecret::generate()?;
-    let rk = RecoveryKey::derive(&rs)?;
+/// Pure with respect to the server: nothing is stored. The caller shows the secret to
+/// the user and only calls [`store_recovery_key`] once the user has confirmed they
+/// saved it. This split is what stops "show" from silently replacing a saved key.
+pub fn new_recovery_secret() -> AppResult<RecoverySecret> {
+    RecoverySecret::generate()
+}
+
+/// Message shown when the retyped recovery key is wrong. Deliberately the same for a
+/// malformed entry and a well-formed but different key.
+const RECOVERY_CONFIRM_MISMATCH: &str =
+    "The recovery key you typed does not match. Check it and try again.";
+
+/// Check that the recovery key the user typed back matches the secret they were shown.
+///
+/// The typed text is parsed with the normal display-string rules (case, dashes and
+/// whitespace are ignored; the checksum must be valid), then the 32 secret bytes are
+/// compared in constant time. Any mismatch or parse failure is a `Validation` error.
+/// Callers store the key only after this returns `Ok`, which proves the user has a
+/// working copy before the server's recovery key is created or replaced.
+pub fn confirm_recovery_secret(expected: &RecoverySecret, typed: &str) -> AppResult<()> {
+    let mismatch = || AppError::Validation {
+        message: RECOVERY_CONFIRM_MISMATCH.to_string(),
+        source: None,
+    };
+    let typed = RecoverySecret::from_display_string(typed).map_err(|_| mismatch())?;
+    if constant_time_eq(&expected.bytes[..], &typed.bytes[..]) {
+        Ok(())
+    } else {
+        Err(mismatch())
+    }
+}
+
+/// Compare two byte slices without an early exit on the first differing byte, so the
+/// time taken does not reveal how much of a secret matched.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    std::hint::black_box(diff) == 0
+}
+
+/// Encrypt the DEK with a key derived from `secret` and store it as the account's
+/// recovery key.
+///
+/// With [`RecoveryKeyStoreMode::CreateOnly`] the server is asked first whether a
+/// recovery key exists; if it does, nothing is stored and `Conflict` is returned. If
+/// that check fails for any reason other than "not found", the error is returned and
+/// nothing is stored: we never guess. The check and the store are two requests, so two
+/// clients creating at the same moment could both pass the check; the later write
+/// wins, and each client only reports success after its own write.
+pub async fn store_recovery_key<E: UserEnv>(
+    env: &E,
+    dek: &Dek,
+    secret: &RecoverySecret,
+    mode: RecoveryKeyStoreMode,
+) -> AppResult<()> {
+    if mode == RecoveryKeyStoreMode::CreateOnly
+        && key_type_exists(env, DekKeyType::Recovery).await?
+    {
+        return Err(AppError::Conflict {
+            message: "A recovery key already exists for this account".to_string(),
+            source: None,
+        });
+    }
+
+    let rk = RecoveryKey::derive(secret)?;
     let encrypted = rk.encrypt_dek(dek)?;
 
     env.encrypted_dek_api()
         .store(StoreEncryptedDekRequest {
             key_type: DekKeyType::Recovery,
             encrypted_key: encrypted.into(),
-            salt: "recovery".to_string(),
+            salt: RECOVERY_SALT_SENTINEL.to_string(),
         })
         .await?;
 
-    let display_string = rs.to_display_string();
-    info!("Recovery key generated and stored");
-    Ok(display_string)
+    info!(mode = ?mode, "Recovery key stored");
+    Ok(())
+}
+
+/// Ask the server whether an encrypted DEK of `key_type` exists.
+///
+/// `Ok(false)` only for a definite "not found"; every other failure is returned as an
+/// error so callers never treat "could not check" as "does not exist".
+async fn key_type_exists<E: UserEnv>(env: &E, key_type: DekKeyType) -> AppResult<bool> {
+    match env
+        .encrypted_dek_api()
+        .get(GetEncryptedDekRequest { key_type })
+        .await
+    {
+        Ok(_) => Ok(true),
+        Err(ApiClientError::Api(ApiError::NotFound { .. })) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Set up encryption for an account that has none yet, and return the new DEK.
+///
+/// Steps: check the password against the shared rule, then ask the server whether a
+/// password-encrypted DEK already exists. If it does, return `Conflict` and do not
+/// generate or store anything: storing would replace the account's key and make every
+/// existing backup unreadable. Only a definite "not found" leads to generating and
+/// storing a new DEK; any other error is returned unchanged.
+pub async fn setup_encryption<E: UserEnv>(env: &E, password: &str) -> AppResult<Dek> {
+    validate_new_password(password)?;
+
+    if key_type_exists(env, DekKeyType::Password).await? {
+        return Err(AppError::Conflict {
+            message: "Encryption is already set up for this account".to_string(),
+            source: None,
+        });
+    }
+
+    let dek = Dek::generate()?;
+    update_dek(env, dek.clone(), password, DekKeyType::Password).await?;
+    info!("Encryption set up with a new DEK");
+    Ok(dek)
+}
+
+/// Map the shared password rule onto a core validation error.
+fn validate_new_password(password: &str) -> AppResult<()> {
+    validate_new_encryption_password(password).map_err(|e| AppError::Validation {
+        message: e.to_string(),
+        source: None,
+    })
 }
 
 /// Unlock the DEK using a recovery key display string.
@@ -128,7 +259,10 @@ pub async fn unlock_with_recovery_key<E: UserEnv>(
 ///
 /// This is used after recovery to set a new encryption password, or to change
 /// the encryption password from settings.
+/// The new password must pass the shared rule
+/// ([`validate_new_encryption_password`]); nothing is stored otherwise.
 pub async fn change_password<E: UserEnv>(env: &E, dek: &Dek, new_password: &str) -> AppResult<()> {
+    validate_new_password(new_password)?;
     let salt = SaltString::generate(&mut OsRng);
     let kek = Kek::derive(new_password, &salt)?;
     let encrypted = dek.encrypt_dek(&kek)?;
@@ -152,7 +286,7 @@ mod tests {
     use uuid::Uuid;
 
     use crate::ports::api::{ApiClientError, ApiResult, user_api_port::UserApiPort};
-    use api_types::auth::{LoginRequest, LoginResponse, Tokens};
+    use api_types::auth::{LoginRequest, Tokens};
     use api_types::email_verification::{
         ResendVerificationRequest, ResendVerificationResponse, VerifyEmailRequest,
         VerifyEmailResponse,
@@ -244,6 +378,10 @@ mod tests {
 
     struct MockEncryptedDekApi {
         should_fail: bool,
+        /// When true, `get` fails with a transport-style error (not NotFound) while
+        /// `store` still works. Used to prove callers never treat "could not check"
+        /// as "does not exist".
+        fail_get_only: bool,
         storage: std::sync::Arc<
             std::sync::Mutex<
                 std::collections::HashMap<String, (api_types::common::Base64EncryptedData, String)>,
@@ -255,10 +393,27 @@ mod tests {
         fn new(should_fail: bool) -> Self {
             Self {
                 should_fail,
+                fail_get_only: false,
                 storage: std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::HashMap::new(),
                 )),
             }
+        }
+
+        /// A mock whose `get` always fails with a non-NotFound error.
+        fn with_failing_get() -> Self {
+            Self {
+                fail_get_only: true,
+                ..Self::new(false)
+            }
+        }
+
+        /// True when an encrypted DEK of `key_type` has been stored.
+        fn has(&self, key_type: DekKeyType) -> bool {
+            self.storage
+                .lock()
+                .unwrap()
+                .contains_key(&key_type.to_string())
         }
     }
 
@@ -283,7 +438,7 @@ mod tests {
             &self,
             request: api_types::encrypted_dek::GetEncryptedDekRequest,
         ) -> ApiResult<api_types::encrypted_dek::GetEncryptedDekResponse> {
-            if self.should_fail {
+            if self.should_fail || self.fail_get_only {
                 return Err(ApiClientError::InvalidUrl("get failed".to_string()));
             }
             let key = request.key_type.to_string();
@@ -474,30 +629,240 @@ mod tests {
 
     // --- Recovery key tests ---
 
-    #[tokio::test]
-    async fn test_generate_recovery_key_success() {
-        let mock_api = MockUserApi::new();
-        let dek_api = MockEncryptedDekApi::new(false);
-        let env = MockUserEnv::new(mock_api, dek_api);
-
-        let dek = Dek::generate().unwrap();
-        let result = generate_recovery_key(&env, &dek).await;
-
-        assert!(result.is_ok());
-        let display = result.unwrap();
-        assert!(display.starts_with("CLRK-"));
+    /// Test helper: generate a recovery secret, store it (replacing any existing
+    /// one) and return its display string. Mirrors what the UI does after the user
+    /// confirms the key, so the older recovery/rotation tests read the same as before.
+    async fn generate_recovery_key(env: &MockUserEnv, dek: &Dek) -> AppResult<String> {
+        let secret = new_recovery_secret()?;
+        store_recovery_key(env, dek, &secret, RecoveryKeyStoreMode::Replace).await?;
+        Ok(secret.to_display_string())
     }
 
-    #[tokio::test]
-    async fn test_generate_recovery_key_api_failure() {
-        let mock_api = MockUserApi::new();
-        let dek_api = MockEncryptedDekApi::new(true);
-        let env = MockUserEnv::new(mock_api, dek_api);
+    /// The exact display string confirms.
+    #[test]
+    fn test_confirm_recovery_secret_exact_match() {
+        let secret = new_recovery_secret().unwrap();
+        assert!(confirm_recovery_secret(&secret, &secret.to_display_string()).is_ok());
+    }
 
+    /// Lowercase, missing dashes and stray spaces are normalised, so a user who
+    /// retypes the key casually is still accepted.
+    #[test]
+    fn test_confirm_recovery_secret_normalises_formatting() {
+        let secret = new_recovery_secret().unwrap();
+        let typed = format!(
+            "  {}  ",
+            secret.to_display_string().to_lowercase().replace('-', " ")
+        );
+        assert!(confirm_recovery_secret(&secret, &typed).is_ok());
+    }
+
+    /// A different valid key is rejected with a Validation error.
+    #[test]
+    fn test_confirm_recovery_secret_rejects_other_key() {
+        let secret = new_recovery_secret().unwrap();
+        let other = new_recovery_secret().unwrap();
+        let result = confirm_recovery_secret(&secret, &other.to_display_string());
+        assert!(matches!(result, Err(AppError::Validation { .. })));
+    }
+
+    /// Garbage and a key with one character changed (bad checksum) are both
+    /// rejected with the same Validation error, never an Internal one.
+    #[test]
+    fn test_confirm_recovery_secret_rejects_malformed_input() {
+        let secret = new_recovery_secret().unwrap();
+        assert!(matches!(
+            confirm_recovery_secret(&secret, "not a key"),
+            Err(AppError::Validation { .. })
+        ));
+        let mut typo = secret.to_display_string();
+        let last = typo.pop().unwrap();
+        typo.push(if last == 'A' { 'B' } else { 'A' });
+        assert!(matches!(
+            confirm_recovery_secret(&secret, &typo),
+            Err(AppError::Validation { .. })
+        ));
+    }
+
+    /// The constant-time comparison still behaves like equality.
+    #[test]
+    fn test_constant_time_eq() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+    }
+
+    /// Generating a secret talks to nobody: the mock would fail every call, yet
+    /// generation still succeeds and nothing is stored. This is the property that
+    /// stops "show recovery key" from replacing a saved key.
+    #[tokio::test]
+    async fn test_new_recovery_secret_stores_nothing() {
+        let env = MockUserEnv::new(MockUserApi::new(), MockEncryptedDekApi::new(true));
+
+        let secret = new_recovery_secret().unwrap();
+
+        assert!(secret.to_display_string().starts_with("CLRK-"));
+        assert!(!env.dek_api.has(DekKeyType::Recovery));
+    }
+
+    /// CreateOnly on an account with no recovery key stores it, and the stored key
+    /// unlocks the same DEK.
+    #[tokio::test]
+    async fn test_store_recovery_key_create_only_when_none_exists() {
+        let env = MockUserEnv::new(MockUserApi::new(), MockEncryptedDekApi::new(false));
         let dek = Dek::generate().unwrap();
-        let result = generate_recovery_key(&env, &dek).await;
+        let secret = new_recovery_secret().unwrap();
+
+        store_recovery_key(&env, &dek, &secret, RecoveryKeyStoreMode::CreateOnly)
+            .await
+            .unwrap();
+
+        let unlocked = unlock_with_recovery_key(&env, &secret.to_display_string())
+            .await
+            .unwrap();
+        assert_eq!(unlocked.key[..], dek.key[..]);
+    }
+
+    /// CreateOnly when a recovery key already exists must return Conflict and leave
+    /// the existing key working: the old key is never removed by a create.
+    #[tokio::test]
+    async fn test_store_recovery_key_create_only_conflicts_and_keeps_old_key() {
+        let env = MockUserEnv::new(MockUserApi::new(), MockEncryptedDekApi::new(false));
+        let dek = Dek::generate().unwrap();
+        let old = generate_recovery_key(&env, &dek).await.unwrap();
+
+        let second = new_recovery_secret().unwrap();
+        let result =
+            store_recovery_key(&env, &dek, &second, RecoveryKeyStoreMode::CreateOnly).await;
+
+        assert!(matches!(result, Err(AppError::Conflict { .. })));
+        // The original key still unlocks; the rejected one does not.
+        assert!(unlock_with_recovery_key(&env, &old).await.is_ok());
+        assert!(
+            unlock_with_recovery_key(&env, &second.to_display_string())
+                .await
+                .is_err()
+        );
+    }
+
+    /// CreateOnly when the existence check fails (not a NotFound) must return the
+    /// error and store nothing, rather than assuming there is no key.
+    #[tokio::test]
+    async fn test_store_recovery_key_create_only_propagates_check_error() {
+        let env = MockUserEnv::new(MockUserApi::new(), MockEncryptedDekApi::with_failing_get());
+        let dek = Dek::generate().unwrap();
+        let secret = new_recovery_secret().unwrap();
+
+        let result =
+            store_recovery_key(&env, &dek, &secret, RecoveryKeyStoreMode::CreateOnly).await;
+
+        assert!(matches!(result, Err(AppError::Internal { .. })));
+        assert!(!env.dek_api.has(DekKeyType::Recovery));
+    }
+
+    /// Replace overwrites an existing key: the new key unlocks, the old does not.
+    #[tokio::test]
+    async fn test_store_recovery_key_replace_swaps_key() {
+        let env = MockUserEnv::new(MockUserApi::new(), MockEncryptedDekApi::new(false));
+        let dek = Dek::generate().unwrap();
+        let old = generate_recovery_key(&env, &dek).await.unwrap();
+
+        let new_secret = new_recovery_secret().unwrap();
+        store_recovery_key(&env, &dek, &new_secret, RecoveryKeyStoreMode::Replace)
+            .await
+            .unwrap();
+
+        assert!(
+            unlock_with_recovery_key(&env, &new_secret.to_display_string())
+                .await
+                .is_ok()
+        );
+        assert!(unlock_with_recovery_key(&env, &old).await.is_err());
+    }
+
+    /// A failed store surfaces as an error (never silently "succeeds").
+    #[tokio::test]
+    async fn test_store_recovery_key_api_failure() {
+        let env = MockUserEnv::new(MockUserApi::new(), MockEncryptedDekApi::new(true));
+        let dek = Dek::generate().unwrap();
+        let secret = new_recovery_secret().unwrap();
+
+        let result = store_recovery_key(&env, &dek, &secret, RecoveryKeyStoreMode::Replace).await;
 
         assert!(result.is_err());
+    }
+
+    /// First-time setup: no password key on the server, so a DEK is generated,
+    /// stored, and unlockable with the same password.
+    #[tokio::test]
+    async fn test_setup_encryption_stores_new_dek_when_none_exists() {
+        let env = MockUserEnv::new(MockUserApi::new(), MockEncryptedDekApi::new(false));
+
+        let dek = setup_encryption(&env, "correct horse battery")
+            .await
+            .unwrap();
+
+        let unlocked = unlock_dek(&env, "correct horse battery", DekKeyType::Password)
+            .await
+            .unwrap();
+        assert_eq!(unlocked.key[..], dek.key[..]);
+    }
+
+    /// Setup on an account that already has encryption must return Conflict and
+    /// must NOT replace the stored key: the original password still unlocks the
+    /// original DEK. Replacing it would make every existing backup unreadable.
+    #[tokio::test]
+    async fn test_setup_encryption_conflicts_when_key_exists() {
+        let env = MockUserEnv::new(MockUserApi::new(), MockEncryptedDekApi::new(false));
+        let original = setup_encryption(&env, "original password").await.unwrap();
+
+        let result = setup_encryption(&env, "a different password").await;
+
+        assert!(matches!(result, Err(AppError::Conflict { .. })));
+        let unlocked = unlock_dek(&env, "original password", DekKeyType::Password)
+            .await
+            .unwrap();
+        assert_eq!(unlocked.key[..], original.key[..]);
+    }
+
+    /// If the existence check fails for a reason other than NotFound, setup returns
+    /// that error and stores nothing.
+    #[tokio::test]
+    async fn test_setup_encryption_propagates_check_error() {
+        let env = MockUserEnv::new(MockUserApi::new(), MockEncryptedDekApi::with_failing_get());
+
+        let result = setup_encryption(&env, "long enough password").await;
+
+        assert!(matches!(result, Err(AppError::Internal { .. })));
+        assert!(!env.dek_api.has(DekKeyType::Password));
+    }
+
+    /// A password shorter than the shared rule is rejected before any server call.
+    #[tokio::test]
+    async fn test_setup_encryption_rejects_short_password() {
+        let env = MockUserEnv::new(MockUserApi::new(), MockEncryptedDekApi::new(false));
+
+        let result = setup_encryption(&env, "short").await;
+
+        assert!(matches!(result, Err(AppError::Validation { .. })));
+        assert!(!env.dek_api.has(DekKeyType::Password));
+    }
+
+    /// change_password applies the same rule and leaves the old password working
+    /// when the new one is rejected.
+    #[tokio::test]
+    async fn test_change_password_rejects_short_password_and_keeps_old() {
+        let env = MockUserEnv::new(MockUserApi::new(), MockEncryptedDekApi::new(false));
+        let dek = setup_encryption(&env, "original password").await.unwrap();
+
+        let result = change_password(&env, &dek, "elevenchars").await;
+
+        assert!(matches!(result, Err(AppError::Validation { .. })));
+        assert!(
+            unlock_dek(&env, "original password", DekKeyType::Password)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -840,7 +1205,9 @@ mod tests {
         let encrypted = cipher.encrypt(nonce, test_data.as_ref()).unwrap();
 
         // Rotate both password and recovery key
-        change_password(&env, &dek, "password_v2").await.unwrap();
+        change_password(&env, &dek, "password_v2_long")
+            .await
+            .unwrap();
         let rk_v2 = generate_recovery_key(&env, &dek).await.unwrap();
 
         // Old credentials fail
@@ -850,7 +1217,7 @@ mod tests {
         assert!(old_rk.is_err());
 
         // New credentials work and produce same DEK
-        let unlocked_pw = unlock_dek(&env, "password_v2", DekKeyType::Password)
+        let unlocked_pw = unlock_dek(&env, "password_v2_long", DekKeyType::Password)
             .await
             .unwrap();
         let unlocked_rk = unlock_with_recovery_key(&env, &rk_v2).await.unwrap();

@@ -84,8 +84,9 @@ impl RemoteStorageType {
 ///
 /// Tracks whether the storage's auth credentials are still valid.
 /// Stored in the `status` column of the `remote_storages` DB table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum RemoteStorageStatus {
+    #[default]
     Active,
     AuthTokenExpired,
 }
@@ -108,12 +109,6 @@ impl std::str::FromStr for RemoteStorageStatus {
             "AuthTokenExpired" | "auth_token_expired" => Ok(Self::AuthTokenExpired),
             _ => Err(format!("unknown remote storage status: {}", s)),
         }
-    }
-}
-
-impl Default for RemoteStorageStatus {
-    fn default() -> Self {
-        Self::Active
     }
 }
 
@@ -238,10 +233,82 @@ impl RemoteStorageConfig {
     }
 }
 
+/// Result of one step of a storage connection test (UX-SETUP-03).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConnectionProbeStep {
+    /// The step worked.
+    Passed,
+    /// The step failed; `message` is safe to show the user.
+    Failed { message: String },
+    /// Not attempted because an earlier step failed.
+    NotRun,
+}
+
+impl ConnectionProbeStep {
+    /// Whether the step worked.
+    pub fn passed(&self) -> bool {
+        matches!(self, ConnectionProbeStep::Passed)
+    }
+}
+
+/// Write, read back and delete a small test object, reported step by step, so the
+/// UI never claims "write access confirmed" after only checking that a key exists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionProbeReport {
+    pub write: ConnectionProbeStep,
+    pub read: ConnectionProbeStep,
+    pub delete: ConnectionProbeStep,
+}
+
+impl ConnectionProbeReport {
+    /// Backups can run: the test object was written and read back intact.
+    /// A failed delete still allows backups, but clean-up won't free space.
+    pub fn can_back_up(&self) -> bool {
+        self.write.passed() && self.read.passed()
+    }
+
+    /// Backups can run but deleting objects failed.
+    pub fn delete_failed(&self) -> bool {
+        self.can_back_up() && !self.delete.passed()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::str::FromStr;
+
+    /// UX-SETUP-03: write and read decide whether backups can run; a failed delete
+    /// is a warning, not a blocker.
+    #[test]
+    fn probe_report_rules() {
+        let ok = ConnectionProbeReport {
+            write: ConnectionProbeStep::Passed,
+            read: ConnectionProbeStep::Passed,
+            delete: ConnectionProbeStep::Passed,
+        };
+        assert!(ok.can_back_up());
+        assert!(!ok.delete_failed());
+
+        let no_delete = ConnectionProbeReport {
+            delete: ConnectionProbeStep::Failed {
+                message: "Access denied".into(),
+            },
+            ..ok.clone()
+        };
+        assert!(no_delete.can_back_up());
+        assert!(no_delete.delete_failed());
+
+        let no_write = ConnectionProbeReport {
+            write: ConnectionProbeStep::Failed {
+                message: "Access denied".into(),
+            },
+            read: ConnectionProbeStep::NotRun,
+            delete: ConnectionProbeStep::NotRun,
+        };
+        assert!(!no_write.can_back_up());
+        assert!(!no_write.delete_failed());
+    }
 
     #[test]
     fn sftp_storage_type_display_parse_and_db_string() {

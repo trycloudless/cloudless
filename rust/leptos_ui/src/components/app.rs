@@ -2,6 +2,7 @@ use crate::components::{
     auth::auth_page::AuthPage,
     auth::email_verification::EmailVerification,
     auth::policy_acceptance::PolicyAcceptance,
+    auth::recovery_key_reminder::RecoveryKeyReminder,
     common::{tauri_invoke_no_args, tauri_invoke_with_args, tauri_listen_event},
     main_layout::main_layout::MainLayout,
     setup::setup_wizard::SetupWizard,
@@ -45,16 +46,22 @@ pub fn App() -> impl IntoView {
     provide_context::<TrayNavSignal>(tray_nav_config);
     let is_unlocked: IsUnlockedSignal = RwSignal::new(false);
     provide_context::<IsUnlockedSignal>(is_unlocked);
+    let toasts: ToastSignal = RwSignal::new(Vec::new());
+    provide_context::<ToastSignal>(toasts);
+    provide_context(OpenConfigWizardSignal(RwSignal::new(false)));
+    register_toasts(toasts);
 
     // ── Startup update check ────────────────────────────────────────
     let (update_version, set_update_version) = signal::<Option<String>>(None);
     let (update_banner_dismissed, set_update_banner_dismissed) = signal(false);
 
     spawn_local(async move {
-        if let Ok(Some(info)) =
-            tauri_invoke_no_args::<Option<UpdateInfo>>("check_for_updates").await
-        {
-            set_update_version.set(Some(info.version));
+        // A failed startup update check (e.g. offline) is not actionable for the
+        // user, so it is logged; Settings offers a manual check that shows errors.
+        match tauri_invoke_no_args::<Option<UpdateInfo>>("check_for_updates").await {
+            Ok(Some(info)) => set_update_version.set(Some(info.version)),
+            Ok(None) => {}
+            Err(e) => leptos::logging::error!("Update check failed: {}", e.user_message()),
         }
     });
 
@@ -62,75 +69,7 @@ pub fn App() -> impl IntoView {
     tauri_listen_event::<BackupResult, _>("backup-progress", move |event| {
         // Check before the move into .update() so we can spawn the tray update afterwards.
         let is_completed = matches!(event, BackupResult::Completed { .. });
-        set_backup_progress.update(|bp| match event {
-            BackupResult::ConfigLoaded { .. } => {
-                bp.phase = "Config loaded".to_string();
-            }
-            BackupResult::IndexUpdated { files_updated, .. } => {
-                bp.phase = format!("Synced {} files", files_updated);
-            }
-            BackupResult::CandidatesFound {
-                total_files,
-                total_bytes,
-            } => {
-                bp.phase = "Uploading".to_string();
-                bp.total_files = total_files;
-                bp.total_bytes = total_bytes;
-            }
-            BackupResult::FileStarted {
-                ref file_path,
-                file_size,
-                ..
-            } => {
-                bp.phase = "Uploading".to_string();
-                bp.current_file = file_path.clone();
-                bp.current_file_size = file_size;
-                bp.current_file_uploaded = 0;
-            }
-            BackupResult::ChunkUploaded {
-                ref file_path,
-                bytes_uploaded,
-                ..
-            } => {
-                bp.current_file = file_path.clone();
-                bp.current_file_uploaded = bytes_uploaded;
-                bp.uploaded_bytes = bp.completed_bytes + bytes_uploaded;
-            }
-            BackupResult::FileCompleted {
-                uploaded_bytes,
-                deduplicated_bytes,
-                ..
-            } => {
-                bp.completed_files += 1;
-                bp.completed_bytes += uploaded_bytes;
-                bp.uploaded_bytes = bp.completed_bytes;
-                bp.deduplicated_bytes += deduplicated_bytes;
-                bp.completed_original_bytes += bp.current_file_size;
-                bp.current_file_uploaded = bp.current_file_size;
-            }
-            BackupResult::FileFailed { .. } => {
-                bp.phase = "Uploading".to_string();
-                bp.failed_files += 1;
-            }
-            BackupResult::Completed { .. } => {
-                bp.phase = "Completed".to_string();
-                // Keep total_files/total_bytes from CandidatesFound (the full candidate set).
-                // Completed sends only the succeeded counts — don't overwrite the totals.
-                bp.completed_files = bp.total_files - bp.failed_files;
-                bp.is_running = false;
-                bp.active_config_id = None;
-            }
-            BackupResult::CleanupCompleted { files_deleted, .. } => {
-                if files_deleted > 0 {
-                    bp.phase = format!("Cleaned up {} local files", files_deleted);
-                }
-            }
-            BackupResult::Failed { ref reason, .. } => {
-                bp.phase = format!("Failed: {}", reason);
-                bp.is_running = false;
-                bp.active_config_id = None;
-            }
-        });
+        set_backup_progress.update(|bp| apply_backup_event(bp, event));
         // Update the tray "Last backup" status line after a successful backup.
         if is_completed {
             spawn_local(async move {
@@ -147,71 +86,22 @@ pub fn App() -> impl IntoView {
                     (h - 12, "PM")
                 };
                 let label = format!("Last backup: {:02}:{:02} {ampm}", h12, m);
-                let _ = tauri_invoke_with_args::<_, ()>(
-                    "set_tray_status",
-                    &SetTrayStatusArgs { label },
-                )
-                .await;
+                // The tray line is cosmetic, so a failure is logged rather than toasted.
+                if let Err(e) =
+                    tauri_invoke_with_args::<_, ()>("set_tray_status", &SetTrayStatusArgs { label })
+                        .await
+                {
+                    leptos::logging::error!(
+                        "Couldn't update the tray status: {}",
+                        e.user_message()
+                    );
+                }
             });
         }
     });
 
     tauri_listen_event::<RestoreResult, _>("restore-progress", move |event| {
-        set_restore_progress.update(|rp| match event {
-            RestoreResult::ConfigLoaded { .. } => {
-                rp.phase = "Config loaded".to_string();
-            }
-            RestoreResult::VerifyingChunks {
-                total_files,
-                total_chunks,
-            } => {
-                rp.phase = format!("Verifying {} chunks", total_chunks);
-                rp.total_files = total_files;
-            }
-            RestoreResult::ChunkVerified { .. } => {}
-            RestoreResult::IntegrityCheckComplete { .. } => {
-                rp.phase = "Downloading".to_string();
-            }
-            RestoreResult::FileStarted {
-                ref file_path,
-                file_size,
-                ..
-            } => {
-                rp.current_file = file_path.clone();
-                rp.current_file_size = file_size;
-                rp.current_file_restored = 0;
-            }
-            RestoreResult::ChunkDownloaded {
-                ref file_path,
-                bytes_restored,
-                ..
-            } => {
-                rp.current_file = file_path.clone();
-                rp.current_file_restored = bytes_restored;
-            }
-            RestoreResult::FileCompleted { restored_bytes, .. } => {
-                rp.completed_files += 1;
-                rp.restored_bytes += restored_bytes;
-                rp.current_file_restored = rp.current_file_size;
-            }
-            RestoreResult::FileSkipped { .. } => {
-                rp.completed_files += 1;
-            }
-            RestoreResult::Completed {
-                total_files,
-                total_bytes,
-            } => {
-                rp.phase = "Completed".to_string();
-                rp.total_files = total_files;
-                rp.total_bytes = total_bytes;
-                rp.completed_files = total_files;
-                rp.is_running = false;
-            }
-            RestoreResult::Failed { ref reason, .. } => {
-                rp.phase = format!("Failed: {}", reason);
-                rp.is_running = false;
-            }
-        });
+        set_restore_progress.update(|rp| apply_restore_event(rp, event));
     });
 
     tauri_listen_event::<SchedulerEvent, _>("scheduler-event", move |event| {
@@ -243,11 +133,21 @@ pub fn App() -> impl IntoView {
 
     // Fetch machine-level constants at launch
     spawn_local(async move {
-        if let Ok(machine_id) = tauri_invoke_no_args::<String>("get_machine_id").await {
-            set_session.update(|s| s.physical_device_id = machine_id);
+        // Without the machine id the app can't tell which folders belong to this
+        // device, so a failure is shown instead of silently leaving it empty.
+        match tauri_invoke_no_args::<String>("get_machine_id").await {
+            Ok(machine_id) => set_session.update(|s| s.physical_device_id = machine_id),
+            Err(e) => show_error_toast(format!(
+                "Couldn't identify this device. {}",
+                e.user_message()
+            )),
         }
-        if let Ok(platform) = tauri_invoke_no_args::<String>("get_platform").await {
-            set_session.update(|s| s.device_platform = platform);
+        match tauri_invoke_no_args::<String>("get_platform").await {
+            Ok(platform) => set_session.update(|s| s.device_platform = platform),
+            Err(e) => show_error_toast(format!(
+                "Couldn't detect this device's platform. {}",
+                e.user_message()
+            )),
         }
     });
 
@@ -265,13 +165,24 @@ pub fn App() -> impl IntoView {
     });
 
     view! {
+        <shared_ui::display::ToastStack
+            toasts=toasts
+            on_dismiss=Callback::new(move |id: u64| toasts.update(|list| list.retain(|t| t.id != id)))
+        />
         // ── Update available banner ─────────────────────────────────
         {move || {
             let version = update_version.get();
             let dismissed = update_banner_dismissed.get();
             if let (Some(v), false) = (version, dismissed) {
                 view! {
-                    <div class="fixed top-0 left-0 right-0 z-50 flex items-center justify-between gap-4 px-4 py-2 bg-primary text-white text-sm shadow-lg">
+                    // UX-LAYOUT-02: in normal page flow (sticky, not fixed) so it no
+                    // longer covers the sidebar logo and page headers. The body
+                    // already pads for the safe-area top inset (input.css).
+                    <div
+                        class="sticky top-0 z-40 flex items-center justify-between gap-4 px-4 py-2 bg-primary text-white text-sm shadow-lg"
+                        role="status"
+                        data-testid="update-banner"
+                    >
                         <span>
                             "CloudLess v"{v}" is available. "
                             <button
@@ -285,9 +196,10 @@ pub fn App() -> impl IntoView {
                             </button>
                         </span>
                         <button
+                            type="button"
                             class="opacity-70 hover:opacity-100 transition-opacity"
                             on:click=move |_| set_update_banner_dismissed.set(true)
-                            aria-label="Dismiss"
+                            aria-label="Dismiss update notice"
                         >
                             "✕"
                         </button>
@@ -311,6 +223,9 @@ pub fn App() -> impl IntoView {
                 }
                 AppPhase::PolicyAcceptance => {
                     view! { <PolicyAcceptance /> }.into_any()
+                }
+                AppPhase::RecoveryKeyReminder => {
+                    view! { <RecoveryKeyReminder /> }.into_any()
                 }
                 AppPhase::Main(active_view) => {
                     view! { <MainLayout active_view=active_view /> }.into_any()

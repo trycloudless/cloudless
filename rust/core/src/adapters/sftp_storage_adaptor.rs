@@ -83,8 +83,10 @@ impl SftpStorageAdaptor {
             seen_host_key: Arc::clone(&seen_host_key),
         };
 
-        let mut config = client::Config::default();
-        config.inactivity_timeout = Some(OPERATION_TIMEOUT);
+        let config = client::Config {
+            inactivity_timeout: Some(OPERATION_TIMEOUT),
+            ..Default::default()
+        };
 
         let addr = (self.creds.host.as_str(), self.creds.port);
         let mut session = timeout(
@@ -286,10 +288,10 @@ impl client::Handler for SftpClient {
         server_public_key: &ssh_key::PublicKey,
     ) -> Result<bool, Self::Error> {
         let fingerprint = host_key_fingerprint(server_public_key)?;
-        if let Some(expected) = &self.expected_host_key {
-            if expected != &fingerprint {
-                return Ok(false);
-            }
+        if let Some(expected) = &self.expected_host_key
+            && expected != &fingerprint
+        {
+            return Ok(false);
         }
         if let Ok(mut seen) = self.seen_host_key.lock() {
             *seen = Some(fingerprint);

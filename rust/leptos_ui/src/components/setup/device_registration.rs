@@ -4,6 +4,7 @@ use crate::components::common::{
 use crate::state::*;
 use api_types::local_device::{DeviceSummary, GetOrCreateLocalDeviceResponse};
 use leptos::prelude::*;
+use shared_ui::display::ErrorAlert;
 use wasm_bindgen_futures::spawn_local;
 
 /// Represents the resolution state for mobile device registration.
@@ -73,7 +74,7 @@ pub fn DeviceRegistration() -> impl IntoView {
 fn DesktopDeviceRegistration() -> impl IntoView {
     let (_, set_session) = use_context::<SessionSignal>().unwrap();
     let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
-    let is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
+    let _is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
 
     let (display_name, set_display_name) = signal(String::new());
     let (error, set_error) = signal(Option::<String>::None);
@@ -81,10 +82,13 @@ fn DesktopDeviceRegistration() -> impl IntoView {
 
     // Auto-fetch hostname as default display name
     spawn_local({
-        let set_display_name = set_display_name.clone();
         async move {
-            if let Ok(name) = tauri_invoke_no_args::<String>("get_hostname").await {
-                let _ = set_display_name.try_set(name);
+            match tauri_invoke_no_args::<String>("get_hostname").await {
+                Ok(name) => {
+                    let _ = set_display_name.try_set(name);
+                }
+                // The field just stays empty for the user to fill in.
+                Err(e) => leptos::logging::warn!("Couldn't read the computer name: {e:?}"),
             }
         }
     });
@@ -113,7 +117,7 @@ fn DesktopDeviceRegistration() -> impl IntoView {
                     return;
                 }
                 Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
+                    let _ = set_error.try_set(Some(e.ui_message("Couldn't register this device")));
                 }
             }
             let _ = set_loading.try_set(false);
@@ -131,7 +135,7 @@ fn DesktopDeviceRegistration() -> impl IntoView {
                     type="text"
                     id="device-name"
                     aria-label="Device Name"
-                    class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all"
+                    class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
                     prop:value=move || display_name.try_get().unwrap_or_default()
                     on:input=move |ev| set_display_name.set(event_target_value(&ev))
                     required
@@ -139,7 +143,7 @@ fn DesktopDeviceRegistration() -> impl IntoView {
             </div>
 
             {move || error.try_get().flatten().map(|e| view! {
-                <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-5">{e}</div>
+                <ErrorAlert message=e />
             })}
 
             <button
@@ -168,10 +172,6 @@ fn MobileDeviceRegistration() -> impl IntoView {
 
     // On mount, call resolve_mobile_device
     spawn_local({
-        let set_state = set_state.clone();
-        let set_session = set_session.clone();
-        let set_phase = set_phase.clone();
-        let set_error = set_error.clone();
         async move {
             match tauri_invoke_no_args::<DeviceResolutionResult>("resolve_mobile_device").await {
                 Ok(DeviceResolutionResult::Resolved { device }) => {
@@ -185,7 +185,7 @@ fn MobileDeviceRegistration() -> impl IntoView {
                     set_state.set(MobileResolutionState::NoneFound);
                 }
                 Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
+                    let _ = set_error.try_set(Some(e.ui_message("Couldn't look up this device")));
                     set_state.set(MobileResolutionState::NoneFound);
                 }
             }
@@ -194,7 +194,7 @@ fn MobileDeviceRegistration() -> impl IntoView {
 
     view! {
         {move || error.try_get().flatten().map(|e| view! {
-            <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-5">{e}</div>
+            <ErrorAlert message=e />
         })}
 
         {move || match state.get() {
@@ -288,7 +288,7 @@ fn MobileDevicePicker(
                     navigate_after_registration(returning_user, &set_phase, is_unlocked);
                 }
                 Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
+                    let _ = set_error.try_set(Some(e.ui_message("Couldn't confirm this device")));
                     let _ = set_loading.try_set(false);
                 }
             }
@@ -303,7 +303,7 @@ fn MobileDevicePicker(
             <div class="mb-5">
                 <label class="block text-sm font-medium text-text-secondary mb-2">"Your Device"</label>
                 <select
-                    class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all"
+                    class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
                     on:change=move |ev| set_selected.set(event_target_value(&ev))
                     required
                 >
@@ -314,7 +314,7 @@ fn MobileDevicePicker(
             </div>
 
             {move || error.try_get().flatten().map(|e| view! {
-                <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-5">{e}</div>
+                <ErrorAlert message=e />
             })}
 
             <button
@@ -364,7 +364,7 @@ fn MobileNewDeviceForm() -> impl IntoView {
                     return;
                 }
                 Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
+                    let _ = set_error.try_set(Some(e.ui_message("Couldn't register this device")));
                 }
             }
             let _ = set_loading.try_set(false);
@@ -377,11 +377,12 @@ fn MobileNewDeviceForm() -> impl IntoView {
             <p class="text-text-secondary mb-6">"Give this device a name to identify it"</p>
 
             <div class="mb-5">
-                <label class="block text-sm font-medium text-text-secondary mb-2">"Device Name"</label>
+                <label class="block text-sm font-medium text-text-secondary mb-2" for="new-device-name">"Device Name"</label>
                 <input
                     type="text"
+                    id="new-device-name"
                     placeholder="e.g. My iPhone"
-                    class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all"
+                    class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
                     prop:value=move || display_name.try_get().unwrap_or_default()
                     on:input=move |ev| set_display_name.set(event_target_value(&ev))
                     required
@@ -389,7 +390,7 @@ fn MobileNewDeviceForm() -> impl IntoView {
             </div>
 
             {move || error.try_get().flatten().map(|e| view! {
-                <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-3 text-sm mb-5">{e}</div>
+                <ErrorAlert message=e />
             })}
 
             <button

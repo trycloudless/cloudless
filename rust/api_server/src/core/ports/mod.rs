@@ -756,6 +756,10 @@ pub trait SubscriptionRepo {
     ) -> CoreResult<Option<String>>;
 
     /// Record a subscription history entry for audit trail.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one column per argument; a params struct would change the port"
+    )]
     async fn record_history(
         &self,
         subscription_id: Uuid,

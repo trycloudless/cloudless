@@ -10,7 +10,10 @@ import {
   clickButton,
   uniqueEmail,
   navigateTo,
+  completeRecoveryKeyStep,
 } from "../helpers/selectors";
+import { finishFirstBackupStepLater } from "../helpers/setup-wizard";
+import assert from "node:assert/strict";
 
 // This test runs the complete signup wizard using Local Filesystem instead of S3.
 // No cloud credentials needed — uses a temp directory on disk.
@@ -48,21 +51,25 @@ describe("Local Filesystem Storage Wizard", () => {
     await fillField(Selectors.encryptionConfirm, TEST_ENCRYPTION_PASSWORD);
     await submitForm();
 
-    // ── Step 2: Register Device ─────────────────────────────────────
-    // After encryption setup, the app transitions directly to the device
-    // registration step (no intermediate confirmation page).
+    // ── Step 2: Recovery key ────────────────────────────────────────
+    // After encryption setup the wizard shows the recovery key step, which cannot
+    // be skipped. The key is stored only after it is typed back.
+    await completeRecoveryKeyStep();
+
+    // ── Step 3: Register Device ─────────────────────────────────────
     await waitForHeading(Headings.registerDevice);
     // Wait for hostname to be auto-filled (fetched asynchronously via Tauri).
     await browser.waitUntil(
       async () => {
         const input = await $(Selectors.deviceName);
-        return (await input.getValue()).length > 0;
+        const value = await input.getValue();
+        return typeof value === "string" && value.length > 0;
       },
       { timeout: 10000, timeoutMsg: "Device name was not auto-filled within 10s" }
     );
     await submitForm();
 
-    // ── Step 3: Configure Storage — Local Filesystem ─────────────────
+    // ── Step 4: Configure Storage — Local Filesystem ─────────────────
     await waitForHeading(Headings.configureStorage);
 
     // Select "External Folder" provider
@@ -74,11 +81,25 @@ describe("Local Filesystem Storage Wizard", () => {
 
     await submitForm();
 
-    // ── Step 4: Configure Backup ────────────────────────────────────
+    // ── Step 5: Configure Backup ────────────────────────────────────
     await waitForHeading(Headings.configureBackup);
+
+    // UX-SETUP-04: Back returns to Storage, which shows the storage just
+    // connected; Continue reuses it (no second storage is created; checked in
+    // the Settings test below).
+    await clickButton("← Back");
+    await waitForHeading(Headings.configureStorage);
+    const connected = await $('[data-testid="connected-storage"]');
+    await connected.waitForDisplayed({ timeout: 10000, timeoutMsg: "Connected storage view not shown after Back" });
+    assert.ok((await connected.getText()).includes("Connected: E2E Local Storage"));
+    await clickButton("Continue");
+    await waitForHeading(Headings.configureBackup);
+
     // The source directory field is read-only; set its value programmatically.
     await fillReadonlyField(Selectors.sourceDirectory, LOCAL_BACKUP_DIR);
     await submitForm();
+    // "Start first backup now" / "Later": the next test starts the backup itself.
+    await finishFirstBackupStepLater();
 
     // ── Wizard complete — should land on the dashboard ──────────────
     await waitForHeading(Headings.dashboard, 30000);
@@ -123,5 +144,10 @@ describe("Local Filesystem Storage Wizard", () => {
         (await hasText("E2E Local Storage")) || (await hasText("Local Filesystem")),
       { timeout: 10000, timeoutMsg: "Local storage not found in settings" }
     );
+
+    // Back then Continue in the wizard must not have created a second storage.
+    const names = await $$('[data-testid="storage-row-name"]');
+    const texts = await Promise.all(Array.from(names).map((n) => n.getText()));
+    assert.equal(texts.filter((t) => t === "E2E Local Storage").length, 1);
   });
 });

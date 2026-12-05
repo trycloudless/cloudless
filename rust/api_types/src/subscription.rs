@@ -12,16 +12,25 @@ use uuid::Uuid;
 /// and serialized the same way over the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum SubscriptionTier {
+    #[default]
     Free,
     Starter,
     Pro,
     Lifetime,
 }
 
-impl Default for SubscriptionTier {
-    fn default() -> Self {
-        Self::Free
+impl SubscriptionTier {
+    /// Plan name shown to users ("Starter"), shared by the plan card and the
+    /// checkout dialog so the two never disagree.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            SubscriptionTier::Free => "Free",
+            SubscriptionTier::Starter => "Starter",
+            SubscriptionTier::Pro => "Pro",
+            SubscriptionTier::Lifetime => "Lifetime",
+        }
     }
 }
 
@@ -55,7 +64,9 @@ impl std::str::FromStr for SubscriptionTier {
 /// Stored as lowercase snake_case in PostgreSQL (`subscription_status` enum).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum SubscriptionStatus {
+    #[default]
     Active,
     PastDue,
     /// Dodo payment retry in progress. User retains paid-tier read-only access
@@ -63,12 +74,6 @@ pub enum SubscriptionStatus {
     OnHold,
     Canceled,
     Expired,
-}
-
-impl Default for SubscriptionStatus {
-    fn default() -> Self {
-        Self::Active
-    }
 }
 
 impl std::fmt::Display for SubscriptionStatus {
@@ -294,9 +299,7 @@ impl Subscription {
     pub fn effective_tier(&self) -> SubscriptionTier {
         if self.status == SubscriptionStatus::Canceled
             && self.cancel_at_period_end
-            && self
-                .current_period_end
-                .map_or(false, |end| end > Utc::now())
+            && self.current_period_end.is_some_and(|end| end > Utc::now())
         {
             return self.tier;
         }
@@ -397,12 +400,10 @@ pub struct TierUsage {
 impl TierUsage {
     /// Builds a `TierUsage` from the current resource counts and plan limits.
     pub fn new(limits: TierLimits, current_devices: u32, current_configs: u32) -> Self {
-        let devices_over_limit = limits
-            .max_devices
-            .map_or(false, |max| current_devices > max);
+        let devices_over_limit = limits.max_devices.is_some_and(|max| current_devices > max);
         let configs_over_limit = limits
             .max_backup_configs
-            .map_or(false, |max| current_configs > max);
+            .is_some_and(|max| current_configs > max);
         Self {
             limits,
             current_devices,
@@ -416,14 +417,14 @@ impl TierUsage {
     pub fn can_add_device(&self) -> bool {
         self.limits
             .max_devices
-            .map_or(true, |max| self.current_devices < max)
+            .is_none_or(|max| self.current_devices < max)
     }
 
     /// Whether the user can add another backup configuration.
     pub fn can_add_config(&self) -> bool {
         self.limits
             .max_backup_configs
-            .map_or(true, |max| self.current_configs < max)
+            .is_none_or(|max| self.current_configs < max)
     }
 }
 
@@ -475,6 +476,16 @@ pub struct CheckoutStatusResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plan names shown in the UI; the checkout dialog and the plan card both
+    /// use these.
+    #[test]
+    fn tier_display_names() {
+        assert_eq!(SubscriptionTier::Free.display_name(), "Free");
+        assert_eq!(SubscriptionTier::Starter.display_name(), "Starter");
+        assert_eq!(SubscriptionTier::Pro.display_name(), "Pro");
+        assert_eq!(SubscriptionTier::Lifetime.display_name(), "Lifetime");
+    }
 
     #[test]
     fn test_free_tier_limits() {

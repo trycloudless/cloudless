@@ -61,7 +61,9 @@ fn verify_length(written: u64, expected: u64) -> AppResult<()> {
     if written == expected {
         Ok(())
     } else {
-        Err(AppError::Internal {
+        // Integrity, not Internal: the verified chunks do not add up to the size the
+        // backup recorded, so a resumed restore would hit the same mismatch.
+        Err(AppError::Integrity {
             message: format!(
                 "Restored file length mismatch: wrote {written} bytes, expected {expected}"
             ),

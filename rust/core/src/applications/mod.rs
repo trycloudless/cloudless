@@ -1,3 +1,4 @@
+pub mod active_jobs;
 pub mod backup;
 pub mod config;
 pub mod dashboard;

@@ -1,10 +1,9 @@
-use crate::components::common::tauri_invoke;
+use crate::components::common::{FORM_READ_ERROR, submitted_form_data, tauri_invoke};
 use crate::state::*;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use shared_ui::forms::SignupFormView;
 use uuid::Uuid;
-use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 #[derive(Debug, Clone, Serialize)]
@@ -22,8 +21,14 @@ struct SignupAndLoginResponse {
 
 #[component]
 pub fn SignupForm() -> impl IntoView {
-    let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
-    let (_, set_session) = use_context::<SessionSignal>().unwrap();
+    let Some((_, set_phase)) = use_context::<PhaseSignal>() else {
+        leptos::logging::error!("SignupForm rendered without PhaseSignal context");
+        return ().into_any();
+    };
+    let Some((_, set_session)) = use_context::<SessionSignal>() else {
+        leptos::logging::error!("SignupForm rendered without SessionSignal context");
+        return ().into_any();
+    };
 
     let (error, set_error) = signal(Option::<String>::None);
     let (loading, set_loading) = signal(false);
@@ -33,8 +38,11 @@ pub fn SignupForm() -> impl IntoView {
         set_loading.set(true);
         set_error.set(None);
 
-        let form: web_sys::HtmlFormElement = ev.target().unwrap().unchecked_into();
-        let form_data = web_sys::FormData::new_with_form(&form).unwrap();
+        let Some(form_data) = submitted_form_data(&ev) else {
+            set_error.set(Some(FORM_READ_ERROR.to_string()));
+            set_loading.set(false);
+            return;
+        };
         let name_val = form_data.get("name").as_string().unwrap_or_default();
         let email_val = form_data.get("email").as_string().unwrap_or_default();
         let password = form_data.get("password").as_string().unwrap_or_default();
@@ -88,4 +96,5 @@ pub fn SignupForm() -> impl IntoView {
             />
         </div>
     }
+    .into_any()
 }

@@ -1,8 +1,10 @@
 use crate::components::common::{
-    download_text_file, format_bytes, format_local_date, format_local_datetime, read_local_storage,
+    TauriClientError, format_bytes, format_local_date, format_local_datetime, read_local_storage,
     tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args, write_local_storage,
 };
 use crate::components::main_layout::checkout_policy_modal::CheckoutPolicyModal;
+use crate::components::recovery_key_flow::RecoveryKeyFlow;
+use crate::components::storage::connection_probe::ConnectionProbeResult;
 use crate::components::storage::sftp_storage_form::{
     CreateRemoteStorageResponse as SftpCreateRemoteStorageResponse, SftpStorageForm,
 };
@@ -13,21 +15,24 @@ use api_types::backup_config::{
     DecryptedBackupConfigWithRemoteStorage, PreviewBackupExclusionsRequest,
     PreviewBackupExclusionsResponse, RenameBackupConfigRequest, RenameBackupConfigResponse,
     ToggleBackupConfigRequest, ToggleBackupConfigResponse, UpdateCleanupTypeRequest,
-    UpdateCleanupTypeResponse, UpdateExclusionConfigResponse,
+    UpdateCleanupTypeResponse, UpdateExclusionConfigResponse, validate_cleanup_days,
 };
 use api_types::dashboard::GetDashboardStatsResponse;
+use api_types::encryption::RecoveryKeyMode;
 use api_types::gc::{GcRunStatus, GcRunSummary, GetRetentionSettingsResponse, ListGcRunsResponse};
 use api_types::local_device::{
     DeviceSummary, GetOrCreateLocalDeviceResponse, ListAllDevicesResponse,
 };
 use api_types::remote_storage::{
-    CreateRemoteStorageResponse, ListRemoteStoragesResponse, ReauthRemoteStorageResponse,
-    RemoteStorageStatus, RemoteStorageSummary, RemoteStorageType,
+    ConnectionProbeReport, CreateRemoteStorageResponse, ListRemoteStoragesResponse,
+    ReauthRemoteStorageResponse, RemoteStorageStatus, RemoteStorageSummary, RemoteStorageType,
 };
 use api_types::subscription::{SubscriptionResponse, SubscriptionStatus, SubscriptionTier};
 use leptos::portal::Portal;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
+use shared_ui::dialog::{ConfirmDialog, Modal};
+use shared_ui::display::{ErrorAlert, LoadError, SuccessAlert};
 use shared_ui::theme;
 use uuid::Uuid;
 use wasm_bindgen::JsCast;
@@ -37,11 +42,17 @@ use web_sys::wasm_bindgen::JsValue;
 // ── Helpers ─────────────────────────────────────────────────────────
 
 async fn sleep_ms(ms: u32) {
+    // If there is no window or the timer can't be set, resolve at once (and log)
+    // rather than panic or wait forever (UX-CODE-01).
     let promise = js_sys::Promise::new(&mut |resolve, _| {
-        web_sys::window()
-            .unwrap()
-            .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms as i32)
-            .unwrap();
+        let scheduled = web_sys::window().is_some_and(|w| {
+            w.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms as i32)
+                .is_ok()
+        });
+        if !scheduled {
+            leptos::logging::error!("sleep_ms: couldn't set a timer; continuing without the delay");
+            let _ = resolve.call0(&JsValue::NULL);
+        }
     });
     JsFuture::from(promise).await.ok();
 }
@@ -53,6 +64,81 @@ fn masked_uuid(id: &Uuid) -> String {
     let prefix = &s[..8.min(s.len())];
     let suffix = s.rsplit('-').next().unwrap_or("");
     format!("{}-\u{2026}-{}", prefix, suffix)
+}
+
+/// Whether a plan-gated feature can be used, as far as the UI knows (UX-PAY-02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanGate {
+    /// The current plan includes the feature.
+    Allowed,
+    /// The plan was loaded and does not include the feature: offer an upgrade.
+    UpgradeRequired,
+    /// The plan couldn't be loaded. Don't block (the user may be paying) and don't
+    /// show the Free upsell; show "Couldn't check your plan" with Retry instead.
+    Unknown,
+}
+
+/// Maps "does the plan allow this?" to a gate. `None` means the subscription
+/// couldn't be loaded, which must never be treated as Free (UX-PAY-02).
+fn plan_gate(allowed: Option<bool>) -> PlanGate {
+    match allowed {
+        Some(true) => PlanGate::Allowed,
+        Some(false) => PlanGate::UpgradeRequired,
+        None => PlanGate::Unknown,
+    }
+}
+
+/// Whether another backup config fits the plan. `tier` is `None` when the plan
+/// is unknown; `max_configs` is `None` for unlimited plans.
+fn config_limit_allowed(
+    tier: Option<SubscriptionTier>,
+    max_configs: Option<u32>,
+    config_count: usize,
+) -> Option<bool> {
+    tier.map(|_| max_configs.is_none_or(|max| (config_count as u32) < max))
+}
+
+/// `aria-invalid` value for a field: "true" when it has an error.
+fn aria_invalid(has_error: bool) -> &'static str {
+    if has_error { "true" } else { "false" }
+}
+
+/// Element id of the inline cleanup-days error, for `aria-describedby`. Only
+/// one card's cleanup row can be edited at a time, so the id stays unique.
+const CLEANUP_EDIT_ERROR_ID: &str = "cleanup-edit-error";
+
+/// Element id of the backup-config wizard's error, for `aria-describedby`.
+const WIZARD_ERROR_ID: &str = "config-wizard-error";
+
+/// Confirm button text of the "Disable this backup?" dialog (e2e clicks it).
+const DISABLE_CONFIRM_LABEL: &str = "Disable backup";
+
+/// Body of the "Disable this backup?" dialog: says what stops and that nothing
+/// already backed up is deleted, so the user can decide calmly (UX-SAFE-06b).
+fn disable_confirm_body(name: &str) -> String {
+    format!(
+        "Scheduled backups of \u{201c}{name}\u{201d} will stop until you enable it again. \
+         Files already backed up are kept."
+    )
+}
+
+/// Start of the message shown when the plan couldn't be loaded; the shared
+/// `LoadError` adds the Retry button after it.
+const PLAN_UNKNOWN_MESSAGE: &str = "Couldn't check your plan \u{2014}";
+
+/// Message for a failed subscription load, with the user-safe reason.
+fn plan_unknown_message(e: &TauriClientError) -> String {
+    format!("{PLAN_UNKNOWN_MESSAGE} {}", e.user_message())
+}
+
+/// Shows a toast when an action worked but the list refresh afterwards failed,
+/// so the user knows the screen may be out of date (UX-FAIL-01).
+fn report_refresh_failure(what: &str, e: &TauriClientError) {
+    leptos::logging::warn!("Settings: refresh of {what} failed: {e}");
+    show_error_toast(format!(
+        "Couldn't refresh {what}. {} The list may be out of date.",
+        e.user_message()
+    ));
 }
 
 /// Shortens a path to show at most the last 2 components.
@@ -128,40 +214,6 @@ struct TestS3ConnectionRequest {
     pub s3_bucket: String,
 }
 
-/// Maps raw storage/network error messages to user-friendly, actionable text.
-fn map_storage_error(err: &str) -> String {
-    let lower = err.to_lowercase();
-    if lower.contains("nosuchbucket")
-        || lower.contains("no such bucket")
-        || lower.contains("bucket not found")
-    {
-        "Bucket not found — check the bucket name and region.".to_string()
-    } else if lower.contains("invalidregion")
-        || lower.contains("incorrect region")
-        || lower.contains("redirect")
-    {
-        "Region does not match bucket — check the bucket's actual region.".to_string()
-    } else if lower.contains("accessdenied")
-        || lower.contains("access denied")
-        || lower.contains("forbidden")
-    {
-        "Access denied — verify the access key has s3:GetObject and s3:PutObject permissions."
-            .to_string()
-    } else if lower.contains("invalidsignature")
-        || lower.contains("invalid access key")
-        || lower.contains("invalid secret")
-    {
-        "Invalid credentials — check the access key and secret key.".to_string()
-    } else if lower.contains("timeout")
-        || lower.contains("timed out")
-        || lower.contains("connection refused")
-    {
-        "Connection timed out — check your network connectivity.".to_string()
-    } else {
-        err.to_string()
-    }
-}
-
 /// Mirrors the GcSummary from cloudless_core (not available in WASM).
 #[derive(Debug, Clone, Deserialize)]
 #[allow(dead_code)]
@@ -176,7 +228,10 @@ struct GcSummary {
 
 #[component]
 pub fn SettingsView() -> impl IntoView {
-    let (active_tab, set_active_tab) = use_context::<SettingsTabSignal>().unwrap();
+    let Some((active_tab, set_active_tab)) = use_context::<SettingsTabSignal>() else {
+        leptos::logging::error!("SettingsView rendered without SettingsTabSignal context");
+        return ().into_any();
+    };
 
     let tabs = vec![
         ("system", "Backups"),
@@ -191,11 +246,21 @@ pub fn SettingsView() -> impl IntoView {
             <h2 class="text-2xl md:text-3xl font-display font-bold gradient-text mb-2">"Settings"</h2>
             <p class="text-text-secondary mb-6 md:mb-8 text-sm md:text-base">"Manage your backup configuration"</p>
 
-            // Tab bar
-            <div class="flex gap-1 mb-6 bg-surface border border-border rounded-xl p-1 overflow-x-auto flex-nowrap scrollbar-none">
+            // Tab bar (UX-A11Y-06: tablist / tab / tabpanel so screen readers
+            // announce "Storage, tab, 2 of 5, selected").
+            <div
+                class="flex gap-1 mb-6 bg-surface border border-border rounded-xl p-1 overflow-x-auto flex-nowrap scrollbar-none"
+                role="tablist"
+                aria-label="Settings sections"
+            >
                 {tabs.into_iter().map(|(id, label)| {
                     view! {
                         <button
+                            type="button"
+                            role="tab"
+                            id=settings_tab_id(id)
+                            aria-controls=SETTINGS_TABPANEL_ID
+                            aria-selected=move || if active_tab.get() == id { "true" } else { "false" }
                             class=move || if active_tab.get() == id {
                                 "py-2 px-3 md:px-4 rounded-lg bg-primary-tint text-primary-light font-medium text-xs md:text-sm transition-all whitespace-nowrap"
                             } else {
@@ -210,21 +275,90 @@ pub fn SettingsView() -> impl IntoView {
             </div>
 
             // Tab content
-            {move || match active_tab.get() {
-                "system" => view! { <SystemTab /> }.into_any(),
-                "infrastructure" => view! { <InfrastructureTab /> }.into_any(),
-                "security" => view! { <SecurityTab /> }.into_any(),
-                "data" => view! { <DataManagementTab /> }.into_any(),
-                "preferences" => view! { <PreferencesTab /> }.into_any(),
-                _ => ().into_any(),
-            }}
+            <div
+                role="tabpanel"
+                id=SETTINGS_TABPANEL_ID
+                aria-labelledby=move || settings_tab_id(active_tab.get())
+            >
+                {move || match active_tab.get() {
+                    "system" => view! { <SystemTab /> }.into_any(),
+                    "infrastructure" => view! { <InfrastructureTab /> }.into_any(),
+                    "security" => view! { <SecurityTab /> }.into_any(),
+                    "data" => view! { <DataManagementTab /> }.into_any(),
+                    "preferences" => view! { <PreferencesTab /> }.into_any(),
+                    _ => ().into_any(),
+                }}
+            </div>
         </div>
     }
+    .into_any()
+}
+
+/// DOM id of the single Settings tab panel (its content swaps with the tab).
+const SETTINGS_TABPANEL_ID: &str = "settings-tabpanel";
+
+/// DOM id of a Settings tab button, so the panel can point back at the
+/// selected tab with `aria-labelledby`.
+fn settings_tab_id(tab: &str) -> String {
+    format!("settings-tab-{tab}")
 }
 
 // ═══════════════════════════════════════════════════════════════════
 // SYSTEM TAB — Auto-Backup + Backup Configs
 // ═══════════════════════════════════════════════════════════════════
+
+/// Parse the "delete after N days" input. Rejects blanks, non-numbers and values
+/// outside the allowed range with a message the form shows inline, instead of the old
+/// silent fallback to 30 days (deleting on the wrong schedule is worse than an error).
+pub(crate) fn parse_cleanup_days(input: &str) -> Result<u16, String> {
+    let rule_message = |e: api_types::backup_config::CleanupDaysRuleError| e.to_string();
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Enter how many days to wait before deleting local files.".to_string());
+    }
+    // Numbers too big for u16 are still "out of range", so report the same rule.
+    let days: u16 = match trimmed.parse::<u64>() {
+        Ok(n) => u16::try_from(n).unwrap_or(u16::MAX),
+        Err(_) => return Err("Delete-after days must be a whole number.".to_string()),
+    };
+    validate_cleanup_days(days).map_err(rule_message)?;
+    Ok(days)
+}
+
+/// Whether changing the cleanup policy from `old` to `new` deletes local files sooner
+/// than before, which must be confirmed: turning cleanup on, or lowering N. Turning it
+/// off or raising N only keeps files longer, so it saves straight away.
+pub(crate) fn cleanup_needs_confirmation(old: &CleanupType, new: &CleanupType) -> bool {
+    match (old, new) {
+        (_, CleanupType::NoCleanup) => false,
+        (CleanupType::NoCleanup, CleanupType::DaysAfterLastBackup(_)) => true,
+        (CleanupType::DaysAfterLastBackup(before), CleanupType::DaysAfterLastBackup(after)) => {
+            after < before
+        }
+    }
+}
+
+/// Body of the cleanup confirmation, naming the folder so the user knows exactly
+/// which local files will go.
+pub(crate) fn cleanup_confirm_body(folder: &str, days: u16) -> String {
+    let unit = if days == 1 { "day" } else { "days" };
+    format!(
+        "Files in {folder} will be deleted from this computer {days} {unit} after they're backed up. They stay in your backup."
+    )
+}
+
+/// Label for a stored cleanup policy. A stored 0 (allowed before the 1-day minimum
+/// existed) is shown as needing an update; the engine already treats it as 1 day.
+pub(crate) fn cleanup_policy_label(cleanup: &CleanupType) -> String {
+    match cleanup {
+        CleanupType::NoCleanup => "No cleanup".to_string(),
+        CleanupType::DaysAfterLastBackup(0) => {
+            "Delete after 0 days. Minimum is 1 day; please update".to_string()
+        }
+        CleanupType::DaysAfterLastBackup(1) => "Delete after 1 day".to_string(),
+        CleanupType::DaysAfterLastBackup(d) => format!("Delete after {d} days"),
+    }
+}
 
 #[component]
 fn SystemTab() -> impl IntoView {
@@ -236,36 +370,62 @@ fn SystemTab() -> impl IntoView {
     }
 }
 
-/// Polls `get_subscription` until `effective_tier` changes from `starting_tier`,
-/// then updates the backup-configs section signals and shows a banner.
-/// Errors from individual polls are silently skipped — only a tier change or
-/// timeout ends the loop.
+/// Polls `get_subscription` every 3 s until `effective_tier` differs from
+/// `starting_tier` or about 5 minutes pass. A failed poll is a retry, not the
+/// end: it is logged and the last reason is shown if the wait times out, so a
+/// broken connection is never reported as a plain "timed out" (UX-FAIL-01).
+/// Returns the new subscription, or `Err(banner text)` on timeout.
+async fn wait_for_tier_change(
+    starting_tier: SubscriptionTier,
+) -> Result<SubscriptionResponse, String> {
+    const MAX_POLLS: u32 = 100; // ~5 minutes at 3s intervals
+    let mut last_error: Option<String> = None;
+    for _ in 0..MAX_POLLS {
+        sleep_ms(3_000).await;
+        match tauri_invoke_no_args::<SubscriptionResponse>("get_subscription").await {
+            Ok(sub) if sub.effective_tier != starting_tier => return Ok(sub),
+            Ok(_) => last_error = None,
+            Err(e) => {
+                leptos::logging::warn!("Settings: subscription poll failed: {e}");
+                last_error = Some(e.user_message().to_string());
+            }
+        }
+    }
+    Err(payment_timeout_banner(last_error.as_deref()))
+}
+
+/// Banner text when the upgrade wasn't confirmed in time, with the last
+/// failure reason when the final polls were failing.
+fn payment_timeout_banner(last_error: Option<&str>) -> String {
+    let base = "Payment timed out \u{2014} please check your email or visit billing settings.";
+    match last_error {
+        Some(reason) => format!("{base} Last check failed: {reason}"),
+        None => base.to_string(),
+    }
+}
+
+/// Banner shown once the plan change is confirmed.
+const UPGRADE_SUCCESS_BANNER: &str = "Upgrade successful! Your plan limits have been updated.";
+
+/// Waits for the upgrade, then updates the backup-configs section signals and
+/// shows a banner.
 async fn poll_subscription_for_upgrade(
     starting_tier: SubscriptionTier,
     set_polling: WriteSignal<bool>,
     set_banner: WriteSignal<Option<String>>,
     set_max_configs_limit: WriteSignal<Option<u32>>,
-    set_current_tier: WriteSignal<SubscriptionTier>,
+    set_current_tier: WriteSignal<Option<SubscriptionTier>>,
 ) {
-    const MAX_POLLS: u32 = 100; // ~5 minutes at 3s intervals
-    for _ in 0..MAX_POLLS {
-        sleep_ms(3_000).await;
-        if let Ok(sub) = tauri_invoke_no_args::<SubscriptionResponse>("get_subscription").await {
-            if sub.effective_tier != starting_tier {
-                let _ = set_max_configs_limit.try_set(sub.limits.max_backup_configs);
-                let _ = set_current_tier.try_set(sub.effective_tier);
-                let _ = set_banner.try_set(Some(
-                    "Upgrade successful! Your plan limits have been updated.".to_string(),
-                ));
-                let _ = set_polling.try_set(false);
-                return;
-            }
+    match wait_for_tier_change(starting_tier).await {
+        Ok(sub) => {
+            let _ = set_max_configs_limit.try_set(sub.limits.max_backup_configs);
+            let _ = set_current_tier.try_set(Some(sub.effective_tier));
+            let _ = set_banner.try_set(Some(UPGRADE_SUCCESS_BANNER.to_string()));
         }
-        // No change yet (or transient error) — keep polling
+        Err(banner) => {
+            let _ = set_banner.try_set(Some(banner));
+        }
     }
-    let _ = set_banner.try_set(Some(
-        "Payment timed out — please check your email or visit billing settings.".to_string(),
-    ));
     let _ = set_polling.try_set(false);
 }
 
@@ -276,27 +436,47 @@ async fn poll_subscription_for_upgrade_auto_backup(
     set_banner: WriteSignal<Option<String>>,
     set_auto_backup_allowed: WriteSignal<Option<bool>>,
 ) {
-    const MAX_POLLS: u32 = 100;
-    for _ in 0..MAX_POLLS {
-        sleep_ms(3_000).await;
-        if let Ok(sub) = tauri_invoke_no_args::<SubscriptionResponse>("get_subscription").await {
-            if sub.effective_tier != starting_tier {
-                let _ = set_auto_backup_allowed.try_set(Some(sub.limits.auto_backup_enabled));
-                let _ = set_banner.try_set(Some(
-                    "Upgrade successful! Your plan limits have been updated.".to_string(),
-                ));
-                let _ = set_polling.try_set(false);
-                return;
-            }
+    match wait_for_tier_change(starting_tier).await {
+        Ok(sub) => {
+            let _ = set_auto_backup_allowed.try_set(Some(sub.limits.auto_backup_enabled));
+            let _ = set_banner.try_set(Some(UPGRADE_SUCCESS_BANNER.to_string()));
+        }
+        Err(banner) => {
+            let _ = set_banner.try_set(Some(banner));
         }
     }
-    let _ = set_banner.try_set(Some(
-        "Payment timed out — please check your email or visit billing settings.".to_string(),
-    ));
     let _ = set_polling.try_set(false);
 }
 
+/// Whether a checkout banner message reports a failure, in which case it is
+/// rendered as an `ErrorAlert` (role="alert") instead of an info banner.
+fn is_error_banner(msg: &str) -> bool {
+    msg.starts_with("Failed")
+        || msg.starts_with("Payment failed")
+        || msg.starts_with("Payment timed out")
+}
+
 // ── Auto-Backup Section ────────────────────────────────────────────
+
+/// Loads whether the plan includes auto-backup. On failure the plan is
+/// unknown (`None`) and the reason is stored for the "Couldn't check your plan"
+/// notice; it is never treated as Free (UX-PAY-02).
+async fn load_auto_backup_plan(
+    set_allowed: WriteSignal<Option<bool>>,
+    set_plan_error: WriteSignal<Option<String>>,
+) {
+    let _ = set_plan_error.try_set(None);
+    match tauri_invoke_no_args::<SubscriptionResponse>("get_subscription").await {
+        Ok(sub) => {
+            let _ = set_allowed.try_set(Some(sub.limits.auto_backup_enabled));
+        }
+        Err(e) => {
+            leptos::logging::warn!("Settings: failed to load subscription: {e}");
+            let _ = set_allowed.try_set(None);
+            let _ = set_plan_error.try_set(Some(plan_unknown_message(&e)));
+        }
+    }
+}
 
 #[component]
 fn AutoBackupSection() -> impl IntoView {
@@ -313,12 +493,17 @@ fn AutoBackupSection() -> impl IntoView {
     let (checkout_banner, set_checkout_banner) = signal(Option::<String>::None);
     let (show_checkout_modal, set_show_checkout_modal) = signal(false);
 
+    // Why the plan couldn't be loaded (UX-PAY-02); shown with Retry.
+    let (plan_error, set_plan_error) = signal(Option::<String>::None);
+    let retry_plan = Callback::new(move |_: ()| {
+        spawn_local(load_auto_backup_plan(
+            set_auto_backup_allowed,
+            set_plan_error,
+        ));
+    });
+
     spawn_local(async move {
-        let allowed = tauri_invoke_no_args::<SubscriptionResponse>("get_subscription")
-            .await
-            .map(|s| s.limits.auto_backup_enabled)
-            .unwrap_or(false);
-        let _ = set_auto_backup_allowed.try_set(Some(allowed));
+        load_auto_backup_plan(set_auto_backup_allowed, set_plan_error).await;
 
         match tauri_invoke_no_args::<AutoBackupSettings>("get_auto_backup_settings").await {
             Ok(settings) => {
@@ -330,7 +515,10 @@ fn AutoBackupSection() -> impl IntoView {
                 });
             }
             Err(e) => {
-                let _ = set_error.try_set(Some(e.to_string()));
+                let _ = set_error.try_set(Some(format!(
+                    "Couldn't load auto-backup settings. {}",
+                    e.user_message()
+                )));
             }
         }
         let _ = set_loading.try_set(false);
@@ -363,7 +551,7 @@ fn AutoBackupSection() -> impl IntoView {
                     });
                 }
                 Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
+                    let _ = set_error.try_set(Some(e.user_message().to_string()));
                 }
             }
             let _ = set_saving.try_set(false);
@@ -386,7 +574,7 @@ fn AutoBackupSection() -> impl IntoView {
                         });
                     }
                     Err(e) => {
-                        let _ = set_error.try_set(Some(e.to_string()));
+                        let _ = set_error.try_set(Some(e.user_message().to_string()));
                     }
                 }
                 let _ = set_saving.try_set(false);
@@ -406,26 +594,37 @@ fn AutoBackupSection() -> impl IntoView {
     view! {
         <div class="glass bg-elevation-1 border border-elevation-1-border shadow-elevation-1 rounded-2xl p-6">
             {move || checkout_banner.get().map(|msg| {
-                let is_success = msg.starts_with("Upgrade successful");
-                let is_error = msg.starts_with("Failed") || msg.starts_with("Payment failed");
-                let banner_class = if is_success {
+                if is_error_banner(&msg) {
+                    // Failures are announced (role="alert") via the shared ErrorAlert.
+                    return view! {
+                        <div class="mb-4">
+                            <ErrorAlert message=msg class="mb-2" />
+                            <button
+                                type="button"
+                                class="text-xs text-text-secondary hover:text-text-primary transition-colors"
+                                on:click=move |_| set_checkout_banner.set(None)
+                            >"Dismiss"</button>
+                        </div>
+                    }.into_any();
+                }
+                let banner_class = if msg.starts_with("Upgrade successful") {
                     "rounded-xl px-4 py-3 text-sm mb-4 bg-success-tint border border-success text-success"
-                } else if is_error {
-                    "rounded-xl px-4 py-3 text-sm mb-4 bg-error-tint border border-error-border text-error"
                 } else {
                     "rounded-xl px-4 py-3 text-sm mb-4 bg-primary-tint border border-primary-glow text-primary-light"
                 };
                 view! {
-                    <div class=banner_class>
+                    <div class=banner_class role="status">
                         {msg}
                         {(!checkout_polling.get()).then(|| view! {
                             <button
+                                type="button"
+                                aria-label="Dismiss"
                                 class="ml-3 text-xs opacity-60 hover:opacity-100 transition-opacity"
                                 on:click=move |_| set_checkout_banner.set(None)
                             >"✕"</button>
                         })}
                     </div>
-                }
+                }.into_any()
             })}
 
             <div class="flex items-center gap-3 mb-4">
@@ -448,14 +647,19 @@ fn AutoBackupSection() -> impl IntoView {
             {move || (!loading.get()).then(|| {
                 let is_enabled = enabled.get();
                 let is_saving = saving.get();
-                let is_allowed = auto_backup_allowed.get().unwrap_or(false);
+                let gate = plan_gate(auto_backup_allowed.get());
+                // Only a plan we actually loaded can block the toggle (UX-PAY-02).
+                let is_allowed = gate != PlanGate::UpgradeRequired;
                 view! {
                     <div class="space-y-4">
+                        {move || plan_error.get().map(|msg| view! {
+                            <LoadError message=msg on_retry=retry_plan />
+                        })}
                         // Toggle row
                         <div class="flex items-center justify-between">
                             <div>
-                                <p class="text-sm font-medium">"Enable automatic backups"</p>
-                                {(!is_allowed).then(|| view! {
+                                <p class="text-sm font-medium" id="auto-backup-switch-label">"Enable automatic backups"</p>
+                                {(gate == PlanGate::UpgradeRequired).then(|| view! {
                                     <p class="text-xs text-text-secondary mt-0.5">
                                         "Available on Starter and above. "
                                         <button
@@ -489,8 +693,13 @@ fn AutoBackupSection() -> impl IntoView {
                                 }}
 
                                 <button
+                                    type="button"
+                                    role="switch"
+                                    aria-labelledby="auto-backup-switch-label"
+                                    aria-checked=move || if enabled.get() && plan_gate(auto_backup_allowed.get()) != PlanGate::UpgradeRequired { "true" } else { "false" }
+                                    data-testid="auto-backup-switch"
                                     class=move || {
-                                        let allowed = auto_backup_allowed.get().unwrap_or(false);
+                                        let allowed = plan_gate(auto_backup_allowed.get()) != PlanGate::UpgradeRequired;
                                         if !allowed {
                                             "relative inline-flex h-6 w-11 items-center rounded-full bg-border transition-colors opacity-40 cursor-not-allowed"
                                         } else if enabled.get() {
@@ -500,10 +709,10 @@ fn AutoBackupSection() -> impl IntoView {
                                         }
                                     }
                                     on:click=on_toggle
-                                    disabled=move || is_saving || !auto_backup_allowed.get().unwrap_or(false)
+                                    disabled=move || is_saving || plan_gate(auto_backup_allowed.get()) == PlanGate::UpgradeRequired
                                 >
                                     <span
-                                        class=move || if enabled.get() && auto_backup_allowed.get().unwrap_or(false) {
+                                        class=move || if enabled.get() && plan_gate(auto_backup_allowed.get()) != PlanGate::UpgradeRequired {
                                             "inline-block h-4 w-4 rounded-full bg-white transform transition-transform translate-x-6"
                                         } else {
                                             "inline-block h-4 w-4 rounded-full bg-white transform transition-transform translate-x-1"
@@ -521,7 +730,7 @@ fn AutoBackupSection() -> impl IntoView {
                                 <div>
                                     <label class="block text-sm font-medium text-text-secondary mb-1.5">"Backup frequency"</label>
                                     <select
-                                        class="w-full bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all"
+                                        class="w-full bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
                                         on:change=on_interval_change
                                         disabled=is_saving
                                     >
@@ -550,11 +759,11 @@ fn AutoBackupSection() -> impl IntoView {
                         })}
 
                         {is_saving.then(|| view! {
-                            <p class="text-xs text-text-secondary">"Saving..."</p>
+                            <p class="text-xs text-text-secondary" role="status">"Saving..."</p>
                         })}
 
                         {move || error.get().map(|e| view! {
-                            <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                            <ErrorAlert message=e class="mb-0" />
                         })}
                     </div>
                 }
@@ -562,6 +771,7 @@ fn AutoBackupSection() -> impl IntoView {
 
             {move || show_checkout_modal.get().then(|| view! {
                 <CheckoutPolicyModal
+                    tier=SubscriptionTier::Starter
                     on_close=Callback::new(move |accepted: bool| {
                         set_show_checkout_modal.set(false);
                         if accepted {
@@ -646,15 +856,23 @@ fn BackupConfigsSection() -> impl IntoView {
     let (loading, set_loading) = signal(true);
     // None = unlimited, Some(n) = capped at n configs
     let (max_configs_limit, set_max_configs_limit) = signal(Option::<u32>::None);
-    let (current_tier, set_current_tier) = signal(SubscriptionTier::Free);
-    let can_add_config = Signal::derive(move || match max_configs_limit.get() {
-        None => true,
-        Some(max) => (configs.get().len() as u32) < max,
+    // None = plan not loaded (still loading, or the load failed). Never assume
+    // Free: that would show upsells to paying users (UX-PAY-02).
+    let (current_tier, set_current_tier) = signal(Option::<SubscriptionTier>::None);
+    // Why the plan couldn't be loaded; shown as "Couldn't check your plan" + Retry.
+    let (plan_error, set_plan_error) = signal(Option::<String>::None);
+    let config_gate = Signal::derive(move || {
+        plan_gate(config_limit_allowed(
+            current_tier.get(),
+            max_configs_limit.get(),
+            configs.get().len(),
+        ))
     });
+    // An unknown plan never blocks adding a config; the server still enforces limits.
+    let can_add_config = Signal::derive(move || config_gate.get() != PlanGate::UpgradeRequired);
     let upgrade_tier = Signal::derive(move || match current_tier.get() {
-        SubscriptionTier::Free => SubscriptionTier::Starter,
-        SubscriptionTier::Starter => SubscriptionTier::Pro,
-        _ => SubscriptionTier::Pro,
+        Some(SubscriptionTier::Free) | None => SubscriptionTier::Starter,
+        Some(_) => SubscriptionTier::Pro,
     });
     let (checkout_polling, set_checkout_polling) = signal(false);
     let (checkout_banner, set_checkout_banner) = signal(Option::<String>::None);
@@ -663,9 +881,40 @@ fn BackupConfigsSection() -> impl IntoView {
     // Wizard state (replaces the old flat show_form)
     let (show_wizard, set_show_wizard) = signal(false);
     let (wizard_step, set_wizard_step) = signal(1u8); // 1=Source 2=Storage 3=Exclusions 4=Cleanup 5=Review
+    // Opens the add-config wizard at step 1 and loads the storages it offers.
+    // Shared by "+ Add Config" and the "Add folder to protect" buttons elsewhere.
+    let open_wizard = move || {
+        set_show_wizard.set(true);
+        set_wizard_step.set(1);
+        spawn_local(async move {
+            match tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await {
+                Ok(resp) => {
+                    let _ = set_storages.try_set(resp.list);
+                }
+                Err(e) => report_refresh_failure("your storage locations", &e),
+            }
+        });
+    };
+    // UX-NAV-01: another view asked for the wizard (AddFolderNav). Open it once
+    // and clear the request; on a plan at its folder limit, only clear it, and
+    // the "Plan limit reached" note explains why no wizard opened.
+    if let Some(OpenConfigWizardSignal(request)) = use_context::<OpenConfigWizardSignal>() {
+        Effect::new(move |_| {
+            if !request.get() {
+                return;
+            }
+            request.set(false);
+            if can_add_config.get_untracked() && !show_wizard.get_untracked() {
+                open_wizard();
+            }
+        });
+    } else {
+        leptos::logging::error!("BackupConfigsSection: OpenConfigWizardSignal context missing");
+    }
     let (form_error, set_form_error) = signal(Option::<String>::None);
     let (form_loading, set_form_loading) = signal(false);
-    let (confirming_id, set_confirming_id) = signal(Option::<Uuid>::None);
+    // Config waiting for the "Disable this backup?" confirmation: (id, name).
+    let (confirm_disable, set_confirm_disable) = signal(Option::<(Uuid, String)>::None);
     let (renaming_id, set_renaming_id) = signal(Option::<Uuid>::None);
     let (rename_value, set_rename_value) = signal(String::new());
     let (rename_loading, set_rename_loading) = signal(false);
@@ -673,6 +922,13 @@ fn BackupConfigsSection() -> impl IntoView {
     let (editing_cleanup_days, set_editing_cleanup_days) = signal(String::new());
     let (editing_cleanup_enabled, set_editing_cleanup_enabled) = signal(false);
     let (cleanup_edit_loading, set_cleanup_edit_loading) = signal(false);
+    // Inline error for the cleanup edit row (bad days value or a failed save).
+    let (cleanup_edit_error, set_cleanup_edit_error) = signal(Option::<String>::None);
+    // Cleanup change waiting for confirmation: (config id, new policy, folder).
+    let (pending_cleanup, set_pending_cleanup) =
+        signal(Option::<(Uuid, CleanupType, String)>::None);
+    // The wizard's "Create Config" is waiting for the cleanup confirmation.
+    let (confirm_create_cleanup, set_confirm_create_cleanup) = signal(false);
 
     // Wizard step 1: Source
     let (config_name, set_config_name) = signal(String::new());
@@ -708,25 +964,59 @@ fn BackupConfigsSection() -> impl IntoView {
     let (edit_excl_loading, set_edit_excl_loading) = signal(false);
     let (edit_excl_error, set_edit_excl_error) = signal(Option::<String>::None);
 
-    spawn_local(async move {
-        if let Ok(resp) = tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
-            "list_all_backup_configs",
-        )
-        .await
-        {
-            let _ = set_configs.try_set(resp);
-        }
-        if let Ok(resp) =
-            tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await
-        {
-            let _ = set_storages.try_set(resp.list);
-        }
-        if let Ok(sub) = tauri_invoke_no_args::<SubscriptionResponse>("get_subscription").await {
-            let _ = set_max_configs_limit.try_set(sub.limits.max_backup_configs);
-            let _ = set_current_tier.try_set(sub.effective_tier);
-        }
-        let _ = set_loading.try_set(false);
-    });
+    // Why configs or storages failed to load. Shown with Retry instead of the
+    // "no folders" empty state, which would be a lie after an error.
+    let (load_error, set_load_error) = signal(Option::<String>::None);
+
+    let load_section = move || {
+        let _ = set_loading.try_set(true);
+        let _ = set_load_error.try_set(None);
+        spawn_local(async move {
+            let mut failure: Option<String> = None;
+            match tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
+                "list_all_backup_configs",
+            )
+            .await
+            {
+                Ok(resp) => {
+                    let _ = set_configs.try_set(resp);
+                }
+                Err(e) => {
+                    leptos::logging::warn!("Settings: failed to load configs: {}", e);
+                    failure = Some(format!("Couldn't load your backups. {}", e.user_message()));
+                }
+            }
+            match tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await {
+                Ok(resp) => {
+                    let _ = set_storages.try_set(resp.list);
+                }
+                Err(e) => {
+                    leptos::logging::warn!("Settings: failed to load storages: {}", e);
+                    failure.get_or_insert_with(|| {
+                        format!("Couldn't load your storage locations. {}", e.user_message())
+                    });
+                }
+            }
+            // Plan limits. A failure leaves the plan unknown (no upsell, no block)
+            // and shows "Couldn't check your plan" with Retry (UX-PAY-02).
+            match tauri_invoke_no_args::<SubscriptionResponse>("get_subscription").await {
+                Ok(sub) => {
+                    let _ = set_max_configs_limit.try_set(sub.limits.max_backup_configs);
+                    let _ = set_current_tier.try_set(Some(sub.effective_tier));
+                    let _ = set_plan_error.try_set(None);
+                }
+                Err(e) => {
+                    leptos::logging::warn!("Settings: failed to load subscription: {}", e);
+                    let _ = set_current_tier.try_set(None);
+                    let _ = set_max_configs_limit.try_set(None);
+                    let _ = set_plan_error.try_set(Some(plan_unknown_message(&e)));
+                }
+            }
+            let _ = set_load_error.try_set(failure);
+            let _ = set_loading.try_set(false);
+        });
+    };
+    load_section();
 
     let build_wiz_exclusion_config = move || {
         let mut entries = Vec::<BackupExclusionEntry>::new();
@@ -863,12 +1153,14 @@ fn BackupConfigsSection() -> impl IntoView {
             };
 
             let cleanup_type = if form_cleanup_enabled.get_untracked() {
-                let days: u16 = form_cleanup_days
-                    .get_untracked()
-                    .trim()
-                    .parse()
-                    .unwrap_or(30);
-                CleanupType::DaysAfterLastBackup(days)
+                match parse_cleanup_days(&form_cleanup_days.get_untracked()) {
+                    Ok(days) => CleanupType::DaysAfterLastBackup(days),
+                    Err(message) => {
+                        let _ = set_form_error.try_set(Some(message));
+                        let _ = set_form_loading.try_set(false);
+                        return;
+                    }
+                }
             } else {
                 CleanupType::NoCleanup
             };
@@ -898,12 +1190,15 @@ fn BackupConfigsSection() -> impl IntoView {
                         }
                     });
                     reset_wizard();
-                    if let Ok(resp) = tauri_invoke_no_args::<
-                        Vec<DecryptedBackupConfigWithRemoteStorage>,
-                    >("list_all_backup_configs")
+                    match tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
+                        "list_all_backup_configs",
+                    )
                     .await
                     {
-                        let _ = set_configs.try_set(resp);
+                        Ok(resp) => {
+                            let _ = set_configs.try_set(resp);
+                        }
+                        Err(e) => report_refresh_failure("your backups", &e),
                     }
                 }
                 Err(e) => {
@@ -914,32 +1209,183 @@ fn BackupConfigsSection() -> impl IntoView {
         });
     };
 
-    let input_class = "w-full bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all";
+    // Save a cleanup policy and refresh the list. A failed save keeps the edit row open
+    // with the reason instead of closing as if it had worked.
+    let save_cleanup = move |config_id: Uuid, new_cleanup: CleanupType| {
+        set_cleanup_edit_loading.set(true);
+        spawn_local(async move {
+            let req = UpdateCleanupTypeRequest {
+                id: config_id,
+                cleanup_type: new_cleanup,
+            };
+            match tauri_invoke::<_, UpdateCleanupTypeResponse>(
+                "update_cleanup_type",
+                "request",
+                req,
+            )
+            .await
+            {
+                Ok(_) => {
+                    match tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
+                        "list_all_backup_configs",
+                    )
+                    .await
+                    {
+                        Ok(resp) => {
+                            let _ = set_configs.try_set(resp);
+                        }
+                        Err(e) => report_refresh_failure("your backups", &e),
+                    }
+                    let _ = set_editing_cleanup_id.try_set(None);
+                }
+                Err(e) => {
+                    let _ = set_cleanup_edit_error.try_set(Some(format!(
+                        "Couldn't save the cleanup setting. {}",
+                        e.user_message()
+                    )));
+                }
+            }
+            let _ = set_cleanup_edit_loading.try_set(false);
+        });
+    };
+
+    // Turn a config on or off, then refresh the list. Failures are shown as a
+    // toast (UX-FAIL-01); the card keeps its old state because the list isn't changed.
+    let toggle_config = move |config_id: Uuid, is_active: bool| {
+        spawn_local(async move {
+            let req = ToggleBackupConfigRequest {
+                id: config_id,
+                is_active,
+            };
+            match tauri_invoke::<_, ToggleBackupConfigResponse>(
+                "toggle_backup_config",
+                "request",
+                req,
+            )
+            .await
+            {
+                Ok(_) => match tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
+                    "list_all_backup_configs",
+                )
+                .await
+                {
+                    Ok(resp) => {
+                        let _ = set_configs.try_set(resp);
+                    }
+                    Err(e) => report_refresh_failure("your backups", &e),
+                },
+                Err(e) => {
+                    let action = if is_active { "enable" } else { "disable" };
+                    show_error_toast(format!(
+                        "Couldn't {action} this backup. {}",
+                        e.user_message()
+                    ));
+                }
+            }
+        });
+    };
+
+    let input_class = "w-full bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all";
     let label_class = "block text-sm font-medium text-text-secondary mb-1.5";
+    // The wizard error is about the fields on the visible step, so those fields
+    // point at it (UX-A11Y-05).
+    let wizard_invalid = move || aria_invalid(form_error.try_get().flatten().is_some());
+    let wizard_describedby = move || {
+        form_error
+            .try_get()
+            .flatten()
+            .is_some()
+            .then_some(WIZARD_ERROR_ID)
+    };
 
     view! {
         <div>
+            // UX-SAFE-06b: disabling stops scheduled backups for the folder, so confirm it.
+            {move || confirm_disable.get().map(|(config_id, name)| view! {
+                <ConfirmDialog
+                    title="Disable this backup?"
+                    body=disable_confirm_body(&name)
+                    confirm_label=DISABLE_CONFIRM_LABEL
+                    destructive=true
+                    on_confirm=Callback::new(move |_| {
+                        set_confirm_disable.set(None);
+                        toggle_config(config_id, false);
+                    })
+                    on_cancel=Callback::new(move |_| set_confirm_disable.set(None))
+                />
+            })}
+            // Item 13: confirm before cleanup deletes local files sooner than before.
+            {move || pending_cleanup.get().map(|(config_id, new_cleanup, folder)| {
+                let days = match new_cleanup {
+                    CleanupType::DaysAfterLastBackup(d) => d,
+                    CleanupType::NoCleanup => 0,
+                };
+                view! {
+                    <ConfirmDialog
+                        title="Delete local copies after backup?"
+                        body=cleanup_confirm_body(&folder, days)
+                        confirm_label="Confirm cleanup"
+                        destructive=true
+                        on_confirm=Callback::new(move |_| {
+                            set_pending_cleanup.set(None);
+                            save_cleanup(config_id, new_cleanup.clone());
+                        })
+                        on_cancel=Callback::new(move |_| set_pending_cleanup.set(None))
+                    />
+                }
+            })}
+            {move || confirm_create_cleanup.get().then(|| {
+                let days = parse_cleanup_days(&form_cleanup_days.get_untracked()).unwrap_or_default();
+                view! {
+                    <ConfirmDialog
+                        title="Delete local copies after backup?"
+                        body=cleanup_confirm_body(&source_dir.get_untracked(), days)
+                        confirm_label="Confirm cleanup"
+                        destructive=true
+                        on_confirm=Callback::new(move |_| {
+                            set_confirm_create_cleanup.set(false);
+                            on_add();
+                        })
+                        on_cancel=Callback::new(move |_| set_confirm_create_cleanup.set(false))
+                    />
+                }
+            })}
             {move || checkout_banner.get().map(|msg| {
-                let is_success = msg.starts_with("Upgrade successful");
-                let is_error = msg.starts_with("Failed") || msg.starts_with("Payment failed");
-                let banner_class = if is_success {
+                if is_error_banner(&msg) {
+                    // Failures are announced (role="alert") via the shared ErrorAlert.
+                    return view! {
+                        <div class="mb-4">
+                            <ErrorAlert message=msg class="mb-2" />
+                            <button
+                                type="button"
+                                class="text-xs text-text-secondary hover:text-text-primary transition-colors"
+                                on:click=move |_| set_checkout_banner.set(None)
+                            >"Dismiss"</button>
+                        </div>
+                    }.into_any();
+                }
+                let banner_class = if msg.starts_with("Upgrade successful") {
                     "rounded-xl px-4 py-3 text-sm mb-4 bg-success-tint border border-success text-success"
-                } else if is_error {
-                    "rounded-xl px-4 py-3 text-sm mb-4 bg-error-tint border border-error-border text-error"
                 } else {
                     "rounded-xl px-4 py-3 text-sm mb-4 bg-primary-tint border border-primary-glow text-primary-light"
                 };
                 view! {
-                    <div class=banner_class>
+                    <div class=banner_class role="status">
                         {msg}
                         {(!checkout_polling.get()).then(|| view! {
                             <button
+                                type="button"
+                                aria-label="Dismiss"
                                 class="ml-3 text-xs opacity-60 hover:opacity-100 transition-opacity"
                                 on:click=move |_| set_checkout_banner.set(None)
                             >"✕"</button>
                         })}
                     </div>
-                }
+                }.into_any()
+            })}
+
+            {move || plan_error.get().map(|msg| view! {
+                <LoadError message=msg on_retry=Callback::new(move |_| load_section()) />
             })}
 
             <div class="flex items-center justify-between mb-4">
@@ -957,15 +1403,7 @@ fn BackupConfigsSection() -> impl IntoView {
                     view! {
                         <button
                             class="text-sm font-medium text-primary-light hover:text-primary transition-colors"
-                            on:click=move |_| {
-                                set_show_wizard.set(true);
-                                set_wizard_step.set(1);
-                                spawn_local(async move {
-                                    if let Ok(resp) = tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await {
-                                        let _ = set_storages.try_set(resp.list);
-                                    }
-                                });
-                            }
+                            on:click=move |_| open_wizard()
                         >
                             "+ Add Config"
                         </button>
@@ -990,7 +1428,7 @@ fn BackupConfigsSection() -> impl IntoView {
             {move || show_wizard.get().then(|| {
                 let step = wizard_step.get();
                 view! {
-                    <div class="mb-6 p-4 bg-bg/50 border border-border rounded-xl space-y-4">
+                    <div class="mb-6 p-4 bg-bg/50 border border-border rounded-xl space-y-4" data-testid="config-wizard">
                         // Step indicator
                         <div class="flex items-center justify-between text-xs text-text-secondary">
                             {[("1","Source"),("2","Storage"),("3","Exclusions"),("4","Cleanup"),("5","Review")].iter().enumerate().map(|(i, (n, label))| {
@@ -1012,23 +1450,37 @@ fn BackupConfigsSection() -> impl IntoView {
                                 view! {
                                     <div class="space-y-3">
                                         <div>
-                                            <label class=label_class>"Config Name"</label>
-                                            <input type="text" class=input_class placeholder="My Backup Config"
+                                            <label class=label_class for="wizard-config-name">"Config Name"</label>
+                                            <input type="text" id="wizard-config-name" class=input_class placeholder="My Backup Config"
+                                                aria-invalid=wizard_invalid
+                                                aria-describedby=wizard_describedby
                                                 prop:value=move || config_name.get()
                                                 on:input=move |ev| set_config_name.set(event_target_value(&ev)) />
                                         </div>
                                         <div>
-                                            <label class=label_class>"Folder to protect"</label>
+                                            <label class=label_class for="wizard-source-dir">"Folder to protect"</label>
                                             <div class="flex gap-2">
-                                                <input type="text" class=input_class placeholder="/Users/you/Documents"
+                                                <input type="text" id="wizard-source-dir" class=input_class placeholder="/Users/you/Documents"
+                                                    aria-invalid=wizard_invalid
+                                                    aria-describedby=wizard_describedby
                                                     prop:value=move || source_dir.get()
                                                     on:input=move |ev| set_source_dir.set(event_target_value(&ev)) />
                                                 <button type="button"
                                                     class="flex-shrink-0 px-3 py-2 bg-primary-tint border border-primary-glow rounded-xl text-primary text-sm font-medium hover:bg-primary-tint transition-all"
                                                     on:click=move |_| {
                                                         spawn_local(async move {
-                                                            if let Ok(Some(path)) = tauri_invoke_no_args::<Option<String>>("pick_directory").await {
-                                                                set_source_dir.set(path);
+                                                            match tauri_invoke_no_args::<Option<String>>("pick_directory").await {
+                                                                Ok(Some(path)) => {
+                                                                    let _ = set_source_dir.try_set(path);
+                                                                }
+                                                                // The user closed the picker without choosing.
+                                                                Ok(None) => {}
+                                                                Err(e) => {
+                                                                    let _ = set_form_error.try_set(Some(format!(
+                                                                        "Couldn't open the folder picker. {}",
+                                                                        e.user_message()
+                                                                    )));
+                                                                }
                                                             }
                                                         });
                                                     }
@@ -1045,8 +1497,16 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                 let dir = lbl.to_string();
                                                                 spawn_local(async move {
                                                                     // Resolve to absolute path without opening any file picker
-                                                                    if let Ok(path) = tauri_invoke::<_, String>("resolve_standard_dir", "dir", dir).await {
-                                                                        set_source_dir.set(path);
+                                                                    match tauri_invoke::<_, String>("resolve_standard_dir", "dir", dir).await {
+                                                                        Ok(path) => {
+                                                                            let _ = set_source_dir.try_set(path);
+                                                                        }
+                                                                        Err(e) => {
+                                                                            let _ = set_form_error.try_set(Some(format!(
+                                                                                "Couldn't find that folder. {}",
+                                                                                e.user_message()
+                                                                            )));
+                                                                        }
                                                                     }
                                                                 });
                                                             }
@@ -1069,6 +1529,8 @@ fn BackupConfigsSection() -> impl IntoView {
                                         } else {
                                             view! {
                                                 <select class=input_class
+                                                    aria-invalid=wizard_invalid
+                                                    aria-describedby=wizard_describedby
                                                     on:change=move |ev| set_selected_storage_id.set(event_target_value(&ev))
                                                 >
                                                     <option value="" disabled selected>"Select a storage..."</option>
@@ -1100,9 +1562,9 @@ fn BackupConfigsSection() -> impl IntoView {
                                                             <input type="checkbox" class="w-4 h-4 accent-primary"
                                                                 prop:checked=move || sig.get()
                                                                 on:change=move |ev| {
-                                                                    let checked = ev.target().unwrap()
-                                                                        .unchecked_into::<web_sys::HtmlInputElement>()
-                                                                        .checked();
+                                                                    let Some(checked) = crate::components::common::event_checked(&ev) else {
+                                                                        return;
+                                                                    };
                                                                     set_sig.set(checked);
                                                                 }
                                                             />
@@ -1146,11 +1608,12 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                 view! {
                                                                     <div class="flex items-center gap-2">
                                                                         <input type="checkbox" class="w-4 h-4 accent-primary flex-shrink-0"
+                                                                            aria-label="Rule enabled"
                                                                             prop:checked=enabled
                                                                             on:change=move |ev| {
-                                                                                let checked = ev.target().unwrap()
-                                                                                    .unchecked_into::<web_sys::HtmlInputElement>()
-                                                                                    .checked();
+                                                                                let Some(checked) = crate::components::common::event_checked(&ev) else {
+                                                                                    return;
+                                                                                };
                                                                                 let mut rules = wiz_custom_rules.get_untracked();
                                                                                 if let Some(r) = rules.get_mut(idx) {
                                                                                     r.enabled = checked;
@@ -1180,6 +1643,7 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                             <option value="PathContains" selected={kind_val == "PathContains"}>"Path contains"</option>
                                                                         </select>
                                                                         <input type="text" class="flex-1 bg-input border border-border rounded-lg px-2 py-1.5 text-text-primary text-xs"
+                                                                            aria-label="Rule pattern"
                                                                             placeholder="e.g. log"
                                                                             prop:value=value_val
                                                                             on:input=move |ev| {
@@ -1219,7 +1683,7 @@ fn BackupConfigsSection() -> impl IntoView {
                                             </button>
                                             {move || wiz_advanced_expanded.get().then(|| view! {
                                                 <textarea
-                                                    class="mt-2 w-full bg-input border border-border rounded-xl px-3 py-2 text-text-primary text-xs font-mono focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all resize-none"
+                                                    class="mt-2 w-full bg-input border border-border rounded-xl px-3 py-2 text-text-primary text-xs font-mono focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all resize-none"
                                                     rows="4"
                                                     placeholder="**/*.log&#10;**/build/**"
                                                     prop:value=move || wiz_advanced_globs.get()
@@ -1288,9 +1752,9 @@ fn BackupConfigsSection() -> impl IntoView {
                                                 <input type="checkbox" class="w-4 h-4 accent-primary"
                                                     prop:checked=move || form_cleanup_enabled.get()
                                                     on:change=move |ev| {
-                                                        let checked = ev.target().unwrap()
-                                                            .unchecked_into::<web_sys::HtmlInputElement>()
-                                                            .checked();
+                                                        let Some(checked) = crate::components::common::event_checked(&ev) else {
+                                                            return;
+                                                        };
                                                         set_form_cleanup_enabled.set(checked);
                                                     }
                                                 />
@@ -1300,6 +1764,9 @@ fn BackupConfigsSection() -> impl IntoView {
                                         {move || form_cleanup_enabled.get().then(|| view! {
                                             <div class="flex items-center gap-2">
                                                 <input type="number" min="1" max="3650" class=input_class placeholder="30"
+                                                    aria-label="Days after backup before deleting local files"
+                                                    aria-invalid=wizard_invalid
+                                                    aria-describedby=wizard_describedby
                                                     prop:value=move || form_cleanup_days.get()
                                                     on:input=move |ev| set_form_cleanup_days.set(event_target_value(&ev)) />
                                                 <span class="text-sm text-text-secondary flex-shrink-0">"days after backup"</span>
@@ -1354,7 +1821,7 @@ fn BackupConfigsSection() -> impl IntoView {
 
                         // Error
                         {move || form_error.try_get().flatten().map(|e| view! {
-                            <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                            <ErrorAlert message=e class="mb-0" id=WIZARD_ERROR_ID />
                         })}
 
                         // Navigation
@@ -1387,6 +1854,9 @@ fn BackupConfigsSection() -> impl IntoView {
                                                             Some("Please select a remote storage.".to_string())
                                                         } else { None }
                                                     }
+                                                    4 if form_cleanup_enabled.get_untracked() => {
+                                                        parse_cleanup_days(&form_cleanup_days.get_untracked()).err()
+                                                    }
                                                     _ => None,
                                                 };
                                                 if let Some(e) = err {
@@ -1403,7 +1873,14 @@ fn BackupConfigsSection() -> impl IntoView {
                                         <button type="button"
                                             class="btn-gradient text-white px-6 py-2 rounded-xl font-medium text-sm shadow-lg shadow-primary-tint disabled:opacity-50"
                                             disabled=move || form_loading.try_get().unwrap_or(false)
-                                            on:click=move |_| on_add()
+                                            on:click=move |_| {
+                                                // Turning cleanup on deletes local files: confirm first.
+                                                if form_cleanup_enabled.get_untracked() {
+                                                    set_confirm_create_cleanup.set(true);
+                                                } else {
+                                                    on_add();
+                                                }
+                                            }
                                         >
                                             {move || if form_loading.try_get().unwrap_or(false) { "Creating…" } else { "Create Config" }}
                                         </button>
@@ -1434,6 +1911,11 @@ fn BackupConfigsSection() -> impl IntoView {
                         </div>
                     }.into_any();
                 }
+                if let Some(message) = load_error.get() {
+                    return view! {
+                        <LoadError message=message on_retry=Callback::new(move |_| load_section()) />
+                    }.into_any();
+                }
 
                 let physical_device_id = session.get().physical_device_id.clone();
                 let mut list = configs.get();
@@ -1456,11 +1938,14 @@ fn BackupConfigsSection() -> impl IntoView {
                             let config_id = c.config_id;
                             let display_name = c.display_name.clone();
                             let display_name2 = display_name.clone();
+                            let display_name_for_disable = display_name.clone();
                             let source_dir = c.source_directory.clone();
                             let storage_type = format!("{}", c.storage_type);
                             let icon = storage_type_icon(&c.storage_type);
                             let cleanup_type = c.cleanup_type.clone();
                             let cleanup_type_for_edit = cleanup_type.clone();
+                            let cleanup_type_for_save = cleanup_type.clone();
+                            let source_dir_for_cleanup = source_dir.clone();
                             let device_label = c.physical_device_id.clone().unwrap_or_else(|| "Unknown".to_string());
                             let card_opacity = if is_active { "" } else { "opacity-60" };
                             let exclusion_summary_label = c.exclusion_config.summary_label();
@@ -1491,25 +1976,36 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                             id: config_id,
                                                                             display_name: new_name,
                                                                         };
-                                                                        if let Ok(_) = tauri_invoke::<_, RenameBackupConfigResponse>(
+                                                                        match tauri_invoke::<_, RenameBackupConfigResponse>(
                                                                             "rename_backup_config",
                                                                             "request",
                                                                             req,
                                                                         ).await {
-                                                                            if let Ok(resp) = tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
-                                                                                "list_all_backup_configs",
-                                                                            ).await {
-                                                                                let _ = set_configs.try_set(resp);
+                                                                            Ok(_) => {
+                                                                                match tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
+                                                                                    "list_all_backup_configs",
+                                                                                ).await {
+                                                                                    Ok(resp) => {
+                                                                                        let _ = set_configs.try_set(resp);
+                                                                                    }
+                                                                                    Err(e) => report_refresh_failure("your backups", &e),
+                                                                                }
+                                                                                let _ = set_renaming_id.try_set(None);
                                                                             }
+                                                                            // Keep the rename box open so the new name isn't lost.
+                                                                            Err(e) => show_error_toast(format!(
+                                                                                "Couldn't rename this backup. {}",
+                                                                                e.user_message()
+                                                                            )),
                                                                         }
                                                                         let _ = set_rename_loading.try_set(false);
-                                                                        let _ = set_renaming_id.try_set(None);
                                                                     });
                                                                 }
                                                             >
                                                                 <input
                                                                     type="text"
-                                                                    class="flex-1 min-w-0 bg-input border border-primary rounded-lg px-2 py-0.5 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-primary-tint"
+                                                                    aria-label="Config name"
+                                                                    class="flex-1 min-w-0 bg-input border border-primary rounded-lg px-2 py-0.5 text-sm font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                                                                     prop:value=move || rename_value.get()
                                                                     on:input=move |ev| set_rename_value.set(event_target_value(&ev))
                                                                     autofocus
@@ -1533,15 +2029,19 @@ fn BackupConfigsSection() -> impl IntoView {
                                                     } else {
                                                         let dn2 = dn.clone();
                                                         view! {
-                                                            <h4
-                                                                class="text-sm md:text-base font-semibold truncate cursor-pointer hover:text-primary transition-colors"
-                                                                title="Click to rename"
-                                                                on:click=move |_| {
-                                                                    set_rename_value.set(dn2.clone());
-                                                                    set_renaming_id.set(Some(config_id));
-                                                                }
-                                                            >
-                                                                {dn}
+                                                            <h4 class="text-sm md:text-base font-semibold truncate min-w-0">
+                                                                // A real button so keyboard users can rename too (UX-A11Y-02).
+                                                                <button
+                                                                    type="button"
+                                                                    class="max-w-full truncate text-left font-semibold cursor-pointer hover:text-primary transition-colors"
+                                                                    title="Click to rename"
+                                                                    on:click=move |_| {
+                                                                        set_rename_value.set(dn2.clone());
+                                                                        set_renaming_id.set(Some(config_id));
+                                                                    }
+                                                                >
+                                                                    {dn}
+                                                                </button>
                                                             </h4>
                                                         }.into_any()
                                                     }
@@ -1578,6 +2078,8 @@ fn BackupConfigsSection() -> impl IntoView {
                                             <div class="mt-1.5">
                                         {move || {
                                             if editing_cleanup_id.get() == Some(config_id) {
+                                                let old_cleanup = cleanup_type_for_save.clone();
+                                                let folder = source_dir_for_cleanup.clone();
                                                 view! {
                                                     <div class="flex flex-wrap items-center gap-2">
                                                         <label class="flex items-center gap-2 text-xs text-text-secondary cursor-pointer select-none">
@@ -1586,10 +2088,9 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                 class="w-3.5 h-3.5 accent-primary"
                                                                 prop:checked=move || editing_cleanup_enabled.get()
                                                                 on:change=move |ev| {
-                                                                    use wasm_bindgen::JsCast;
-                                                                    let checked = ev.target().unwrap()
-                                                                        .unchecked_into::<web_sys::HtmlInputElement>()
-                                                                        .checked();
+                                                                    let Some(checked) = crate::components::common::event_checked(&ev) else {
+                                                                        return;
+                                                                    };
                                                                     set_editing_cleanup_enabled.set(checked);
                                                                 }
                                                             />
@@ -1600,7 +2101,10 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                 type="number"
                                                                 min="1"
                                                                 max="3650"
-                                                                class="w-16 bg-input border border-border rounded-lg px-2 py-0.5 text-xs focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary-tint"
+                                                                class="w-16 bg-input border border-border rounded-lg px-2 py-0.5 text-xs focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary"
+                                                                aria-label="Days after last backup"
+                                                                aria-invalid=move || aria_invalid(cleanup_edit_error.get().is_some())
+                                                                aria-describedby=move || cleanup_edit_error.get().is_some().then_some(CLEANUP_EDIT_ERROR_ID)
                                                                 prop:value=move || editing_cleanup_days.get()
                                                                 on:input=move |ev| set_editing_cleanup_days.set(event_target_value(&ev))
                                                             />
@@ -1612,31 +2116,23 @@ fn BackupConfigsSection() -> impl IntoView {
                                                             disabled=move || cleanup_edit_loading.get()
                                                             on:click=move |_| {
                                                                 let new_cleanup = if editing_cleanup_enabled.get_untracked() {
-                                                                    let days: u16 = editing_cleanup_days.get_untracked().trim().parse().unwrap_or(30);
-                                                                    CleanupType::DaysAfterLastBackup(days)
+                                                                    match parse_cleanup_days(&editing_cleanup_days.get_untracked()) {
+                                                                        Ok(days) => CleanupType::DaysAfterLastBackup(days),
+                                                                        Err(message) => {
+                                                                            set_cleanup_edit_error.set(Some(message));
+                                                                            return;
+                                                                        }
+                                                                    }
                                                                 } else {
                                                                     CleanupType::NoCleanup
                                                                 };
-                                                                set_cleanup_edit_loading.set(true);
-                                                                spawn_local(async move {
-                                                                    let req = UpdateCleanupTypeRequest {
-                                                                        id: config_id,
-                                                                        cleanup_type: new_cleanup,
-                                                                    };
-                                                                    if let Ok(_) = tauri_invoke::<_, UpdateCleanupTypeResponse>(
-                                                                        "update_cleanup_type",
-                                                                        "request",
-                                                                        req,
-                                                                    ).await {
-                                                                        if let Ok(resp) = tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
-                                                                            "list_all_backup_configs",
-                                                                        ).await {
-                                                                            let _ = set_configs.try_set(resp);
-                                                                        }
-                                                                    }
-                                                                    let _ = set_cleanup_edit_loading.try_set(false);
-                                                                    let _ = set_editing_cleanup_id.try_set(None);
-                                                                });
+                                                                set_cleanup_edit_error.set(None);
+                                                                // Deleting local files sooner than before needs a confirmation.
+                                                                if cleanup_needs_confirmation(&old_cleanup, &new_cleanup) {
+                                                                    set_pending_cleanup.set(Some((config_id, new_cleanup, folder.clone())));
+                                                                } else {
+                                                                    save_cleanup(config_id, new_cleanup);
+                                                                }
                                                             }
                                                         >
                                                             {move || if cleanup_edit_loading.get() { "..." } else { "Save" }}
@@ -1644,17 +2140,20 @@ fn BackupConfigsSection() -> impl IntoView {
                                                         <button
                                                             type="button"
                                                             class="text-xs px-2 py-1 rounded-lg text-text-secondary hover:bg-elevation-1-border"
-                                                            on:click=move |_| set_editing_cleanup_id.set(None)
+                                                            on:click=move |_| {
+                                                                set_cleanup_edit_error.set(None);
+                                                                set_editing_cleanup_id.set(None);
+                                                            }
                                                         >
                                                             "Cancel"
                                                         </button>
+                                                        {move || cleanup_edit_error.get().map(|e| view! {
+                                                            <p role="alert" id=CLEANUP_EDIT_ERROR_ID class="w-full text-xs text-error">{e}</p>
+                                                        })}
                                                     </div>
                                                 }.into_any()
                                             } else {
-                                                let cleanup_label = match &cleanup_type {
-                                                    CleanupType::NoCleanup => "No cleanup".to_string(),
-                                                    CleanupType::DaysAfterLastBackup(d) => format!("Delete after {} days", d),
-                                                };
+                                                let cleanup_label = cleanup_policy_label(&cleanup_type);
                                                 let ct = cleanup_type_for_edit.clone();
                                                 view! {
                                                     <div class="flex items-center gap-2">
@@ -1676,6 +2175,7 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                         set_editing_cleanup_days.set(d.to_string());
                                                                     }
                                                                 }
+                                                                set_cleanup_edit_error.set(None);
                                                                 set_editing_cleanup_id.set(Some(config_id));
                                                             }
                                                         >
@@ -1701,7 +2201,9 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                         <input type="checkbox" class="w-3.5 h-3.5 accent-primary"
                                                                             prop:checked=move || edit_excl_preset_temp_cache.get()
                                                                             on:change=move |ev| {
-                                                                                let checked = ev.target().unwrap().unchecked_into::<web_sys::HtmlInputElement>().checked();
+                                                                                let Some(checked) = crate::components::common::event_checked(&ev) else {
+                                                                                    return;
+                                                                                };
                                                                                 set_edit_excl_preset_temp_cache.set(checked);
                                                                             }
                                                                         />
@@ -1711,7 +2213,9 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                         <input type="checkbox" class="w-3.5 h-3.5 accent-primary"
                                                                             prop:checked=move || edit_excl_preset_installers.get()
                                                                             on:change=move |ev| {
-                                                                                let checked = ev.target().unwrap().unchecked_into::<web_sys::HtmlInputElement>().checked();
+                                                                                let Some(checked) = crate::components::common::event_checked(&ev) else {
+                                                                                    return;
+                                                                                };
                                                                                 set_edit_excl_preset_installers.set(checked);
                                                                             }
                                                                         />
@@ -1721,7 +2225,9 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                         <input type="checkbox" class="w-3.5 h-3.5 accent-primary"
                                                                             prop:checked=move || edit_excl_preset_dev_deps.get()
                                                                             on:change=move |ev| {
-                                                                                let checked = ev.target().unwrap().unchecked_into::<web_sys::HtmlInputElement>().checked();
+                                                                                let Some(checked) = crate::components::common::event_checked(&ev) else {
+                                                                                    return;
+                                                                                };
                                                                                 set_edit_excl_preset_dev_deps.set(checked);
                                                                             }
                                                                         />
@@ -1731,7 +2237,9 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                         <input type="checkbox" class="w-3.5 h-3.5 accent-primary"
                                                                             prop:checked=move || edit_excl_preset_os_meta.get()
                                                                             on:change=move |ev| {
-                                                                                let checked = ev.target().unwrap().unchecked_into::<web_sys::HtmlInputElement>().checked();
+                                                                                let Some(checked) = crate::components::common::event_checked(&ev) else {
+                                                                                    return;
+                                                                                };
                                                                                 set_edit_excl_preset_os_meta.set(checked);
                                                                             }
                                                                         />
@@ -1786,6 +2294,7 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                                             <option value="PathContains" selected={kind_val == "PathContains"}>"Path contains"</option>
                                                                                         </select>
                                                                                         <input type="text" class="flex-1 bg-input border border-border rounded-lg px-2 py-1 text-xs text-text-primary"
+                                                                                            aria-label="Rule pattern"
                                                                                             placeholder="e.g. log"
                                                                                             prop:value=value_val
                                                                                             on:input=move |ev| {
@@ -1820,7 +2329,7 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                     </button>
                                                                     {move || edit_excl_advanced_expanded.get().then(|| view! {
                                                                         <textarea
-                                                                            class="mt-2 w-full bg-input border border-border rounded-xl px-3 py-2 text-text-primary text-xs font-mono focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all resize-none"
+                                                                            class="mt-2 w-full bg-input border border-border rounded-xl px-3 py-2 text-text-primary text-xs font-mono focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all resize-none"
                                                                             rows="3"
                                                                             placeholder="**/*.log&#10;**/build/**"
                                                                             prop:value=move || edit_excl_globs.get()
@@ -1830,7 +2339,7 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                 </div>
                                                                 // Error
                                                                 {move || edit_excl_error.get().map(|e| view! {
-                                                                    <p class="text-xs text-error">{e}</p>
+                                                                    <p role="alert" class="text-xs text-error">{e}</p>
                                                                 })}
                                                                 // Save / Cancel
                                                                 <div class="flex items-center gap-2">
@@ -1851,10 +2360,13 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                                     &args,
                                                                                 ).await {
                                                                                     Ok(_) => {
-                                                                                        if let Ok(resp) = tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
+                                                                                        match tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
                                                                                             "list_all_backup_configs",
                                                                                         ).await {
-                                                                                            let _ = set_configs.try_set(resp);
+                                                                                            Ok(resp) => {
+                                                                                                let _ = set_configs.try_set(resp);
+                                                                                            }
+                                                                                            Err(e) => report_refresh_failure("your backups", &e),
                                                                                         }
                                                                                         let _ = set_editing_exclusions_id.try_set(None);
                                                                                     }
@@ -1932,74 +2444,31 @@ fn BackupConfigsSection() -> impl IntoView {
                                         </div>
                                     </div>
 
-                                    // Actions row: Enable/Disable with inline confirm
+                                    // Actions row: Disable asks first (ConfirmDialog above); Enable is immediate.
                                     <div class="mt-4 pt-3 border-t border-elevation-1-border">
-                                        {move || {
-                                            let is_confirming = confirming_id.get() == Some(config_id);
-                                            if is_confirming {
-                                                let label = if is_active { "Confirm Disable?" } else { "Confirm Enable?" };
-                                                let btn_class = if is_active {
-                                                    "text-xs font-medium px-3 py-1.5 rounded-lg bg-error-tint text-error hover:bg-error-border transition-all"
-                                                } else {
-                                                    "text-xs font-medium px-3 py-1.5 rounded-lg bg-accent-tint text-accent hover:bg-accent-tint transition-all"
-                                                };
-                                                view! {
-                                                    <button
-                                                        class=btn_class
-                                                        on:click=move |_| {
-                                                            set_confirming_id.set(None);
-                                                            spawn_local(async move {
-                                                                let req = ToggleBackupConfigRequest {
-                                                                    id: config_id,
-                                                                    is_active: !is_active,
-                                                                };
-                                                                if let Ok(_) = tauri_invoke::<_, ToggleBackupConfigResponse>(
-                                                                    "toggle_backup_config",
-                                                                    "request",
-                                                                    req,
-                                                                ).await {
-                                                                    if let Ok(resp) = tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
-                                                                        "list_all_backup_configs",
-                                                                    ).await {
-                                                                        let _ = set_configs.try_set(resp);
-                                                                    }
-                                                                }
-                                                            });
-                                                        }
-                                                        on:focusout=move |_| set_confirming_id.set(None)
-                                                    >
-                                                        {label}
-                                                    </button>
-                                                }.into_any()
-                                            } else {
-                                                let label = if is_active { "Disable" } else { "Enable" };
-                                                let btn_class = if is_active {
-                                                    "text-xs font-medium px-3 py-1.5 rounded-lg text-text-secondary hover:bg-error-tint hover:text-error transition-all"
-                                                } else {
-                                                    "text-xs font-medium px-3 py-1.5 rounded-lg text-text-secondary hover:bg-accent-tint hover:text-accent transition-all"
-                                                };
-                                                view! {
-                                                    <button
-                                                        class=btn_class
-                                                        on:click=move |_| {
-                                                            set_confirming_id.set(Some(config_id));
-                                                            let window = web_sys::window().unwrap();
-                                                            let cb = wasm_bindgen::closure::Closure::once(move || {
-                                                                if confirming_id.get_untracked() == Some(config_id) {
-                                                                    set_confirming_id.set(None);
-                                                                }
-                                                            });
-                                                            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                                                                cb.as_ref().unchecked_ref(),
-                                                                3000,
-                                                            );
-                                                            cb.forget();
-                                                        }
-                                                    >
-                                                        {label}
-                                                    </button>
-                                                }.into_any()
-                                            }
+                                        {if is_active {
+                                            let name = display_name_for_disable.clone();
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    data-testid="config-disable-button"
+                                                    class="text-xs font-medium px-3 py-1.5 rounded-lg text-text-secondary hover:bg-error-tint hover:text-error transition-all"
+                                                    on:click=move |_| set_confirm_disable.set(Some((config_id, name.clone())))
+                                                >
+                                                    "Disable"
+                                                </button>
+                                            }.into_any()
+                                        } else {
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    data-testid="config-enable-button"
+                                                    class="text-xs font-medium px-3 py-1.5 rounded-lg text-text-secondary hover:bg-accent-tint hover:text-accent transition-all"
+                                                    on:click=move |_| toggle_config(config_id, true)
+                                                >
+                                                    "Enable"
+                                                </button>
+                                            }.into_any()
                                         }}
                                     </div>
                                 </div>
@@ -2009,11 +2478,16 @@ fn BackupConfigsSection() -> impl IntoView {
                 }.into_any()
             }}
 
-            {move || show_checkout_modal.get().then(|| {
+            {move || {
+                if !show_checkout_modal.get() {
+                    return None;
+                }
                 let tier = upgrade_tier.get();
-                let starting_tier = current_tier.get();
-                view! {
+                // The Upgrade button only appears once the plan is known.
+                let starting_tier = current_tier.get()?;
+                Some(view! {
                     <CheckoutPolicyModal
+                        tier=tier
                         on_close=Callback::new(move |accepted: bool| {
                             set_show_checkout_modal.set(false);
                             if accepted {
@@ -2040,8 +2514,8 @@ fn BackupConfigsSection() -> impl IntoView {
                             }
                         })
                     />
-                }
-            })}
+                })
+            }}
         </div>
     }
 }
@@ -2067,13 +2541,30 @@ fn DevicesSection() -> impl IntoView {
     let (session, _) = use_context::<SessionSignal>().unwrap();
     let (devices, set_devices) = signal(Vec::<DeviceSummary>::new());
     let (loading, set_loading) = signal(true);
+    // Why the list failed to load; shown with Retry instead of "No devices
+    // registered yet", which would be wrong after an error (UX-FAIL-01).
+    let (load_error, set_load_error) = signal(Option::<String>::None);
 
-    spawn_local(async move {
-        if let Ok(resp) = tauri_invoke_no_args::<ListAllDevicesResponse>("list_all_devices").await {
-            let _ = set_devices.try_set(resp.devices);
-        }
-        let _ = set_loading.try_set(false);
-    });
+    let load_devices = move || {
+        let _ = set_loading.try_set(true);
+        let _ = set_load_error.try_set(None);
+        spawn_local(async move {
+            match tauri_invoke_no_args::<ListAllDevicesResponse>("list_all_devices").await {
+                Ok(resp) => {
+                    let _ = set_devices.try_set(resp.devices);
+                }
+                Err(e) => {
+                    leptos::logging::warn!("Settings: failed to load devices: {e}");
+                    let _ = set_load_error.try_set(Some(format!(
+                        "Couldn't load your devices. {}",
+                        e.user_message()
+                    )));
+                }
+            }
+            let _ = set_loading.try_set(false);
+        });
+    };
+    load_devices();
 
     view! {
         <div class="glass bg-elevation-2 border border-elevation-2-border shadow-elevation-2 rounded-2xl p-6">
@@ -2088,7 +2579,12 @@ fn DevicesSection() -> impl IntoView {
 
             {move || {
                 if loading.get() {
-                    return view! { <p class="text-text-secondary text-sm">"Loading..."</p> }.into_any();
+                    return view! { <p class="text-text-secondary text-sm" role="status">"Loading..."</p> }.into_any();
+                }
+                if let Some(msg) = load_error.get() {
+                    return view! {
+                        <LoadError message=msg on_retry=Callback::new(move |_| load_devices()) />
+                    }.into_any();
                 }
 
                 let physical_device_id = session.get().physical_device_id.clone();
@@ -2172,6 +2668,9 @@ fn StorageSection() -> impl IntoView {
     let (form_error, set_form_error) = signal(Option::<String>::None);
     let (form_loading, set_form_loading) = signal(false);
     let (test_status, set_test_status) = signal(Option::<Result<String, String>>::None);
+    // Step-by-step result of the S3 write/read/delete test (UX-SETUP-03). Kept
+    // apart from `test_status`, which the local-folder test still uses.
+    let (s3_probe, set_s3_probe) = signal(Option::<Result<ConnectionProbeReport, String>>::None);
     let (testing, set_testing) = signal(false);
 
     let (provider, set_provider) = signal("s3".to_string());
@@ -2191,13 +2690,25 @@ fn StorageSection() -> impl IntoView {
     let (local_name, set_local_name) = signal(String::new());
     let (local_path, set_local_path) = signal(String::new());
 
+    // Why the storage list failed to load; shown with Retry instead of "No remote
+    // storages registered yet".
+    let (load_error, set_load_error) = signal(Option::<String>::None);
+
     let refresh_storages = move || {
         spawn_local(async move {
             let _ = set_loading.try_set(true);
-            if let Ok(resp) =
-                tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await
-            {
-                let _ = set_storages.try_set(resp.list);
+            match tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await {
+                Ok(resp) => {
+                    let _ = set_storages.try_set(resp.list);
+                    let _ = set_load_error.try_set(None);
+                }
+                Err(e) => {
+                    leptos::logging::warn!("Settings: failed to load storages: {}", e);
+                    let _ = set_load_error.try_set(Some(format!(
+                        "Couldn't load your storage locations. {}",
+                        e.user_message()
+                    )));
+                }
             }
             let _ = set_loading.try_set(false);
         });
@@ -2233,15 +2744,11 @@ fn StorageSection() -> impl IntoView {
                     let _ = set_secret.try_set(String::new());
                     let _ = set_region.try_set("us-east-1".to_string());
                     let _ = set_bucket.try_set(String::new());
-                    if let Ok(resp) =
-                        tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages")
-                            .await
-                    {
-                        let _ = set_storages.try_set(resp.list);
-                    }
+                    // Shows LoadError with Retry if the refresh fails (UX-FAIL-01).
+                    refresh_storages();
                 }
                 Err(e) => {
-                    let _ = set_form_error.try_set(Some(e.to_string()));
+                    let _ = set_form_error.try_set(Some(e.user_message().to_string()));
                 }
             }
             let _ = set_form_loading.try_set(false);
@@ -2264,15 +2771,11 @@ fn StorageSection() -> impl IntoView {
                 Ok(_) => {
                     let _ = set_show_form.try_set(false);
                     let _ = set_gdrive_name.try_set(String::new());
-                    if let Ok(resp) =
-                        tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages")
-                            .await
-                    {
-                        let _ = set_storages.try_set(resp.list);
-                    }
+                    // Shows LoadError with Retry if the refresh fails (UX-FAIL-01).
+                    refresh_storages();
                 }
                 Err(e) => {
-                    let _ = set_form_error.try_set(Some(e.to_string()));
+                    let _ = set_form_error.try_set(Some(e.user_message().to_string()));
                 }
             }
             let _ = set_form_loading.try_set(false);
@@ -2295,15 +2798,11 @@ fn StorageSection() -> impl IntoView {
                 Ok(_) => {
                     let _ = set_show_form.try_set(false);
                     let _ = set_onedrive_name.try_set(String::new());
-                    if let Ok(resp) =
-                        tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages")
-                            .await
-                    {
-                        let _ = set_storages.try_set(resp.list);
-                    }
+                    // Shows LoadError with Retry if the refresh fails (UX-FAIL-01).
+                    refresh_storages();
                 }
                 Err(e) => {
-                    let _ = set_form_error.try_set(Some(e.to_string()));
+                    let _ = set_form_error.try_set(Some(e.user_message().to_string()));
                 }
             }
             let _ = set_form_loading.try_set(false);
@@ -2313,15 +2812,24 @@ fn StorageSection() -> impl IntoView {
     let browse_local_path = move |_| {
         spawn_local(async move {
             match tauri_invoke_no_args::<Option<String>>("pick_directory").await {
-                Ok(Some(path)) => set_local_path.set(path),
-                _ => {}
+                Ok(Some(path)) => {
+                    let _ = set_local_path.try_set(path);
+                }
+                // The user closed the picker without choosing.
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = set_form_error.try_set(Some(format!(
+                        "Couldn't open the folder picker. {}",
+                        e.user_message()
+                    )));
+                }
             }
         });
     };
 
     let test_s3_connection = move |_: leptos::ev::MouseEvent| {
         set_testing.set(true);
-        set_test_status.set(None);
+        set_s3_probe.set(None);
 
         spawn_local(async move {
             let req = TestS3ConnectionRequest {
@@ -2331,12 +2839,16 @@ fn StorageSection() -> impl IntoView {
                 s3_bucket: bucket.get_untracked(),
             };
 
-            match tauri_invoke::<_, bool>("test_s3_connection", "request", req).await {
-                Ok(_) => {
-                    let _ = set_test_status.try_set(Some(Ok("s3".to_string())));
+            match tauri_invoke::<_, ConnectionProbeReport>("test_s3_connection", "request", req)
+                .await
+            {
+                Ok(report) => {
+                    let _ = set_s3_probe.try_set(Some(Ok(report)));
                 }
                 Err(e) => {
-                    let _ = set_test_status.try_set(Some(Err(map_storage_error(&e.to_string()))));
+                    let _ = set_s3_probe.try_set(Some(Err(
+                        crate::components::storage::error_message::storage_error_message(&e),
+                    )));
                 }
             }
             let _ = set_testing.try_set(false);
@@ -2357,7 +2869,9 @@ fn StorageSection() -> impl IntoView {
                     let _ = set_test_status.try_set(Some(Ok("local".to_string())));
                 }
                 Err(e) => {
-                    let _ = set_test_status.try_set(Some(Err(map_storage_error(&e.to_string()))));
+                    let _ = set_test_status.try_set(Some(Err(
+                        crate::components::storage::error_message::storage_error_message(&e),
+                    )));
                 }
             }
             let _ = set_testing.try_set(false);
@@ -2386,22 +2900,18 @@ fn StorageSection() -> impl IntoView {
                     let _ = set_show_form.try_set(false);
                     let _ = set_local_name.try_set(String::new());
                     let _ = set_local_path.try_set(String::new());
-                    if let Ok(resp) =
-                        tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages")
-                            .await
-                    {
-                        let _ = set_storages.try_set(resp.list);
-                    }
+                    // Shows LoadError with Retry if the refresh fails (UX-FAIL-01).
+                    refresh_storages();
                 }
                 Err(e) => {
-                    let _ = set_form_error.try_set(Some(e.to_string()));
+                    let _ = set_form_error.try_set(Some(e.user_message().to_string()));
                 }
             }
             let _ = set_form_loading.try_set(false);
         });
     };
 
-    let input_class = "w-full bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all";
+    let input_class = "w-full bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all";
     let label_class = "block text-sm font-medium text-text-secondary mb-1.5";
 
     view! {
@@ -2446,6 +2956,7 @@ fn StorageSection() -> impl IntoView {
                                         set_provider.set("s3".to_string());
                                         set_form_error.set(None);
                                         set_test_status.set(None);
+                                        set_s3_probe.set(None);
                                     }
                                 >
                                     "Amazon S3"
@@ -2517,22 +3028,22 @@ fn StorageSection() -> impl IntoView {
                         {(current_provider == "s3").then(|| view! {
                             <form on:submit=on_add_s3 class="space-y-3">
                                 <div>
-                                    <label class=label_class>"Storage Name"</label>
-                                    <input type="text" class=input_class placeholder="My S3 Bucket"
+                                    <label class=label_class for="settings-s3-name">"Storage Name"</label>
+                                    <input type="text" id="settings-s3-name" class=input_class placeholder="My S3 Bucket"
                                         prop:value=move || storage_name.get()
                                         on:input=move |ev| set_storage_name.set(event_target_value(&ev)) required />
                                 </div>
                                 <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
                                     <div>
-                                        <label class=label_class>"Access Key"</label>
-                                        <input type="text" class=input_class placeholder="AKIA..."
+                                        <label class=label_class for="settings-s3-access-key">"Access Key"</label>
+                                        <input type="text" id="settings-s3-access-key" class=input_class placeholder="AKIA..."
                                             prop:value=move || access_key.get()
                                             on:input=move |ev| set_access_key.set(event_target_value(&ev)) required />
                                         <p class="text-xs text-text-secondary mt-1">"Used only to authenticate writes to your bucket."</p>
                                     </div>
                                     <div>
-                                        <label class=label_class>"Secret Key"</label>
-                                        <input type="password" class=input_class placeholder="secret"
+                                        <label class=label_class for="settings-s3-secret">"Secret Key"</label>
+                                        <input type="password" id="settings-s3-secret" class=input_class placeholder="secret"
                                             prop:value=move || secret.get()
                                             on:input=move |ev| set_secret.set(event_target_value(&ev)) required />
                                         <p class="text-xs text-text-secondary mt-1">"Stored encrypted on this device."</p>
@@ -2540,15 +3051,15 @@ fn StorageSection() -> impl IntoView {
                                 </div>
                                 <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
                                     <div>
-                                        <label class=label_class>"Region"</label>
-                                        <input type="text" class=input_class
+                                        <label class=label_class for="settings-s3-region">"Region"</label>
+                                        <input type="text" id="settings-s3-region" class=input_class
                                             prop:value=move || region.try_get().unwrap_or_default()
                                             on:input=move |ev| set_region.set(event_target_value(&ev)) required />
                                         <p class="text-xs text-text-secondary mt-1">"Must match the bucket's region."</p>
                                     </div>
                                     <div>
-                                        <label class=label_class>"Bucket"</label>
-                                        <input type="text" class=input_class placeholder="my-bucket"
+                                        <label class=label_class for="settings-s3-bucket">"Bucket"</label>
+                                        <input type="text" id="settings-s3-bucket" class=input_class placeholder="my-bucket"
                                             prop:value=move || bucket.get()
                                             on:input=move |ev| set_bucket.set(event_target_value(&ev)) required />
                                         <p class="text-xs text-text-secondary mt-1">"CloudLess will only write inside this bucket."</p>
@@ -2564,22 +3075,19 @@ fn StorageSection() -> impl IntoView {
                                     >
                                         {move || if testing.try_get().unwrap_or(false) { "Testing..." } else { "Test Connection" }}
                                     </button>
-                                    {move || test_status.try_get().flatten().map(|r| match r {
-                                        Ok(_) => view! {
-                                            <div class="mt-2 space-y-1">
-                                                <p class="text-xs text-accent">"✓ Connection verified"</p>
-                                                <p class="text-xs text-accent">"✓ Write access confirmed"</p>
-                                                <p class="text-xs text-accent">"✓ Bucket reachable"</p>
-                                            </div>
-                                        }.into_any(),
+                                    {move || testing.try_get().unwrap_or(false).then(|| view! {
+                                        <p class="mt-2 text-xs text-text-secondary" role="status">"Testing the connection..."</p>
+                                    })}
+                                    {move || s3_probe.try_get().flatten().map(|r| match r {
+                                        Ok(report) => view! { <ConnectionProbeResult report=report /> }.into_any(),
                                         Err(e) => view! {
-                                            <p class="mt-2 text-sm text-error">{e}</p>
+                                            <div class="mt-2"><ErrorAlert message=e class="mb-0" /></div>
                                         }.into_any(),
                                     })}
                                 </div>
 
                                 {move || form_error.try_get().flatten().map(|e| view! {
-                                    <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                                    <ErrorAlert message=e class="mb-0" />
                                 })}
 
                                 <button type="submit"
@@ -2595,8 +3103,8 @@ fn StorageSection() -> impl IntoView {
                         {(current_provider == "gdrive").then(|| view! {
                             <form on:submit=on_add_gdrive class="space-y-3">
                                 <div>
-                                    <label class=label_class>"Storage Name"</label>
-                                    <input type="text" class=input_class placeholder="My Google Drive"
+                                    <label class=label_class for="settings-gdrive-name">"Storage Name"</label>
+                                    <input type="text" id="settings-gdrive-name" class=input_class placeholder="My Google Drive"
                                         on:input=move |ev| set_gdrive_name.set(event_target_value(&ev)) required />
                                 </div>
 
@@ -2606,7 +3114,7 @@ fn StorageSection() -> impl IntoView {
                                 </p>
 
                                 {move || form_error.try_get().flatten().map(|e| view! {
-                                    <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                                    <ErrorAlert message=e class="mb-0" />
                                 })}
 
                                 <button type="submit"
@@ -2622,8 +3130,8 @@ fn StorageSection() -> impl IntoView {
                         {(current_provider == "onedrive").then(|| view! {
                             <form on:submit=on_add_onedrive class="space-y-3">
                                 <div>
-                                    <label class=label_class>"Storage Name"</label>
-                                    <input type="text" class=input_class placeholder="My OneDrive"
+                                    <label class=label_class for="settings-onedrive-name">"Storage Name"</label>
+                                    <input type="text" id="settings-onedrive-name" class=input_class placeholder="My OneDrive"
                                         on:input=move |ev| set_onedrive_name.set(event_target_value(&ev)) required />
                                 </div>
 
@@ -2633,7 +3141,7 @@ fn StorageSection() -> impl IntoView {
                                 </p>
 
                                 {move || form_error.try_get().flatten().map(|e| view! {
-                                    <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                                    <ErrorAlert message=e class="mb-0" />
                                 })}
 
                                 <button type="submit"
@@ -2653,14 +3161,8 @@ fn StorageSection() -> impl IntoView {
                                 loading_label="Adding..."
                                 on_success=Callback::new(move |_resp: SftpCreateRemoteStorageResponse| {
                                     let _ = set_show_form.try_set(false);
-                                    spawn_local(async move {
-                                        if let Ok(resp) =
-                                            tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages")
-                                                .await
-                                        {
-                                            let _ = set_storages.try_set(resp.list);
-                                        }
-                                    });
+                                    // Shows LoadError with Retry if the refresh fails (UX-FAIL-01).
+                                    refresh_storages();
                                 })
                             />
                         })}
@@ -2669,13 +3171,13 @@ fn StorageSection() -> impl IntoView {
                         {(current_provider == "local").then(|| view! {
                             <form on:submit=on_submit_local class="space-y-3">
                                 <div>
-                                    <label class=label_class>"Storage Name"</label>
+                                    <label class=label_class for="settings-local-storage-name">"Storage Name"</label>
                                     <input type="text" id="settings-local-storage-name" class=input_class placeholder="My Local Backup"
                                         prop:value=move || local_name.get()
                                         on:input=move |ev| set_local_name.set(event_target_value(&ev)) required />
                                 </div>
                                 <div>
-                                    <label class=label_class>"Storage Directory"</label>
+                                    <label class=label_class for="settings-local-root-path">"Storage Directory"</label>
                                     <div class="flex gap-2">
                                         <input type="text" id="settings-local-root-path" class=input_class placeholder="/mnt/external/backups"
                                             prop:value=move || local_path.get()
@@ -2697,7 +3199,7 @@ fn StorageSection() -> impl IntoView {
                                 </p>
 
                                 {move || form_error.try_get().flatten().map(|e| view! {
-                                    <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                                    <ErrorAlert message=e class="mb-0" />
                                 })}
 
                                 <div>
@@ -2709,16 +3211,19 @@ fn StorageSection() -> impl IntoView {
                                     >
                                         {move || if testing.try_get().unwrap_or(false) { "Testing..." } else { "Test Connection" }}
                                     </button>
+                                    {move || testing.try_get().unwrap_or(false).then(|| view! {
+                                        <p class="mt-2 text-xs text-text-secondary" role="status">"Testing the connection..."</p>
+                                    })}
                                     {move || test_status.try_get().flatten().map(|r| match r {
                                         Ok(_) => view! {
-                                            <div class="mt-2 space-y-1">
+                                            <div class="mt-2 space-y-1" role="status">
                                                 <p class="text-xs text-accent">"✓ Connection verified"</p>
                                                 <p class="text-xs text-accent">"✓ Path accessible"</p>
                                                 <p class="text-xs text-accent">"✓ Write access confirmed"</p>
                                             </div>
                                         }.into_any(),
                                         Err(e) => view! {
-                                            <p class="mt-2 text-sm text-error">{e}</p>
+                                            <div class="mt-2"><ErrorAlert message=e class="mb-0" /></div>
                                         }.into_any(),
                                     })}
                                 </div>
@@ -2740,7 +3245,11 @@ fn StorageSection() -> impl IntoView {
             // Storage list
             {move || {
                 if loading.get() {
-                    view! { <p class="text-text-secondary text-sm">"Loading..."</p> }.into_any()
+                    view! { <p class="text-text-secondary text-sm" role="status">"Loading..."</p> }.into_any()
+                } else if let Some(message) = load_error.get() {
+                    view! {
+                        <LoadError message=message on_retry=Callback::new(move |_| refresh_storages()) />
+                    }.into_any()
                 } else {
                     let list = storages.get();
                     if list.is_empty() {
@@ -2778,7 +3287,7 @@ fn StorageSection() -> impl IntoView {
                                                     ></div>
                                                     <div class="min-w-0">
                                                         <div class="flex items-center gap-2">
-                                                            <span class="font-medium text-sm">{s.name.clone()}</span>
+                                                            <span class="font-medium text-sm" data-testid="storage-row-name">{s.name.clone()}</span>
                                                             {is_expired.then(|| view! {
                                                                 <span class="text-xs font-medium text-error bg-error-tint px-2 py-0.5 rounded-full">"Auth Expired"</span>
                                                             })}
@@ -2806,7 +3315,6 @@ fn StorageSection() -> impl IntoView {
 
                                             // Expired storage: reconnect button + help text
                                             {(is_expired && is_oauth_storage).then(|| {
-                                                let set_storages = set_storages.clone();
                                                 let (reauth_loading, set_reauth_loading) = signal(false);
                                                 let (reauth_error, set_reauth_error) = signal(Option::<String>::None);
                                                 let command_name = if is_onedrive {
@@ -2827,7 +3335,7 @@ fn StorageSection() -> impl IntoView {
                                                         </p>
 
                                                         {move || reauth_error.get().map(|e| view! {
-                                                            <div class="bg-error-tint border border-error-border text-error rounded-lg px-3 py-1.5 text-xs">{e}</div>
+                                                            <ErrorAlert message=e class="mb-0" />
                                                         })}
 
                                                         <button
@@ -2836,7 +3344,6 @@ fn StorageSection() -> impl IntoView {
                                                             on:click=move |_| {
                                                                 set_reauth_loading.set(true);
                                                                 set_reauth_error.set(None);
-                                                                let set_storages = set_storages.clone();
                                                                 spawn_local(async move {
                                                                     match tauri_invoke::<_, ReauthRemoteStorageResponse>(
                                                                         command_name,
@@ -2845,12 +3352,15 @@ fn StorageSection() -> impl IntoView {
                                                                     ).await {
                                                                         Ok(_) => {
                                                                             // Refresh the storage list to show updated status
-                                                                            if let Ok(resp) = tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await {
-                                                                                let _ = set_storages.try_set(resp.list);
+                                                                            match tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await {
+                                                                                Ok(resp) => {
+                                                                                    let _ = set_storages.try_set(resp.list);
+                                                                                }
+                                                                                Err(e) => report_refresh_failure("your storage locations", &e),
                                                                             }
                                                                         }
                                                                         Err(e) => {
-                                                                            let _ = set_reauth_error.try_set(Some(e.to_string()));
+                                                                            let _ = set_reauth_error.try_set(Some(e.user_message().to_string()));
                                                                         }
                                                                     }
                                                                     let _ = set_reauth_loading.try_set(false);
@@ -2900,15 +3410,37 @@ const ICON_CHECK_CIRCLE: &str = r#"<svg class="w-4 h-4" fill="none" stroke="curr
 #[derive(Clone, PartialEq)]
 enum EncryptionModal {
     None,
-    ExportRecoveryKey,
-    ChangeRecoveryKey,
+    /// Create the account's first recovery key.
+    CreateRecoveryKey,
+    /// Ask before replacing the existing key.
+    ConfirmReplaceRecoveryKey,
+    /// Replace the key (old key stays valid until the new one is confirmed).
+    ReplaceRecoveryKey,
     ChangePassword,
 }
 
-/// Response type matching Tauri's ExportRecoveryKeyResponse.
-#[derive(Debug, Clone, Deserialize)]
-struct ExportRecoveryKeyResponse {
-    pub recovery_key: String,
+/// What the Security tab knows about the account's recovery key.
+#[derive(Debug, Clone, PartialEq)]
+enum RecoveryKeyStatus {
+    /// `has_recovery_key` has not answered yet.
+    Checking,
+    /// The account has a recovery key.
+    Present,
+    /// The account has no recovery key.
+    Missing,
+    /// The check failed; show a Retry banner rather than guessing.
+    CheckFailed(String),
+}
+
+/// Which recovery key action the Security tab offers for a status. A failed or
+/// pending check offers neither, so a network error can never lead to "Create" on an
+/// account that already has a key, or hide a missing one.
+fn recovery_key_action(status: &RecoveryKeyStatus) -> Option<RecoveryKeyMode> {
+    match status {
+        RecoveryKeyStatus::Present => Some(RecoveryKeyMode::Replace),
+        RecoveryKeyStatus::Missing => Some(RecoveryKeyMode::Create),
+        RecoveryKeyStatus::Checking | RecoveryKeyStatus::CheckFailed(_) => None,
+    }
 }
 
 /// Request type matching Tauri's ChangeEncryptionPasswordRequest.
@@ -2926,8 +3458,7 @@ struct BiometricStatusResponse {
 
 #[component]
 fn EncryptionSection() -> impl IntoView {
-    let (has_rk, set_has_rk) = signal(false);
-    let (rk_loading, set_rk_loading) = signal(true);
+    let (rk_status, set_rk_status) = signal(RecoveryKeyStatus::Checking);
     let (active_modal, set_active_modal) = signal(EncryptionModal::None);
 
     // Biometric unlock state
@@ -2937,33 +3468,67 @@ fn EncryptionSection() -> impl IntoView {
     let (bio_action_loading, set_bio_action_loading) = signal(false);
     let (bio_error, set_bio_error) = signal(Option::<String>::None);
 
-    // Check if recovery key exists on load
-    spawn_local(async move {
-        match tauri_invoke_no_args::<bool>("has_recovery_key").await {
-            Ok(exists) => {
-                let _ = set_has_rk.try_set(exists);
-            }
-            Err(_) => {}
-        }
-        let _ = set_rk_loading.try_set(false);
-    });
+    // Ask the desktop app whether the account has a recovery key. Errors are shown,
+    // never treated as "no key".
+    let check_recovery_key = move || {
+        set_rk_status.set(RecoveryKeyStatus::Checking);
+        spawn_local(async move {
+            let status = match tauri_invoke_no_args::<bool>("has_recovery_key").await {
+                Ok(true) => RecoveryKeyStatus::Present,
+                Ok(false) => RecoveryKeyStatus::Missing,
+                Err(e) => RecoveryKeyStatus::CheckFailed(e.user_message().to_string()),
+            };
+            let _ = set_rk_status.try_set(status);
+        });
+    };
+    check_recovery_key();
 
     // Check biometric availability + enabled state on load
     spawn_local(async move {
-        let available = tauri_invoke_no_args::<BiometricStatusResponse>("is_biometric_available")
-            .await
-            .map(|s| s.is_available)
-            .unwrap_or(false);
+        // A failed check hides the biometric controls but says why (UX-FAIL-01).
+        let available =
+            match tauri_invoke_no_args::<BiometricStatusResponse>("is_biometric_available").await {
+                Ok(status) => status.is_available,
+                Err(e) => {
+                    let _ = set_bio_error.try_set(Some(format!(
+                        "Couldn't check biometric unlock. {}",
+                        e.user_message()
+                    )));
+                    false
+                }
+            };
         let _ = set_bio_available.try_set(available);
 
         if available {
-            let enabled = tauri_invoke_no_args::<bool>("is_biometric_enabled")
-                .await
-                .unwrap_or(false);
-            let _ = set_bio_enabled.try_set(enabled);
+            match tauri_invoke_no_args::<bool>("is_biometric_enabled").await {
+                Ok(enabled) => {
+                    let _ = set_bio_enabled.try_set(enabled);
+                }
+                Err(e) => {
+                    let _ = set_bio_error.try_set(Some(format!(
+                        "Couldn't check whether biometric unlock is on. {}",
+                        e.user_message()
+                    )));
+                }
+            }
         }
 
         let _ = set_bio_loading.try_set(false);
+    });
+
+    // Close a recovery key modal without saving (pending key already dropped).
+    let close_rk_modal = Callback::new(move |_: ()| set_active_modal.set(EncryptionModal::None));
+    // A key was confirmed and stored: remember when, and show it as present.
+    let rk_saved = Callback::new(move |_: ()| {
+        set_active_modal.set(EncryptionModal::None);
+        write_local_storage(
+            "cloudless_rk_verified_at",
+            &js_sys::Date::new_0()
+                .to_iso_string()
+                .as_string()
+                .unwrap_or_default(),
+        );
+        set_rk_status.set(RecoveryKeyStatus::Present);
     });
 
     view! {
@@ -2983,23 +3548,31 @@ fn EncryptionSection() -> impl IntoView {
             <div class="border-t border-elevation-1-border pt-4 space-y-3">
                 <EncryptionRow label="Algorithm" value="AES-256-GCM" />
                 <EncryptionRow label="Key Derivation" value="Argon2id" />
-                <EncryptionRow label="Key Storage" value="Local Device Only" />
+                <EncryptionRow label="Encryption key" value=super::security_summary::KEY_STORAGE_FACT />
                 <EncryptionRow label="Key Status" value="Active" />
                 {move || {
-                    if rk_loading.get() {
+                    let status = rk_status.get();
+                    if matches!(status, RecoveryKeyStatus::Checking) {
                         view! {
                             <div class="flex items-center justify-between py-1.5">
                                 <span class="text-sm text-text-secondary">"Recovery Key"</span>
-                                <span class="text-sm text-text-secondary">"Checking..."</span>
+                                <span class="text-sm text-text-secondary" role="status">"Checking..."</span>
                             </div>
                         }.into_any()
-                    } else if has_rk.get() {
+                    } else if matches!(status, RecoveryKeyStatus::CheckFailed(_)) {
+                        view! {
+                            <div class="flex items-center justify-between py-1.5">
+                                <span class="text-sm text-text-secondary">"Recovery Key"</span>
+                                <span class="text-sm text-text-secondary">"Unknown"</span>
+                            </div>
+                        }.into_any()
+                    } else if status == RecoveryKeyStatus::Present {
                         let verified_label = read_local_storage("cloudless_rk_verified_at")
                             .and_then(|iso| {
                                 chrono::DateTime::parse_from_rfc3339(&iso).ok()
                             })
                             .map(|dt| format!("Verified {}", format_local_date(&dt.with_timezone(&chrono::Utc))))
-                            .unwrap_or_else(|| "Exported".to_string());
+                            .unwrap_or_else(|| "Saved".to_string());
                         view! {
                             <div class="flex items-center justify-between py-1.5">
                                 <span class="text-sm text-text-secondary">"Recovery Key"</span>
@@ -3014,7 +3587,7 @@ fn EncryptionSection() -> impl IntoView {
                             <div class="flex items-center justify-between py-1.5">
                                 <span class="text-sm text-text-secondary">"Recovery Key"</span>
                                 <div class="flex items-center gap-2">
-                                    <span class="text-sm font-medium text-warning">"Not exported"</span>
+                                    <span class="text-sm font-medium text-warning">"Not created"</span>
                                     <svg class="w-4 h-4 text-warning" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                         <path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/>
                                         <line x1="12" y1="9" x2="12" y2="13"/>
@@ -3031,7 +3604,7 @@ fn EncryptionSection() -> impl IntoView {
                         view! {
                             <div class="flex items-center justify-between py-1.5">
                                 <span class="text-sm text-text-secondary">"Biometric Unlock"</span>
-                                <span class="text-sm text-text-secondary">"Checking..."</span>
+                                <span class="text-sm text-text-secondary" role="status">"Checking..."</span>
                             </div>
                         }.into_any()
                     } else if bio_available.get() {
@@ -3064,19 +3637,19 @@ fn EncryptionSection() -> impl IntoView {
             <div class="border-t border-elevation-1-border mt-4 pt-4">
                 <h4 class="text-sm font-medium text-text-secondary mb-3">"Actions"</h4>
                 <div class="flex flex-wrap gap-2">
-                    <button
-                        class="px-4 py-2 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-primary-tint hover:text-primary hover:border-primary-glow transition-all"
-                        on:click=move |_| set_active_modal.set(EncryptionModal::ExportRecoveryKey)
-                    >
-                        {move || if has_rk.get() { "Show Recovery Key" } else { "Save Recovery Key" }}
-                    </button>
-                    {move || has_rk.get().then(|| view! {
-                        <button
-                            class="px-4 py-2 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-primary-tint hover:text-primary hover:border-primary-glow transition-all"
-                            on:click=move |_| set_active_modal.set(EncryptionModal::ChangeRecoveryKey)
-                        >
-                            "Rotate Recovery Key"
-                        </button>
+                    {move || recovery_key_action(&rk_status.get()).map(|mode| {
+                        let (label, next) = match mode {
+                            RecoveryKeyMode::Create => ("Create Recovery Key", EncryptionModal::CreateRecoveryKey),
+                            RecoveryKeyMode::Replace => ("Replace Recovery Key", EncryptionModal::ConfirmReplaceRecoveryKey),
+                        };
+                        view! {
+                            <button
+                                class="px-4 py-2 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-primary-tint hover:text-primary hover:border-primary-glow transition-all"
+                                on:click=move |_| set_active_modal.set(next.clone())
+                            >
+                                {label}
+                            </button>
+                        }
                     })}
                     <button
                         class="px-4 py-2 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-primary-tint hover:text-primary hover:border-primary-glow transition-all"
@@ -3103,7 +3676,7 @@ fn EncryptionSection() -> impl IntoView {
                                                     let _ = set_bio_enabled.try_set(false);
                                                 }
                                                 Err(e) => {
-                                                    let _ = set_bio_error.try_set(Some(format!("Failed to disable: {}", e)));
+                                                    let _ = set_bio_error.try_set(Some(format!("Failed to disable: {}", e.user_message())));
                                                 }
                                             }
                                             let _ = set_bio_action_loading.try_set(false);
@@ -3127,7 +3700,7 @@ fn EncryptionSection() -> impl IntoView {
                                                     let _ = set_bio_enabled.try_set(true);
                                                 }
                                                 Err(e) => {
-                                                    let _ = set_bio_error.try_set(Some(format!("Failed to enable: {}", e)));
+                                                    let _ = set_bio_error.try_set(Some(format!("Failed to enable: {}", e.user_message())));
                                                 }
                                             }
                                             let _ = set_bio_action_loading.try_set(false);
@@ -3144,13 +3717,24 @@ fn EncryptionSection() -> impl IntoView {
 
             // Biometric error
             {move || bio_error.get().map(|e| view! {
-                <div class="mt-3 flex items-center gap-2 p-3 bg-error-tint border border-error-border rounded-xl">
-                    <p class="text-xs text-error">{e}</p>
-                </div>
+                <ErrorAlert message=e class="mt-3 mb-0" />
             })}
 
+            // Couldn't check the recovery key: say so and offer Retry.
+            {move || match rk_status.get() {
+                RecoveryKeyStatus::CheckFailed(detail) => view! {
+                    <div class="mt-4">
+                        <LoadError
+                            message=format!("Couldn't check your recovery key. {detail}")
+                            on_retry=Callback::new(move |_| check_recovery_key())
+                        />
+                    </div>
+                }.into_any(),
+                _ => ().into_any(),
+            }}
+
             // Warning (only shown if no recovery key)
-            {move || (!rk_loading.get() && !has_rk.get()).then(|| view! {
+            {move || (rk_status.get() == RecoveryKeyStatus::Missing).then(|| view! {
                 <div class="mt-4 flex items-start gap-2 p-3 bg-warning-tint border border-warning-tint rounded-xl">
                     <svg class="w-4 h-4 text-warning flex-shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/>
@@ -3164,25 +3748,20 @@ fn EncryptionSection() -> impl IntoView {
 
         // Modals
         {move || match active_modal.get() {
-            EncryptionModal::ExportRecoveryKey => view! {
-                <RecoveryKeyModal
-                    is_rotation=false
-                    on_close=Callback::new(move |exported| {
-                        set_active_modal.set(EncryptionModal::None);
-                        if exported {
-                            write_local_storage("cloudless_rk_verified_at", &js_sys::Date::new_0().to_iso_string().as_string().unwrap_or_default());
-                            set_has_rk.set(true);
-                        }
-                    })
+            EncryptionModal::CreateRecoveryKey => view! {
+                <RecoveryKeyModal mode=RecoveryKeyMode::Create on_close=close_rk_modal on_saved=rk_saved />
+            }.into_any(),
+            EncryptionModal::ConfirmReplaceRecoveryKey => view! {
+                <ConfirmDialog
+                    title="Replace recovery key?"
+                    body="You will get a new recovery key. Your current key keeps working until you confirm the new one, then it stops working. Your backups are not affected."
+                    confirm_label="Continue"
+                    on_confirm=Callback::new(move |_| set_active_modal.set(EncryptionModal::ReplaceRecoveryKey))
+                    on_cancel=Callback::new(move |_| set_active_modal.set(EncryptionModal::None))
                 />
             }.into_any(),
-            EncryptionModal::ChangeRecoveryKey => view! {
-                <RecoveryKeyModal
-                    is_rotation=true
-                    on_close=Callback::new(move |_| {
-                        set_active_modal.set(EncryptionModal::None);
-                    })
-                />
+            EncryptionModal::ReplaceRecoveryKey => view! {
+                <RecoveryKeyModal mode=RecoveryKeyMode::Replace on_close=close_rk_modal on_saved=rk_saved />
             }.into_any(),
             EncryptionModal::ChangePassword => view! {
                 <ChangePasswordModal
@@ -3196,329 +3775,52 @@ fn EncryptionSection() -> impl IntoView {
     }
 }
 
-// ── Recovery Key Modal (Export / Rotate) ────────────────────────────
-
-/// Phases of the recovery key export/rotate flow.
-#[derive(Clone, PartialEq)]
-enum RecoveryKeyPhase {
-    /// Generating the key (loading state).
-    Generating,
-    /// Phase 1: Display the key for user to copy.
-    Display,
-    /// Phase 2: User confirms by re-entering the key.
-    Confirm,
-    /// Phase 3: Success.
-    Success,
-}
+// ── Recovery Key Modal (Create / Replace) ──────────────────────────
 
 /// Copies text to clipboard using the Clipboard API.
 fn copy_to_clipboard(text: &str) {
-    if let Some(window) = web_sys::window() {
-        if let Ok(navigator) = js_sys::Reflect::get(&window, &JsValue::from_str("navigator")) {
-            if let Ok(clipboard) = js_sys::Reflect::get(&navigator, &JsValue::from_str("clipboard"))
-            {
-                let _ = js_sys::Reflect::get(&clipboard, &JsValue::from_str("writeText")).and_then(
-                    |write_fn| {
-                        let write_fn: js_sys::Function = write_fn.unchecked_into();
-                        write_fn.call1(&clipboard, &JsValue::from_str(text))
-                    },
-                );
-            }
-        }
+    if let Some(window) = web_sys::window()
+        && let Ok(navigator) = js_sys::Reflect::get(&window, &JsValue::from_str("navigator"))
+        && let Ok(clipboard) = js_sys::Reflect::get(&navigator, &JsValue::from_str("clipboard"))
+    {
+        let _ = js_sys::Reflect::get(&clipboard, &JsValue::from_str("writeText")).and_then(
+            |write_fn| {
+                let write_fn: js_sys::Function = write_fn.unchecked_into();
+                write_fn.call1(&clipboard, &JsValue::from_str(text))
+            },
+        );
     }
 }
 
+/// Settings wrapper around the shared [`RecoveryKeyFlow`], inside an accessible
+/// [`Modal`]. Closing the modal (button, Escape, Cancel) drops the pending key in the
+/// desktop app; nothing was stored, so an existing key keeps working.
 #[component]
 fn RecoveryKeyModal(
-    is_rotation: bool,
-    /// Callback with `true` if key was exported successfully, `false` if cancelled.
-    on_close: Callback<bool>,
+    mode: RecoveryKeyMode,
+    /// Closed without saving.
+    on_close: Callback<()>,
+    /// The new key was confirmed and stored.
+    on_saved: Callback<()>,
 ) -> impl IntoView {
-    let (phase, set_phase) = signal(RecoveryKeyPhase::Generating);
-    let (recovery_key, set_recovery_key) = signal(String::new());
-    let (error, set_error) = signal(Option::<String>::None);
-    let (confirm_input, set_confirm_input) = signal(String::new());
-    let (confirm_error, set_confirm_error) = signal(Option::<String>::None);
-    let (copied, set_copied) = signal(false);
-    let (acknowledged, set_acknowledged) = signal(false);
-    let (confirming_rotation, set_confirming_rotation) = signal(false);
-
-    // If rotation, show confirmation dialog first
-    if is_rotation {
-        set_confirming_rotation.set(true);
-        set_phase.set(RecoveryKeyPhase::Generating);
-    }
-
-    let generate_key = move |cmd: &'static str| {
-        set_error.set(None);
+    let title = match mode {
+        RecoveryKeyMode::Create => "Create Recovery Key",
+        RecoveryKeyMode::Replace => "Replace Recovery Key",
+    };
+    // Escape and the close button skip the flow's own Cancel, so drop the pending key here too.
+    let close = Callback::new(move |_: ()| {
         spawn_local(async move {
-            match tauri_invoke_no_args::<ExportRecoveryKeyResponse>(cmd).await {
-                Ok(resp) => {
-                    let _ = set_recovery_key.try_set(resp.recovery_key);
-                    let _ = set_phase.try_set(RecoveryKeyPhase::Display);
-                }
-                Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
-                }
+            if let Err(e) = tauri_invoke_no_args::<()>("cancel_recovery_key").await {
+                leptos::logging::warn!("cancel_recovery_key failed: {e}");
             }
         });
-    };
-
-    // For non-rotation, start generating immediately
-    if !is_rotation {
-        generate_key("export_recovery_key");
-    }
-
-    let title = if is_rotation {
-        "Rotate Recovery Key"
-    } else {
-        "Save Recovery Key"
-    };
-
-    /// Normalizes a recovery key string for comparison: uppercase, strip non-alphanumeric.
-    fn normalize_rk(s: &str) -> String {
-        s.to_uppercase()
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .collect()
-    }
-
+        on_close.run(());
+    });
     view! {
         <Portal>
-        // Modal overlay
-        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
-            <div class="bg-surface border border-border rounded-2xl shadow-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto">
-                // Header
-                <div class="flex items-center justify-between p-6 pb-0">
-                    <h3 class="text-lg font-semibold">{title}</h3>
-                    <button
-                        class="w-8 h-8 rounded-lg flex items-center justify-center text-text-secondary hover:bg-bg hover:text-text-primary transition-all"
-                        on:click=move |_| on_close.run(false)
-                    >
-                        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <line x1="18" y1="6" x2="6" y2="18"/>
-                            <line x1="6" y1="6" x2="18" y2="18"/>
-                        </svg>
-                    </button>
-                </div>
-
-                <div class="p-6 space-y-4">
-                    // Rotation confirmation
-                    {move || (is_rotation && confirming_rotation.get()).then(|| view! {
-                        <div class="space-y-4">
-                            <div class="flex items-start gap-2 p-3 bg-warning-tint border border-warning-tint rounded-xl">
-                                <svg class="w-4 h-4 text-warning flex-shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                    <path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/>
-                                    <line x1="12" y1="9" x2="12" y2="13"/>
-                                    <line x1="12" y1="17" x2="12.01" y2="17"/>
-                                </svg>
-                                <p class="text-xs text-warning">"This will invalidate your current recovery key. You will need to save a new one. Your existing backups will not be affected."</p>
-                            </div>
-                            <div class="flex gap-3">
-                                <button
-                                    class="flex-1 py-2.5 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-bg transition-all"
-                                    on:click=move |_| on_close.run(false)
-                                >
-                                    "Cancel"
-                                </button>
-                                <button
-                                    class="flex-1 py-2.5 rounded-xl text-sm font-medium bg-warning text-white hover:opacity-90 transition-all"
-                                    on:click=move |_| {
-                                        set_confirming_rotation.set(false);
-                                        generate_key("rotate_recovery_key");
-                                    }
-                                >
-                                    "Continue"
-                                </button>
-                            </div>
-                        </div>
-                    })}
-
-                    // Error display
-                    {move || error.get().map(|e| view! {
-                        <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
-                    })}
-
-                    // Phase: Generating
-                    {move || (phase.get() == RecoveryKeyPhase::Generating && !confirming_rotation.get()).then(|| view! {
-                        <div class="flex items-center justify-center py-8">
-                            <div class="text-center">
-                                <div class="animate-spin w-8 h-8 border-2 border-primary border-t-transparent rounded-full mx-auto mb-3"></div>
-                                <p class="text-sm text-text-secondary">"Generating recovery key..."</p>
-                            </div>
-                        </div>
-                    })}
-
-                    // Phase 1: Display
-                    {move || (phase.get() == RecoveryKeyPhase::Display).then(|| {
-                        let key = recovery_key.get();
-                        let key_for_copy = key.clone();
-                        let key_for_download = key.clone();
-                        view! {
-                            <div class="space-y-4">
-                                <p class="text-sm text-text-secondary">
-                                    "Write down or save this recovery key somewhere safe. You will need to confirm it in the next step."
-                                </p>
-
-                                // Recovery key display
-                                <div class="bg-bg border border-border rounded-xl p-4">
-                                    <pre class="font-mono text-sm text-text-primary whitespace-pre-wrap break-all leading-relaxed select-all">{key}</pre>
-                                </div>
-
-                                // Copy + Download row
-                                <div class="flex gap-2">
-                                    <button
-                                        class=move || if copied.get() {
-                                            "flex-1 py-2.5 rounded-xl text-sm font-medium bg-success-tint text-success border border-success transition-all"
-                                        } else {
-                                            "flex-1 py-2.5 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-primary-tint hover:text-primary hover:border-primary-glow transition-all"
-                                        }
-                                        on:click=move |_| {
-                                            copy_to_clipboard(&key_for_copy);
-                                            set_copied.set(true);
-                                            let window = web_sys::window().unwrap();
-                                            let cb = wasm_bindgen::closure::Closure::once(move || {
-                                                let _ = set_copied.try_set(false);
-                                            });
-                                            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                                                cb.as_ref().unchecked_ref(),
-                                                2000,
-                                            );
-                                            cb.forget();
-                                        }
-                                    >
-                                        {move || if copied.get() { "Copied — paste it somewhere safe" } else { "Copy to Clipboard" }}
-                                    </button>
-                                    <button
-                                        class="px-4 py-2.5 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-primary-tint hover:text-primary hover:border-primary-glow transition-all"
-                                        aria-label="Download recovery key as text file"
-                                        on:click=move |_| {
-                                            download_text_file("cloudless-recovery-key.txt", &key_for_download);
-                                        }
-                                    >
-                                        "Download .txt"
-                                    </button>
-                                </div>
-
-                                // Warning
-                                <div class="flex items-start gap-2 p-3 bg-warning-tint border border-warning-tint rounded-xl">
-                                    <svg class="w-4 h-4 text-warning flex-shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                        <path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/>
-                                        <line x1="12" y1="9" x2="12" y2="13"/>
-                                        <line x1="12" y1="17" x2="12.01" y2="17"/>
-                                    </svg>
-                                    <p class="text-xs text-warning">
-                                        "You must remember this password. If you lose it and do not have your recovery key, your backup cannot be decrypted."
-                                    </p>
-                                </div>
-
-                                // Acknowledgment checkbox
-                                <label class="flex items-start gap-3 cursor-pointer">
-                                    <input
-                                        type="checkbox"
-                                        class="mt-0.5 w-4 h-4 rounded border-border text-primary focus:ring-primary-tint cursor-pointer"
-                                        prop:checked=move || acknowledged.get()
-                                        on:change=move |ev| {
-                                            use wasm_bindgen::JsCast;
-                                            let checked = ev.target()
-                                                .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
-                                                .map(|i| i.checked())
-                                                .unwrap_or(false);
-                                            set_acknowledged.set(checked);
-                                        }
-                                    />
-                                    <span class="text-sm text-text-secondary">
-                                        "I understand that CloudLess cannot recover this key for me."
-                                    </span>
-                                </label>
-
-                                // Continue button — disabled until acknowledged
-                                <button
-                                    class="w-full btn-gradient text-white py-2.5 rounded-xl font-medium text-sm shadow-lg shadow-primary-tint disabled:opacity-50 disabled:cursor-not-allowed"
-                                    disabled=move || !acknowledged.get()
-                                    on:click=move |_| {
-                                        set_confirm_input.set(String::new());
-                                        set_confirm_error.set(None);
-                                        set_phase.set(RecoveryKeyPhase::Confirm);
-                                    }
-                                >
-                                    "I've saved it — Continue"
-                                </button>
-                            </div>
-                        }
-                    })}
-
-                    // Phase 2: Confirm
-                    {move || (phase.get() == RecoveryKeyPhase::Confirm).then(|| view! {
-                        <div class="space-y-4">
-                            <p class="text-sm text-text-secondary">
-                                "Enter your recovery key below to confirm you've saved it correctly."
-                            </p>
-
-                            <textarea
-                                class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary text-sm font-mono focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all resize-none"
-                                rows=3
-                                placeholder="CLRK-XXXX-XXXX-..."
-                                prop:value=move || confirm_input.get()
-                                on:input=move |ev| {
-                                    set_confirm_input.set(event_target_value(&ev));
-                                    set_confirm_error.set(None);
-                                }
-                            ></textarea>
-
-                            {move || confirm_error.get().map(|e| view! {
-                                <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
-                            })}
-
-                            <div class="flex gap-3">
-                                <button
-                                    class="flex-1 py-2.5 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-bg transition-all"
-                                    on:click=move |_| set_phase.set(RecoveryKeyPhase::Display)
-                                >
-                                    "Back"
-                                </button>
-                                <button
-                                    class="flex-1 btn-gradient text-white py-2.5 rounded-xl font-medium text-sm shadow-lg shadow-primary-tint"
-                                    on:click=move |_| {
-                                        let input = normalize_rk(&confirm_input.get());
-                                        let expected = normalize_rk(&recovery_key.get());
-                                        if input == expected {
-                                            set_phase.set(RecoveryKeyPhase::Success);
-                                        } else {
-                                            set_confirm_error.set(Some("Recovery key does not match. Please try again.".to_string()));
-                                        }
-                                    }
-                                >
-                                    "Verify & Save"
-                                </button>
-                            </div>
-                        </div>
-                    })}
-
-                    // Phase 3: Success
-                    {move || (phase.get() == RecoveryKeyPhase::Success).then(|| view! {
-                        <div class="space-y-4 text-center py-4">
-                            <div class="w-16 h-16 rounded-full bg-success-tint flex items-center justify-center mx-auto">
-                                <svg class="w-8 h-8 text-success" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                    <path d="M22 11.08V12a10 10 0 11-5.93-9.14"/>
-                                    <polyline points="22 4 12 14.01 9 11.01"/>
-                                </svg>
-                            </div>
-                            <div>
-                                <h4 class="text-lg font-semibold">"Recovery key verified and saved"</h4>
-                                <p class="text-sm text-text-secondary mt-1">"You can use this key to recover your data if you forget your password."</p>
-                            </div>
-                            <button
-                                class="w-full btn-gradient text-white py-2.5 rounded-xl font-medium text-sm shadow-lg shadow-primary-tint"
-                                on:click=move |_| on_close.run(true)
-                            >
-                                "Done"
-                            </button>
-                        </div>
-                    })}
-                </div>
-            </div>
-        </div>
+            <Modal on_close=close title=title>
+                <RecoveryKeyFlow mode=mode on_done=on_saved on_cancel=on_close />
+            </Modal>
         </Portal>
     }
 }
@@ -3535,6 +3837,18 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
     let (success, set_success) = signal(false);
     let (show_current, set_show_current) = signal(false);
     let (show_new, set_show_new) = signal(false);
+    // Which fields the current error is about, for aria-invalid (UX-A11Y-05):
+    // true = the new-password fields (local checks), false = the current password
+    // (the desktop app rejected it).
+    let (error_on_new, set_error_on_new) = signal(true);
+
+    // Closing is ignored while the change is running, so the dialog can't vanish
+    // with the result unknown.
+    let close = Callback::new(move |_: ()| {
+        if !loading.get_untracked() {
+            on_close.run(());
+        }
+    });
 
     let on_submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
@@ -3543,13 +3857,15 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
         let new_pw = new_password.get_untracked();
         let confirm_pw = confirm_password.get_untracked();
 
+        set_error_on_new.set(true);
         if new_pw != confirm_pw {
             set_error.set(Some("New passwords do not match.".to_string()));
             return;
         }
 
-        if new_pw.is_empty() {
-            set_error.set(Some("New password cannot be empty.".to_string()));
+        // Same rule as initial setup (CRY-2): at least 12 characters.
+        if let Err(rule) = api_types::encryption::validate_new_encryption_password(&new_pw) {
+            set_error.set(Some(rule.to_string()));
             return;
         }
 
@@ -3567,7 +3883,8 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
                     let _ = set_success.try_set(true);
                 }
                 Err(e) => {
-                    let _ = set_error.try_set(Some(e.to_string()));
+                    let _ = set_error_on_new.try_set(false);
+                    let _ = set_error.try_set(Some(e.user_message().to_string()));
                 }
             }
             let _ = set_loading.try_set(false);
@@ -3576,11 +3893,13 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
 
     let password_toggle_btn = move |show: ReadSignal<bool>, set_show: WriteSignal<bool>| {
         view! {
+            // Reachable by keyboard and announced as a toggle (UX-A11Y-02).
             <button
                 type="button"
                 class="absolute right-3 top-1/2 -translate-y-1/2 text-text-secondary hover:text-text-primary transition-colors"
                 on:click=move |_| set_show.set(!show.get_untracked())
-                tabindex=-1
+                aria-pressed=move || if show.get() { "true" } else { "false" }
+                aria-label=move || password_toggle_label(show.get())
             >
                 {move || if show.get() {
                     view! {
@@ -3601,30 +3920,22 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
         }
     };
 
-    let input_class = "w-full bg-input border border-border rounded-xl px-4 py-2.5 pr-10 text-text-primary text-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all";
+    let input_class = "w-full bg-input border border-border rounded-xl px-4 py-2.5 pr-10 text-text-primary text-sm focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all";
+
+    let current_invalid = move || aria_invalid(error.get().is_some() && !error_on_new.get());
+    let current_describedby =
+        move || (error.get().is_some() && !error_on_new.get()).then_some(CHANGE_PASSWORD_ERROR_ID);
+    let new_invalid = move || aria_invalid(error.get().is_some() && error_on_new.get());
+    let new_describedby =
+        move || (error.get().is_some() && error_on_new.get()).then_some(CHANGE_PASSWORD_ERROR_ID);
 
     view! {
         <Portal>
-        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
-            <div class="bg-surface border border-border rounded-2xl shadow-2xl w-full max-w-md">
-                // Header
-                <div class="flex items-center justify-between p-6 pb-0">
-                    <h3 class="text-lg font-semibold">"Change Encryption Password"</h3>
-                    <button
-                        class="w-8 h-8 rounded-lg flex items-center justify-center text-text-secondary hover:bg-bg hover:text-text-primary transition-all"
-                        on:click=move |_| on_close.run(())
-                    >
-                        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <line x1="18" y1="6" x2="6" y2="18"/>
-                            <line x1="6" y1="6" x2="18" y2="18"/>
-                        </svg>
-                    </button>
-                </div>
-
-                <div class="p-6">
+            <Modal on_close=close title="Change Encryption Password" max_width="max-w-md">
+                <div>
                     {move || if success.get() {
                         view! {
-                            <div class="space-y-4 text-center py-4">
+                            <div class="space-y-4 text-center py-4" role="status">
                                 <div class="w-16 h-16 rounded-full bg-success-tint flex items-center justify-center mx-auto">
                                     <svg class="w-8 h-8 text-success" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                         <path d="M22 11.08V12a10 10 0 11-5.93-9.14"/>
@@ -3636,6 +3947,7 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
                                     <p class="text-sm text-text-secondary mt-1">"Your encryption password has been updated successfully."</p>
                                 </div>
                                 <button
+                                    type="button"
                                     class="w-full btn-gradient text-white py-2.5 rounded-xl font-medium text-sm shadow-lg shadow-primary-tint"
                                     on:click=move |_| on_close.run(())
                                 >
@@ -3651,12 +3963,15 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
                                 </p>
 
                                 <div>
-                                    <label class="block text-sm font-medium text-text-secondary mb-1.5">"Current Password"</label>
+                                    <label class="block text-sm font-medium text-text-secondary mb-1.5" for="settings-current-password">"Current Password"</label>
                                     <div class="relative">
                                         <input
                                             type=move || if show_current.get() { "text" } else { "password" }
+                                            id="settings-current-password"
                                             class=input_class
                                             placeholder="Enter current password"
+                                            aria-invalid=current_invalid
+                                            aria-describedby=current_describedby
                                             prop:value=move || current_password.get()
                                             on:input=move |ev| set_current_password.set(event_target_value(&ev))
                                             required
@@ -3666,12 +3981,15 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
                                 </div>
 
                                 <div>
-                                    <label class="block text-sm font-medium text-text-secondary mb-1.5">"New Password"</label>
+                                    <label class="block text-sm font-medium text-text-secondary mb-1.5" for="settings-new-password">"New Password"</label>
                                     <div class="relative">
                                         <input
                                             type=move || if show_new.get() { "text" } else { "password" }
+                                            id="settings-new-password"
                                             class=input_class
                                             placeholder="Enter new password"
+                                            aria-invalid=new_invalid
+                                            aria-describedby=new_describedby
                                             prop:value=move || new_password.get()
                                             on:input=move |ev| set_new_password.set(event_target_value(&ev))
                                             required
@@ -3681,12 +3999,15 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
                                 </div>
 
                                 <div>
-                                    <label class="block text-sm font-medium text-text-secondary mb-1.5">"Confirm New Password"</label>
+                                    <label class="block text-sm font-medium text-text-secondary mb-1.5" for="settings-confirm-password">"Confirm New Password"</label>
                                     <div class="relative">
                                         <input
                                             type=move || if show_new.get() { "text" } else { "password" }
+                                            id="settings-confirm-password"
                                             class=input_class
                                             placeholder="Confirm new password"
+                                            aria-invalid=new_invalid
+                                            aria-describedby=new_describedby
                                             prop:value=move || confirm_password.get()
                                             on:input=move |ev| set_confirm_password.set(event_target_value(&ev))
                                             required
@@ -3695,14 +4016,15 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
                                 </div>
 
                                 {move || error.get().map(|e| view! {
-                                    <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                                    <ErrorAlert message=e class="mb-0" id=CHANGE_PASSWORD_ERROR_ID />
                                 })}
 
                                 <div class="flex gap-3 pt-2">
                                     <button
                                         type="button"
-                                        class="flex-1 py-2.5 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-bg transition-all"
-                                        on:click=move |_| on_close.run(())
+                                        class="flex-1 py-2.5 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-bg transition-all disabled:opacity-50"
+                                        disabled=move || loading.get()
+                                        on:click=move |_| close.run(())
                                     >
                                         "Cancel"
                                     </button>
@@ -3718,11 +4040,22 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
                         }.into_any()
                     }}
                 </div>
-            </div>
-        </div>
+            </Modal>
         </Portal>
     }
 }
+
+/// Accessible name of the show/hide password button for its current state.
+fn password_toggle_label(shown: bool) -> &'static str {
+    if shown {
+        "Hide password"
+    } else {
+        "Show password"
+    }
+}
+
+/// Element id of the change-password error, for `aria-describedby`.
+const CHANGE_PASSWORD_ERROR_ID: &str = "change-password-error";
 
 #[component]
 fn EncryptionRow(label: &'static str, value: &'static str) -> impl IntoView {
@@ -3742,14 +4075,27 @@ fn EncryptionRow(label: &'static str, value: &'static str) -> impl IntoView {
 #[component]
 fn BackupSecurityStats() -> impl IntoView {
     let (stats, set_stats) = signal(Option::<GetDashboardStatsResponse>::None);
+    // Why the stats failed to load; replaces the endless skeleton with Retry.
+    let (stats_error, set_stats_error) = signal(Option::<String>::None);
 
-    spawn_local(async move {
-        if let Ok(resp) =
-            tauri_invoke_no_args::<GetDashboardStatsResponse>("get_dashboard_stats").await
-        {
-            let _ = set_stats.try_set(Some(resp));
-        }
-    });
+    let load_stats = move || {
+        let _ = set_stats_error.try_set(None);
+        spawn_local(async move {
+            match tauri_invoke_no_args::<GetDashboardStatsResponse>("get_dashboard_stats").await {
+                Ok(resp) => {
+                    let _ = set_stats.try_set(Some(resp));
+                }
+                Err(e) => {
+                    leptos::logging::warn!("Settings: failed to load backup stats: {e}");
+                    let _ = set_stats_error.try_set(Some(format!(
+                        "Couldn't load backup security details. {}",
+                        e.user_message()
+                    )));
+                }
+            }
+        });
+    };
+    load_stats();
 
     view! {
         <div class="glass bg-elevation-2 border border-elevation-2-border shadow-elevation-2 rounded-2xl p-6">
@@ -3761,7 +4107,13 @@ fn BackupSecurityStats() -> impl IntoView {
                 </div>
                 <h3 class="text-lg font-semibold">"Backup Security"</h3>
             </div>
+            {move || stats_error.get().map(|msg| view! {
+                <LoadError message=msg on_retry=Callback::new(move |_| load_stats()) />
+            })}
             {move || {
+                if stats_error.get().is_some() {
+                    return ().into_any();
+                }
                 match stats.get() {
                     None => view! {
                         <div class="space-y-3 animate-pulse">
@@ -3869,29 +4221,39 @@ const WEBSITE_BASE_URL: &str = match option_env!("WEBSITE_BASE_URL") {
 
 #[component]
 fn AccountSection() -> impl IntoView {
-    let (session, set_session) = use_context::<SessionSignal>().unwrap();
-    let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
-    let (_, set_auth_mode) = use_context::<AuthModeSignal>().unwrap();
+    let Some((session, _)) = use_context::<SessionSignal>() else {
+        leptos::logging::error!("AccountSection rendered without SessionSignal context");
+        return ().into_any();
+    };
 
     let (subscription, set_subscription) = signal(Option::<SubscriptionResponse>::None);
+    // Why the plan couldn't be loaded (UX-PAY-02); the plan row offers Retry.
+    let (plan_error, set_plan_error) = signal(Option::<String>::None);
     let (portal_error, set_portal_error) = signal(Option::<String>::None);
+    let (confirm_sign_out, set_confirm_sign_out) = signal(false);
 
-    spawn_local(async move {
-        if let Ok(resp) = tauri_invoke_no_args::<SubscriptionResponse>("get_subscription").await {
-            let _ = set_subscription.try_set(Some(resp));
-        }
-    });
-
-    let on_lock = move |_: leptos::ev::MouseEvent| {
-        set_auth_mode.set(AuthMode::UnlockEncryption);
-        set_phase.set(AppPhase::Auth);
+    let load_plan = move || {
+        let _ = set_plan_error.try_set(None);
+        spawn_local(async move {
+            match tauri_invoke_no_args::<SubscriptionResponse>("get_subscription").await {
+                Ok(resp) => {
+                    let _ = set_subscription.try_set(Some(resp));
+                }
+                Err(e) => {
+                    leptos::logging::warn!("Settings: failed to load subscription: {e}");
+                    let _ = set_plan_error.try_set(Some(e.user_message().to_string()));
+                }
+            }
+        });
     };
+    load_plan();
 
-    let on_logout = move |_: leptos::ev::MouseEvent| {
-        set_session.set(SessionInfo::default());
-        set_auth_mode.set(AuthMode::Login);
-        set_phase.set(AppPhase::Auth);
-    };
+    // D8: locking only asks for the password again, so it needs no confirmation.
+    let session_controls = SessionControls::from_context();
+    let on_lock = move |_: leptos::ev::MouseEvent| session_controls.lock();
+
+    // D8: signing out stops scheduled backups, so ask first.
+    let on_logout = move |_: leptos::ev::MouseEvent| set_confirm_sign_out.set(true);
 
     view! {
         <div class="glass bg-elevation-2 border border-elevation-2-border shadow-elevation-2 rounded-2xl p-6">
@@ -3941,16 +4303,26 @@ fn AccountSection() -> impl IntoView {
                     <div class="flex items-center gap-2">
                         {move || {
                             let Some(sub) = subscription.get() else {
+                                // Unknown plan: never show Free or an upgrade link (UX-PAY-02).
+                                if let Some(detail) = plan_error.get() {
+                                    return view! {
+                                        <span class="text-sm text-warning" role="alert" title=detail>
+                                            {PLAN_UNKNOWN_MESSAGE}" "
+                                            <button
+                                                type="button"
+                                                class="text-sm text-primary-light hover:underline"
+                                                on:click=move |_| load_plan()
+                                            >
+                                                {shared_ui::display::LOAD_ERROR_RETRY_LABEL}
+                                            </button>
+                                        </span>
+                                    }.into_any();
+                                }
                                 return view! { <span class="text-sm text-text-secondary">"\u{2014}"</span> }.into_any();
                             };
                             // Show the effective tier as the plan name so expired/past-period
                             // users see their current access level, not a stale subscribed tier.
-                            let tier_label = match sub.effective_tier {
-                                SubscriptionTier::Free => "Free",
-                                SubscriptionTier::Starter => "Starter",
-                                SubscriptionTier::Pro => "Pro",
-                                SubscriptionTier::Lifetime => "Lifetime",
-                            };
+                            let tier_label = sub.effective_tier.display_name();
                             // For gracefully-cancelled subscriptions (still within paid period),
                             // show an amber "Cancels at period end" badge rather than a red
                             // "Canceled" badge — access is still active until the period expires.
@@ -4005,7 +4377,10 @@ fn AccountSection() -> impl IntoView {
                                             set_portal_error.set(None);
                                             spawn_local(async move {
                                                 if let Err(e) = tauri_invoke_no_args::<()>("open_billing_portal").await {
-                                                    let _ = set_portal_error.try_set(Some(e.to_string()));
+                                                    let _ = set_portal_error.try_set(Some(format!(
+                                                        "Couldn't open billing. {}",
+                                                        e.user_message()
+                                                    )));
                                                 }
                                             });
                                         }
@@ -4019,7 +4394,19 @@ fn AccountSection() -> impl IntoView {
                 </div>
             </div>
             {move || portal_error.get().map(|e| view! {
-                <p class="mt-2 text-xs text-error">{e}</p>
+                <ErrorAlert message=e class="mt-2 mb-0" />
+            })}
+            {move || confirm_sign_out.get().then(|| view! {
+                <ConfirmDialog
+                    title="Sign out?"
+                    body=SIGN_OUT_CONFIRM_BODY
+                    confirm_label="Sign out"
+                    on_confirm=Callback::new(move |_| {
+                        session_controls.sign_out();
+                        set_confirm_sign_out.set(false);
+                    })
+                    on_cancel=Callback::new(move |_| set_confirm_sign_out.set(false))
+                />
             })}
 
             // Lock & Sign Out actions
@@ -4048,7 +4435,12 @@ fn AccountSection() -> impl IntoView {
             </div>
         </div>
     }
+    .into_any()
 }
+
+/// Body of the "Sign out?" dialog (D8).
+const SIGN_OUT_CONFIRM_BODY: &str =
+    "Scheduled backups stop until you sign in again on this device.";
 
 // ═══════════════════════════════════════════════════════════════════
 // PREFERENCES TAB — Appearance
@@ -4081,6 +4473,8 @@ enum UpdateStatus {
     UpToDate,
     Available(String, Option<String>), // (version, notes)
     Installing,
+    /// `install_update` returned without the app restarting.
+    Installed,
     Error(String),
 }
 
@@ -4099,7 +4493,10 @@ fn UpdateSection() -> impl IntoView {
                     set_status.set(UpdateStatus::UpToDate);
                 }
                 Err(e) => {
-                    set_status.set(UpdateStatus::Error(e.to_string()));
+                    let _ = set_status.try_set(UpdateStatus::Error(format!(
+                        "Couldn't check for updates. {}",
+                        e.user_message()
+                    )));
                 }
             }
         });
@@ -4109,9 +4506,15 @@ fn UpdateSection() -> impl IntoView {
         set_status.set(UpdateStatus::Installing);
         spawn_local(async move {
             match tauri_invoke_no_args::<()>("install_update").await {
-                Ok(_) => {}
+                // Normally the app restarts before this; say what to do if it didn't.
+                Ok(()) => {
+                    let _ = set_status.try_set(UpdateStatus::Installed);
+                }
                 Err(e) => {
-                    set_status.set(UpdateStatus::Error(e.to_string()));
+                    let _ = set_status.try_set(UpdateStatus::Error(format!(
+                        "Couldn't install the update. {}",
+                        e.user_message()
+                    )));
                 }
             }
         });
@@ -4144,7 +4547,7 @@ fn UpdateSection() -> impl IntoView {
                         <div class="flex items-center justify-between">
                             {if status.get() == UpdateStatus::UpToDate {
                                 view! {
-                                    <p class="text-sm text-green-400">"You're up to date."</p>
+                                    <p class="text-sm text-success" role="status">"You're up to date."</p>
                                 }.into_any()
                             } else {
                                 view! { <span /> }.into_any()
@@ -4159,7 +4562,7 @@ fn UpdateSection() -> impl IntoView {
                     }.into_any()
                 }
                 UpdateStatus::Checking => view! {
-                    <div class="flex items-center gap-2 text-sm text-text-secondary">
+                    <div class="flex items-center gap-2 text-sm text-text-secondary" role="status">
                         <span class="w-4 h-4 border-2 border-primary border-t-transparent rounded-full animate-spin inline-block"></span>
                         "Checking for updates..."
                     </div>
@@ -4189,14 +4592,19 @@ fn UpdateSection() -> impl IntoView {
                     </div>
                 }.into_any(),
                 UpdateStatus::Installing => view! {
-                    <div class="flex items-center gap-2 text-sm text-text-secondary">
+                    <div class="flex items-center gap-2 text-sm text-text-secondary" role="status">
                         <span class="w-4 h-4 border-2 border-primary border-t-transparent rounded-full animate-spin inline-block"></span>
                         "Downloading and installing update... The app will restart shortly."
                     </div>
                 }.into_any(),
+                UpdateStatus::Installed => view! {
+                    <p class="text-sm text-success" role="status">
+                        "Update installed. Quit and reopen CloudLess if it doesn't restart by itself."
+                    </p>
+                }.into_any(),
                 UpdateStatus::Error(msg) => view! {
                     <div class="flex items-center justify-between">
-                        <p class="text-sm text-red-400">{msg}</p>
+                        <p class="text-sm text-error" role="alert">{msg}</p>
                         <button
                             class="px-4 py-2 text-sm font-medium rounded-xl border border-border text-text-secondary hover:text-text-primary transition-colors"
                             on:click=move |_| set_status.set(UpdateStatus::Idle)
@@ -4277,10 +4685,13 @@ fn AppearanceSection() -> impl IntoView {
 
 #[component]
 fn DataManagementTab() -> impl IntoView {
+    // The saved Bin retention, shared so the cleanup confirmation can name it
+    // (UX-SAFE-12). `None` until loaded.
+    let saved_days = RwSignal::new(Option::<i32>::None);
     view! {
         <div class="space-y-6">
-            <RetentionSettingsSection />
-            <GarbageCollectionSection />
+            <RetentionSettingsSection saved_days=saved_days />
+            <GarbageCollectionSection saved_days=saved_days />
             <GcHistorySection />
         </div>
     }
@@ -4288,20 +4699,60 @@ fn DataManagementTab() -> impl IntoView {
 
 // ── Retention Settings Section ─────────────────────────────────────
 
+/// Bin retention choices. The server accepts 7 to 30 days only
+/// (`api_server` `gc::application::update_retention_settings`); longer options
+/// used to be offered and were always rejected.
+const RETENTION_OPTIONS: &[(i32, &str)] = &[
+    (7, "7 days"),
+    (14, "14 days"),
+    (21, "21 days"),
+    (30, "30 days"),
+];
+
+/// Warning shown while the chosen retention is shorter than the saved one
+/// (UX-SAFE-12): the next cleanup deletes items the old setting still kept.
+/// `None` when the setting isn't lowered or the saved value is unknown.
+pub(crate) fn retention_lowering_warning(saved: Option<i32>, chosen: i32) -> Option<String> {
+    match saved {
+        Some(saved) if chosen < saved => Some(format!(
+            "Lowering the retention to {chosen} days means the next cleanup permanently \
+             deletes Bin items older than {chosen} days, including items the current \
+             {saved}-day setting would keep."
+        )),
+        _ => None,
+    }
+}
+
+/// Body of the "Run cleanup?" confirmation (UX-SAFE-12 / N8): what is deleted for
+/// good, with the retention days when known.
+pub(crate) fn gc_confirm_message(days: Option<i32>) -> String {
+    let older = match days {
+        Some(d) => format!("older than {d} days"),
+        None => "past the retention period".to_string(),
+    };
+    format!(
+        "This permanently deletes Bin items {older} and frees their storage. They can't be \
+         restored afterwards."
+    )
+}
+
 #[component]
-fn RetentionSettingsSection() -> impl IntoView {
+fn RetentionSettingsSection(saved_days: RwSignal<Option<i32>>) -> impl IntoView {
     let loading = RwSignal::new(true);
     let saving = RwSignal::new(false);
     let error = RwSignal::new(Option::<String>::None);
     let retention_days = RwSignal::new(30i32);
+    // "Saved" confirmation after a successful save; cleared on the next change.
+    let saved_notice = RwSignal::new(false);
 
     spawn_local(async move {
         match tauri_invoke_no_args::<GetRetentionSettingsResponse>("get_retention_settings").await {
             Ok(resp) => {
                 let _ = retention_days.try_set(resp.bin_retention_days);
+                let _ = saved_days.try_set(Some(resp.bin_retention_days));
             }
             Err(e) => {
-                let _ = error.try_set(Some(e.to_string()));
+                let _ = error.try_set(Some(e.ui_message("Couldn't load the Bin settings")));
             }
         }
         let _ = loading.try_set(false);
@@ -4310,30 +4761,24 @@ fn RetentionSettingsSection() -> impl IntoView {
     let on_save = move |_| {
         saving.set(true);
         error.set(None);
+        saved_notice.set(false);
         let days = retention_days.get_untracked();
 
         spawn_local(async move {
             match tauri_invoke::<_, ()>("update_retention_settings", "bin_retention_days", days)
                 .await
             {
-                Ok(()) => {}
+                Ok(()) => {
+                    let _ = saved_days.try_set(Some(days));
+                    let _ = saved_notice.try_set(true);
+                }
                 Err(e) => {
-                    let _ = error.try_set(Some(e.to_string()));
+                    let _ = error.try_set(Some(e.ui_message("Couldn't save the Bin settings")));
                 }
             }
             let _ = saving.try_set(false);
         });
     };
-
-    let retention_options: Vec<(i32, &str)> = vec![
-        (7, "7 days"),
-        (14, "14 days"),
-        (30, "30 days"),
-        (60, "60 days"),
-        (90, "90 days"),
-        (180, "180 days"),
-        (365, "365 days"),
-    ];
 
     view! {
         <div class="glass bg-elevation-1 border border-elevation-1-border shadow-elevation-1 rounded-2xl p-6">
@@ -4356,17 +4801,19 @@ fn RetentionSettingsSection() -> impl IntoView {
 
             {move || (!loading.get()).then(|| {
                 let current_days = retention_days.get();
-                let options = retention_options.clone();
+                let options = RETENTION_OPTIONS.iter().copied();
                 view! {
                     <div class="space-y-4">
                         <div>
-                            <label class="block text-sm font-medium text-text-secondary mb-1.5">"Retention period"</label>
+                            <label for="bin-retention-select" class="block text-sm font-medium text-text-secondary mb-1.5">"Retention period"</label>
                             <div class="flex items-center gap-3">
                                 <select
-                                    class="flex-1 bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all"
+                                    id="bin-retention-select"
+                                    class="flex-1 bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
                                     on:change=move |ev| {
                                         let val: i32 = event_target_value(&ev).parse().unwrap_or(30);
                                         retention_days.set(val);
+                                        saved_notice.set(false);
                                     }
                                 >
                                     {options.into_iter().map(|(days, label)| {
@@ -4385,11 +4832,19 @@ fn RetentionSettingsSection() -> impl IntoView {
                         </div>
 
                         <p class="text-xs text-text-secondary">
-                            "Versions moved to the bin will be permanently deleted after this period. Garbage collection must run to finalize deletion."
+                            "Versions moved to the Bin are permanently deleted after this period, the next time cleanup runs."
                         </p>
 
+                        {move || retention_lowering_warning(saved_days.get(), retention_days.get()).map(|w| view! {
+                            <p role="status" data-testid="retention-lowering-warning" class="text-xs text-warning">{w}</p>
+                        })}
+
+                        {move || saved_notice.get().then(|| view! {
+                            <SuccessAlert message="Saved" class="" />
+                        })}
+
                         {move || error.get().map(|e| view! {
-                            <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                            <ErrorAlert message=e class="" />
                         })}
                     </div>
                 }
@@ -4401,12 +4856,15 @@ fn RetentionSettingsSection() -> impl IntoView {
 // ── Garbage Collection Section ─────────────────────────────────────
 
 #[component]
-fn GarbageCollectionSection() -> impl IntoView {
+fn GarbageCollectionSection(saved_days: RwSignal<Option<i32>>) -> impl IntoView {
     let running = RwSignal::new(false);
     let error = RwSignal::new(Option::<String>::None);
     let result = RwSignal::new(Option::<GcSummary>::None);
+    // UX-SAFE-12: cleanup deletes for good, so it asks first.
+    let confirm_gc = RwSignal::new(false);
 
-    let on_run_gc = move |_| {
+    let on_run_gc = move |()| {
+        confirm_gc.set(false);
         running.set(true);
         error.set(None);
         result.set(None);
@@ -4417,7 +4875,7 @@ fn GarbageCollectionSection() -> impl IntoView {
                     let _ = result.try_set(Some(summary));
                 }
                 Err(e) => {
-                    let _ = error.try_set(Some(e.to_string()));
+                    let _ = error.try_set(Some(e.ui_message("Couldn't run cleanup")));
                 }
             }
             let _ = running.try_set(false);
@@ -4442,7 +4900,7 @@ fn GarbageCollectionSection() -> impl IntoView {
             <div class="space-y-4">
                 <button
                     class="w-full py-2.5 rounded-xl text-sm font-medium bg-primary-tint text-primary border border-primary-glow hover:bg-primary hover:text-white transition-all disabled:opacity-50 disabled:cursor-not-allowed"
-                    on:click=on_run_gc
+                    on:click=move |_| confirm_gc.set(true)
                     disabled=move || running.get()
                 >
                     {move || if running.get() {
@@ -4451,6 +4909,18 @@ fn GarbageCollectionSection() -> impl IntoView {
                         "Run Garbage Collection Now"
                     }}
                 </button>
+
+                {move || confirm_gc.get().then(|| view! {
+                    <ConfirmDialog
+                        title="Run cleanup now?"
+                        body=gc_confirm_message(saved_days.get_untracked())
+                        confirm_label="Delete permanently"
+                        destructive=true
+                        busy=running
+                        on_confirm=Callback::new(on_run_gc)
+                        on_cancel=Callback::new(move |()| confirm_gc.set(false))
+                    />
+                })}
 
                 {move || running.get().then(|| view! {
                     <div class="flex items-center gap-2 py-2 px-3 bg-primary-tint border border-primary-tint rounded-xl">
@@ -4485,7 +4955,7 @@ fn GarbageCollectionSection() -> impl IntoView {
                 })}
 
                 {move || error.get().map(|e| view! {
-                    <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                    <ErrorAlert message=e class="" />
                 })}
             </div>
         </div>
@@ -4506,7 +4976,7 @@ fn GcHistorySection() -> impl IntoView {
                 let _ = runs.try_set(resp.runs);
             }
             Err(e) => {
-                let _ = error.try_set(Some(e.to_string()));
+                let _ = error.try_set(Some(e.ui_message("Couldn't load cleanup history")));
             }
         }
         let _ = loading.try_set(false);
@@ -4545,7 +5015,7 @@ fn GcHistorySection() -> impl IntoView {
 
                 if let Some(e) = error.get() {
                     return view! {
-                        <div class="bg-error-tint border border-error-border text-error rounded-xl px-4 py-2 text-sm">{e}</div>
+                        <ErrorAlert message=e class="" />
                     }.into_any();
                 }
 
@@ -4746,5 +5216,161 @@ fn DisplayDensitySection() -> impl IntoView {
                 </div>
             </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod recovery_key_status_tests {
+    use super::*;
+
+    /// Present offers Replace, Missing offers Create, and a pending or failed check
+    /// offers nothing (the Retry banner is shown instead). There is no "Show" action.
+    #[test]
+    fn action_follows_status_and_never_guesses() {
+        assert_eq!(
+            recovery_key_action(&RecoveryKeyStatus::Present),
+            Some(RecoveryKeyMode::Replace)
+        );
+        assert_eq!(
+            recovery_key_action(&RecoveryKeyStatus::Missing),
+            Some(RecoveryKeyMode::Create)
+        );
+        assert_eq!(recovery_key_action(&RecoveryKeyStatus::Checking), None);
+        assert_eq!(
+            recovery_key_action(&RecoveryKeyStatus::CheckFailed("offline".into())),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod cleanup_policy_tests {
+    use super::*;
+
+    /// Item 13: the days input must never silently fall back to 30. Blank, text,
+    /// 0 and values above the maximum are errors shown to the user.
+    #[test]
+    fn parse_cleanup_days_rejects_bad_input() {
+        assert_eq!(parse_cleanup_days(" 7 "), Ok(7));
+        assert_eq!(parse_cleanup_days("1"), Ok(1));
+        assert_eq!(parse_cleanup_days("3650"), Ok(3650));
+        assert!(parse_cleanup_days("").is_err());
+        assert!(parse_cleanup_days("abc").is_err());
+        assert!(parse_cleanup_days("-3").is_err());
+        assert!(parse_cleanup_days("2.5").is_err());
+        assert_eq!(
+            parse_cleanup_days("0"),
+            Err("Delete-after days must be between 1 and 3650".to_string())
+        );
+        assert_eq!(
+            parse_cleanup_days("3651"),
+            Err("Delete-after days must be between 1 and 3650".to_string())
+        );
+        // Larger than u16 must still be "out of range", not wrap around.
+        assert!(parse_cleanup_days("70000").is_err());
+    }
+
+    /// Only changes that delete local files sooner need confirming.
+    #[test]
+    fn confirmation_only_when_files_go_sooner() {
+        use CleanupType::*;
+        assert!(cleanup_needs_confirmation(
+            &NoCleanup,
+            &DaysAfterLastBackup(30)
+        ));
+        assert!(cleanup_needs_confirmation(
+            &DaysAfterLastBackup(30),
+            &DaysAfterLastBackup(7)
+        ));
+        assert!(!cleanup_needs_confirmation(
+            &DaysAfterLastBackup(7),
+            &DaysAfterLastBackup(30)
+        ));
+        assert!(!cleanup_needs_confirmation(
+            &DaysAfterLastBackup(7),
+            &DaysAfterLastBackup(7)
+        ));
+        assert!(!cleanup_needs_confirmation(
+            &DaysAfterLastBackup(7),
+            &NoCleanup
+        ));
+        assert!(!cleanup_needs_confirmation(&NoCleanup, &NoCleanup));
+    }
+
+    /// The confirmation names the folder and the delay, and says the backup is kept.
+    #[test]
+    fn confirm_body_names_folder_and_days() {
+        assert_eq!(
+            cleanup_confirm_body("~/Photos", 7),
+            "Files in ~/Photos will be deleted from this computer 7 days after they're backed up. They stay in your backup."
+        );
+        assert!(cleanup_confirm_body("~/Photos", 1).contains("1 day after"));
+    }
+
+    /// A stored 0 from before the minimum existed asks the user to update it.
+    #[test]
+    fn stored_zero_label_asks_for_update() {
+        assert_eq!(cleanup_policy_label(&CleanupType::NoCleanup), "No cleanup");
+        assert_eq!(
+            cleanup_policy_label(&CleanupType::DaysAfterLastBackup(30)),
+            "Delete after 30 days"
+        );
+        assert!(
+            cleanup_policy_label(&CleanupType::DaysAfterLastBackup(0))
+                .contains("Minimum is 1 day; please update")
+        );
+    }
+}
+
+#[cfg(test)]
+mod retention_and_gc_tests {
+    use super::*;
+
+    /// UX-SAFE-12: lowering the retention warns before saving; keeping or raising
+    /// it, or not knowing the saved value yet, shows nothing.
+    #[test]
+    fn lowering_retention_warns() {
+        let warning = retention_lowering_warning(Some(30), 7).expect("lowered");
+        assert!(warning.contains("7 days"), "{warning}");
+        assert!(warning.contains("30-day"), "{warning}");
+        assert_eq!(retention_lowering_warning(Some(14), 14), None);
+        assert_eq!(retention_lowering_warning(Some(14), 30), None);
+        assert_eq!(retention_lowering_warning(None, 7), None);
+    }
+
+    /// UX-SAFE-12 / N8: the cleanup confirmation says it deletes for good and
+    /// names the retention days when known.
+    #[test]
+    fn gc_confirm_names_days_and_permanence() {
+        let msg = gc_confirm_message(Some(14));
+        assert!(
+            msg.contains("permanently deletes Bin items older than 14 days"),
+            "{msg}"
+        );
+        assert!(msg.contains("can't be restored"), "{msg}");
+        assert!(gc_confirm_message(None).contains("past the retention period"));
+    }
+
+    /// The offered retention choices stay inside the 7–30 days the server accepts.
+    #[test]
+    fn retention_options_match_server_bounds() {
+        assert!(RETENTION_OPTIONS.iter().all(|(d, _)| (7..=30).contains(d)));
+    }
+}
+
+#[cfg(test)]
+mod settings_tabs_tests {
+    use super::*;
+
+    /// Each tab button gets a stable id built from its key; the tab panel's
+    /// `aria-labelledby` uses the same function, so the two always match.
+    #[test]
+    fn tab_ids_are_derived_from_the_tab_key() {
+        assert_eq!(
+            settings_tab_id("infrastructure"),
+            "settings-tab-infrastructure"
+        );
+        assert_eq!(settings_tab_id("system"), "settings-tab-system");
+        assert_ne!(settings_tab_id("system"), SETTINGS_TABPANEL_ID);
     }
 }
