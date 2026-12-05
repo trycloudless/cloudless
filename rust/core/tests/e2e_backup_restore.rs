@@ -4549,3 +4549,330 @@ async fn e2e_backup_job_writes_check_ownership() {
 
     println!("Backup job ownership test PASSED ✓");
 }
+
+/// Restore job writes check the ids they reference: a restore job may only be
+/// created for the caller's own backup config, and a restore job file may only
+/// point at the caller's own file version. The owner's restores keep working,
+/// including a single file at an older version.
+///
+/// Two users, one device and one backup config each (free tier, so this runs
+/// against the default `BILLING_MODE=enforce` server). The owner backs up a folder
+/// twice, so `a.txt` has versions 1 and 2. The other user has no backups.
+///
+/// | Step | Who | What | Expected |
+/// |---|---|---|---|
+/// | 1 | other | create a restore job on the owner's config | NotFound; the other user still has no restore job |
+/// | 2 | other | add the owner's file version to the other user's own job | NotFound; that job still has no file |
+/// | 3 | owner | create a job and add `a.txt` version 1 (an older version) | Succeeds |
+/// | 4 | owner | restore only `a.txt` version 1 | Completes; the file has version 1's bytes |
+///
+/// Restoring another device's backups is covered by
+/// `e2e_concurrent_devices_restore_other_device_backup` (two active devices) and
+/// `e2e_replace_device_free_tier_restore` (a replaced, retired computer).
+/// No S3 needed: storage is a local folder.
+#[tokio::test]
+async fn e2e_restore_job_writes_check_ownership() {
+    use api_types::{
+        error::ApiError,
+        restore_job::{
+            CreateRestoreJobFileRequest, CreateRestoreJobRequest, GetRestoreJobDetailRequest,
+            ListRestoreJobsRequest,
+        },
+    };
+    use cloudless_core::{
+        applications::restore::env::RestoreEnv,
+        ports::api::{ApiClientError, ApiResult},
+    };
+
+    /// Asserts that a write was refused with the not-found error other endpoints use.
+    fn assert_not_found<T: std::fmt::Debug>(result: ApiResult<T>, what: &str) {
+        assert!(
+            matches!(result, Err(ApiClientError::Api(ApiError::NotFound { .. }))),
+            "{what}: must be NotFound, got {result:?}"
+        );
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    // ── Two users, one device and one backup config each ──────────────────────
+    let dirs: Vec<TempDir> = (0..6).map(|_| TempDir::new().expect("temp dir")).collect();
+    let mut users = Vec::new();
+    for (i, label) in ["restore_owner", "restore_other"].into_iter().enumerate() {
+        let (index_dir, storage_dir, source_dir) =
+            (&dirs[i * 3], &dirs[i * 3 + 1], &dirs[i * 3 + 2]);
+        let env = AppEnv::new(
+            api_base_url(),
+            SqliteLocalIndex::open(&index_dir.path().join(".cloudless_index.db"))
+                .await
+                .expect("SQLite index"),
+        );
+        let (dek, keys, device) = setup_e2e_user_dek_and_device(&env, label).await;
+        let config = register_storage_and_create_backup_config(
+            &env,
+            &dek,
+            &keys,
+            device,
+            &source_dir.path().to_string_lossy(),
+            &format!("E2E {label} Storage"),
+            RemoteStorageType::LocalFilesystem,
+            RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+                root_path: storage_dir.path().to_string_lossy().to_string(),
+            }),
+        )
+        .await;
+        users.push((env, dek, keys, device, config));
+    }
+    let (owner_env, owner_dek, owner_keys, owner_device, owner_config) = users[0].clone();
+    let (other_env, _, _, other_device, other_config) = users[1].clone();
+    let owner_source = dirs[2].path();
+
+    // ── The owner backs up twice: a.txt gets versions 1 and 2 ────────────────
+    let v1_content = format!("version one {}", Uuid::now_v7()).into_bytes();
+    let v2_content = format!("version two {}", Uuid::now_v7()).into_bytes();
+    for content in [&v1_content, &v2_content] {
+        write_file(owner_source, "a.txt", content);
+        let rx = start_backup(
+            owner_env.clone(),
+            owner_dek.clone(),
+            owner_keys.clone(),
+            owner_device,
+            owner_config,
+            CancellationToken::new(),
+        );
+        assert_no_backup_failures(&drain_backup_results(rx).await);
+        // A later mtime, so the second run sees a changed file.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+    }
+    let browse = list_backed_up_files(&owner_env, owner_config, None, 50, &owner_keys)
+        .await
+        .expect("list_backed_up_files failed");
+    assert_eq!(browse.files.len(), 1, "only a.txt was backed up");
+    let a_file = &browse.files[0];
+    let a_path = decrypt_backed_up_path(a_file, &owner_keys);
+    let version = |n: u32| {
+        a_file
+            .versions
+            .iter()
+            .find(|v| v.version == n)
+            .unwrap_or_else(|| panic!("a.txt has version {n}"))
+            .clone()
+    };
+    let (v1, v2) = (version(1), version(2));
+
+    let new_job = |config: Uuid, device: Uuid| CreateRestoreJobRequest {
+        backup_config_id: config,
+        overwrite_behavior: OverwriteBehavior::Overwrite,
+        destination_type: "custom_path".to_string(),
+        destination_storage_id: None,
+        destination_prefix: Some("/tmp/restore".to_string()),
+        started_at: chrono::Utc::now(),
+        device_id: Some(device),
+    };
+    let new_file = |job_id: Uuid, version_id: Uuid| CreateRestoreJobFileRequest {
+        job_id,
+        remote_file_version_id: version_id,
+        encrypted_name: vec![1; 32],
+        name_nonce: vec![2; 12],
+        blind_index: vec![3; 32],
+        original_size: 10,
+    };
+    let other = other_env.restore_job_api();
+    let owner = owner_env.restore_job_api();
+
+    // ── 1. Another user can't create a restore job on the owner's config ─────
+    assert_not_found(
+        other.create_job(new_job(owner_config, other_device)).await,
+        "create restore job on another user's config",
+    );
+    let other_jobs = other
+        .list_jobs(ListRestoreJobsRequest {
+            page: 1,
+            page_size: 10,
+        })
+        .await
+        .expect("other user lists restore jobs");
+    assert_eq!(other_jobs.total_count, 0, "no restore job was created");
+
+    // ── 2. ...nor add the owner's file version to its own job ────────────────
+    let other_job = other
+        .create_job(new_job(other_config, other_device))
+        .await
+        .expect("other user creates a restore job on its own config")
+        .id;
+    assert_not_found(
+        other
+            .create_job_file(new_file(other_job, v2.version_id))
+            .await,
+        "add another user's file version",
+    );
+    let detail = other
+        .get_job_detail(GetRestoreJobDetailRequest { id: other_job })
+        .await
+        .expect("other user reads its job");
+    assert!(detail.job.files.is_empty(), "no file was added");
+
+    // ── 3. The owner can, including an older version ─────────────────────────
+    let owner_job = owner
+        .create_job(new_job(owner_config, owner_device))
+        .await
+        .expect("owner creates a restore job")
+        .id;
+    owner
+        .create_job_file(new_file(owner_job, v1.version_id))
+        .await
+        .expect("owner adds its older file version");
+
+    // ── 4. A real single-file restore of the older version ───────────────────
+    let restore_dir = TempDir::new().expect("restore dir");
+    let rx = start_restore(
+        owner_env.clone(),
+        owner_dek.clone(),
+        owner_device,
+        owner_config,
+        vec![RestoreFileSelection {
+            version_id: v1.version_id,
+            file_path: a_path.clone(),
+            size: v1.size,
+            version: v1.version,
+        }],
+        RestoreDestination::CustomPath(restore_dir.path().to_string_lossy().to_string()),
+        OverwriteBehavior::Overwrite,
+        CancellationToken::new(),
+    );
+    let results = drain_restore_results(rx).await;
+    assert_no_restore_failures(&results);
+    assert!(
+        results
+            .iter()
+            .any(|r| matches!(r, RestoreResult::Completed { total_files: 1, .. })),
+        "restore completed with one file: {results:?}"
+    );
+    assert_file_content(&restore_dir.path().join("a.txt"), &v1_content);
+
+    println!("Restore job ownership test PASSED ✓");
+}
+
+/// One user, two active computers: B restores the folder A backed up.
+///
+/// Restore across devices is read-only and must keep working now that restore
+/// job writes check that the backup config and file versions are the caller's
+/// (they are: same user, different device). Byte-for-byte check of every file.
+///
+/// Needs two devices for one fresh user, so it runs against the billing-disabled
+/// server like the other `e2e_concurrent` tests (see
+/// `e2e_concurrent_backup_jobs_share_storage_then_restore_both`). No S3 needed.
+#[tokio::test]
+#[ignore = "needs an API server with BILLING_MODE=disabled; see doc comment"]
+async fn e2e_concurrent_devices_restore_other_device_backup() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    // ── One user signed in on two computers ──────────────────────────────────
+    let index_a = TempDir::new().expect("index dir A");
+    let index_b = TempDir::new().expect("index dir B");
+    let env_a = AppEnv::new(
+        concurrent_api_base_url(),
+        SqliteLocalIndex::open(&index_a.path().join(".cloudless_index.db"))
+            .await
+            .expect("SQLite index A"),
+    );
+    let env_b = AppEnv::new(
+        concurrent_api_base_url(),
+        SqliteLocalIndex::open(&index_b.path().join(".cloudless_index.db"))
+            .await
+            .expect("SQLite index B"),
+    );
+    let password = "cross-device-restore-password!";
+    let email = format!("cross-device-restore-{}@cloudless.test", Uuid::now_v7());
+    user_app::create_user(
+        &env_a,
+        UserCreateRequest {
+            name: "Cross Device Restore Test".to_string(),
+            email: email.clone(),
+            password: password.to_string(),
+        },
+    )
+    .await
+    .expect("User creation failed");
+    for env in [&env_a, &env_b] {
+        user_app::login(
+            env,
+            LoginRequest {
+                email: email.clone(),
+                password: password.to_string(),
+            },
+        )
+        .await
+        .expect("Login failed");
+    }
+    let dek = Dek::generate().expect("DEK generation failed");
+    user_app::update_dek(&env_a, dek.clone(), password, DekKeyType::Password)
+        .await
+        .expect("DEK storage failed");
+    let derived_keys = DerivedKeys::derive(&dek).expect("DerivedKeys derivation failed");
+
+    let mut device_ids = Vec::new();
+    for (env, label) in [(&env_a, "A"), (&env_b, "B")] {
+        let device = config_app::get_or_create_local_device(
+            env,
+            GetOrCreateLocalDeviceRequest {
+                physical_device_id: format!("cross-device-restore-{label}-{}", Uuid::now_v7()),
+                display_name: Some(format!("Computer {label}")),
+                platform: "test".to_string(),
+            },
+        )
+        .await
+        .expect("Device registration failed");
+        device_ids.push(device.id);
+    }
+    let (device_a, device_b) = (device_ids[0], device_ids[1]);
+
+    // ── A backs up its folder ────────────────────────────────────────────────
+    let storage_dir = TempDir::new().expect("storage dir");
+    let source_a = TempDir::new().expect("source dir A");
+    let source_path = source_a.path().to_string_lossy().to_string();
+    let original_files = create_test_files(source_a.path());
+    let config_a = register_storage_and_create_backup_config(
+        &env_a,
+        &dek,
+        &derived_keys,
+        device_a,
+        &source_path,
+        "E2E Cross Device Restore Storage",
+        RemoteStorageType::LocalFilesystem,
+        RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+            root_path: storage_dir.path().to_string_lossy().to_string(),
+        }),
+    )
+    .await;
+    assert_backup_config_initial_run(
+        env_a.clone(),
+        dek.clone(),
+        derived_keys.clone(),
+        device_a,
+        config_a,
+        original_files.len(),
+    )
+    .await;
+
+    // ── B, still active, restores A's folder ─────────────────────────────────
+    assert_restore_all_matches_originals(
+        &env_b,
+        &dek,
+        &derived_keys,
+        device_b,
+        config_a,
+        &source_path,
+        &original_files,
+    )
+    .await;
+
+    println!("Cross-device restore test PASSED ✓");
+}

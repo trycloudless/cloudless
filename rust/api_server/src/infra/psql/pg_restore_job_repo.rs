@@ -60,6 +60,9 @@ impl PgRestoreJobRepo {
 
 #[async_trait]
 impl RestoreJobRepo for PgRestoreJobRepo {
+    /// Creates a 'running' restore job. The backup config must be the caller's,
+    /// otherwise nothing is written and NotFound is returned (like the other job
+    /// writes). A destination storage that isn't the caller's is Forbidden.
     async fn create_job(
         &self,
         user_id: Uuid,
@@ -89,14 +92,18 @@ impl RestoreJobRepo for PgRestoreJobRepo {
             }
         }
 
-        sqlx::query!(
+        // Insert only if the backup config belongs to the caller. No filter on the
+        // config's device being retired: restoring a replaced computer's backups, or
+        // another of the user's devices, must keep working.
+        let result = sqlx::query!(
             r#"
             INSERT INTO restore_jobs (
                 id, user_id, backup_config_id, overwrite_behavior,
                 destination_type, destination_storage_id, destination_prefix,
                 status, started_at, device_id
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, 'running', $8, $9)
+            SELECT $1, $2, $3, $4, $5, $6, $7, 'running', $8, $9
+            WHERE EXISTS (SELECT 1 FROM backup_config WHERE id = $3 AND user_id = $2)
             "#,
             id,
             user_id,
@@ -111,10 +118,13 @@ impl RestoreJobRepo for PgRestoreJobRepo {
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_error)?;
+        require_affected(result.rows_affected(), "backup config")?;
 
         Ok(CreateRestoreJobResponse { id })
     }
 
+    /// Registers a 'pending' file on a restore job. Both the job and the file version
+    /// must be the caller's, otherwise nothing is written and NotFound is returned.
     async fn create_job_file(
         &self,
         user_id: Uuid,
@@ -122,13 +132,14 @@ impl RestoreJobRepo for PgRestoreJobRepo {
     ) -> CoreResult<CreateRestoreJobFileResponse> {
         let id = Uuid::now_v7();
 
-        // Insert only if the job belongs to the caller (previously any user could add
-        // files to any job id).
+        // Insert only if both the job and the file version belong to the caller. The
+        // version may come from any of the caller's devices or backup configs.
         let result = sqlx::query!(
             r#"
             INSERT INTO restore_job_files (id, job_id, remote_file_version_id, encrypted_name, name_nonce, blind_index, original_size, status)
             SELECT $1, $2, $3, $4, $5, $6, $7, 'pending'
             WHERE EXISTS (SELECT 1 FROM restore_jobs WHERE id = $2 AND user_id = $8)
+              AND EXISTS (SELECT 1 FROM remote_file_versions WHERE id = $3 AND user_id = $8)
             "#,
             id,
             req.job_id,
@@ -142,7 +153,7 @@ impl RestoreJobRepo for PgRestoreJobRepo {
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_error)?;
-        require_affected(result.rows_affected(), "restore job")?;
+        require_affected(result.rows_affected(), "restore job or file version")?;
 
         Ok(CreateRestoreJobFileResponse { id })
     }

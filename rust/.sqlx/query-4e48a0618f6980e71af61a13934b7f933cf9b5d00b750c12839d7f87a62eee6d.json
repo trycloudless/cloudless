@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO restore_jobs (\n                id, user_id, backup_config_id, overwrite_behavior,\n                destination_type, destination_storage_id, destination_prefix,\n                status, started_at, device_id\n            )\n            SELECT $1, $2, $3, $4, $5, $6, $7, 'running', $8, $9\n            WHERE EXISTS (SELECT 1 FROM backup_config WHERE id = $3 AND user_id = $2)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid",
+        "Text",
+        "Timestamptz",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4e48a0618f6980e71af61a13934b7f933cf9b5d00b750c12839d7f87a62eee6d"
+}
