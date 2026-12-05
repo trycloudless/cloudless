@@ -272,3 +272,68 @@ impl StoragePort for S3StorageAdaptor {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! Guards the desktop/mobile S3 HTTP client (`build_http_client`).
+    //!
+    //! The adaptor supplies its own rustls (ring) client with bundled Mozilla roots
+    //! instead of the SDK default. These tests make sure that client still builds and
+    //! opens a TLS connection after AWS SDK / aws-smithy-http-client upgrades, without
+    //! any network access or real credentials: the endpoint is a local TCP listener.
+
+    use std::time::Duration;
+
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    /// First byte of a TLS record carrying a handshake message (ClientHello).
+    const TLS_HANDSHAKE_RECORD: u8 = 0x16;
+
+    /// An S3 client built the same way as `S3StorageAdaptor::new` (custom HTTP client,
+    /// pinned BehaviorVersion, static credentials) but pointed at a local listener
+    /// sends a TLS ClientHello. If this fails, the custom client is missing or broken.
+    #[tokio::test]
+    async fn custom_http_client_speaks_tls() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local listener");
+        let addr = listener.local_addr().expect("listener address");
+        let probe = tokio::spawn(async move {
+            let accept = tokio::time::timeout(Duration::from_secs(10), listener.accept()).await;
+            let (mut socket, _) = accept.ok()?.ok()?;
+            let mut first = [0u8; 1];
+            socket.read_exact(&mut first).await.ok()?;
+            Some(first[0])
+        });
+
+        #[allow(deprecated)]
+        let s3_config = aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::v2025_08_07())
+            .region(Region::new("eu-west-1"))
+            .credentials_provider(Credentials::new(
+                "AKIDTESTONLY",
+                "test-secret-only",
+                None,
+                None,
+                "static",
+            ))
+            .http_client(build_http_client())
+            .endpoint_url(format!("https://{addr}"))
+            .force_path_style(true)
+            .build();
+        let client = Client::from_conf(s3_config);
+
+        // The request fails (the listener never completes the handshake); only the
+        // ClientHello matters here.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.head_bucket().bucket("probe").send(),
+        )
+        .await;
+
+        assert_eq!(probe.await.expect("probe task"), Some(TLS_HANDSHAKE_RECORD));
+    }
+}

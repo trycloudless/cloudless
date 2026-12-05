@@ -64,26 +64,13 @@ async fn main() -> anyhow::Result<()> {
 
     // Media storage (S3) for blog image uploads.
     let media_storage: Arc<Box<dyn cloudless_core::ports::storage::StoragePort>> = {
-        // Keep the pinned BehaviorVersion: newer versions turn on default retries and a
-        // 3.1s connect timeout, which is a behaviour change to decide on separately.
-        #[allow(deprecated)]
-        let mut aws_cfg = aws_config::defaults(aws_config::BehaviorVersion::v2025_08_07())
-            .region(aws_config::Region::new(config.aws_region.clone()));
-
-        if let (Some(key_id), Some(secret)) =
-            (&config.aws_access_key_id, &config.aws_secret_access_key)
-        {
-            let credentials = aws_sdk_s3::config::Credentials::new(
-                key_id,
-                secret,
-                None,
-                None,
-                "cloudless-api-server",
-            );
-            aws_cfg = aws_cfg.credentials_provider(credentials);
-        }
-
-        let aws_cfg = aws_cfg.load().await;
+        let aws_cfg = api_server::infra::ses::aws_config_loader(
+            &config.aws_region,
+            config.aws_access_key_id.as_deref(),
+            config.aws_secret_access_key.as_deref(),
+        )
+        .load()
+        .await;
         let s3_client = aws_sdk_s3::Client::new(&aws_cfg);
         let adaptor = cloudless_core::adapters::s3_storage_adaptor::S3StorageAdaptor::from_client(
             s3_client,
