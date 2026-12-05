@@ -2975,6 +2975,7 @@ fn leftover_temp_files(dir: &Path) -> Vec<std::path::PathBuf> {
 /// | 3 | Restore, network cut after the first file completes | Failure reported; every restored file intact; no temp files |
 /// | 4 | Network back, "app restart": stale jobs marked interrupted, job resumed | Only the pending files restored; job completed; nothing left to resume; a second resume is refused |
 /// | 5 | Restore re-run with SkipIfExists | All files skipped, nothing rewritten |
+/// | 6 | "Keep both" restore into a fresh folder, network cut, resumed | No `name (n)` duplicates: a file written before the drop but never recorded is recognised by its content |
 ///
 /// Not covered here: a drop *inside* a file's chunk download (local storage has no
 /// network). The adapter unit tests cover that: a failed or truncated chunk stream
@@ -3327,6 +3328,83 @@ async fn e2e_network_drop_backup_rerun_and_restore_resume() {
     );
     for (rel, content) in &originals {
         assert_file_content(&restore_dir.path().join(rel), content);
+    }
+
+    // ── Phase 6: "Keep both" restore, network cut, resumed: no duplicates ──
+    // SMALL-1: before the fix, a file renamed into place just before the drop (but
+    // never recorded) was restored again on resume as `img-N (1).raw`. Whether the
+    // drop lands in that window varies per run; the assertions hold either way.
+    println!("\n=== Phase 6: Keep-both restore with network drop, then resume ===");
+    let keep_both_dir = TempDir::new().expect("Failed to create keep-both restore dir");
+    let keep_both_dest =
+        RestoreDestination::CustomPath(keep_both_dir.path().to_string_lossy().to_string());
+    let rx = start_restore(
+        env.clone(),
+        dek.clone(),
+        device_id,
+        config_id,
+        selections.clone(),
+        keep_both_dest,
+        OverwriteBehavior::KeepBoth,
+        CancellationToken::new(),
+    );
+    let results = drain_cutting_when(rx, &proxy, |r| {
+        matches!(r, RestoreResult::FileCompleted { .. })
+    })
+    .await;
+    assert!(
+        results
+            .iter()
+            .any(|r| matches!(r, RestoreResult::Interrupted { .. })),
+        "A network drop mid-restore must be reported as resumable: {results:?}"
+    );
+    let recorded_before_drop = results
+        .iter()
+        .filter(|r| matches!(r, RestoreResult::FileCompleted { .. }))
+        .count();
+    let present_before_resume = originals
+        .keys()
+        .filter(|rel| keep_both_dir.path().join(rel).exists())
+        .count();
+
+    proxy.heal();
+    let summary = find_interrupted_restore(job_api, device_id, true)
+        .await
+        .expect("find_interrupted_restore failed")
+        .expect("The interrupted keep-both restore must be offered for resume");
+    let rx = resume_restore(
+        env.clone(),
+        dek.clone(),
+        device_id,
+        summary.job_id,
+        CancellationToken::new(),
+    );
+    let results = drain_restore_results(rx).await;
+    assert_no_restore_failures(&results);
+    let skipped = results
+        .iter()
+        .filter(|r| matches!(r, RestoreResult::FileSkipped { .. }))
+        .count();
+    assert_eq!(
+        skipped,
+        present_before_resume - recorded_before_drop,
+        "Exactly the files written but not recorded before the drop are recognised"
+    );
+
+    // Exactly one copy of each file, no "(n)" names, original content.
+    let names: Vec<String> = walkdir::WalkDir::new(keep_both_dir.path())
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(
+        names.len(),
+        FILE_COUNT,
+        "A resumed keep-both restore must not write duplicates: {names:?}"
+    );
+    for (rel, content) in &originals {
+        assert_file_content(&keep_both_dir.path().join(rel), content);
     }
 
     println!("Network-drop backup/restore recovery test PASSED ✓");
