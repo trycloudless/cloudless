@@ -14,7 +14,9 @@
     "@wdio/mocha-framework": "^9",
     "@wdio/spec-reporter": "^9",
     "ts-node": "^10",
-    "typescript": "^5",
-    "wdio-video-reporter": "^6.2.0"
+    "typescript": "^5"
+  },
+  "overrides": {
+    "serialize-javascript": "^7.1.3"
   }
 }
