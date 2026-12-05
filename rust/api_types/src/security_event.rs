@@ -9,6 +9,9 @@ pub enum SecurityEventType {
     ChangeRecoveryKey,
     RecoverWithRecoveryKey,
     ChangePassword,
+    /// A computer was replaced by another one (DEV-1). `physical_device_id` is the new
+    /// machine's id.
+    ReplaceDevice,
 }
 
 impl std::fmt::Display for SecurityEventType {
@@ -18,6 +21,7 @@ impl std::fmt::Display for SecurityEventType {
             Self::ChangeRecoveryKey => write!(f, "change_recovery_key"),
             Self::RecoverWithRecoveryKey => write!(f, "recover_with_recovery_key"),
             Self::ChangePassword => write!(f, "change_password"),
+            Self::ReplaceDevice => write!(f, "replace_device"),
         }
     }
 }
@@ -31,6 +35,7 @@ impl std::str::FromStr for SecurityEventType {
             "change_recovery_key" => Ok(Self::ChangeRecoveryKey),
             "recover_with_recovery_key" => Ok(Self::RecoverWithRecoveryKey),
             "change_password" => Ok(Self::ChangePassword),
+            "replace_device" => Ok(Self::ReplaceDevice),
             _ => Err(format!("unknown security event type: {s}")),
         }
     }
@@ -62,4 +67,31 @@ pub struct SecurityEventSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListSecurityEventsResponse {
     pub events: Vec<SecurityEventSummary>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    /// The string form is what the `security_events.event_type` CHECK constraint
+    /// accepts; Display and FromStr must stay inverse for every variant.
+    #[test]
+    fn event_type_strings_round_trip() {
+        for t in [
+            SecurityEventType::ExportRecoveryKey,
+            SecurityEventType::ChangeRecoveryKey,
+            SecurityEventType::RecoverWithRecoveryKey,
+            SecurityEventType::ChangePassword,
+            SecurityEventType::ReplaceDevice,
+        ] {
+            let s = t.to_string();
+            let back = SecurityEventType::from_str(&s).expect("known event type parses");
+            assert_eq!(back.to_string(), s);
+        }
+        assert_eq!(
+            SecurityEventType::ReplaceDevice.to_string(),
+            "replace_device"
+        );
+    }
 }

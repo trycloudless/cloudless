@@ -38,6 +38,11 @@ pub struct AppState {
     pub dek_cache: Arc<RwLock<Option<Dek>>>,
     pub derived_keys_cache: Arc<RwLock<Option<DerivedKeys>>>,
     pub device_id_cache: Arc<RwLock<Option<Uuid>>>,
+    /// True when this computer was replaced by another one (DEV-1): restoring still
+    /// works, but every backup path (button, tray, scheduler) refuses to start.
+    /// Set by `resolve_desktop_device` / `get_or_create_device`, cleared on replace
+    /// and on Lock / Sign out.
+    pub restore_only: Arc<AtomicBool>,
     pub scheduler_handle: Arc<RwLock<Option<SchedulerHandle>>>,
     /// Set once this process has marked the device's leftover 'running' restore jobs
     /// as interrupted. Doing that again later could flag a restore that is live now.

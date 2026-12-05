@@ -13,13 +13,11 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::{
-    adapters::{
-        aes_gcm_encryptor::AesGcmEncryptor,
-        google_drive_storage_adaptor::GoogleDriveStorageAdaptor,
-        onedrive_storage_adaptor::OneDriveStorageAdaptor, s3_storage_adaptor::S3StorageAdaptor,
-        sftp_storage_adaptor::SftpStorageAdaptor,
+    adapters::aes_gcm_encryptor::AesGcmEncryptor,
+    applications::{
+        gc::env::GcEnv,
+        restore::storage_factory::{StorageLayout, create_storage_port},
     },
-    applications::gc::env::GcEnv,
     domain::dek::Dek,
     model::{
         app_error::AppError,
@@ -47,6 +45,11 @@ pub struct GcSummary {
 /// The server identifies expired bin versions and orphaned chunks. The client
 /// then deletes orphaned chunks from S3 (since the server cannot access encrypted
 /// storage credentials), and confirms the deletions back to the server.
+///
+/// The confirm always happens once collect succeeded, because it is what closes
+/// the run on the server. A storage that can't be fetched, decrypted or opened is
+/// skipped (its chunks are retried next run), and after the confirm `run_gc`
+/// returns an error naming it, so the problem is never silent.
 pub async fn run_gc<E: GcEnv>(env: &E, dek: &Dek) -> AppResult<GcSummary> {
     // ── Phase A: Server marks expired versions as Deleted, returns orphaned chunks ──
     info!("Starting GC: calling server collect");
@@ -88,37 +91,29 @@ pub async fn run_gc<E: GcEnv>(env: &E, dek: &Dek) -> AppResult<GcSummary> {
             .push(chunk);
     }
 
-    let encryptor = AesGcmEncryptor::new(dek)?;
     let mut successfully_deleted: Vec<Uuid> = Vec::new();
+    // Storages that could not be fetched, decrypted or opened. Their chunks are
+    // skipped (not confirmed, so collected again next run), but the run must still
+    // be confirmed below or it stays "running" on the server forever.
+    let mut storage_failures: Vec<StorageFailure> = Vec::new();
 
     for (storage_id, chunks) in &chunks_by_storage {
-        // Fetch and decrypt storage config
-        let storage_response = env
-            .remote_storage_api()
-            .get_by_id(GetRemoteStorageRequest { id: *storage_id })
-            .await?;
-
-        let encrypted_data: EncryptedData = storage_response.storage.config.try_into()?;
-        let decrypted_config = encryptor.decrypt(&encrypted_data)?;
-        let storage_config: RemoteStorageConfig = serde_json::from_slice(&decrypted_config)?;
-
-        let storage: Box<dyn StoragePort> = match &storage_config {
-            RemoteStorageConfig::Aws(s3_creds) => {
-                Box::new(S3StorageAdaptor::new(s3_creds.clone()).await?)
-            }
-            RemoteStorageConfig::GoogleDrive(gdrive_creds) => {
-                Box::new(GoogleDriveStorageAdaptor::new(gdrive_creds.clone(), *storage_id).await?)
-            }
-            RemoteStorageConfig::OneDrive(onedrive_creds) => {
-                Box::new(OneDriveStorageAdaptor::new(onedrive_creds.clone(), *storage_id).await?)
-            }
-            RemoteStorageConfig::LocalFilesystem(cfg) => Box::new(
-                crate::adapters::local_fs_storage_adaptor::LocalFsStorageAdaptor::new(
-                    &cfg.root_path,
-                )?,
-            ),
-            RemoteStorageConfig::Sftp(sftp_creds) => {
-                Box::new(SftpStorageAdaptor::new(sftp_creds.clone())?)
+        let storage = match open_gc_storage(env, dek, *storage_id).await {
+            Ok(storage) => storage,
+            Err(e) => {
+                error!(
+                    gc_run_id = %gc_run_id,
+                    storage_id = %storage_id,
+                    chunks = chunks.len(),
+                    error = %e,
+                    "Could not open storage for GC; its orphaned chunks are kept for the next run"
+                );
+                storage_failures.push(StorageFailure {
+                    storage_id: *storage_id,
+                    chunks: chunks.len(),
+                    error: e,
+                });
+                continue;
             }
         };
 
@@ -155,8 +150,8 @@ pub async fn run_gc<E: GcEnv>(env: &E, dek: &Dek) -> AppResult<GcSummary> {
     let confirm_response =
         confirm_gc_run(env, gc_run_id, versions_deleted, successfully_deleted).await?;
 
-    let failed_count =
-        collect_response.orphaned_chunks.len() as u64 - confirm_response.chunks_deleted;
+    let failed_count = (collect_response.orphaned_chunks.len() as u64)
+        .saturating_sub(confirm_response.chunks_deleted);
     if failed_count > 0 {
         error!(
             failed = failed_count,
@@ -172,12 +167,79 @@ pub async fn run_gc<E: GcEnv>(env: &E, dek: &Dek) -> AppResult<GcSummary> {
         "GC complete"
     );
 
+    // The run is recorded, but a storage that could not be opened is a failure the
+    // user must see (e.g. a disconnected drive or an expired sign-in), not a success.
+    if let Some(error) =
+        storage_failures_error(gc_run_id, confirm_response.chunks_deleted, storage_failures)
+    {
+        return Err(error);
+    }
+
     Ok(GcSummary {
         gc_run_id,
         versions_deleted,
         chunks_deleted: confirm_response.chunks_deleted,
         storage_freed_bytes: confirm_response.storage_freed_bytes,
     })
+}
+
+/// A storage GC could not use this run, with how many orphaned chunks it held.
+#[derive(Debug)]
+struct StorageFailure {
+    storage_id: Uuid,
+    chunks: usize,
+    error: AppError,
+}
+
+/// Fetch one storage's encrypted config from the server, decrypt it with the DEK
+/// and open a storage adapter for chunk deletes. Every step can fail (server
+/// unreachable, wrong key, missing or unmounted local folder, expired sign-in);
+/// the error is returned so `run_gc` can skip this storage and still close the run.
+async fn open_gc_storage<E: GcEnv>(
+    env: &E,
+    dek: &Dek,
+    storage_id: Uuid,
+) -> AppResult<Box<dyn StoragePort>> {
+    let storage_response = env
+        .remote_storage_api()
+        .get_by_id(GetRemoteStorageRequest { id: storage_id })
+        .await?;
+    let encrypted_data: EncryptedData = storage_response.storage.config.try_into()?;
+    let decrypted_config = AesGcmEncryptor::new(dek)?.decrypt(&encrypted_data)?;
+    let storage_config: RemoteStorageConfig = serde_json::from_slice(&decrypted_config)?;
+    create_storage_port(&storage_config, storage_id, StorageLayout::BackupChunks).await
+}
+
+/// Turn the storages GC could not open into one error, or `None` if there were
+/// none. The message names the run, what was deleted, and each failed storage
+/// with its chunk count and cause. The first failure's error kind is kept (via
+/// [`prepend_error_context`]) so, for example, an expired Google Drive sign-in
+/// still reaches the app as `AuthTokenExpired` and prompts a reconnect.
+fn storage_failures_error(
+    gc_run_id: Uuid,
+    chunks_deleted: u64,
+    failures: Vec<StorageFailure>,
+) -> Option<AppError> {
+    let mut failures = failures.into_iter();
+    let first = failures.next()?;
+    let mut details = vec![format!(
+        "storage {} ({} chunks)",
+        first.storage_id, first.chunks
+    )];
+    for failure in failures {
+        details.push(format!(
+            "storage {} ({} chunks): {}",
+            failure.storage_id, failure.chunks, failure.error
+        ));
+    }
+    let context = format!(
+        "GC run {gc_run_id} finished and deleted {chunks_deleted} orphaned chunks, but \
+         {count} storage(s) could not be opened, so their chunks were not deleted and \
+         will be retried next run: {list}.",
+        count = details.len(),
+        list = details.join("; "),
+    );
+    Some(prepend_error_context(first.error, &context))
 }
 
 /// Tell the server which chunks this run deleted from storage, which also marks
@@ -300,7 +362,10 @@ mod tests {
     //! with no orphaned chunks (or where every storage delete failed) skipped the
     //! confirm and stayed "Running" in GC history forever.
 
-    use std::sync::{Arc, Mutex};
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
 
     use api_types::{
         chunk::ChunkObjectStoreMeta,
@@ -391,12 +456,11 @@ mod tests {
         }
     }
 
-    /// Mock remote storage API: always returns one storage whose config (encrypted
-    /// with the test DEK, as the real server stores it) points at a local directory.
+    /// Mock remote storage API: serves the storages in `configs` (config encrypted
+    /// as the real server stores it); any other id is a server "not found".
     #[derive(Clone)]
     struct MockRemoteStorageApi {
-        storage_id: Uuid,
-        encrypted_config: Base64EncryptedData,
+        configs: HashMap<Uuid, Base64EncryptedData>,
     }
 
     #[async_trait]
@@ -411,17 +475,18 @@ mod tests {
             &self,
             request: GetRemoteStorageRequest,
         ) -> ApiResult<GetRemoteStorageResponse> {
-            assert_eq!(
-                request.id, self.storage_id,
-                "GC asked for an unknown storage"
-            );
+            let config = self.configs.get(&request.id).ok_or_else(|| {
+                ApiClientError::Api(ApiError::NotFound {
+                    resource: "remote storage".to_string(),
+                })
+            })?;
             Ok(GetRemoteStorageResponse {
                 storage: RemoteStorageEntity {
-                    id: self.storage_id,
+                    id: request.id,
                     user_id: Uuid::now_v7(),
                     name: "test storage".to_string(),
                     storage_type: RemoteStorageType::LocalFilesystem,
-                    config: self.encrypted_config.clone(),
+                    config: config.clone(),
                     created_at: Utc::now(),
                     updated_at: Utc::now(),
                 },
@@ -476,26 +541,10 @@ mod tests {
             let dek = Dek::generate().expect("generate DEK");
             let storage_dir = tempfile::tempdir().expect("storage dir");
             let storage_id = Uuid::now_v7();
-            let config = RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
-                root_path: storage_dir.path().to_string_lossy().to_string(),
-            });
-            let encrypted_config: Base64EncryptedData = AesGcmEncryptor::new(&dek)
-                .expect("encryptor")
-                .encrypt(&serde_json::to_vec(&config).expect("serialize config"))
-                .expect("encrypt config")
-                .into();
+            let encrypted_config = encrypt_local_config(&dek, storage_dir.path());
             let orphaned_chunks = orphan_keys
                 .iter()
-                .map(|key| OrphanedChunkInfo {
-                    chunk_id: Uuid::now_v7(),
-                    storage_id,
-                    size: 100,
-                    storage_meta: ChunkStorageMeta::ObjectStore(ChunkObjectStoreMeta {
-                        key: key.to_string(),
-                        hash: "unused".to_string(),
-                        encryption: None,
-                    }),
-                })
+                .map(|key| orphan(storage_id, key))
                 .collect();
             let confirm_calls = Arc::new(Mutex::new(Vec::new()));
             Self {
@@ -510,14 +559,48 @@ mod tests {
                         confirm_calls: confirm_calls.clone(),
                     },
                     remote_storage_api: MockRemoteStorageApi {
-                        storage_id,
-                        encrypted_config,
+                        configs: HashMap::from([(storage_id, encrypted_config)]),
                     },
                 },
                 dek,
                 storage_dir,
                 confirm_calls,
             }
+        }
+
+        /// The single storage `new` registered.
+        fn storage_id(&self) -> Uuid {
+            *self
+                .env
+                .remote_storage_api
+                .configs
+                .keys()
+                .next()
+                .expect("one storage")
+        }
+
+        /// Replace the storage's stored config with `config` (e.g. one encrypted
+        /// with a different key).
+        fn set_config(&mut self, config: Base64EncryptedData) {
+            let id = self.storage_id();
+            self.env.remote_storage_api.configs.insert(id, config);
+        }
+
+        /// Add a second local storage on `root` with one orphan per key.
+        fn add_storage(&mut self, root: &std::path::Path, keys: &[&str]) -> Uuid {
+            let storage_id = Uuid::now_v7();
+            self.env
+                .remote_storage_api
+                .configs
+                .insert(storage_id, encrypt_local_config(&self.dek, root));
+            self.add_orphans_on(storage_id, keys);
+            storage_id
+        }
+
+        /// Add orphans on `storage_id`, which may not be registered at all.
+        fn add_orphans_on(&mut self, storage_id: Uuid, keys: &[&str]) {
+            let orphans = &mut self.env.gc_api.collect_response.orphaned_chunks;
+            orphans.extend(keys.iter().map(|key| orphan(storage_id, key)));
         }
 
         fn gc_run_id(&self) -> Uuid {
@@ -536,12 +619,13 @@ mod tests {
 
         /// Write an object under `key` so the storage delete for it succeeds.
         async fn put_object(&self, key: &str) {
-            let root = self.storage_dir.path().to_string_lossy().to_string();
-            LocalFsStorageAdaptor::new(&root)
-                .expect("local storage")
-                .put(&ObjectKey::new(key.to_string()), b"ciphertext".to_vec())
-                .await
-                .expect("put object");
+            put_object_in(self.storage_dir.path(), key).await;
+        }
+
+        /// Make `key` undeletable: a directory where the object file should be,
+        /// so the adapter's delete fails with a real error.
+        fn block_object(&self, key: &str) {
+            std::fs::create_dir_all(self.storage_dir.path().join(key)).expect("block dir");
         }
 
         fn confirm_calls(&self) -> Vec<ConfirmChunkDeletionsRequest> {
@@ -550,6 +634,42 @@ mod tests {
                 .expect("confirm_calls lock")
                 .clone()
         }
+    }
+
+    /// Encrypt a local-folder storage config for `root` with `dek`.
+    fn encrypt_local_config(dek: &Dek, root: &std::path::Path) -> Base64EncryptedData {
+        let config = RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+            root_path: root.to_string_lossy().to_string(),
+        });
+        AesGcmEncryptor::new(dek)
+            .expect("encryptor")
+            .encrypt(&serde_json::to_vec(&config).expect("serialize config"))
+            .expect("encrypt config")
+            .into()
+    }
+
+    /// An orphaned 100-byte chunk at `key` on `storage_id`.
+    fn orphan(storage_id: Uuid, key: &str) -> OrphanedChunkInfo {
+        OrphanedChunkInfo {
+            chunk_id: Uuid::now_v7(),
+            storage_id,
+            size: 100,
+            storage_meta: ChunkStorageMeta::ObjectStore(ChunkObjectStoreMeta {
+                key: key.to_string(),
+                hash: "unused".to_string(),
+                encryption: None,
+            }),
+        }
+    }
+
+    /// Write an object under `key` in the local storage at `root`.
+    async fn put_object_in(root: &std::path::Path, key: &str) {
+        let root = root.to_string_lossy().to_string();
+        LocalFsStorageAdaptor::new(&root)
+            .expect("local storage")
+            .put(&ObjectKey::new(key.to_string()), b"ciphertext".to_vec())
+            .await
+            .expect("put object");
     }
 
     /// The original bug: collect finds expired versions but no orphaned chunks.
@@ -625,19 +745,21 @@ mod tests {
     }
 
     /// Second path to the same bug: there are orphans, but every storage delete
-    /// fails (here the objects are missing, which the local adapter reports as an
-    /// error). GC must still confirm with an empty list so the run completes; the
-    /// chunk rows stay on the server and are collected again next run.
-    /// Before the fix the confirm was skipped when nothing was deleted.
+    /// fails (here a directory sits where each object should be, so the local
+    /// adapter's delete errors). GC must still confirm with an empty list so the
+    /// run completes; the chunk rows stay on the server and are collected again
+    /// next run. Before the fix the confirm was skipped when nothing was deleted.
     #[tokio::test]
     async fn all_storage_deletes_failing_still_confirms_with_empty_list() {
         let fx = Fixture::new(
             0,
-            &["chunks/missing-1", "chunks/missing-2"],
+            &["chunks/blocked-1", "chunks/blocked-2"],
             ConfirmBehaviour::Succeed {
                 size_per_chunk: 100,
             },
         );
+        fx.block_object("chunks/blocked-1");
+        fx.block_object("chunks/blocked-2");
 
         let summary = run_gc(&fx.env, &fx.dek).await.expect("GC succeeds");
 
@@ -660,12 +782,13 @@ mod tests {
     async fn only_successfully_deleted_chunks_are_confirmed() {
         let fx = Fixture::new(
             2,
-            &["chunks/present", "chunks/missing"],
+            &["chunks/present", "chunks/blocked"],
             ConfirmBehaviour::Succeed {
                 size_per_chunk: 100,
             },
         );
         fx.put_object("chunks/present").await;
+        fx.block_object("chunks/blocked");
         let present_id = fx.orphan_ids()[0];
 
         let summary = run_gc(&fx.env, &fx.dek).await.expect("GC succeeds");
@@ -701,6 +824,142 @@ mod tests {
             text.contains(&fx.gc_run_id().to_string()),
             "run id missing: {text}"
         );
+    }
+
+    // ── SMALL-1: storage problems must not leave the run "running" ──
+
+    /// Local folder storage: a chunk whose object is already gone (an earlier run
+    /// deleted it but its confirm failed) counts as deleted and is confirmed, so
+    /// the server finally drops its row instead of returning it every run.
+    #[tokio::test]
+    async fn already_missing_object_on_local_storage_counts_as_deleted() {
+        let fx = Fixture::new(
+            0,
+            &["user-1/present", "user-1/gone"],
+            ConfirmBehaviour::Succeed {
+                size_per_chunk: 100,
+            },
+        );
+        fx.put_object("user-1/present").await; // also creates the user-1/ folder
+
+        let summary = run_gc(&fx.env, &fx.dek).await.expect("GC succeeds");
+
+        let calls = fx.confirm_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].chunk_ids, fx.orphan_ids());
+        assert_eq!(summary.chunks_deleted, 2);
+    }
+
+    /// The local storage folder is gone (drive unplugged): opening the storage
+    /// fails. That is a failure, never "already deleted": nothing is confirmed as
+    /// removed, the run is still closed with an empty confirm, and `run_gc`
+    /// returns an error naming the run and the storage. Before the fix the error
+    /// returned early and the run stayed "running".
+    #[tokio::test]
+    async fn missing_storage_root_closes_run_and_fails_loudly() {
+        let fx = Fixture::new(
+            1,
+            &["user-1/a"],
+            ConfirmBehaviour::Succeed {
+                size_per_chunk: 100,
+            },
+        );
+        fx.put_object("user-1/a").await;
+        std::fs::remove_dir_all(fx.storage_dir.path()).expect("remove root");
+
+        let err = run_gc(&fx.env, &fx.dek)
+            .await
+            .expect_err("a storage that can't be opened is a failure");
+
+        let calls = fx.confirm_calls();
+        assert_eq!(calls.len(), 1, "the run is still closed");
+        assert!(
+            calls[0].chunk_ids.is_empty(),
+            "nothing confirmed as deleted"
+        );
+        assert!(matches!(err, AppError::NotFound { .. }), "got {err:?}");
+        let text = err.to_string();
+        assert!(text.contains(&fx.gc_run_id().to_string()), "{text}");
+        assert!(text.contains(&fx.storage_id().to_string()), "{text}");
+        assert!(text.contains("retried next run"), "{text}");
+    }
+
+    /// The stored config can't be decrypted with this DEK: same outcome, the run
+    /// is closed and the error is returned.
+    #[tokio::test]
+    async fn undecryptable_storage_config_closes_run_and_fails() {
+        let mut fx = Fixture::new(
+            0,
+            &["user-1/a"],
+            ConfirmBehaviour::Succeed {
+                size_per_chunk: 100,
+            },
+        );
+        let other_dek = Dek::generate().expect("other DEK");
+        fx.set_config(encrypt_local_config(&other_dek, fx.storage_dir.path()));
+
+        let err = run_gc(&fx.env, &fx.dek).await.expect_err("must fail");
+
+        let calls = fx.confirm_calls();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].chunk_ids.is_empty());
+        assert!(err.to_string().contains(&fx.gc_run_id().to_string()));
+    }
+
+    /// One storage can't be fetched from the server (unknown id), another works:
+    /// the working storage's chunks are still deleted and confirmed, the run is
+    /// closed, and the error reports the failed storage and its chunk count.
+    #[tokio::test]
+    async fn unfetchable_storage_does_not_block_other_storages() {
+        let mut fx = Fixture::new(
+            0,
+            &["user-1/a"],
+            ConfirmBehaviour::Succeed {
+                size_per_chunk: 100,
+            },
+        );
+        fx.put_object("user-1/a").await;
+        let good_id = fx.orphan_ids()[0];
+        let unknown_storage = Uuid::now_v7();
+        fx.add_orphans_on(unknown_storage, &["user-1/x", "user-1/y"]);
+
+        let err = run_gc(&fx.env, &fx.dek).await.expect_err("must fail");
+
+        let calls = fx.confirm_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].chunk_ids, vec![good_id]);
+        let text = err.to_string();
+        assert!(text.contains("deleted 1 orphaned chunks"), "{text}");
+        assert!(
+            text.contains(&format!("storage {unknown_storage} (2 chunks)")),
+            "{text}"
+        );
+    }
+
+    /// Two storages fail: both are listed in one error, with the first one's kind.
+    #[tokio::test]
+    async fn every_failed_storage_is_listed() {
+        let mut fx = Fixture::new(
+            0,
+            &[],
+            ConfirmBehaviour::Succeed {
+                size_per_chunk: 100,
+            },
+        );
+        let gone = tempfile::tempdir().expect("dir");
+        let gone_root = gone.path().to_path_buf();
+        drop(gone); // the folder no longer exists
+        let missing_root_storage = fx.add_storage(&gone_root, &["user-1/a"]);
+        let unknown_storage = Uuid::now_v7();
+        fx.add_orphans_on(unknown_storage, &["user-1/b"]);
+
+        let err = run_gc(&fx.env, &fx.dek).await.expect_err("must fail");
+
+        assert_eq!(fx.confirm_calls().len(), 1);
+        let text = err.to_string();
+        assert!(text.contains("2 storage(s)"), "{text}");
+        assert!(text.contains(&missing_root_storage.to_string()), "{text}");
+        assert!(text.contains(&unknown_storage.to_string()), "{text}");
     }
 
     /// `prepend_error_context` adds the context and keeps the variant; the one

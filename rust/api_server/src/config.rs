@@ -32,6 +32,13 @@ pub struct AppServerConfig {
     #[serde(default = "default_email_provider")]
     pub email_provider: String,
 
+    /// `EMAIL_LOG_BODY`: with `EMAIL_PROVIDER=log`, also log email bodies (recipient
+    /// address redacted). Off unless explicitly set to 1/true/yes/on; kept as a raw
+    /// string so an unrecognised value means "off" instead of a startup error.
+    /// Bodies hold live password reset links: local or trusted use only.
+    #[serde(default)]
+    pub email_log_body: Option<String>,
+
     #[serde(default = "default_ses_from_address")]
     pub ses_from_address: String,
 
@@ -169,5 +176,10 @@ mod tests {
             "resend_api_key must be absent by default"
         );
         assert_eq!(config.resend_from_address, "noreply@example.com");
+        // Body logging is opt-in: with nothing set, the raw value is absent (= off).
+        assert!(
+            config.email_log_body.is_none(),
+            "email_log_body must be absent by default"
+        );
     }
 }

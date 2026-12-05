@@ -41,9 +41,11 @@ sha2 = "0.10.9"
 hmac = "0.12"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
 tera = "1"
-aws-sdk-sesv2 = "1"
+# AWS SDK crates: default features minus `rustls`, which pulls the legacy
+# hyper 0.14 / rustls 0.21 stack. aws-config does not enable it by default.
+aws-sdk-sesv2 = { version = "1", default-features = false, features = ["sigv4a", "default-https-client", "rt-tokio"] }
 aws-config = "1"
-aws-sdk-s3 = "1.104.0"
+aws-sdk-s3 = { version = "1.104.0", default-features = false, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio"] }
 dotenvy = "0.15"
 envy = "0.4"
 thiserror = "2"

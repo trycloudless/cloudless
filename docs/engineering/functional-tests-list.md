@@ -1,6 +1,6 @@
 # Functional Test Cases
 
-> Last updated: 2026-12-05 (UX-2 GC fix: a GC run with nothing to collect, or whose storage deletes all fail, is still confirmed and ends completed; a failed confirm is an error; restore-resume integration test counts skipped files; run 5: compact dates in job tables, update banner in the page flow, add-folder buttons open the Backups wizard, no unwrap/expect in leptos_ui, CloudLess spelling lint, plain job report errors with technical details, Name required only after touch, restore file count hidden until known; run 4: friendly error text with user-facing Tauri errors, Bin confirmation with Undo and retention note, cleanup confirmation and retention warning, wizard Back/Continue reusing the connected storage and Sign out, one OAuth wait at a time with timeout and cancel, labelled inputs and search fields, `aria-current` navigation, Settings tabs, switch and progress bar roles, visible focus rings, plan name in the checkout modal, skipped files reported apart from restored and one restore at a time, factual security summary; run 3: accessible dialogs on shared `Modal` with a11y-modals e2e, disable/bin/discard/sign-out confirmations, Lock and Sign out clear the session, cancel backup and restore, resumable restore failures, Keep both by default, first-backup choice after setup, storage probe steps, forgot-password errors, plan check errors, UX lints and token contrast; run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
+> Last updated: 2026-12-05 (Scheduler start after device resolution: auto-backup no longer starts in `unlock_encryption` but after the device step (`Proceed`), registering this device, replacing a computer or mobile resolution, never while the step is pending or on a restore-only computer (scheduler start-gate tests); Email log opt-in: `EMAIL_PROVIDER=log` never logs recipient addresses and logs bodies only with `EMAIL_LOG_BODY` on, recipient redacted (log email adapter tests); SMALL-1: S3 reconnect with new keys tested before saving (`rekey_s3_credentials`, `reconnect_remote_storage`, redacted request Debug, reconnect form); SMALL-1: a resumed "Keep both" restore recognises a file already written before the drop by its size and per-chunk SHA-256 and records it as skipped instead of writing a `name (n)` duplicate (`already_restored` tests, Keep-both resume tests, network-drop Phase 6); SMALL-1: GC closes the run even when a storage can't be fetched, decrypted or opened, then reports that storage as an error; local-folder delete of an already-missing object succeeds only while the storage folder and the object's folder are present; DEV-1 run 2: desktop device step ("New computer?" / "Replace a computer", replace dialog, replaced-computer screen), restore-only mode, device cards and replaced-folder labels in Files and Settings, `DeviceStep` and restore-only Tauri tests; DEV-1 run 1: replacing a computer: `e2e_replace_device_free_tier_restore`, device and folder limits now 409 Conflict with a message instead of 403, `decide_device_step` table, replace HTTP adapter error mapping, replace application and api_types tests; DEP-1: SFTP backup pipeline now also restores and compares every file; SFTP adaptor tests for OpenSSH host-key fingerprints and private key formats; UX-2 GC fix: a GC run with nothing to collect, or whose storage deletes all fail, is still confirmed and ends completed; a failed confirm is an error; restore-resume integration test counts skipped files; run 5: compact dates in job tables, update banner in the page flow, add-folder buttons open the Backups wizard, no unwrap/expect in leptos_ui, CloudLess spelling lint, plain job report errors with technical details, Name required only after touch, restore file count hidden until known; run 4: friendly error text with user-facing Tauri errors, Bin confirmation with Undo and retention note, cleanup confirmation and retention warning, wizard Back/Continue reusing the connected storage and Sign out, one OAuth wait at a time with timeout and cancel, labelled inputs and search fields, `aria-current` navigation, Settings tabs, switch and progress bar roles, visible focus rings, plan name in the checkout modal, skipped files reported apart from restored and one restore at a time, factual security summary; run 3: accessible dialogs on shared `Modal` with a11y-modals e2e, disable/bin/discard/sign-out confirmations, Lock and Sign out clear the session, cancel backup and restore, resumable restore failures, Keep both by default, first-backup choice after setup, storage probe steps, forgot-password errors, plan check errors, UX lints and token contrast; run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
 > All test suites listed by layer and file. Update this file whenever tests are added or removed.
 
 ---
@@ -18,9 +18,11 @@ This section maps supported product features to the tests that currently protect
 | Recovery key creation and recovery unlock | Covered (create/confirm); recovery unlock still Partial | Wizard E2E creates and confirms the key by retyping (stored only after confirmation); Settings E2E covers Replace confirmation, mismatch rejection and cancel; core `store_recovery_key`/`confirm_recovery_secret` and Tauri pending-key tests; recovery unlock covered by core tests only |
 | Encryption password change | Partial | Settings E2E opens dialog; user application tests cover password rotation behavior |
 | Device registration and device limits | Covered | signup wizard E2E, local storage wizard E2E, `e2e_tier_gate_enforcement`, local device unit tests |
+| Replacing a computer (retire old device, restore on the new one) | Covered (core, server and Tauri); desktop UI by unit tests only, no WebDriver E2E | `e2e_replace_device_free_tier_restore`, `decide_device_step` unit tests, replace application and HTTP adapter unit tests, Tauri `session_device_for_each_device_step` / `restore_only_refuses_backups_with_the_replaced_message`, leptos_ui device card, device step, backup card action and session tests |
 | Mobile device resolution and confirmation | Not covered | Tauri commands exist; no automated tests listed |
 | Remote storage registration | Covered | signup wizard E2E, config application tests |
 | AWS S3 storage | Covered | full Rust backup and restore integration flow uses S3 when configured; S3 connection is exposed through Tauri |
+| AWS S3 reconnect (new access keys) | Partial | core `rekey_s3_credentials` / `reconnect_remote_storage` unit tests (bucket and region kept, blank and non-S3 rejected), redacted request Debug, leptos_ui reconnect form tests; the probe-then-save Tauri command needs real S3, so no integration or WebDriver test |
 | Local filesystem storage | Covered | `local-storage-wizard.e2e.ts`, local filesystem adapter tests |
 | Google Drive storage and reauth | Not covered | Tauri commands and adapter exist; OAuth flow is not automated |
 | Backup config creation | Covered | signup wizard E2E, config application tests, API backup config limit tests |
@@ -51,9 +53,9 @@ This section maps supported product features to the tests that currently protect
 | Dashboard stats | Covered | `dashboard.e2e.ts`, Rust integration stats validation, dashboard application tests |
 | Storage usage and non-zero metrics | Covered | `settings.e2e.ts`, dashboard application tests |
 | Auto-backup settings UI | Partial | Settings E2E validates presence; Tauri commands exist for enable, disable, and read |
-| Backup scheduler events | Partial | Scheduler unit tests cover defaults and event serialization |
+| Backup scheduler events | Partial | Scheduler unit tests cover defaults and event serialization; Tauri start-gate tests cover when auto-backup may start after unlock (device resolved, not restore-only). No functional test drives auto-start at unlock |
 | Retention settings | Covered | `settings.e2e.ts`, GC application functions |
-| Garbage collection | Covered | `settings.e2e.ts`, Rust integration GC phase, `e2e_gc_with_nothing_to_collect_marks_run_completed`, GC application unit tests, cleanup unit tests |
+| Garbage collection | Covered | `settings.e2e.ts`, Rust integration GC phase, `e2e_gc_with_nothing_to_collect_marks_run_completed`, GC application unit tests (including storage fetch, decrypt and setup failures; unit tests only, because orphans can't be made to expire inside an integration run), cleanup unit tests |
 | Subscription tier display | Covered | `settings.e2e.ts`, subscription API type tests |
 | Subscription tier limits | Covered | `e2e_tier_gate_enforcement`, API local device and backup config unit tests, subscription type tests |
 | Checkout, billing portal, and webhooks | Partial | DoDo webhook unit tests and payment application tests; checkout policy gate covered by `get_checkout_policy` unit tests; no Stripe/Dodo checkout or portal E2E |
@@ -275,6 +277,7 @@ A restore that loses the network now ends `Interrupted` (resumable) instead of f
     - the same job ends up `completed`, and no interrupted job remains
     - a second `resume_restore` of the same job fails with `Failed` (conflict)
   - a restore re-run with `SkipIfExists` skips all 4 files, and the contents still match
+  - a "Keep both" restore into a fresh folder, network cut after the first `FileCompleted`, then resumed: no failures; skipped equals the files on disk but not recorded before the drop; the folder holds exactly 4 files (no `name (n)` duplicates) with the original contents
 
 ### Garbage Collection Run State (`e2e_backup_restore.rs`)
 - **e2e_gc_with_nothing_to_collect_marks_run_completed**: no storage needed; a fresh user runs GC with nothing to collect: `run_gc` succeeds with 0 versions and 0 chunks, and the server's GC history shows that run as `Completed` with a completion time (it used to stay `Running`)
@@ -293,13 +296,33 @@ A restore that loses the network now ends `Interrupted` (resumable) instead of f
   - the shared files change in both folders and both back up at the same time again, then both restore: only the changed files are backed up, and every file restores to its new content
   - Regression check: without the per-chunk lock this failed every run, because restoring a shared file gave "Encryption failed"
 
+### SFTP Storage (`e2e_backup_restore.rs`, `sftp_storage_adaptor.rs`)
+CI starts an `atmoz/sftp` container on 127.0.0.1:2223 (ed25519 client key) and sets `CLOUDLESS_SFTP_TEST_*`; without that env the tests skip.
+- **sftp_backup_config_pipeline** (`e2e_backup_restore.rs`): pins the server host key through `test_connection`, registers SFTP storage with password auth, backs up 5 test files (all `FileCompleted`, version 1), then restores every file to a new folder: integrity scan finds 0 missing chunks and each file matches the source byte for byte
+- `sftp_storage_adaptor.rs` (`#[ignore]`, CI runs it with `--ignored`):
+  - **password_auth_put_get_exists_list_delete** / **private_key_auth_put_get_exists_list_delete**: storage round trip with each auth method
+  - **host_key_mismatch_fails_closed**: a wrong pinned host key is refused
+  - **host_key_fingerprint_matches_openssh**: the fingerprint we store equals one of the `ssh-keygen -lf` fingerprints in `CLOUDLESS_SFTP_TEST_HOST_KEY_FINGERPRINTS` (skipped when unset, as in CI)
+  - **private_key_formats_authenticate**: every private key in `CLOUDLESS_SFTP_TEST_KEY_DIR` authenticates (files ending `_enc` use `CLOUDLESS_SFTP_TEST_KEY_DIR_PASSPHRASE`); checked locally with ed25519, encrypted ed25519, ECDSA P-256/P-384, and RSA in OpenSSH, PEM (PKCS#1) and PKCS#8 formats (skipped when unset, as in CI)
+
 ### Subscription Tier Enforcement (`e2e_backup_restore.rs`)
 - **e2e_tier_gate_enforcement**: validates server-side Free tier limits end to end:
   - registering the first device succeeds
-  - registering a second distinct device returns PermissionDenied / HTTP 403
+  - registering a second distinct device returns Conflict / HTTP 409 with the "device limit reached" message (was a message-less 403 before DEV-1)
   - re-registering the same physical device succeeds and bypasses the limit
   - creating the first backup config succeeds
-  - creating a second backup config returns PermissionDenied / HTTP 403
+  - creating a second backup config returns Conflict / HTTP 409 with the "backup config limit reached" message
+
+### Replacing a Computer (`e2e_backup_restore.rs`)
+- **e2e_replace_device_free_tier_restore**: no S3 needed (local filesystem storage); one free user on two machines (two `AppEnv`s, each with its own local index):
+  - Old registers and backs up 5 files
+  - New's `get_or_create` is refused with Conflict / 409 naming the device limit
+  - New replaces Old; replaying the same replace returns the same device and `replaced_at` with `was_created = false`
+  - `list_all` still lists Old, retired, `replaced_by_device_id` = New, with a `last_backup_at`
+  - New restores Old's folder: 0 missing chunks, every file byte-for-byte
+  - Old is refused every write with Conflict / 409 and the "This computer was replaced" message: a backup run (job create), a new folder, re-enabling its paused folder, a direct file-version create
+  - New creates and backs up its own folder (Old's no longer counts towards the 1-folder limit)
+  - Old's files are all still listed, and GC deletes 0 versions and 0 chunks
 
 ---
 
@@ -329,6 +352,10 @@ A restore that loses the network now ends `Interrupted` (resumable) instead of f
 - **test_put_and_get**: round-trip write/read
 - **test_exists_true_false**: exists returns true/false correctly
 - **test_delete**: delete removes file, exists returns false
+- **delete_of_already_missing_object_succeeds**: deleting an object that is already gone (its folder still there) succeeds, so delete is idempotent
+- **delete_when_storage_root_is_gone_fails**: with the storage folder gone (drive unplugged), deleting a missing object is a `NotFound` failure, not "already deleted"
+- **delete_when_object_folder_is_missing_fails**: an empty root without the object's folder (unmounted mount point) is a failure too
+- **delete_of_directory_fails**: a real delete error (a directory at the key) is still an error
 - **test_get_nonexistent_returns_error**: error on missing key
 - **test_put_creates_parent_dirs**: deeply nested key creates directories
 - **test_list_with_prefix**: prefix filter on object listing
@@ -353,6 +380,12 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **revoked_refresh_token_fails_loudly**: a refresh token the server rejects surfaces as `Unauthorized` (the user must sign in again), never a silent success
 
 - **clear_tokens_clears_every_shared_clone**: Sign out clears the tokens in every clone of the HTTP client
+
+#### HTTP Local Device API (`rust/core/src/adapters/api/http_local_device_api.rs`)
+- **empty_404_from_old_server_means_replace_unsupported**: an empty 404 (a server without `/api/local_device/replace`) becomes a Validation error saying the server needs updating
+- **json_not_found_is_passed_through**: a JSON `NotFound { resource: "device" }` stays NotFound
+- **json_conflict_keeps_its_message**: a 409 keeps its message for the UI
+- **non_json_502_is_not_reported_as_unsupported**: a non-404 failure without a JSON body is not mistaken for an old server
 
 #### Transient Retry (`rust/core/src/adapters/transient_retry.rs`)
 - **backoff_doubles_then_caps**: delay doubles per retry and is capped at `max_delay`
@@ -386,10 +419,24 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **test_list_devices_by_platform_success / failure**: platform-filtered device list
 - **test_list_all_devices_success / failure**: all devices for user
 - **test_toggle_backup_config_success / failure**: enable/disable config
+- **test_replace_local_device_success**: replace returns the new device and the replaced device id
+- **test_replace_local_device_conflict_is_typed**: a server 409 (e.g. cooldown) reaches the UI as `AppError::Conflict` with its message
+- **decide_known_active_machine_proceeds**: this machine's active device: carry on
+- **decide_known_retired_machine_is_retired**: this machine was replaced: restore only, with who replaced it and when
+- **decide_unknown_machine_on_empty_account_registers**: no devices yet: register
+- **decide_unknown_machine_with_room_offers_choice**: room for another device: choose "new computer" or "replaces X"
+- **decide_unknown_machine_when_full_must_replace**: plan full: must replace to back up
+- **decide_ignores_retired_devices**: retired devices neither count towards the limit nor are offered for replacement
+- **decide_unlimited_plan_never_forces_replace**: unlimited (self-hosted) never forces a replace
+- **decide_retired_machine_without_known_successor**: a replaced machine whose replacement is not in the list is still Retired, with no successor named
 - **test_validate_cleanup_days_bounds**: delete-after days must be 1 to 3650
 - **test_validate_cleanup_type_no_cleanup_is_always_ok**: NoCleanup needs no days check
 - **test_create_backup_config_rejects_invalid_cleanup_days_before_api**: an out-of-range value is rejected before the server is called
 - **test_update_cleanup_type_validates_days**: editing the policy uses the same rule
+- **rekey_s3_keeps_bucket_and_region**: reconnecting S3 swaps only the keys; bucket and region come from the stored config
+- **rekey_s3_trims_pasted_keys / rekey_s3_rejects_blank_keys**: pasted whitespace is trimmed; blank keys are rejected before any test runs
+- **rekey_s3_rejects_non_s3_storage**: S3 keys can't replace the config of a non-S3 storage
+- **reconnect_remote_storage_calls_reauth / reconnect_remote_storage_surfaces_server_error**: saving goes through the reauth endpoint and a server failure is an error, never "saved"
 
 #### User Application (`rust/core/src/applications/user/application.rs`)
 - **test_create_user_success / failure**: user creation happy/sad path
@@ -434,9 +481,14 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **no_orphans_still_confirms_with_empty_list_to_close_the_run**: nothing to delete from storage, but GC still confirms once with an empty list so the server closes the run
 - **no_orphans_confirm_failure_is_an_error_that_keeps_the_summary**: if that confirm fails, GC returns an error (not a success) naming the run id, the versions deleted and the chunks removed
 - **confirm_failure_keeps_the_error_kind**: a 401 on confirm is still `PermissionDenied`
-- **all_storage_deletes_failing_still_confirms_with_empty_list**: orphans whose storage delete fails are left out, and the run is still confirmed
+- **all_storage_deletes_failing_still_confirms_with_empty_list**: orphans whose storage delete fails (a directory sits at each key) are left out, and the run is still confirmed
 - **only_successfully_deleted_chunks_are_confirmed**: with one delete succeeding and one failing, only the deleted chunk is confirmed and the summary shows the server's counts
 - **confirm_failure_after_deletes_reports_chunks_removed**: a failed confirm after storage deletes reports how many chunks were removed
+- **already_missing_object_on_local_storage_counts_as_deleted**: on local-folder storage, an orphan whose object is already gone is confirmed as deleted
+- **missing_storage_root_closes_run_and_fails_loudly**: the local storage folder is gone: nothing is confirmed as deleted, the run is still closed with an empty confirm, and `run_gc` returns `NotFound` naming the run and the storage (it used to return early and leave the run Running)
+- **undecryptable_storage_config_closes_run_and_fails**: a storage config encrypted with another key: the run is closed and an error is returned
+- **unfetchable_storage_does_not_block_other_storages**: one storage can't be fetched from the server; the other storage's chunks are still deleted and confirmed, and the error names the failed storage and its chunk count
+- **every_failed_storage_is_listed**: two failed storages appear in one error
 - **prepend_error_context_keeps_variant_and_adds_context**: the error context helper keeps the variant and source
 
 ### Backup Module
@@ -514,6 +566,7 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **read_mismatch_fails_read_and_still_deletes / write_failure_skips_read_and_delete**: each failing step is reported, and cleanup still runs where possible
 - **delete_failure_still_allows_backups_with_safe_message**: a failed delete is a warning, not a failure
 - **probe_keys_are_unique_and_prefixed / probe_report_rules**: test object keys and report rules
+- **reconnect_s3_request_debug_redacts_keys**: the S3 reconnect request never prints its keys in Debug output
 
 ### Restore Module
 
@@ -539,6 +592,22 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **restore_failure_classification**: integrity and validation errors are not resumable; network, expired login and internal errors are
 - **matching_size_restores_file**: a complete version still restores
 - **skipped_files_are_reported_separately_from_restored_files**: with Skip if exists, files already at the destination are reported as `skipped_files`, not counted in `total_files`, and are left untouched
+- **keep_both_resume_skips_file_already_written**: resuming a "Keep both" restore where `photo.txt` was written but never recorded records it as skipped (with that path) and writes no `photo (1).txt`
+- **keep_both_resume_finds_copy_next_to_user_file**: the user's own `photo.txt` and the earlier run's `photo (1).txt` are both there; resume records `photo (1).txt` as skipped, writes no `photo (2).txt`, and leaves the user's file untouched
+- **keep_both_resume_with_different_content_keeps_both**: a same-sized file with different bytes is not proof; resume writes `photo (1).txt` and leaves the existing file untouched
+- **keep_both_fresh_restore_still_keeps_both**: a fresh (not resumed) Keep-both restore still writes `photo (1).txt` next to an identical file
+
+#### Already-Restored Check (`rust/core/src/applications/restore/already_restored.rs`)
+- **reader_matches_exact_content**: content matching every chunk's size and SHA-256 is proof
+- **reader_rejects_changed_short_or_long_content**: one changed byte, a short read or trailing bytes are not proof
+- **local_candidate_names**: Keep-both names are `stem (n).ext`, and `stem (n)` without an extension
+- **local_copy_found_at_original_name**: a matching file at the desired path is found
+- **local_copy_found_at_keep_both_name_next_to_user_file**: a matching `name (1)` next to a different user file is found
+- **local_no_copy_when_contents_differ**: different bytes of the same size are not found
+- **local_no_copy_when_destination_empty**: nothing at the destination finds nothing
+- **local_symlink_is_not_a_restored_copy** (unix): a symlink to matching content is not treated as a restored file
+- **remote_copy_found_at_keep_both_key**: on configured storage, a matching object at `name (1)` is found
+- **remote_no_copy_when_contents_differ**: on configured storage, a different object is not found
 
 #### Restore Resume (`rust/core/src/applications/restore/resume.rs`)
 - **destination_round_trips_every_variant**: every destination stored on a job maps back to the same `RestoreDestination`
@@ -635,7 +704,7 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 
 #### Backup Config API Application (`rust/api_server/src/core/backup_config/application.rs`)
 - **test_create_config_under_limit**: user can create a config below tier limit
-- **test_create_config_at_limit_is_rejected**: tier config limit is enforced
+- **test_create_config_at_limit_is_rejected**: tier config limit is enforced with a Conflict (409) carrying a message
 - **test_create_config_pro_tier_no_limit**: Pro tier can create additional configs
 
 #### Local Device API Application (`rust/api_server/src/core/local_device/application.rs`)
@@ -646,6 +715,14 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **test_get_or_create_new_device_under_limit**: get-or-create can create a new device below limit
 - **test_get_or_create_new_device_at_limit_is_rejected**: get-or-create rejects new devices at tier limit
 - **test_get_or_create_pro_tier_no_limit**: Pro tier get-or-create allows additional devices
+- (the at-limit tests above now expect Conflict / 409 with the "device limit reached" message)
+- **test_get_or_create_returns_retired_device_unchanged**: a retired machine gets its device back with the retirement fields, so the app can switch to restore-only
+- **test_replace_succeeds_on_free_plan_at_device_limit**: replacing works even when the plan is full
+- **test_replace_on_capped_plan_passes_30_day_cooldown_window**: on a capped plan the repo gets a 30-day cooldown window
+- **test_replace_on_unlimited_plan_has_no_cooldown**: unlimited plans have no cooldown
+- **test_replace_inside_cooldown_is_conflict_with_next_date**: a replace inside the cooldown is a Conflict naming the date it is allowed again
+- **test_replace_device_of_another_user_is_not_found**: another user's device is NotFound
+- **test_replace_without_physical_device_id_is_rejected_before_repo**: an empty machine id is a validation error and never reaches the repo
 
 #### Restore Job Repository (`rust/api_server/src/infra/psql/pg_restore_job_repo.rs`)
 - **require_affected_ok_when_a_row_matched**: a write that matched a row succeeds
@@ -673,6 +750,16 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 
 #### API Server Config (`rust/api_server/src/config.rs`)
 - **test_defaults_are_applied**: default config values correct when env vars absent
+- **test_email_provider_defaults_to_log**: email provider defaults to `log`, no Resend key, and `EMAIL_LOG_BODY` absent (body logging off)
+
+#### Log Email Adapter (`rust/api_server/src/infra/ses/mod.rs`, `EMAIL_PROVIDER=log`)
+- **body_logging_is_off_by_default**: unset, empty or blank `EMAIL_LOG_BODY` means bodies are not logged
+- **explicit_on_values_enable_body_logging**: `1`, `true`, `yes`, `on` (any case, trimmed) turn body logging on
+- **unrecognised_values_mean_off**: `false`, `0`, typos like `ture` and anything else leave it off
+- **default_adapter_logs_no_body_and_no_address**: with the setting off only the redacted subject and body length are logged; the recipient address appears nowhere
+- **opted_in_adapter_logs_redacted_body_with_working_link**: with the setting on the body is logged with the reset link intact and the recipient removed in plain, other-case and URL-encoded (`%40`, `%2B`/`%2b`) forms
+- **html_escaped_address_is_redacted**: the Tera-escaped form of an address (`&#x27;`, `&#x2F;`) is redacted too
+- **empty_address_leaves_text_unchanged / redaction_keeps_non_ascii_text_intact**: edge cases of the redaction
 
 #### Password Reset Application (`rust/api_server/src/core/password_reset/application.rs`)
 - **default_template_renders_variables**: built-in default reset email (used when no `password_reset` template exists) renders `user_name` and `reset_link`
@@ -690,12 +777,20 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **auto_backup_starts_when_subscription_allows_it**: unlock starts auto-backup when the subscription allows it
 - **auto_backup_disabled_when_subscription_forbids_it**: auto-backup is turned off when the subscription does not allow it
 - **auto_backup_setting_kept_when_check_fails**: a failed subscription check keeps the setting and does not start auto-backup
+- **scheduler_gate_passes_for_unlocked_resolved_active_device**: auto-backup starts (after the subscription check) only once the key is unlocked and the current device is resolved and active
+- **scheduler_gate_refuses_while_device_step_pending**: straight after unlock, or while the desktop device step is pending, no device is known and the scheduler does not start (it used to be started from `unlock_encryption`)
+- **scheduler_gate_refuses_restore_only_computer**: a replaced (restore-only) computer never starts the scheduler
+- **scheduler_gate_refuses_when_not_unlocked / scheduler_gate_refuses_when_auto_backup_off**: no key or auto-backup off means no start, and the subscription is not checked
+- **scheduler_gate_has_exactly_one_passing_combination**: exhaustive check over all inputs
+- **device_steps_map_to_the_scheduler_gate**: only the `Proceed` device step can start auto-backup; `Retired` is restore-only; `RegisterNew`, `ChooseNewOrReplace` and `MustReplace` leave the device unresolved
 - **confirm_without_pending_key_is_validation_error**: confirming with no pending recovery key is a validation error
 - **confirm_with_wrong_key_is_validation_error**: a wrong retyped key is a validation error (nothing is stored)
 - **confirm_with_right_key_returns_entry**: the right key returns the pending entry to store
 - **recovery_store_mode_mapping**: UI Create/Replace map to core CreateOnly/Replace
 - **forgetting_session_clears_caches_and_cancels_jobs**: Lock and Sign out cancel running backups and restores and clear the cached key, derived keys, device id and pending recovery key
 - **second_restore_is_refused_while_one_runs**: starting a restore while one runs returns Conflict with a plain message and leaves the running restore alone
+- **session_device_for_each_device_step**: `resolve_desktop_device` caches the device id for Proceed (backups allowed) and Retired (restore-only), and nothing for the steps that still need a choice
+- **restore_only_refuses_backups_with_the_replaced_message**: in restore-only mode every backup path is refused with the "This computer was replaced" message
 
 #### Tauri Errors (`rust/tauri/src/error.rs`)
 - **classic_codes_serialise_unchanged / new_kinds_are_internal_with_a_flag**: existing error codes are unchanged; user-facing and network errors are sent as `internal` with a flag so older UI builds still parse them
@@ -826,6 +921,10 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **step_labels_and_tones / delete_warning_mentions_clean_up**: write, read and delete steps are shown with their result; a failed delete warns that a test file may need cleaning up
 - **known_errors_are_mapped / unknown_error_uses_fallback_not_raw_text**: SFTP errors are explained in plain words
 
+#### S3 Reconnect Form (`storage/s3_reconnect_form.rs`)
+- **submit_requires_both_keys_and_idle**: "Test and save" needs both keys and no request in flight
+- **outcome_text_matches_saved_flag**: saved keys read as success; a failed test says nothing was changed
+
 #### Dashboard Paging (`main_layout/dashboard.rs`)
 - **resolved_within_first_page_is_healthy / folder_needing_second_page_is_resolved_after_it**: older pages are loaded until every active folder is resolved
 - **unresolved_after_bound_is_unknown / complete_history_without_job_is_never_backed_up**: still unresolved after the page bound shows Unknown, never a guess
@@ -853,6 +952,20 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **file_count_hidden_until_the_total_is_known**: the restore panel shows no "0 of 0 files" before the total is known
 - **compact_label_is_short_in_both_clock_styles**: job tables show a short date in 12- and 24-hour styles
 - **report_error_summary_is_plain_and_matches_status**: job reports lead with a plain sentence for the status; the raw message is under Technical details
+
+#### Replace a Computer (`components/device_card.rs`, `setup/device_registration.rs`, `main_layout/backup_view.rs`, `main_layout/main_layout.rs`, `state.rs`)
+- **device_name_falls_back_to_platform**: a device without a name shows "Unnamed {platform} computer"
+- **replaced_and_last_backup_texts**: device cards show "Replaced on {date}" and "Last backup {date}" or "No backups yet"
+- **folder_labels_name_the_other_computer**: Files labels a replaced computer's folder "{name} (replaced)"; this computer's and unknown devices' folders get no label
+- **replace_confirmation_texts**: the dialog asks "Replace {old} with this computer?" and says the old folders are paused, backups kept and one replacement per 30 days on capped plans
+- **retired_headline_variants**: the replaced-computer screen names the replacement and date when known
+- **folder_device_is_found_by_id**: a folder's device is looked up by its device id
+- **files_view_keeps_replaced_computers_paused_folders**: Files still lists a replaced computer's paused folders (and all folders when the device list failed to load) so they stay restorable
+- **replace_step_intro_matches_the_choice**: with room on the plan the step offers a new computer; at the limit it only offers replacing
+- **take_back_note_says_folders_stay_paused**: "Make this my computer again" warns that the folders stay paused
+- **backup_card_action_for_each_case**: Settings › Backups offers "Run Now" only on this computer with the folder on and the computer not replaced; a replaced computer's folder says "Computer replaced — restore only"
+- **restore_only_hint_points_at_devices**: the restore-only banner points at Settings › Storage › Devices
+- **use_device_sets_device_and_restore_only_and_closes_step / signed_out_session_keeps_device_fields**: choosing a device sets the session's device and restore-only flag and closes the device step; Sign out clears restore-only and the step
 
 #### Signup Name Error (`rust/shared_ui/src/forms.rs`)
 - **name_error_only_after_the_field_is_touched**: "Name is required" appears only after the name field was touched
@@ -914,6 +1027,13 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **cleanup_days_error_message_is_user_facing**: the error reads "Delete-after days must be between 1 and 3650"
 - **cleanup_type_validate_only_checks_days_when_enabled**: NoCleanup always passes
 
+#### Local Device Types (`rust/api_types/src/local_device.rs`, `security_event.rs`)
+- **device_json_from_older_server_defaults_retirement_fields_to_none**: a device from an older server parses with no retirement fields
+- **get_or_create_json_from_older_server_parses**: an older get-or-create response still parses
+- **replace_request_round_trips**: the replace request serializes and parses back unchanged
+- **device_step_round_trips_with_type_tag**: every `DeviceStep` variant serializes with its `type` tag and parses back unchanged (Tauri → UI)
+- **event_type_strings_round_trip** (`security_event.rs`): every security event type, including `replace_device`, round-trips through its string
+
 #### Restorable Versions (`rust/api_types/src/remote_file_version.rs`)
 - **newest_first_input_returns_highest_version**: the latest version is picked by number, not list order
 - **incomplete_newer_version_is_skipped**: a newer version still uploading is skipped for an older complete one
@@ -964,6 +1084,7 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 
 The following flows have no automated test coverage. Candidates for a future sprint:
 
+- **Replace a computer in the desktop UI**: the device step, replace dialog, replaced-computer screen and restore-only mode have unit tests only; no WebDriver E2E drives them (a functional test needs a free-plan account at its device limit and a second machine id)
 - **Multi-device dedup**: two devices sharing same S3 bucket, verify shared chunk references across devices
 - **Interrupted-restore banner UI**: the Resume/Discard banner is covered only by its message unit tests; no WebDriver E2E clicks it
 - **Network drop inside one chunk download**: the network-drop E2E uses local storage, so a drop mid-chunk is covered only by the restore-writer unit tests

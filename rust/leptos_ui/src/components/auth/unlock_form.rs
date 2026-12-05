@@ -5,7 +5,7 @@ use crate::components::common::{
 use crate::state::*;
 use api_types::backup_config::DecryptedBackupConfigWithRemoteStorage;
 use api_types::encryption::validate_new_encryption_password;
-use api_types::local_device::GetOrCreateLocalDeviceResponse;
+use api_types::local_device::{DeviceStep, GetOrCreateLocalDeviceResponse};
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use shared_ui::display::ErrorAlert;
@@ -78,7 +78,7 @@ struct SetTrayConfigsArgs {
 /// If the configs cannot be loaded, the unlock screen shows the error instead of
 /// carrying on as if the device had no backups (which would offer setup again).
 /// Submitting the form again retries.
-async fn load_configs_and_navigate(
+pub(crate) async fn load_configs_and_navigate(
     physical_device_id: String,
     set_session: WriteSignal<SessionInfo>,
     set_phase: WriteSignal<AppPhase>,
@@ -132,6 +132,96 @@ async fn load_configs_and_navigate(
     // UX-AUTH-02: always pass through the policy gate. It used to be skipped
     // whenever loading the pending policies failed.
     set_phase.set(AppPhase::PolicyAcceptance);
+}
+
+/// Desktop part of the post-unlock flow (DEV-1): asks Tauri which device step this
+/// computer needs and acts on it.
+///
+/// - `Proceed`: a known computer (active, or `restore_only` is false) carries on as
+///   before.
+/// - `RegisterNew`: the account has no active computer, so this one is registered
+///   silently under its hostname, exactly like the old flow (the first-run
+///   wizard and its e2e specs are unchanged).
+/// - Anything else (new computer on an account that already has computers, or a
+///   replaced computer) opens the Device screen with the step.
+async fn desktop_device_step(
+    set_session: WriteSignal<SessionInfo>,
+    set_phase: WriteSignal<AppPhase>,
+    set_error: WriteSignal<Option<String>>,
+    set_loading: WriteSignal<bool>,
+) {
+    let step = match tauri_invoke_no_args::<DeviceStep>("resolve_desktop_device").await {
+        Ok(step) => step,
+        Err(e) => {
+            let _ = set_error.try_set(Some(e.ui_message("Couldn't check this computer")));
+            let _ = set_loading.try_set(false);
+            return;
+        }
+    };
+
+    match step {
+        DeviceStep::Proceed { device } => {
+            set_session.update(|s| {
+                s.use_device(
+                    device.id,
+                    device.physical_device_id.clone(),
+                    device.display_name.clone(),
+                    device.retired_at.is_some(),
+                )
+            });
+            load_configs_and_navigate(
+                device.physical_device_id,
+                set_session,
+                set_phase,
+                set_error,
+                set_loading,
+            )
+            .await;
+        }
+        DeviceStep::RegisterNew => {
+            let hostname = tauri_invoke_no_args::<String>("get_hostname")
+                .await
+                .unwrap_or_else(|_| "My Device".to_string());
+            let dev = match tauri_invoke::<_, GetOrCreateLocalDeviceResponse>(
+                "get_or_create_device",
+                "display_name",
+                hostname,
+            )
+            .await
+            {
+                Ok(dev) => dev,
+                Err(e) => {
+                    let _ = set_error.try_set(Some(e.ui_message("Couldn't register this device")));
+                    let _ = set_loading.try_set(false);
+                    return;
+                }
+            };
+            set_session.update(|s| {
+                s.use_device(
+                    dev.id,
+                    dev.physical_device_id.clone(),
+                    dev.display_name.clone(),
+                    dev.retired_at.is_some(),
+                )
+            });
+            load_configs_and_navigate(
+                dev.physical_device_id,
+                set_session,
+                set_phase,
+                set_error,
+                set_loading,
+            )
+            .await;
+        }
+        step => {
+            set_session.update(|s| {
+                s.returning_user = true;
+                s.device_step = Some(step);
+            });
+            let _ = set_loading.try_set(false);
+            set_phase.set(AppPhase::Setup(SetupStep::Device));
+        }
+    }
 }
 
 /// Message shown on the unlock screen when the device's backup configs fail to load.
@@ -256,43 +346,7 @@ pub fn UnlockForm() -> impl IntoView {
                 }
             }
         } else {
-            let hostname = tauri_invoke_no_args::<String>("get_hostname")
-                .await
-                .unwrap_or_else(|_| "My Device".to_string());
-
-            let dev = match tauri_invoke::<_, GetOrCreateLocalDeviceResponse>(
-                "get_or_create_device",
-                "display_name",
-                hostname,
-            )
-            .await
-            {
-                Ok(dev) => dev,
-                Err(e) => {
-                    let _ = set_error.try_set(Some(format!(
-                        "Failed to register device: {}",
-                        e.user_message()
-                    )));
-                    let _ = set_loading.try_set(false);
-                    return;
-                }
-            };
-
-            set_session.update(|s| {
-                s.device_display_name = dev.display_name.clone();
-                s.local_device_id = Some(dev.id);
-                s.device_registered = true;
-                s.physical_device_id = dev.physical_device_id.clone();
-            });
-
-            load_configs_and_navigate(
-                dev.physical_device_id,
-                set_session,
-                set_phase,
-                set_error,
-                set_loading,
-            )
-            .await;
+            desktop_device_step(set_session, set_phase, set_error, set_loading).await;
         }
     }
 

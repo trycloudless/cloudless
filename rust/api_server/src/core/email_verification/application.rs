@@ -62,7 +62,8 @@ pub async fn send_verification_code<E: EmailVerificationEnv>(
         .send_email(email, subject, &body)
         .await?;
 
-    tracing::info!(user_id = %user_id, "Verification code sent to {}", email);
+    // Log the user id only: recipient addresses must never reach the log.
+    tracing::info!(user_id = %user_id, "Verification code sent");
 
     Ok(())
 }
@@ -107,7 +108,8 @@ pub async fn verify_email<E: EmailVerificationEnv>(
     // Mark user as verified
     env.user_repo().set_email_verified(user.id, true).await?;
 
-    tracing::info!(user_id = %user.id, "Email verified for {}", req.email);
+    // Log the user id only: email addresses must never reach the log.
+    tracing::info!(user_id = %user.id, "Email verified");
 
     Ok(VerifyEmailResponse {
         message: "Email verified successfully.".to_string(),

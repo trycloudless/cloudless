@@ -34,7 +34,8 @@ use api_types::{
     },
     local_device::{
         CreateLocalDeviceRequest, CreateLocalDeviceResponse, GetLocalDeviceByPhysicalIdResponse,
-        ListAllDevicesResponse, ListDevicesByPlatformResponse,
+        ListAllDevicesResponse, ListDevicesByPlatformResponse, ReplaceLocalDeviceRequest,
+        ReplaceLocalDeviceResponse,
     },
     remote_file_version::{
         CreateFileVersionRequest, CreateFileVersionResponse, ListAllVersionsRequest,
@@ -65,6 +66,8 @@ pub trait DashboardRepo {
 
 #[async_trait]
 pub trait BackupJobRepo {
+    /// Starts a backup job. `Conflict` (`RETIRED_DEVICE_MESSAGE`) if the config's
+    /// device was replaced by another computer.
     async fn create_job(
         &self,
         user_id: Uuid,
@@ -194,6 +197,8 @@ pub trait RemoteStorageRepo {
 
 #[async_trait]
 pub trait BackupConfigRepo {
+    /// Creates a backup config. `Conflict` (`RETIRED_DEVICE_MESSAGE`) if the device
+    /// was replaced by another computer.
     async fn create(
         &self,
         user_id: Uuid,
@@ -211,6 +216,8 @@ pub trait BackupConfigRepo {
         user_id: Uuid,
     ) -> CoreResult<Vec<BackupConfigWithRemoteStorage>>;
 
+    /// Pauses or resumes a config. Resuming (`is_active = true`) a config of a
+    /// replaced computer is a `Conflict`; pausing is always allowed.
     async fn set_active(
         &self,
         user_id: Uuid,
@@ -240,7 +247,8 @@ pub trait BackupConfigRepo {
         exclusion_config_nonce: Vec<u8>,
     ) -> CoreResult<UpdateExclusionConfigResponse>;
 
-    /// Count total backup configs for a user.
+    /// Count the user's backup configs on **active** devices (folders of a replaced
+    /// computer don't count towards the plan's folder limit).
     async fn count_for_user(&self, user_id: Uuid) -> CoreResult<u32>;
 }
 
@@ -258,6 +266,10 @@ pub trait RefreshTokenRepo {
 
 #[async_trait]
 pub trait RemoteFileVersionRepo {
+    /// Creates the next version of a file (idempotent, `base_version` checked).
+    /// `Conflict` (`RETIRED_DEVICE_MESSAGE`) if the request's device or the config's
+    /// device was replaced by another computer; a replayed idempotent response is
+    /// still returned.
     async fn create(
         &self,
         user_id: Uuid,
@@ -324,10 +336,34 @@ pub trait LocalDeviceRepo {
         platform: &str,
     ) -> CoreResult<ListDevicesByPlatformResponse>;
 
+    /// Lists every device of the user, retired ones included (so folders of a replaced
+    /// computer can still be labelled), with each device's latest completed backup.
     async fn list_all(&self, user_id: Uuid) -> CoreResult<ListAllDevicesResponse>;
 
-    /// Count total registered devices for a user.
+    /// Count the user's **active** devices (retired devices don't count towards the
+    /// plan's device limit).
     async fn count_for_user(&self, user_id: Uuid) -> CoreResult<u32>;
+
+    /// Replaces `request.replaced_device_id` with a device for this machine, in one
+    /// transaction (serialised per user): retires the old device, pauses its folders,
+    /// creates (or, for a machine that was itself replaced earlier, reactivates) this
+    /// machine's device, and records a `replace_device` security event.
+    ///
+    /// `cooldown_since`: when `Some`, the replace is refused with
+    /// [`ReplaceDeviceOutcome::CooldownActive`] if any replacement happened at or after
+    /// that time. A retry of a replace that already succeeded is replayed before the
+    /// cooldown is checked, so retries are always safe.
+    ///
+    /// Errors: `NotFound` if the old device isn't the user's; `Conflict` if it was
+    /// replaced by a different machine, if this machine already has an active device,
+    /// or if a device tries to replace itself.
+    async fn replace(
+        &self,
+        user_id: Uuid,
+        request: &ReplaceLocalDeviceRequest,
+        cooldown_since: Option<DateTime<Utc>>,
+        user_agent: Option<String>,
+    ) -> CoreResult<ReplaceDeviceOutcome>;
 
     /// Finds an existing device matching this identity. Desktop devices (non-empty
     /// physical_device_id) match exactly on that stable id. Mobile devices (empty
@@ -341,6 +377,18 @@ pub trait LocalDeviceRepo {
         platform: &str,
         display_name: Option<&str>,
     ) -> CoreResult<Option<GetLocalDeviceByPhysicalIdResponse>>;
+}
+
+/// Result of [`LocalDeviceRepo::replace`]. Business refusals that need a
+/// user-facing message built by the application layer are variants; everything
+/// else is a `CoreError`.
+#[derive(Debug, Clone)]
+pub enum ReplaceDeviceOutcome {
+    /// The replacement was done now, or a retry of an earlier identical replacement
+    /// was replayed (then `response.device.was_created` is false).
+    Done(ReplaceLocalDeviceResponse),
+    /// A replacement happened at `last_replaced_at`, inside the cooldown window.
+    CooldownActive { last_replaced_at: DateTime<Utc> },
 }
 
 #[async_trait]

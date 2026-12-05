@@ -7,9 +7,14 @@ use api_types::local_device::{
     CreateLocalDeviceRequest, CreateLocalDeviceResponse, GetLocalDeviceByPhysicalIdRequest,
     GetLocalDeviceByPhysicalIdResponse, GetOrCreateLocalDeviceRequest,
     GetOrCreateLocalDeviceResponse, ListAllDevicesResponse, ListDevicesByPlatformRequest,
-    ListDevicesByPlatformResponse,
+    ListDevicesByPlatformResponse, ReplaceLocalDeviceRequest, ReplaceLocalDeviceResponse,
 };
-use axum::{Extension, Json, Router, extract::State, routing::post};
+use axum::{
+    Extension, Json, Router,
+    extract::State,
+    http::{HeaderMap, header::USER_AGENT},
+    routing::post,
+};
 
 pub fn create_router() -> Router<AppEnv> {
     Router::new()
@@ -18,6 +23,7 @@ pub fn create_router() -> Router<AppEnv> {
         .route("/get-or-create", post(get_or_create_local_device))
         .route("/list-by-platform", post(list_devices_by_platform))
         .route("/list-all", post(list_all_devices))
+        .route("/replace", post(replace_local_device))
 }
 
 async fn create_local_device(
@@ -61,5 +67,21 @@ async fn list_all_devices(
     Extension(ctx): Extension<AuthContext>,
 ) -> WebAppResult<Json<ListAllDevicesResponse>> {
     let response = application::list_all(env, ctx.user_id).await?;
+    Ok(Json(response))
+}
+
+/// `POST /api/local_device/replace`: retire one of the user's computers and register
+/// this machine in its place (DEV-1). The User-Agent is kept on the security event.
+async fn replace_local_device(
+    State(env): State<AppEnv>,
+    Extension(ctx): Extension<AuthContext>,
+    headers: HeaderMap,
+    Json(payload): Json<ReplaceLocalDeviceRequest>,
+) -> WebAppResult<Json<ReplaceLocalDeviceResponse>> {
+    let user_agent = headers
+        .get(USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let response = application::replace_device(env, ctx.user_id, payload, user_agent).await?;
     Ok(Json(response))
 }

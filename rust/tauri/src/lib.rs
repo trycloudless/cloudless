@@ -78,6 +78,8 @@ pub fn run() {
             register_local_device,
             get_local_device,
             get_or_create_device,
+            resolve_desktop_device,
+            replace_device,
             register_remote_storage,
             create_backup_config,
             list_backup_configs,
@@ -97,6 +99,7 @@ pub fn run() {
             add_remote_storage,
             complete_storage_setup,
             test_s3_connection,
+            reconnect_s3_storage,
             add_local_storage,
             test_local_connection,
             test_sftp_connection,
@@ -206,6 +209,7 @@ pub fn run() {
                 dek_cache: Arc::new(RwLock::new(None)),
                 derived_keys_cache: Arc::new(RwLock::new(None)),
                 device_id_cache: Arc::new(RwLock::new(None)),
+                restore_only: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 scheduler_handle: Arc::new(RwLock::new(None)),
                 restore_stale_jobs_abandoned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 pending_recovery: Arc::new(tokio::sync::Mutex::new(None)),
@@ -245,6 +249,13 @@ pub fn run() {
                                 let app = app.clone();
                                 tauri::async_runtime::spawn(async move {
                                     let state = app.state::<AppState>();
+                                    // A replaced computer is restore-only (DEV-1).
+                                    if let Err(e) = crate::commands::ensure_can_back_up(
+                                        &state.restore_only,
+                                    ) {
+                                        tracing::warn!("Tray: backup-now skipped: {e}");
+                                        return;
+                                    }
                                     let dek = state.dek_cache.read().await.clone();
                                     let derived_keys =
                                         state.derived_keys_cache.read().await.clone();

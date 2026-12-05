@@ -43,6 +43,51 @@ impl LocalFsStorageAdaptor {
     fn resolve_path(&self, key: &ObjectKey) -> PathBuf {
         self.root_dir.join(key.as_str())
     }
+
+    /// Decides whether an object that `remove_file` reported as missing is truly
+    /// gone (so delete can succeed) or the storage is just not reachable.
+    ///
+    /// Missing counts as deleted only when the storage root is still a directory
+    /// and the object's own folder (e.g. `root/{user_id}/`) exists. A drive that
+    /// was unplugged usually removes the root (macOS `/Volumes/...`); an unmounted
+    /// mount point usually leaves an empty root without the object's folder. Both
+    /// are failures, never "already deleted", so GC does not record chunks as
+    /// removed while they still sit on a disconnected drive.
+    async fn missing_object_is_deleted(&self, path: &Path) -> AppResult<()> {
+        if !is_directory(&self.root_dir).await {
+            return Err(AppError::NotFound {
+                message: format!(
+                    "storage folder is missing or not mounted: {}",
+                    self.root_dir.display()
+                ),
+                source: None,
+            });
+        }
+        let parent_present = match path.parent() {
+            Some(parent) => is_directory(parent).await,
+            None => false,
+        };
+        if !parent_present {
+            return Err(AppError::NotFound {
+                message: format!(
+                    "folder for {} is missing in storage {}; the drive may not be mounted",
+                    path.display(),
+                    self.root_dir.display()
+                ),
+                source: None,
+            });
+        }
+        debug!("object already deleted");
+        Ok(())
+    }
+}
+
+/// Whether `path` is an existing directory. Any error reading it (not found,
+/// permission denied, disconnected drive) counts as "no".
+async fn is_directory(path: &Path) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir())
 }
 
 #[async_trait]
@@ -86,22 +131,22 @@ impl StoragePort for LocalFsStorageAdaptor {
         })
     }
 
+    /// Deletes the object's file. Idempotent: an object that is already gone
+    /// counts as deleted, but only while the storage folder is reachable (see
+    /// [`LocalFsStorageAdaptor::missing_object_is_deleted`]).
     #[instrument(skip(self), fields(key = %key.as_str()))]
     async fn delete(&self, key: &ObjectKey) -> AppResult<()> {
         let path = self.resolve_path(key);
-        tokio::fs::remove_file(&path).await.map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                // Deleting a non-existent key is not an error (idempotent).
-                return AppError::NotFound {
-                    message: format!("chunk not found for deletion: {}", path.display()),
-                    source: Some(e.into()),
-                };
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.missing_object_is_deleted(&path).await
             }
-            AppError::Internal {
+            Err(e) => Err(AppError::Internal {
                 message: format!("failed to delete chunk at {}", path.display()),
                 source: Some(e.into()),
-            }
-        })
+            }),
+        }
     }
 
     #[instrument(skip(self), fields(prefix = %prefix.as_str()))]
@@ -206,6 +251,64 @@ mod tests {
 
         adaptor.delete(&key).await.unwrap();
         assert!(!adaptor.exists(&key).await.unwrap());
+    }
+
+    /// An object deleted earlier (e.g. by a GC run whose confirm failed) is
+    /// already gone: deleting it again succeeds, since its folder is still there.
+    #[tokio::test]
+    async fn delete_of_already_missing_object_succeeds() {
+        let (_dir, adaptor) = setup();
+        let key = ObjectKey::new("user-1/chunk-a".to_string());
+        adaptor.put(&key, b"data".to_vec()).await.unwrap();
+        adaptor.delete(&key).await.unwrap();
+
+        // Second delete: file is gone, `user-1/` remains.
+        adaptor.delete(&key).await.unwrap();
+        // A never-written object in the same folder is also "already deleted".
+        adaptor
+            .delete(&ObjectKey::new("user-1/never-written".to_string()))
+            .await
+            .unwrap();
+    }
+
+    /// The storage folder disappeared (drive unplugged): a missing object must
+    /// be a failure, not "already deleted", or GC would forget chunks that still
+    /// sit on the drive.
+    #[tokio::test]
+    async fn delete_when_storage_root_is_gone_fails() {
+        let (dir, adaptor) = setup();
+        let key = ObjectKey::new("user-1/chunk-a".to_string());
+        adaptor.put(&key, b"data".to_vec()).await.unwrap();
+        std::fs::remove_dir_all(dir.path()).unwrap();
+
+        let err = adaptor.delete(&key).await.unwrap_err();
+        assert!(matches!(err, AppError::NotFound { .. }), "got {err:?}");
+        assert!(err.to_string().contains("missing or not mounted"));
+    }
+
+    /// An unmounted mount point is an empty folder: the root exists but the
+    /// object's folder does not. That is a failure too.
+    #[tokio::test]
+    async fn delete_when_object_folder_is_missing_fails() {
+        let (_dir, adaptor) = setup();
+        let err = adaptor
+            .delete(&ObjectKey::new("user-1/chunk-a".to_string()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::NotFound { .. }), "got {err:?}");
+        assert!(err.to_string().contains("may not be mounted"));
+    }
+
+    /// A real delete error (here: the key names a directory) is still an error.
+    #[tokio::test]
+    async fn delete_of_directory_fails() {
+        let (dir, adaptor) = setup();
+        std::fs::create_dir_all(dir.path().join("user-1/chunk-a")).unwrap();
+        let err = adaptor
+            .delete(&ObjectKey::new("user-1/chunk-a".to_string()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Internal { .. }), "got {err:?}");
     }
 
     #[tokio::test]

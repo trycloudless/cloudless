@@ -21,9 +21,10 @@ use api_types::{
     },
     encrypted_dek::DekKeyType,
     local_device::{
-        CreateLocalDeviceRequest, CreateLocalDeviceResponse, GetLocalDeviceByPhysicalIdResponse,
-        GetOrCreateLocalDeviceRequest, GetOrCreateLocalDeviceResponse, ListAllDevicesResponse,
-        ListDevicesByPlatformRequest,
+        CreateLocalDeviceRequest, CreateLocalDeviceResponse, DeviceStep,
+        GetLocalDeviceByPhysicalIdResponse, GetOrCreateLocalDeviceRequest,
+        GetOrCreateLocalDeviceResponse, ListAllDevicesResponse, ListDevicesByPlatformRequest,
+        ReplaceLocalDeviceRequest, ReplaceLocalDeviceResponse, RETIRED_DEVICE_MESSAGE,
     },
     policy::{
         AcceptPolicyRequest, AcceptPolicyResponse, GetCheckoutPolicyResponse,
@@ -37,8 +38,9 @@ use api_types::{
         ConnectionProbeReport, CreateRemoteStorageRequest, CreateRemoteStorageResponse,
         GetRemoteStorageRequest, GoogleDriveCredentials, ListRemoteStoragesResponse,
         LocalFilesystemConfig, OneDriveCredentials, ReauthRemoteStorageRequest,
-        ReauthRemoteStorageResponse, RemoteStorageConfig, RemoteStorageType, S3Credentials,
-        SftpAuthConfig, SftpCredentials, SftpHostKeyPolicy,
+        ReauthRemoteStorageResponse, ReconnectS3StorageRequest, ReconnectS3StorageResponse,
+        RemoteStorageConfig, RemoteStorageType, S3Credentials, SftpAuthConfig, SftpCredentials,
+        SftpHostKeyPolicy,
     },
     restore_job::{
         DecryptedRestoreJobDetailResponse, GetLatestRestoreJobResponse, GetRestoreJobDetailRequest,
@@ -224,11 +226,17 @@ pub async fn setup_encryption(
     Ok(())
 }
 
+/// Unlocks the encryption key with the password and caches the derived keys.
+///
+/// Does NOT start the auto-backup scheduler: at this point the current device is not
+/// known yet (the cached device id is cleared on lock and empty at startup), and on
+/// the desktop the device step may still be pending or the computer may turn out to
+/// be a replaced, restore-only one. The scheduler is started by
+/// [`auto_start_scheduler_if_enabled`] once the device has been resolved.
 #[tauri::command]
-#[tracing::instrument(skip(state, app_handle, request))]
+#[tracing::instrument(skip(state, request))]
 pub async fn unlock_encryption(
     state: State<'_, AppState>,
-    app_handle: AppHandle,
     request: UnlockEncryptionRequest,
 ) -> TauriResult<()> {
     tracing::info!("Unlocking encryption (decrypting DEK)");
@@ -242,7 +250,7 @@ pub async fn unlock_encryption(
 
     // Derive purpose-specific keys from the DEK
     let derived_keys = DerivedKeys::derive(&dek)?;
-    *state.dek_cache.write().await = Some(dek.clone());
+    *state.dek_cache.write().await = Some(dek);
     *state.derived_keys_cache.write().await = Some(derived_keys);
 
     // Mark any jobs that were running when the app was last killed as interrupted
@@ -250,51 +258,111 @@ pub async fn unlock_encryption(
         tracing::warn!("Failed to abandon stale backup jobs on unlock: {}", e);
     }
 
-    // Auto-start scheduler only if auto-backup is both locally enabled and allowed
-    // by the current subscription tier. A user who enabled auto-backup while paid
-    // and then downgraded must not silently keep the scheduler running.
-    if let Some(settings) = load_auto_backup_settings(&app_handle) {
-        if settings.enabled {
-            use cloudless_core::ports::api::subscription_api_port::SubscriptionApiPort;
-            let allowed = state
-                .env
-                .subscription_api()
-                .get_subscription()
-                .await
-                .map(|s| s.limits.auto_backup_enabled);
-            if let Err(e) = &allowed {
-                tracing::warn!(
-                    "Could not check subscription on unlock; keeping auto-backup setting: {}",
-                    e
-                );
-            }
+    Ok(())
+}
 
-            match auto_backup_decision(allowed.map_err(|_| ())) {
-                AutoBackupDecision::Start => {
-                    if let Err(e) =
-                        start_scheduler_internal(&state, &app_handle, dek, &settings).await
-                    {
-                        tracing::warn!("Failed to auto-start backup scheduler: {}", e);
-                    }
-                }
-                AutoBackupDecision::Disable => {
-                    tracing::info!(
-                        "Auto-backup not permitted by subscription tier — disabling saved setting"
-                    );
-                    let disabled = AutoBackupSettings {
-                        enabled: false,
-                        interval_minutes: settings.interval_minutes,
-                    };
-                    if let Err(e) = save_auto_backup_settings(&app_handle, &disabled) {
-                        tracing::warn!("Failed to save disabled auto-backup setting: {}", e);
-                    }
-                }
-                AutoBackupDecision::KeepWithoutStarting => {}
-            }
-        }
+/// Whether the auto-backup scheduler may be started right now, before asking the
+/// server about the subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SchedulerStartGate {
+    /// Everything local is in place: go on to the subscription check.
+    CheckSubscription,
+    /// Auto-backup is not turned on in this app's settings.
+    AutoBackupOff,
+    /// The encryption key is not unlocked (locked or signed out meanwhile).
+    NotUnlocked,
+    /// The current device is not known yet (e.g. the desktop device step is pending).
+    DeviceNotResolved,
+    /// This computer was replaced: it may restore but never back up.
+    RestoreOnly,
+}
+
+/// Decides whether the scheduler may start. Pure so the rules can be unit-tested:
+/// the scheduler needs an unlocked key AND a resolved, active device. Starting it
+/// before the device is known used to fail (or, with a stale id, could back up as
+/// the wrong device state), and a replaced computer must never run it.
+pub(crate) fn scheduler_start_gate(
+    auto_backup_enabled: bool,
+    unlocked: bool,
+    device_resolved: bool,
+    restore_only: bool,
+) -> SchedulerStartGate {
+    if !auto_backup_enabled {
+        SchedulerStartGate::AutoBackupOff
+    } else if !unlocked {
+        SchedulerStartGate::NotUnlocked
+    } else if !device_resolved {
+        SchedulerStartGate::DeviceNotResolved
+    } else if restore_only {
+        SchedulerStartGate::RestoreOnly
+    } else {
+        SchedulerStartGate::CheckSubscription
+    }
+}
+
+/// Auto-starts the scheduler after the current device has been resolved (desktop
+/// device step, registering this device, replacing a computer, mobile resolution).
+///
+/// Starts only if auto-backup is locally enabled, the session is unlocked, the device
+/// is known and active, and the subscription allows auto-backup. A user who enabled
+/// auto-backup while paid and then downgraded must not silently keep the scheduler
+/// running, so a definite "not allowed" turns the saved setting off; a failed check
+/// keeps the setting but does not start. Never fails the calling command: problems
+/// are logged, the device step itself already succeeded.
+pub(crate) async fn auto_start_scheduler_if_enabled(state: &AppState, app_handle: &AppHandle) {
+    use cloudless_core::ports::api::subscription_api_port::SubscriptionApiPort;
+
+    let Some(settings) = load_auto_backup_settings(app_handle) else {
+        return;
+    };
+    let dek = state.dek_cache.read().await.clone();
+    let device_resolved = state.device_id_cache.read().await.is_some();
+    let restore_only = state.restore_only.load(std::sync::atomic::Ordering::SeqCst);
+
+    let gate = scheduler_start_gate(
+        settings.enabled,
+        dek.is_some(),
+        device_resolved,
+        restore_only,
+    );
+    let (SchedulerStartGate::CheckSubscription, Some(dek)) = (gate, dek) else {
+        tracing::debug!(?gate, "Auto-backup scheduler not started");
+        return;
+    };
+
+    let allowed = state
+        .env
+        .subscription_api()
+        .get_subscription()
+        .await
+        .map(|s| s.limits.auto_backup_enabled);
+    if let Err(e) = &allowed {
+        tracing::warn!(
+            "Could not check subscription after device resolution; keeping auto-backup setting: {}",
+            e
+        );
     }
 
-    Ok(())
+    match auto_backup_decision(allowed.map_err(|_| ())) {
+        AutoBackupDecision::Start => {
+            if let Err(e) = start_scheduler_internal(state, app_handle, dek, &settings).await {
+                tracing::warn!("Failed to auto-start backup scheduler: {}", e);
+            }
+        }
+        AutoBackupDecision::Disable => {
+            tracing::info!(
+                "Auto-backup not permitted by subscription tier — disabling saved setting"
+            );
+            let disabled = AutoBackupSettings {
+                enabled: false,
+                interval_minutes: settings.interval_minutes,
+            };
+            if let Err(e) = save_auto_backup_settings(app_handle, &disabled) {
+                tracing::warn!("Failed to save disabled auto-backup setting: {}", e);
+            }
+        }
+        AutoBackupDecision::KeepWithoutStarting => {}
+    }
 }
 
 /// What to do with a locally enabled auto-backup setting after unlock.
@@ -384,10 +452,17 @@ pub async fn get_or_create_device(
     .await?;
 
     *state.device_id_cache.write().await = Some(response.id);
+    // `get_or_create` hands back a replaced (retired) device unchanged (DEV-1): that
+    // machine may restore but not back up, so switch to restore-only.
+    set_restore_only(&state, response.retired_at.is_some()).await;
 
     // On mobile, persist the physical_device_id to store for future sessions
     #[cfg(any(target_os = "android", target_os = "ios"))]
     save_device_id_to_store(&app, &response.physical_device_id)?;
+
+    // The device is now known (registered or found): auto-backup may start. The gate
+    // refuses a retired device, which is restore-only.
+    auto_start_scheduler_if_enabled(&state, &app).await;
 
     Ok(response)
 }
@@ -589,6 +664,159 @@ pub async fn list_all_devices(state: State<'_, AppState>) -> TauriResult<ListAll
     Ok(cloudless_core::applications::config::application::list_all_devices(&*state.env).await?)
 }
 
+// ── Desktop device resolution and replacing a computer (DEV-1) ─────
+
+/// This desktop's stable id (`machine_uid`). Replacing a computer and the desktop
+/// device step need it; mobile has no stable machine id, so it is refused there.
+fn desktop_physical_device_id() -> TauriResult<String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        match machine_uid::get() {
+            Ok(id) if !id.trim().is_empty() => Ok(id),
+            Ok(_) => Err(TauriError::from("machine_uid returned an empty id")),
+            Err(e) => Err(TauriError::from(e.to_string())),
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        Err(TauriError::user_facing(
+            "Replacing a computer is only available in the desktop app.",
+        ))
+    }
+}
+
+/// What a device step means for this session: the device id to cache and whether
+/// the session is restore-only. `None` = no device yet (the user must choose), so
+/// the cached id and the restore-only flag are left alone.
+pub(crate) fn session_device_for_step(step: &DeviceStep) -> Option<(uuid::Uuid, bool)> {
+    match step {
+        DeviceStep::Proceed { device } => Some((device.id, false)),
+        DeviceStep::Retired { device, .. } => Some((device.id, true)),
+        DeviceStep::RegisterNew
+        | DeviceStep::ChooseNewOrReplace { .. }
+        | DeviceStep::MustReplace { .. } => None,
+    }
+}
+
+/// Switches restore-only mode on or off. Turning it on also stops a running
+/// auto-backup scheduler, because every backup from a replaced computer is refused.
+pub(crate) async fn set_restore_only(state: &AppState, restore_only: bool) {
+    state
+        .restore_only
+        .store(restore_only, std::sync::atomic::Ordering::SeqCst);
+    if restore_only {
+        stop_scheduler_internal(state).await;
+        tracing::info!("This computer was replaced: restore-only mode");
+    }
+}
+
+/// Fails with the "this computer was replaced" message when the session is
+/// restore-only, so no backup path (button, tray, scheduler) starts one.
+pub(crate) fn ensure_can_back_up(restore_only: &std::sync::atomic::AtomicBool) -> TauriResult<()> {
+    if restore_only.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(TauriError::user_facing(RETIRED_DEVICE_MESSAGE));
+    }
+    Ok(())
+}
+
+/// Decides what the desktop app does with this machine after unlock (DEV-1, plan D):
+/// carry on, register it, ask "new computer or replaces X", require a replace at the
+/// device limit, or restore-only for a replaced machine.
+///
+/// Only uses endpoints a v0.2.1 server already has (device lookup, list-all,
+/// subscription), so a new app keeps working there. A known, active machine needs
+/// just the lookup, so existing users see no change. A lookup that fails for any
+/// reason other than "not found" is an error, never "unknown machine": that would
+/// offer to register a machine that is already registered.
+///
+/// Auto-backup starts here, and only for `Proceed`: while the step is pending
+/// (register / choose / must replace) no device is known, and a `Retired` computer
+/// is restore-only.
+#[tauri::command]
+pub async fn resolve_desktop_device(
+    state: State<'_, AppState>,
+    app_handle: AppHandle,
+) -> TauriResult<DeviceStep> {
+    use cloudless_core::model::app_error::AppError;
+    use cloudless_core::ports::api::subscription_api_port::SubscriptionApiPort;
+
+    let physical_device_id = desktop_physical_device_id()?;
+    let this_machine = match cloudless_core::applications::config::application::get_local_device(
+        &*state.env,
+        physical_device_id,
+    )
+    .await
+    {
+        Ok(device) => Some(device),
+        Err(AppError::NotFound { .. }) => None,
+        Err(e) => return Err(e.into()),
+    };
+
+    let step = match this_machine {
+        // Fast path: a known, active machine goes straight through.
+        Some(device) if device.retired_at.is_none() => DeviceStep::Proceed { device },
+        this_machine => {
+            let devices =
+                cloudless_core::applications::config::application::list_all_devices(&*state.env)
+                    .await?
+                    .devices;
+            let limits = state
+                .env
+                .subscription_api()
+                .get_subscription()
+                .await?
+                .limits;
+            cloudless_core::applications::config::application::decide_device_step(
+                this_machine,
+                &devices,
+                &limits,
+            )
+        }
+    };
+
+    if let Some((device_id, restore_only)) = session_device_for_step(&step) {
+        *state.device_id_cache.write().await = Some(device_id);
+        set_restore_only(&state, restore_only).await;
+        // Only reached with a resolved device; the gate also refuses restore-only.
+        auto_start_scheduler_if_enabled(&state, &app_handle).await;
+    }
+    Ok(step)
+}
+
+/// Replaces the computer `replaced_device_id` with this one (DEV-1). The server
+/// retires the old device (its backups stay restorable) and registers this machine
+/// in one transaction; retrying returns the same result. Also how a replaced
+/// computer becomes "my computer" again: it replaces the computer that replaced it.
+///
+/// Errors are shown as the server words them: a cooldown or "already replaced"
+/// Conflict, or "this server needs an update" from a server without the endpoint.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn replace_device(
+    state: State<'_, AppState>,
+    app_handle: AppHandle,
+    replaced_device_id: uuid::Uuid,
+    display_name: String,
+) -> TauriResult<ReplaceLocalDeviceResponse> {
+    let physical_device_id = desktop_physical_device_id()?;
+    let display_name = Some(display_name.trim().to_string()).filter(|n| !n.is_empty());
+    let response = cloudless_core::applications::config::application::replace_local_device(
+        &*state.env,
+        ReplaceLocalDeviceRequest {
+            replaced_device_id,
+            physical_device_id,
+            display_name,
+            platform: std::env::consts::OS.to_string(),
+        },
+    )
+    .await?;
+
+    *state.device_id_cache.write().await = Some(response.device.id);
+    set_restore_only(&state, false).await;
+    // This machine is now the active computer: auto-backup may start.
+    auto_start_scheduler_if_enabled(&state, &app_handle).await;
+    Ok(response)
+}
+
 // ── Mobile device resolution ───────────────────────────────────────
 
 /// Resolves the current mobile device by:
@@ -615,6 +843,7 @@ pub async fn resolve_mobile_device(
 
         if let Ok(device) = lookup {
             *state.device_id_cache.write().await = Some(device.id);
+            auto_start_scheduler_if_enabled(&state, &app).await;
             return Ok(DeviceResolutionResult::Resolved {
                 device: api_types::local_device::DeviceSummary {
                     id: device.id,
@@ -622,6 +851,9 @@ pub async fn resolve_mobile_device(
                     display_name: device.display_name,
                     platform: device.platform,
                     created_at: device.created_at,
+                    retired_at: device.retired_at,
+                    replaced_by_device_id: device.replaced_by_device_id,
+                    last_backup_at: None,
                 },
             });
         }
@@ -656,6 +888,7 @@ pub async fn resolve_mobile_device(
             #[cfg(any(target_os = "android", target_os = "ios"))]
             save_device_id_to_store(&app, &device.physical_device_id)?;
 
+            auto_start_scheduler_if_enabled(&state, &app).await;
             Ok(DeviceResolutionResult::Resolved { device })
         }
         _ => Ok(DeviceResolutionResult::MultipleFound {
@@ -858,6 +1091,85 @@ pub async fn test_s3_connection(
         "S3 connection probe finished"
     );
     Ok(report)
+}
+
+/// Reconnects an existing S3 storage with new access keys (e.g. after the old keys
+/// were rotated or revoked).
+///
+/// 1. Fetches and decrypts the stored config; only the keys are replaced, bucket and
+///    region stay as stored so the record can't be pointed at different data.
+/// 2. Runs the write/read/delete connection test with the new keys.
+/// 3. Saves (encrypted, via the server's reauth endpoint) only when the test shows
+///    backups can run; otherwise returns the report with `saved: false` and the old
+///    config is left untouched.
+///
+/// The request is skipped in tracing and the keys are never logged or returned.
+#[tauri::command]
+#[tracing::instrument(skip(state, request), fields(storage_id = %request.storage_id))]
+pub async fn reconnect_s3_storage(
+    state: State<'_, AppState>,
+    request: ReconnectS3StorageRequest,
+) -> TauriResult<ReconnectS3StorageResponse> {
+    tracing::info!("Starting S3 storage reconnect");
+    let dek = state
+        .dek_cache
+        .read()
+        .await
+        .clone()
+        .ok_or(TauriError::not_unlocked())?;
+
+    let storage_response = RestoreEnv::remote_storage_api(&*state.env)
+        .get_by_id(GetRemoteStorageRequest {
+            id: request.storage_id,
+        })
+        .await
+        .map_err(|e| TauriError::from(format!("Failed to fetch storage: {}", e)))?;
+    let encrypted_data: cloudless_core::model::base::EncryptedData = storage_response
+        .storage
+        .config
+        .try_into()
+        .map_err(|e| TauriError::from(format!("Failed to parse encrypted config: {}", e)))?;
+    let encryptor = AesGcmEncryptor::new(&dek)?;
+    let existing_config: RemoteStorageConfig =
+        serde_json::from_slice(&encryptor.decrypt(&encrypted_data)?)?;
+
+    let new_creds = cloudless_core::applications::config::application::rekey_s3_credentials(
+        existing_config,
+        &request.s3_access_key,
+        &request.s3_secret,
+    )?;
+
+    // Test the new keys against the stored bucket before anything is saved.
+    let storage = S3StorageAdaptor::new(new_creds.clone()).await?;
+    let probe = cloudless_core::services::storage_probe::probe_storage_connection(&storage).await;
+    if !probe.can_back_up() {
+        tracing::warn!(
+            write = probe.write.passed(),
+            read = probe.read.passed(),
+            "S3 reconnect: connection test failed, keeping the stored keys"
+        );
+        return Ok(ReconnectS3StorageResponse {
+            saved: false,
+            probe,
+        });
+    }
+
+    let config_json = serde_json::to_vec(&RemoteStorageConfig::Aws(new_creds))?;
+    let encrypted_config = encryptor.encrypt(&config_json)?;
+    cloudless_core::applications::config::application::reconnect_remote_storage(
+        &*state.env,
+        ReauthRemoteStorageRequest {
+            id: request.storage_id,
+            config: encrypted_config.into(),
+        },
+    )
+    .await?;
+
+    tracing::info!(
+        delete = probe.delete.passed(),
+        "S3 reconnect: new keys tested and saved"
+    );
+    Ok(ReconnectS3StorageResponse { saved: true, probe })
 }
 
 // ── Local filesystem storage ──────────────────────────────────────
@@ -1597,6 +1909,7 @@ pub async fn start_backup_command(
     request: StartBackupRequest,
 ) -> TauriResult<()> {
     tracing::info!("Starting backup for config: {}", request.config_id);
+    ensure_can_back_up(&state.restore_only)?;
 
     let dek = state
         .dek_cache
@@ -2199,6 +2512,8 @@ pub(crate) async fn start_scheduler_internal(
 ) -> TauriResult<()> {
     // Stop any existing scheduler first
     stop_scheduler_internal(state).await;
+    // A replaced computer can't back up: don't start a loop that would only fail.
+    ensure_can_back_up(&state.restore_only)?;
 
     let physical_device_id = resolve_physical_device_id(app_handle).await?;
 
@@ -2289,6 +2604,7 @@ pub(crate) struct UnlockedSession<'a> {
     pub dek_cache: &'a RwLock<Option<Dek>>,
     pub derived_keys_cache: &'a RwLock<Option<DerivedKeys>>,
     pub device_id_cache: &'a RwLock<Option<uuid::Uuid>>,
+    pub restore_only: &'a std::sync::atomic::AtomicBool,
     pub pending_recovery: &'a tokio::sync::Mutex<Option<PendingRecoveryKey>>,
     pub active_backups: &'a ActiveJobs,
     pub active_restores: &'a ActiveJobs,
@@ -2301,6 +2617,7 @@ impl<'a> UnlockedSession<'a> {
             dek_cache: &state.dek_cache,
             derived_keys_cache: &state.derived_keys_cache,
             device_id_cache: &state.device_id_cache,
+            restore_only: &state.restore_only,
             pending_recovery: &state.pending_recovery,
             active_backups: &state.active_backups,
             active_restores: &state.active_restores,
@@ -2308,7 +2625,7 @@ impl<'a> UnlockedSession<'a> {
     }
 
     /// Cancels running backups and restores, then drops the encryption key, the keys
-    /// derived from it, the cached device id and any unconfirmed recovery key from
+    /// derived from it, the cached device id, restore-only mode and any unconfirmed recovery key from
     /// memory. Nothing on disk or on the server is touched: the stored encryption key
     /// and recovery key stay, so unlocking again works.
     async fn forget(&self) {
@@ -2317,6 +2634,9 @@ impl<'a> UnlockedSession<'a> {
         *self.dek_cache.write().await = None;
         *self.derived_keys_cache.write().await = None;
         *self.device_id_cache.write().await = None;
+        // The next unlock decides restore-only afresh (possibly as another user).
+        self.restore_only
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         *self.pending_recovery.lock().await = None;
         tracing::info!(
             cancelled_backups = backups,
@@ -3198,6 +3518,122 @@ mod tests {
         );
     }
 
+    // ── Scheduler start gate (the scheduler starts only after the device is known) ──
+    //
+    // Background: `unlock_encryption` used to start the scheduler straight after
+    // decrypting the key, before the device step had run. The device id is cleared on
+    // lock and empty at startup, so the start failed, and on a replaced computer a
+    // run could slip in before restore-only mode was known. The start now happens
+    // after device resolution and goes through `scheduler_start_gate`.
+
+    /// Normal device after unlock + device step: go on to the subscription check.
+    #[test]
+    fn scheduler_gate_passes_for_unlocked_resolved_active_device() {
+        assert_eq!(
+            scheduler_start_gate(true, true, true, false),
+            SchedulerStartGate::CheckSubscription
+        );
+    }
+
+    /// Straight after unlock (or while the desktop device step is pending) no device
+    /// is cached yet: never start.
+    #[test]
+    fn scheduler_gate_refuses_while_device_step_pending() {
+        assert_eq!(
+            scheduler_start_gate(true, true, false, false),
+            SchedulerStartGate::DeviceNotResolved
+        );
+    }
+
+    /// A replaced computer is restore-only: never start, even with auto-backup on.
+    #[test]
+    fn scheduler_gate_refuses_restore_only_computer() {
+        assert_eq!(
+            scheduler_start_gate(true, true, true, true),
+            SchedulerStartGate::RestoreOnly
+        );
+    }
+
+    /// Locked or signed out in the meantime: no key, no scheduler.
+    #[test]
+    fn scheduler_gate_refuses_when_not_unlocked() {
+        assert_eq!(
+            scheduler_start_gate(true, false, true, false),
+            SchedulerStartGate::NotUnlocked
+        );
+    }
+
+    /// Auto-backup turned off in settings wins over everything else, so the
+    /// subscription is not even checked.
+    #[test]
+    fn scheduler_gate_refuses_when_auto_backup_off() {
+        for unlocked in [false, true] {
+            for resolved in [false, true] {
+                for restore_only in [false, true] {
+                    assert_eq!(
+                        scheduler_start_gate(false, unlocked, resolved, restore_only),
+                        SchedulerStartGate::AutoBackupOff
+                    );
+                }
+            }
+        }
+    }
+
+    /// Exhaustive: only one combination of the four inputs may lead to a start.
+    #[test]
+    fn scheduler_gate_has_exactly_one_passing_combination() {
+        let mut passing = 0;
+        for enabled in [false, true] {
+            for unlocked in [false, true] {
+                for resolved in [false, true] {
+                    for restore_only in [false, true] {
+                        if scheduler_start_gate(enabled, unlocked, resolved, restore_only)
+                            == SchedulerStartGate::CheckSubscription
+                        {
+                            passing += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(passing, 1);
+    }
+
+    /// The device step decides the gate's inputs: only `Proceed` gives a resolved,
+    /// active device; `Retired` resolves the device but is restore-only; the pending
+    /// steps leave the device unresolved, so the scheduler cannot start.
+    #[test]
+    fn device_steps_map_to_the_scheduler_gate() {
+        let gate_for = |step: &DeviceStep| match session_device_for_step(step) {
+            Some((_, restore_only)) => scheduler_start_gate(true, true, true, restore_only),
+            None => scheduler_start_gate(true, true, false, false),
+        };
+        assert_eq!(
+            gate_for(&DeviceStep::Proceed {
+                device: device_row(false),
+            }),
+            SchedulerStartGate::CheckSubscription
+        );
+        assert_eq!(
+            gate_for(&DeviceStep::Retired {
+                device: device_row(true),
+                replaced_by: None,
+            }),
+            SchedulerStartGate::RestoreOnly
+        );
+        for pending in [
+            DeviceStep::RegisterNew,
+            DeviceStep::ChooseNewOrReplace {
+                replaceable: vec![],
+            },
+            DeviceStep::MustReplace {
+                replaceable: vec![],
+            },
+        ] {
+            assert_eq!(gate_for(&pending), SchedulerStartGate::DeviceNotResolved);
+        }
+    }
+
     use api_types::encryption::RecoveryKeyMode;
 
     /// D8: after Lock / Sign out the DEK, derived keys, device id and any pending
@@ -3210,6 +3646,8 @@ mod tests {
         let dek_cache = RwLock::new(Some(dek));
         let derived_keys_cache = RwLock::new(Some(derived));
         let device_id_cache = RwLock::new(Some(uuid::Uuid::now_v7()));
+        // A replaced computer's session: restore-only must not leak into the next one.
+        let restore_only = std::sync::atomic::AtomicBool::new(true);
         let pending_recovery = tokio::sync::Mutex::new(Some(pending(RecoveryKeyMode::Create)));
         let active_backups = ActiveJobs::new();
         let active_restores = ActiveJobs::new();
@@ -3222,6 +3660,7 @@ mod tests {
             dek_cache: &dek_cache,
             derived_keys_cache: &derived_keys_cache,
             device_id_cache: &device_id_cache,
+            restore_only: &restore_only,
             pending_recovery: &pending_recovery,
             active_backups: &active_backups,
             active_restores: &active_restores,
@@ -3232,6 +3671,10 @@ mod tests {
         assert!(dek_cache.read().await.is_none(), "DEK must be dropped");
         assert!(derived_keys_cache.read().await.is_none());
         assert!(device_id_cache.read().await.is_none());
+        assert!(
+            !restore_only.load(std::sync::atomic::Ordering::SeqCst),
+            "restore-only mode is cleared on Lock / Sign out"
+        );
         assert!(pending_recovery.lock().await.is_none());
         assert!(backup_token.is_cancelled(), "running backup told to stop");
         assert!(restore_token.is_cancelled(), "running restore told to stop");
@@ -3316,5 +3759,71 @@ mod tests {
             store_mode_for(RecoveryKeyMode::Replace),
             RecoveryKeyStoreMode::Replace
         );
+    }
+
+    /// Builds a device row for this machine, retired or not, for the DEV-1 tests.
+    /// Built from JSON because this crate has no direct `chrono` dependency.
+    fn device_row(retired: bool) -> GetLocalDeviceByPhysicalIdResponse {
+        let when = "2026-12-01T10:00:00Z";
+        serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::now_v7(),
+            "physical_device_id": "uid",
+            "display_name": "Old",
+            "platform": "macos",
+            "created_at": when,
+            "retired_at": retired.then_some(when),
+            "replaced_by_device_id": retired.then(uuid::Uuid::now_v7),
+        }))
+        .expect("valid device JSON")
+    }
+
+    /// DEV-1: an active machine is cached and can back up; a replaced one is cached
+    /// (so its own backups can be browsed and restored) but restore-only; the
+    /// "choose" steps leave the session alone until the user decides.
+    #[test]
+    fn session_device_for_each_device_step() {
+        let active = device_row(false);
+        assert_eq!(
+            session_device_for_step(&DeviceStep::Proceed {
+                device: active.clone()
+            }),
+            Some((active.id, false))
+        );
+        let retired = device_row(true);
+        assert_eq!(
+            session_device_for_step(&DeviceStep::Retired {
+                device: retired.clone(),
+                replaced_by: None
+            }),
+            Some((retired.id, true))
+        );
+        assert_eq!(session_device_for_step(&DeviceStep::RegisterNew), None);
+        assert_eq!(
+            session_device_for_step(&DeviceStep::MustReplace {
+                replaceable: vec![]
+            }),
+            None
+        );
+        assert_eq!(
+            session_device_for_step(&DeviceStep::ChooseNewOrReplace {
+                replaceable: vec![]
+            }),
+            None
+        );
+    }
+
+    /// DEV-1: in restore-only mode every backup path is refused with the same
+    /// "this computer was replaced" text the server uses, shown to the user as-is.
+    #[test]
+    fn restore_only_refuses_backups_with_the_replaced_message() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        assert!(ensure_can_back_up(&flag).is_ok());
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        match ensure_can_back_up(&flag) {
+            Err(TauriError::UserFacing { message }) => {
+                assert_eq!(message, RETIRED_DEVICE_MESSAGE)
+            }
+            other => panic!("expected a user-facing refusal, got {other:?}"),
+        }
     }
 }

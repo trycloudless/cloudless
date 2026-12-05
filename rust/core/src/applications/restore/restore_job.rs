@@ -24,6 +24,9 @@ use crate::{
     applications::{
         backup::backup_config::decrypt_backup_config,
         restore::{
+            already_restored::{
+                find_restored_local_copy, find_restored_remote_copy, local_keep_both_candidate,
+            },
             env::RestoreEnv,
             restore_file::{restore_file, restore_single_chunk},
             resume::{RegisteredFile, resume_plan},
@@ -68,7 +71,10 @@ enum RemoteRestoreOutcome {
         chunks_completed: u32,
         destination_key: ObjectKey,
     },
-    Skipped,
+    /// Not written: the file is already at `destination_key` (SkipIfExists found
+    /// something there, or a "Keep both" resume found the copy the interrupted
+    /// run wrote).
+    Skipped { destination_key: ObjectKey },
     /// The user cancelled while the file was downloading; nothing was written.
     Cancelled,
 }
@@ -366,6 +372,7 @@ async fn run_restore<E: RestoreEnv + Send + Sync + 'static>(
             destination,
             overwrite_behavior,
             job_id,
+            false,
             cancel,
         )
         .await
@@ -409,6 +416,7 @@ async fn run_resume<E: RestoreEnv + Send + Sync + 'static>(
             &plan.destination,
             &plan.overwrite_behavior,
             job_id,
+            true,
             cancel,
         )
         .await
@@ -639,6 +647,7 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
     destination: &RestoreDestination,
     overwrite_behavior: &OverwriteBehavior,
     job_id: Uuid,
+    resuming: bool,
     cancel: &CancellationToken,
 ) -> AppResult<()> {
     let backup_config = &source.backup_config;
@@ -845,6 +854,7 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
                 &backup_config.source_directory,
                 dek,
                 overwrite_behavior,
+                resuming,
                 cancel,
             )
             .await
@@ -882,7 +892,7 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
                     finish_cancelled(tx, env, job_id, completed_files).await;
                     return Ok(());
                 }
-                Ok(RemoteRestoreOutcome::Skipped) => {
+                Ok(RemoteRestoreOutcome::Skipped { destination_key }) => {
                     record_file_done(
                         env,
                         CompleteRestoreJobFileRequest {
@@ -890,13 +900,7 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
                             restored_size: 0,
                             total_chunks: 0,
                             status: "skipped".to_string(),
-                            destination_path: remote_restore_key(
-                                backup_config.user_id,
-                                &selection.file_path,
-                                &backup_config.source_directory,
-                            )
-                            .map(|key| key.as_str().to_string())
-                            .ok(),
+                            destination_path: Some(destination_key.as_str().to_string()),
                             error_message: None,
                         },
                     )
@@ -935,6 +939,44 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
         let RestoreTarget::Local { base_dest } = &restore_target else {
             unreachable!("configured storage restore handled above");
         };
+
+        // "Keep both" resume: the drop may have landed after the interrupted run
+        // wrote this file but before the server recorded it. If a copy proven to be
+        // this version (size and every chunk hash) is already at the destination,
+        // record it as skipped instead of writing a duplicate `name (n).ext`.
+        if resuming && matches!(overwrite_behavior, OverwriteBehavior::KeepBoth) {
+            let desired = resolve_file_destination(
+                base_dest,
+                &selection.file_path,
+                &backup_config.source_directory,
+                destination,
+                &OverwriteBehavior::Overwrite,
+            );
+            if let Some(existing) =
+                find_restored_local_copy(&desired, &chunks, selection.size).await?
+            {
+                record_file_done(
+                    env,
+                    CompleteRestoreJobFileRequest {
+                        id: job_file_id,
+                        restored_size: 0,
+                        total_chunks: 0,
+                        status: "skipped".to_string(),
+                        destination_path: Some(existing.to_string_lossy().to_string()),
+                        error_message: None,
+                    },
+                )
+                .await?;
+                skipped_files += 1;
+                info!(file_path = %selection.file_path, "Already restored before the interruption, skipped (KeepBoth resume)");
+                let _ = tx
+                    .send(RestoreResult::FileSkipped {
+                        file_path: selection.file_path.clone(),
+                    })
+                    .await;
+                continue;
+            }
+        }
 
         // Determine destination path for this file
         let dest_path = resolve_file_destination(
@@ -1193,14 +1235,32 @@ async fn restore_file_to_configured_storage(
     source_directory: &str,
     dek: &Dek,
     overwrite_behavior: &OverwriteBehavior,
+    resuming: bool,
     cancel: &CancellationToken,
 ) -> AppResult<RemoteRestoreOutcome> {
     let desired_key = remote_restore_key(user_id, &selection.file_path, source_directory)?;
+
+    // "Keep both" resume: a copy the interrupted run already wrote (proven by size
+    // and chunk hashes) is reported as skipped rather than written again under a
+    // new `name (n).ext` key. See `already_restored`.
+    if resuming
+        && matches!(overwrite_behavior, OverwriteBehavior::KeepBoth)
+        && let Some(existing) =
+            find_restored_remote_copy(destination_storage, &desired_key, chunks, selection.size)
+                .await?
+    {
+        return Ok(RemoteRestoreOutcome::Skipped {
+            destination_key: existing,
+        });
+    }
+
     let decision =
         resolve_remote_conflict_key(destination_storage, &desired_key, overwrite_behavior).await?;
 
     let RemoteConflictDecision::Write(destination_key) = decision else {
-        return Ok(RemoteRestoreOutcome::Skipped);
+        return Ok(RemoteRestoreOutcome::Skipped {
+            destination_key: desired_key,
+        });
     };
 
     let encryptor = AesGcmEncryptor::new(dek)?;
@@ -1319,7 +1379,7 @@ async fn resolve_remote_conflict_key(
 }
 
 /// Adds a ` (counter)` suffix before the file extension for keep-both restore.
-fn with_keep_both_suffix(key: &ObjectKey, counter: u32) -> ObjectKey {
+pub(crate) fn with_keep_both_suffix(key: &ObjectKey, counter: u32) -> ObjectKey {
     let raw = key.as_str();
     let (parent, name) = raw.rsplit_once('/').unwrap_or(("", raw));
     let (stem, ext) = name
@@ -1384,6 +1444,7 @@ fn resolve_file_destination(
         OverwriteBehavior::KeepBoth => {
             if dest_path.exists() {
                 // Generate a unique name by appending a counter: file (1).ext, file (2).ext, ...
+                // (same names `already_restored` checks on a "Keep both" resume).
                 let stem = dest_path
                     .file_stem()
                     .unwrap_or_default()
@@ -1397,7 +1458,7 @@ fn resolve_file_destination(
 
                 const MAX_KEEP_BOTH_ATTEMPTS: u32 = 10_000;
                 for counter in 1..=MAX_KEEP_BOTH_ATTEMPTS {
-                    let candidate = parent.join(format!("{stem} ({counter}){ext}"));
+                    let candidate = local_keep_both_candidate(&dest_path, counter);
                     if !candidate.exists() {
                         return candidate;
                     }
@@ -2065,9 +2126,32 @@ mod tests {
         /// filesystem "remote", then restore it with the version size claimed to be
         /// `claimed_size` into a custom destination folder.
         async fn restore_one_file(content: &[u8], claimed_size: i64) -> Outcome {
+            restore_one_file_with(
+                content,
+                claimed_size,
+                &OverwriteBehavior::Overwrite,
+                false,
+                &[],
+            )
+            .await
+        }
+
+        /// Like [`restore_one_file`], with the overwrite behaviour, whether this run
+        /// is a resume, and files already in the destination folder (name, bytes)
+        /// before the restore starts.
+        async fn restore_one_file_with(
+            content: &[u8],
+            claimed_size: i64,
+            overwrite_behavior: &OverwriteBehavior,
+            resuming: bool,
+            preexisting: &[(&str, &[u8])],
+        ) -> Outcome {
             let dek = Dek::generate().expect("dek");
             let storage_dir = tempfile::tempdir().expect("storage dir");
             let dest_dir = tempfile::tempdir().expect("dest dir");
+            for (name, bytes) in preexisting {
+                std::fs::write(dest_dir.path().join(name), bytes).expect("preexisting file");
+            }
             let storage_id = Uuid::now_v7();
             let storage_config = RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
                 root_path: storage_dir.path().to_string_lossy().to_string(),
@@ -2144,8 +2228,9 @@ mod tests {
                 &source,
                 &files,
                 &destination,
-                &OverwriteBehavior::Overwrite,
+                overwrite_behavior,
                 Uuid::now_v7(),
+                resuming,
                 &CancellationToken::new(),
             )
             .await
@@ -2213,6 +2298,127 @@ mod tests {
             assert_eq!(files_done[0].status, "completed");
             let jobs_done = out.apis.jobs_done.lock().expect("lock");
             assert_eq!(jobs_done[0].status, "completed");
+        }
+
+        /// Names of the files in the destination folder, sorted.
+        fn dest_names(out: &Outcome) -> Vec<String> {
+            let dir = out.dest.parent().expect("dest dir");
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .expect("read dest dir")
+                .map(|e| e.expect("entry").file_name().to_string_lossy().to_string())
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// SMALL-1: the network dropped after the interrupted run wrote
+        /// `photo.txt` but before the server recorded it. Resuming with "Keep both"
+        /// must see that the file there is exactly this version and record it as
+        /// skipped, not write a duplicate `photo (1).txt`.
+        #[tokio::test]
+        async fn keep_both_resume_skips_file_already_written() {
+            let out = restore_one_file_with(
+                b"hello world",
+                11,
+                &OverwriteBehavior::KeepBoth,
+                true,
+                &[("photo.txt", b"hello world")],
+            )
+            .await;
+
+            assert_eq!(dest_names(&out), vec!["photo.txt".to_string()]);
+            let files_done = out.apis.files_done.lock().expect("lock");
+            assert_eq!(files_done.len(), 1);
+            assert_eq!(files_done[0].status, "skipped");
+            assert_eq!(
+                files_done[0].destination_path.as_deref(),
+                Some(out.dest.to_string_lossy().as_ref())
+            );
+            assert!(
+                out.events
+                    .iter()
+                    .any(|e| matches!(e, RestoreResult::FileSkipped { .. }))
+            );
+            let jobs_done = out.apis.jobs_done.lock().expect("lock");
+            assert_eq!(jobs_done[0].status, "completed");
+        }
+
+        /// The user's own, different `photo.txt` was there, so the interrupted run
+        /// wrote `photo (1).txt`. Resume finds that copy and leaves both files as
+        /// they are: no `photo (2).txt`, and the user's file is untouched.
+        #[tokio::test]
+        async fn keep_both_resume_finds_copy_next_to_user_file() {
+            let out = restore_one_file_with(
+                b"hello world",
+                11,
+                &OverwriteBehavior::KeepBoth,
+                true,
+                &[
+                    ("photo.txt", b"users file!"),
+                    ("photo (1).txt", b"hello world"),
+                ],
+            )
+            .await;
+
+            assert_eq!(
+                dest_names(&out),
+                vec!["photo (1).txt".to_string(), "photo.txt".to_string()]
+            );
+            assert_eq!(std::fs::read(&out.dest).expect("user file"), b"users file!");
+            let files_done = out.apis.files_done.lock().expect("lock");
+            assert_eq!(files_done[0].status, "skipped");
+            assert!(
+                files_done[0]
+                    .destination_path
+                    .as_deref()
+                    .is_some_and(|p| p.ends_with("photo (1).txt"))
+            );
+        }
+
+        /// A same-sized file with different bytes is not proof: resume keeps both,
+        /// writing `photo (1).txt` and leaving the existing file untouched.
+        #[tokio::test]
+        async fn keep_both_resume_with_different_content_keeps_both() {
+            let out = restore_one_file_with(
+                b"hello world",
+                11,
+                &OverwriteBehavior::KeepBoth,
+                true,
+                &[("photo.txt", b"HELLO WORLD")],
+            )
+            .await;
+
+            assert_eq!(
+                dest_names(&out),
+                vec!["photo (1).txt".to_string(), "photo.txt".to_string()]
+            );
+            assert_eq!(std::fs::read(&out.dest).expect("existing"), b"HELLO WORLD");
+            let copy = out.dest.with_file_name("photo (1).txt");
+            assert_eq!(std::fs::read(copy).expect("restored"), b"hello world");
+            let files_done = out.apis.files_done.lock().expect("lock");
+            assert_eq!(files_done[0].status, "completed");
+        }
+
+        /// A fresh (not resumed) "Keep both" restore is unchanged: even an identical
+        /// file at the destination gets a `photo (1).txt` copy next to it, because
+        /// that is what the user asked for.
+        #[tokio::test]
+        async fn keep_both_fresh_restore_still_keeps_both() {
+            let out = restore_one_file_with(
+                b"hello world",
+                11,
+                &OverwriteBehavior::KeepBoth,
+                false,
+                &[("photo.txt", b"hello world")],
+            )
+            .await;
+
+            assert_eq!(
+                dest_names(&out),
+                vec!["photo (1).txt".to_string(), "photo.txt".to_string()]
+            );
+            let files_done = out.apis.files_done.lock().expect("lock");
+            assert_eq!(files_done[0].status, "completed");
         }
 
         /// How one file of a multi-file test restore is stored.
@@ -2423,6 +2629,7 @@ mod tests {
                     &destination,
                     &overwrite,
                     Uuid::now_v7(),
+                    false,
                     &cancel,
                 )
                 .await;

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT d.retired_at\n            FROM local_devices d\n            WHERE d.user_id = $1\n              AND (d.id = $2\n                   OR d.id = (SELECT bc.local_device_id\n                                FROM backup_config bc\n                               WHERE bc.id = $3 AND bc.user_id = $1))\n            FOR SHARE\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "retired_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "1eb5df8873a0f7de573c5c50c37f858af66f00656fe50642ecc17ad49e61af97"
+}

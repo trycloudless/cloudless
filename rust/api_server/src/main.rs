@@ -48,7 +48,8 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     tracing::info!("Starting CloudLess self-hosted API...");
-    tracing::info!("Connecting to database at {}", config.database_url);
+    // Do not log the database URL: it contains the database password.
+    tracing::info!("Connecting to database...");
 
     let pg_pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(30)
@@ -64,23 +65,13 @@ async fn main() -> anyhow::Result<()> {
 
     // Media storage (S3) for blog image uploads.
     let media_storage: Arc<Box<dyn cloudless_core::ports::storage::StoragePort>> = {
-        let mut aws_cfg = aws_config::defaults(aws_config::BehaviorVersion::v2025_08_07())
-            .region(aws_config::Region::new(config.aws_region.clone()));
-
-        if let (Some(key_id), Some(secret)) =
-            (&config.aws_access_key_id, &config.aws_secret_access_key)
-        {
-            let credentials = aws_sdk_s3::config::Credentials::new(
-                key_id,
-                secret,
-                None,
-                None,
-                "cloudless-api-server",
-            );
-            aws_cfg = aws_cfg.credentials_provider(credentials);
-        }
-
-        let aws_cfg = aws_cfg.load().await;
+        let aws_cfg = api_server::infra::ses::aws_config_loader(
+            &config.aws_region,
+            config.aws_access_key_id.as_deref(),
+            config.aws_secret_access_key.as_deref(),
+        )
+        .load()
+        .await;
         let s3_client = aws_sdk_s3::Client::new(&aws_cfg);
         let adaptor = cloudless_core::adapters::s3_storage_adaptor::S3StorageAdaptor::from_client(
             s3_client,

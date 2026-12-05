@@ -11,7 +11,7 @@ use crate::core::CoreError;
 pub type WebAppResult<T> = Result<T, CoreError>;
 
 /// Formats the full error chain: "message -> cause1 -> cause2 -> ..."
-fn format_error_chain(err: &dyn Error) -> String {
+pub(crate) fn format_error_chain(err: &dyn Error) -> String {
     let mut chain = err.to_string();
     let mut current = err.source();
     while let Some(cause) = current {

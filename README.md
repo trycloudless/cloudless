@@ -91,10 +91,19 @@ JWT_SECRET=dev_secret_change_me
 FRONTEND_BASE_URL=http://localhost:3000
 BILLING_MODE=disabled
 EMAIL_PROVIDER=log
+# Optional: print email bodies (password reset links) to the server log.
+# EMAIL_LOG_BODY=true
 HOST=127.0.0.1
 PORT=9000
 RUST_LOG=debug
 ```
+
+With `EMAIL_PROVIDER=log` no email is sent. The server logs each email's subject and
+length, never the recipient address. To get a password reset link locally, set
+`EMAIL_LOG_BODY=true` (also `1`, `yes`, `on`; anything else, or unset, means off): the
+body is then logged at info level with the recipient address removed. The body contains
+a live reset link, so only turn this on for local development or a setup where you
+trust everyone who can read the logs.
 
 Start the server:
 
@@ -173,9 +182,15 @@ FRONTEND_BASE_URL=https://backup.yourdomain.com
 
 BILLING_MODE=disabled
 
-# "log" prints emails to stdout: no external service needed.
+# "log" sends nothing: no external service needed. Only the subject and length
+# of each email are logged, never the recipient.
 # Set to "resend" and add RESEND_API_KEY to send real emails.
 EMAIL_PROVIDER=log
+
+# With EMAIL_PROVIDER=log, set to true to print email bodies to the server log
+# (recipient address removed). Bodies contain live password reset links: only for
+# trusted setups. Off by default.
+# EMAIL_LOG_BODY=true
 ```
 
 ### Start

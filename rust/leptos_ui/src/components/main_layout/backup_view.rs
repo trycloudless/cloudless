@@ -2,9 +2,10 @@ use super::backup_outcome_panel::{
     BackupOutcomePanel, CancelBackupButton, PanelState, panel_state, start_backup,
 };
 use crate::components::common::{
-    file_basename, format_local_datetime, format_local_datetime_compact, format_local_datetime_sec,
-    tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args,
+    file_basename, format_local_date, format_local_datetime, format_local_datetime_compact,
+    format_local_datetime_sec, tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args,
 };
+use crate::components::device_card::{device_name, folder_device, replaced_on_text};
 use crate::state::*;
 use api_types::backup_config::DecryptedBackupConfigWithRemoteStorage;
 use api_types::backup_job::{
@@ -13,6 +14,7 @@ use api_types::backup_job::{
     display_job_status,
 };
 use api_types::file_filter::is_system_file;
+use api_types::local_device::{DeviceSummary, ListAllDevicesResponse, RETIRED_DEVICE_MESSAGE};
 use api_types::remote_storage::RemoteStorageType;
 use api_types::restore_job::{
     DecryptedRestoreJobDetail, DecryptedRestoreJobDetailResponse, GetRestoreJobDetailRequest,
@@ -208,11 +210,21 @@ pub fn BackupView(#[prop(default = "backups")] initial_tab: &'static str) -> imp
     // of "No folders are being protected yet".
     let load_error: RwSignal<Option<String>> = RwSignal::new(None);
 
+    // The account's computers (DEV-1), to name each folder's computer and mark a
+    // replaced one. Empty when they couldn't be loaded (best effort).
+    let devices: RwSignal<Vec<DeviceSummary>> = RwSignal::new(Vec::new());
+
     // Fetch all backup configs for the user (on unlock and on Retry).
     let load_configs = move || {
         loading.set(true);
         load_error.set(None);
         spawn_local(async move {
+            match tauri_invoke_no_args::<ListAllDevicesResponse>("list_all_devices").await {
+                Ok(resp) => {
+                    let _ = devices.try_set(resp.devices);
+                }
+                Err(e) => leptos::logging::warn!("BackupView: couldn't load the computers: {e}"),
+            }
             let result = tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
                 "list_all_backup_configs",
             )
@@ -268,7 +280,7 @@ pub fn BackupView(#[prop(default = "backups")] initial_tab: &'static str) -> imp
             // Tab content
             {move || match active_tab.get() {
                 "reports" => view! { <ReportsTab configs=configs /> }.into_any(),
-                _ => view! { <BackupsTab configs=configs loading=loading load_error=load_error on_retry=retry_configs session=session /> }.into_any(),
+                _ => view! { <BackupsTab configs=configs devices=devices loading=loading load_error=load_error on_retry=retry_configs session=session /> }.into_any(),
             }}
         </div>
     }
@@ -279,6 +291,8 @@ pub fn BackupView(#[prop(default = "backups")] initial_tab: &'static str) -> imp
 #[component]
 fn BackupsTab(
     configs: RwSignal<Vec<DecryptedBackupConfigWithRemoteStorage>>,
+    /// The account's computers (empty if they couldn't be loaded).
+    devices: RwSignal<Vec<DeviceSummary>>,
     loading: RwSignal<bool>,
     /// Why the config load failed, if it did.
     load_error: RwSignal<Option<String>>,
@@ -347,12 +361,20 @@ fn BackupsTab(
                         .then(b.is_active.cmp(&a.is_active))
                 });
 
+                let device_list = devices.get();
+                let restore_only = session.get().restore_only;
                 view! {
                     <div class="grid grid-cols-1 gap-4">
                         {cfgs.into_iter().map(|cfg| {
                             let is_current_device = cfg.physical_device_id.as_deref() == Some(&physical_device_id);
+                            let device = folder_device(&cfg, &device_list).cloned();
                             view! {
-                                <BackupConfigCard config=cfg is_current_device=is_current_device />
+                                <BackupConfigCard
+                                    config=cfg
+                                    is_current_device=is_current_device
+                                    device=device
+                                    restore_only=restore_only
+                                />
                             }
                         }).collect_view()}
                     </div>
@@ -1346,10 +1368,51 @@ fn storage_type_icon(storage_type: &RemoteStorageType) -> &'static str {
     }
 }
 
+/// What the action area of a folder card in the Backup view shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackupCardAction {
+    /// "Run Now" (this computer, folder on, computer not replaced).
+    RunNow,
+    /// The folder's computer was replaced: restore only (DEV-1).
+    Replaced,
+    /// The folder is paused.
+    Disabled,
+    /// Another computer's folder.
+    NotThisDevice,
+}
+
+/// Picks the folder card's action. A replaced computer never offers "Run Now",
+/// even if a folder still shows as on (the server would refuse the backup), and
+/// says why instead of just "Config disabled".
+fn backup_card_action(
+    is_current_device: bool,
+    is_active: bool,
+    restore_only: bool,
+    device_replaced: bool,
+) -> BackupCardAction {
+    if device_replaced || (is_current_device && restore_only) {
+        BackupCardAction::Replaced
+    } else if !is_active {
+        BackupCardAction::Disabled
+    } else if is_current_device {
+        BackupCardAction::RunNow
+    } else {
+        BackupCardAction::NotThisDevice
+    }
+}
+
+/// Short reason shown on a replaced computer's folder card (the full sentence
+/// is in the restore-only banner).
+const REPLACED_FOLDER_REASON: &str = "Computer replaced \u{2014} restore only";
+
 #[component]
 fn BackupConfigCard(
     config: DecryptedBackupConfigWithRemoteStorage,
     is_current_device: bool,
+    /// The folder's computer, when the device list loaded.
+    device: Option<DeviceSummary>,
+    /// This session's computer was replaced (DEV-1).
+    restore_only: bool,
 ) -> impl IntoView {
     let (backup_progress, set_backup_progress) = use_context::<BackupProgressSignal>().unwrap();
     let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
@@ -1362,10 +1425,31 @@ fn BackupConfigCard(
     let storage_type = format!("{}", config.storage_type);
     let icon = storage_type_icon(&config.storage_type);
     let is_active = config.is_active;
-    let device_label = config
-        .physical_device_id
-        .clone()
-        .unwrap_or_else(|| "Unknown device".to_string());
+    // The computer's name when known; otherwise the start of its machine id, as
+    // before.
+    let device_label = match &device {
+        Some(d) => device_name(d.display_name.as_deref(), &d.platform),
+        None => {
+            let id = config
+                .physical_device_id
+                .clone()
+                .unwrap_or_else(|| "Unknown device".to_string());
+            id.chars().take(12).collect()
+        }
+    };
+    let replaced_on = replaced_on_text(
+        device
+            .as_ref()
+            .and_then(|d| d.retired_at.as_ref())
+            .map(format_local_date)
+            .as_deref(),
+    );
+    let action = backup_card_action(
+        is_current_device,
+        is_active,
+        restore_only,
+        replaced_on.is_some(),
+    );
 
     let on_start = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
@@ -1427,7 +1511,12 @@ fn BackupConfigCard(
                     <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-text-secondary">
                         <span>{format!("Storage: {}", storage_type)}</span>
                         <span class="text-border">"·"</span>
-                        <span>{format!("Device: {}", &device_label[..device_label.len().min(12)])}</span>
+                        <span>{format!("Device: {device_label}")}</span>
+                        {replaced_on.map(|text| view! {
+                            <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium bg-warning-tint text-warning" data-testid="backup-card-replaced">
+                                {text}
+                            </span>
+                        })}
                         <span class="text-border">"·"</span>
                         <span>"Encryption: AES-256-GCM"</span>
                     </div>
@@ -1437,7 +1526,7 @@ fn BackupConfigCard(
             // Actions row
             <div class="mt-4 pt-3 border-t border-elevation-1-border flex items-center justify-between">
                 // Left: Start backup button (current device + active only)
-                {if is_current_device && is_active {
+                {if action == BackupCardAction::RunNow {
                     view! {
                         <div>
                             {move || error.get().map(|e| view! {
@@ -1486,7 +1575,11 @@ fn BackupConfigCard(
                             </form>
                         </div>
                     }.into_any()
-                } else if !is_active {
+                } else if action == BackupCardAction::Replaced {
+                    view! {
+                        <span class="text-xs text-text-secondary italic" title=RETIRED_DEVICE_MESSAGE>{REPLACED_FOLDER_REASON}</span>
+                    }.into_any()
+                } else if action == BackupCardAction::Disabled {
                     view! {
                         <span class="text-xs text-text-secondary italic">"Config disabled"</span>
                     }.into_any()
@@ -2121,6 +2214,21 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DEV-1: a replaced computer's folders never offer "Run Now" and say why;
+    /// everything else keeps its old behaviour.
+    #[test]
+    fn backup_card_action_for_each_case() {
+        use BackupCardAction::*;
+        // (is_current_device, is_active, restore_only, device_replaced)
+        assert_eq!(backup_card_action(true, true, false, false), RunNow);
+        assert_eq!(backup_card_action(true, true, true, false), Replaced);
+        assert_eq!(backup_card_action(true, false, false, true), Replaced);
+        assert_eq!(backup_card_action(false, false, false, true), Replaced);
+        assert_eq!(backup_card_action(true, false, false, false), Disabled);
+        assert_eq!(backup_card_action(false, true, false, false), NotThisDevice);
+        assert_eq!(backup_card_action(false, false, false, false), Disabled);
+    }
 
     /// Run 4 note / UX-COPY-01: a report with a stored engine error leads with a
     /// plain sentence that matches the status; the raw text is only in the

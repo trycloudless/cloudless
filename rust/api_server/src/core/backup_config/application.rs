@@ -26,8 +26,10 @@ pub async fn create<E: BackupConfigEnv + SubscriptionEnv + PaymentEnv>(
 ) -> CoreResult<CreateBackupConfigResponse> {
     let limits = sub_app::get_subscription(&env, user_id).await?.limits;
     let count = env.backup_config_repo().count_for_user(user_id).await?;
+    // 409 with a message (not a bare 403) so every client can show the reason
+    // (DEV-1, decision D4). Folders of a replaced computer don't count.
     if !TierUsage::new(limits, 0, count).can_add_config() {
-        return Err(CoreError::forbidden(
+        return Err(CoreError::conflict(
             "backup config limit reached for your current plan",
         ));
     }
@@ -474,11 +476,18 @@ mod tests {
     #[tokio::test]
     async fn test_create_config_at_limit_is_rejected() {
         // Free tier allows 1 config; 1 already registered → should be rejected.
+        // It is a 409 Conflict carrying the reason (DEV-1, D4), not a bare 403, so
+        // every client can tell the user *why* the folder can't be added.
         let env = make_env(1, free_limits());
         let err = create(env, Uuid::now_v7(), dummy_create_request())
             .await
             .unwrap_err();
-        assert!(matches!(err, CoreError::Forbidden { .. }));
+        match err {
+            CoreError::Conflict { message, .. } => {
+                assert!(message.contains("backup config limit"), "got: {message}")
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
     }
 
     #[tokio::test]

@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT d.id, d.physical_device_id, d.display_name, d.platform, d.created_at,\n                   d.retired_at, d.replaced_by_device_id,\n                   (SELECT MAX(j.completed_at)\n                      FROM backup_jobs j\n                      JOIN backup_config c ON c.id = j.backup_config_id\n                     WHERE c.local_device_id = d.id\n                       AND c.user_id = d.user_id\n                       AND j.status IN ('completed', 'completed_with_errors')\n                   ) AS last_backup_at\n            FROM local_devices d\n            WHERE d.user_id = $1\n            ORDER BY d.created_at DESC\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "physical_device_id",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "display_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "platform",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "created_at",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 5,
+        "name": "retired_at",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 6,
+        "name": "replaced_by_device_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 7,
+        "name": "last_backup_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "15651cbed7ea44de7621bab919f3d4362f68be3db9a73d2770a20400d0f274e9"
+}

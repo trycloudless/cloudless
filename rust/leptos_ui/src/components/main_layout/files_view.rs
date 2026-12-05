@@ -5,6 +5,7 @@ use api_types::{
     backup_config::DecryptedBackupConfigWithRemoteStorage,
     file_filter::{FileTypeGroup, file_type_group, is_system_file},
     gc::GetRetentionSettingsResponse,
+    local_device::{DeviceSummary, ListAllDevicesResponse},
     remote_file_version::{
         BackedUpFile, DEFAULT_PAGE_SIZE, FileVersionSummary, ListBackedUpFilesResponse,
         ListBinVersionsResponse, display_version_status,
@@ -23,6 +24,7 @@ use crate::components::common::{
     abbrev_home_path, format_local_datetime, tauri_invoke, tauri_invoke_no_args,
     tauri_invoke_with_args,
 };
+use crate::components::device_card::{folder_device, folder_device_label, show_folder_in_files};
 use crate::state::*;
 use shared_ui::dialog::ConfirmDialog;
 use shared_ui::display::LoadError;
@@ -727,11 +729,26 @@ fn FileBrowser() -> impl IntoView {
     // True while a bulk move-to-bin operation is in flight; disables all bulk buttons.
     let bulk_op_pending: RwSignal<bool> = RwSignal::new(false);
 
+    // The account's computers (`None` = not loaded / failed).
+    let devices: RwSignal<Option<Vec<DeviceSummary>>> = RwSignal::new(None);
+
     // Fetch all backup configs (on mount, on unlock and on Retry). A failure is kept
     // as `LoadState::Failed` so the grid shows the error, not "No folders".
     let load_configs = move || {
         configs.set(LoadState::Loading);
         spawn_local(async move {
+            // DEV-1: the account's computers, to label other computers' folders and
+            // keep a replaced computer's (paused) folders visible. Best effort: on
+            // failure the folders still load, just without those labels.
+            match tauri_invoke_no_args::<ListAllDevicesResponse>("list_all_devices").await {
+                Ok(resp) => {
+                    let _ = devices.try_set(Some(resp.devices));
+                }
+                Err(e) => {
+                    leptos::logging::warn!("FileBrowser: couldn't load the computers: {e}");
+                    let _ = devices.try_set(None);
+                }
+            }
             let result = tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
                 "list_all_backup_configs",
             )
@@ -1010,6 +1027,7 @@ fn FileBrowser() -> impl IntoView {
                     view! {
                         <ConfigGrid
                             configs=configs
+                            devices=devices
                             session=session
                             on_select_config=on_select_config
                             on_retry=Callback::new(move |_| load_configs())
@@ -1079,6 +1097,8 @@ fn FileBrowser() -> impl IntoView {
 #[component]
 fn ConfigGrid(
     configs: RwSignal<LoadState<Vec<DecryptedBackupConfigWithRemoteStorage>>>,
+    /// The account's computers, for "(replaced)" labels; `None` if unavailable.
+    devices: RwSignal<Option<Vec<DeviceSummary>>>,
     session: ReadSignal<SessionInfo>,
     on_select_config: Callback<DecryptedBackupConfigWithRemoteStorage>,
     /// Reload the configs after a failed load.
@@ -1105,7 +1125,13 @@ fn ConfigGrid(
             }
             LoadState::Ready(list) => list,
         };
-        let mut cfgs: Vec<_> = all.into_iter().filter(|c| c.is_active).collect();
+        let device_list = devices.get();
+        let devices_known = device_list.is_some();
+        let device_list = device_list.unwrap_or_default();
+        let mut cfgs: Vec<_> = all
+            .into_iter()
+            .filter(|c| show_folder_in_files(c, folder_device(c, &device_list), devices_known))
+            .collect();
         if cfgs.is_empty() {
             return view! {
                 <div class="flex flex-col items-center justify-center h-64 gap-3 text-center">
@@ -1131,6 +1157,8 @@ fn ConfigGrid(
             <div class="grid grid-cols-1 md:grid-cols-2 gap-3 p-4">
                 {cfgs.into_iter().map(|cfg| {
                     let is_current = cfg.physical_device_id.as_deref() == Some(physical_device_id.as_str());
+                    // G10: which computer another computer's folder came from.
+                    let device_label = folder_device_label(folder_device(&cfg, &device_list), is_current);
                     let cfg_clone = cfg.clone();
                     let icon = storage_type_icon(&cfg.storage_type);
                     let card_class = if is_current {
@@ -1163,6 +1191,9 @@ fn ConfigGrid(
                                 <div class="text-xs text-text-secondary truncate" title=cfg.source_directory.clone()>
                                     {abbrev_home_path(&cfg.source_directory)}
                                 </div>
+                                {device_label.map(|label| view! {
+                                    <div class="text-xs text-text-secondary truncate" data-testid="config-card-device">{label}</div>
+                                })}
                             </div>
                         </button>
                     }
