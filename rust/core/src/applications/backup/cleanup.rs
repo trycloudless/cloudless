@@ -203,11 +203,12 @@ mod tests {
     use crate::model::base::AppResult;
     use crate::ports::api::{ApiResult, backup_job_api_port::BackupJobApiPort};
     use api_types::backup_job::{
-        AbandonStaleJobsResponse, CompleteBackupJobFileRequest, CompleteBackupJobRequest,
-        CreateBackupJobFileRequest, CreateBackupJobFileResponse, CreateBackupJobRequest,
-        CreateBackupJobResponse, GetBackupJobDetailRequest, GetBackupJobDetailResponse,
-        GetLatestBackupJobResponse, GetResumableBackupJobRequest, GetResumableBackupJobResponse,
-        ListBackupJobsRequest, ListBackupJobsResponse, LogCleanupFilesRequest,
+        AbandonStaleBackupJobsRequest, AbandonStaleJobsResponse, CompleteBackupJobFileRequest,
+        CompleteBackupJobRequest, CreateBackupJobFileRequest, CreateBackupJobFileResponse,
+        CreateBackupJobRequest, CreateBackupJobResponse, GetBackupJobDetailRequest,
+        GetBackupJobDetailResponse, GetLatestBackupJobResponse, GetResumableBackupJobRequest,
+        GetResumableBackupJobResponse, ListBackupJobsRequest, ListBackupJobsResponse,
+        LogCleanupFilesRequest,
     };
     use async_trait::async_trait;
     use chrono::{Duration, Utc};
@@ -297,7 +298,10 @@ mod tests {
             self.logged.lock().unwrap().push(req);
             Ok(())
         }
-        async fn abandon_stale_jobs(&self) -> ApiResult<AbandonStaleJobsResponse> {
+        async fn abandon_stale_jobs(
+            &self,
+            _: AbandonStaleBackupJobsRequest,
+        ) -> ApiResult<AbandonStaleJobsResponse> {
             unimplemented!()
         }
     }
@@ -481,7 +485,10 @@ mod tests {
                     "server down".into(),
                 ))
             }
-            async fn abandon_stale_jobs(&self) -> ApiResult<AbandonStaleJobsResponse> {
+            async fn abandon_stale_jobs(
+                &self,
+                _: AbandonStaleBackupJobsRequest,
+            ) -> ApiResult<AbandonStaleJobsResponse> {
                 unimplemented!()
             }
         }

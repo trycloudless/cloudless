@@ -3868,8 +3868,9 @@ fn assert_restore_completed(
 /// Default API server for the concurrent-jobs test (billing disabled).
 const CONCURRENT_DEFAULT_API: &str = "http://localhost:9097";
 
-/// The concurrent-jobs test needs its own server, started with
-/// `BILLING_MODE=disabled`, because it creates two backup configs for a free user.
+/// The `e2e_concurrent*` tests need their own server, started with
+/// `BILLING_MODE=disabled`, because they create two backup configs (or two devices)
+/// for a free user.
 /// The main server keeps billing enforced for `e2e_tier_gate_enforcement`.
 /// Read from `CONCURRENT_API_BASE_URL`, default `localhost:9097`.
 fn concurrent_api_base_url() -> url::Url {
@@ -4075,4 +4076,250 @@ async fn e2e_concurrent_backup_jobs_share_storage_then_restore_both() {
     restore_both(files_a, files_b).await;
 
     println!("Concurrent backup/restore test PASSED ✓");
+}
+
+/// FIX-1: closing the backup jobs an earlier app run left 'running' is per device.
+///
+/// One user, two computers A and B, one backup config each, and a 'running' job on
+/// each (as if both were backing up right now). When A's app starts and cleans up,
+/// only A's job may be failed; B's backup is live on B and must stay 'running'.
+/// Before the fix the cleanup failed every running job of the user, so B's job
+/// ended up 'failed' ("interrupted when the app closed") while B was still working.
+///
+/// | Step | What | Expected |
+/// |---|---|---|
+/// | 1 | A cleans up | A's job failed with the interrupted message; B's job still running and still resumable |
+/// | 2 | A cleans up again in the same process | Nothing sent, B untouched (once per device per process) |
+/// | 3 | B cleans up | B's job failed |
+/// | 4 | A asks to clean up another user's device | 404 NotFound; that user's running job untouched |
+///
+/// Needs two devices for one fresh user, which the free tier does not allow when
+/// billing is enforced, so it runs against the billing-disabled server like
+/// `e2e_concurrent_backup_jobs_share_storage_then_restore_both` (same `e2e_concurrent`
+/// filter, see that test's doc comment). No S3 needed: storage is a local folder,
+/// and no file is uploaded.
+#[tokio::test]
+#[ignore = "needs an API server with BILLING_MODE=disabled; see doc comment"]
+async fn e2e_concurrent_devices_stale_backup_cleanup_is_per_device() {
+    use api_types::{
+        backup_job::{
+            AbandonStaleBackupJobsRequest, CreateBackupJobRequest, GetBackupJobDetailRequest,
+            GetResumableBackupJobRequest,
+        },
+        error::ApiError,
+    };
+    use cloudless_core::{
+        applications::backup::stale_jobs::{StaleBackupJobCleanup, abandon_stale_backup_jobs_once},
+        ports::api::{ApiClientError, backup_job_api_port::BackupJobApiPort},
+    };
+
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    // ── One user signed in on two computers ──────────────────────────────────
+    let index_a = TempDir::new().expect("index dir A");
+    let index_b = TempDir::new().expect("index dir B");
+    let env_a = AppEnv::new(
+        concurrent_api_base_url(),
+        SqliteLocalIndex::open(&index_a.path().join(".cloudless_index.db"))
+            .await
+            .expect("SQLite index A"),
+    );
+    let env_b = AppEnv::new(
+        concurrent_api_base_url(),
+        SqliteLocalIndex::open(&index_b.path().join(".cloudless_index.db"))
+            .await
+            .expect("SQLite index B"),
+    );
+    let password = "stale-cleanup-test-password!";
+    let email = format!("stale-cleanup-{}@cloudless.test", Uuid::now_v7());
+    user_app::create_user(
+        &env_a,
+        UserCreateRequest {
+            name: "Stale Cleanup Test".to_string(),
+            email: email.clone(),
+            password: password.to_string(),
+        },
+    )
+    .await
+    .expect("User creation failed");
+    for env in [&env_a, &env_b] {
+        user_app::login(
+            env,
+            LoginRequest {
+                email: email.clone(),
+                password: password.to_string(),
+            },
+        )
+        .await
+        .expect("Login failed");
+    }
+    let dek = Dek::generate().expect("DEK generation failed");
+    user_app::update_dek(&env_a, dek.clone(), password, DekKeyType::Password)
+        .await
+        .expect("DEK storage failed");
+    let derived_keys = DerivedKeys::derive(&dek).expect("DerivedKeys derivation failed");
+
+    let mut device_ids = Vec::new();
+    for (env, label) in [(&env_a, "A"), (&env_b, "B")] {
+        let device = config_app::get_or_create_local_device(
+            env,
+            GetOrCreateLocalDeviceRequest {
+                physical_device_id: format!("stale-cleanup-{label}-{}", Uuid::now_v7()),
+                display_name: Some(format!("Computer {label}")),
+                platform: "test".to_string(),
+            },
+        )
+        .await
+        .expect("Device registration failed");
+        device_ids.push(device.id);
+    }
+    let (device_a, device_b) = (device_ids[0], device_ids[1]);
+
+    // One storage, one backup config per computer (each backs up its own folder).
+    let storage_dir = TempDir::new().expect("storage dir");
+    let source_a = TempDir::new().expect("source dir A");
+    let source_b = TempDir::new().expect("source dir B");
+    let storage_id = register_storage(
+        &env_a,
+        &dek,
+        "E2E Stale Cleanup Storage",
+        RemoteStorageType::LocalFilesystem,
+        RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+            root_path: storage_dir.path().to_string_lossy().to_string(),
+        }),
+    )
+    .await;
+    let config_a = create_backup_config_on_storage(
+        &env_a,
+        &derived_keys,
+        device_a,
+        &source_a.path().to_string_lossy(),
+        storage_id,
+        "Computer A folder",
+    )
+    .await;
+    let config_b = create_backup_config_on_storage(
+        &env_b,
+        &derived_keys,
+        device_b,
+        &source_b.path().to_string_lossy(),
+        storage_id,
+        "Computer B folder",
+    )
+    .await;
+
+    // A 'running' job on each computer, as the backup pipeline creates them.
+    let start_job = |env: AppEnv, config_id: Uuid| async move {
+        env.backup_job_api()
+            .create_job(CreateBackupJobRequest {
+                backup_config_id: config_id,
+                started_at: chrono::Utc::now(),
+            })
+            .await
+            .expect("create backup job")
+            .id
+    };
+    let job_a = start_job(env_a.clone(), config_a).await;
+    let job_b = start_job(env_b.clone(), config_b).await;
+
+    // Reads a job's status and error message as stored on the server.
+    let job_state = |env: AppEnv, id: Uuid| async move {
+        let job = env
+            .backup_job_api()
+            .get_job_detail(GetBackupJobDetailRequest { id })
+            .await
+            .expect("get job detail")
+            .job;
+        (job.status, job.error_message)
+    };
+    assert_eq!(job_state(env_a.clone(), job_a).await.0, "running");
+    assert_eq!(job_state(env_b.clone(), job_b).await.0, "running");
+
+    // ── 1. A starts up and closes its leftover jobs ──────────────────────────
+    let cleanup_a = StaleBackupJobCleanup::default();
+    let closed = abandon_stale_backup_jobs_once(env_a.backup_job_api(), &cleanup_a, device_a)
+        .await
+        .expect("A's cleanup succeeds");
+    assert_eq!(closed, Some(1), "exactly A's one running job is closed");
+
+    let (status_a, message_a) = job_state(env_a.clone(), job_a).await;
+    assert_eq!(status_a, "failed", "A's leftover job is failed");
+    assert_eq!(
+        message_a.as_deref(),
+        Some("Backup was interrupted when the app closed")
+    );
+    let (status_b, message_b) = job_state(env_b.clone(), job_b).await;
+    assert_eq!(
+        status_b, "running",
+        "B's backup is live on computer B; A's cleanup must not fail it (got message {message_b:?})"
+    );
+    // B's scheduler and resume still see its job in progress.
+    let resumable_b = env_b
+        .backup_job_api()
+        .get_resumable_job(GetResumableBackupJobRequest {
+            backup_config_id: config_b,
+        })
+        .await
+        .expect("resumable lookup for B");
+    assert_eq!(resumable_b.job.map(|j| j.job.id), Some(job_b));
+
+    // ── 2. Same process, same device again (Lock, unlock): no second cleanup ──
+    let again = abandon_stale_backup_jobs_once(env_a.backup_job_api(), &cleanup_a, device_a)
+        .await
+        .expect("second call is a no-op");
+    assert_eq!(again, None);
+    assert_eq!(job_state(env_b.clone(), job_b).await.0, "running");
+
+    // ── 3. B's own cleanup closes B's job ───────────────────────────────────
+    let cleanup_b = StaleBackupJobCleanup::default();
+    let closed_b = abandon_stale_backup_jobs_once(env_b.backup_job_api(), &cleanup_b, device_b)
+        .await
+        .expect("B's cleanup succeeds");
+    assert_eq!(closed_b, Some(1));
+    assert_eq!(job_state(env_b.clone(), job_b).await.0, "failed");
+
+    // ── 4. Another user's device is refused, and their job is untouched ──────
+    let other_index = TempDir::new().expect("other index dir");
+    let other_storage_dir = TempDir::new().expect("other storage dir");
+    let other_source = TempDir::new().expect("other source dir");
+    let env_other = AppEnv::new(
+        concurrent_api_base_url(),
+        SqliteLocalIndex::open(&other_index.path().join(".cloudless_index.db"))
+            .await
+            .expect("other SQLite index"),
+    );
+    let (other_dek, other_keys, other_device) =
+        setup_e2e_user_dek_and_device(&env_other, "stale_cleanup_other").await;
+    let other_config = register_storage_and_create_backup_config(
+        &env_other,
+        &other_dek,
+        &other_keys,
+        other_device,
+        &other_source.path().to_string_lossy(),
+        "E2E Other User Storage",
+        RemoteStorageType::LocalFilesystem,
+        RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+            root_path: other_storage_dir.path().to_string_lossy().to_string(),
+        }),
+    )
+    .await;
+    let other_job = start_job(env_other.clone(), other_config).await;
+
+    let refused = env_a
+        .backup_job_api()
+        .abandon_stale_jobs(AbandonStaleBackupJobsRequest {
+            device_id: other_device,
+        })
+        .await;
+    assert!(
+        matches!(refused, Err(ApiClientError::Api(ApiError::NotFound { .. }))),
+        "another user's device must be NotFound, got {refused:?}"
+    );
+    assert_eq!(job_state(env_other.clone(), other_job).await.0, "running");
+
+    println!("Per-device stale backup cleanup test PASSED ✓");
 }

@@ -10,9 +10,9 @@ use api_types::{
         UpdateCleanupTypeResponse, UpdateExclusionConfigResponse,
     },
     backup_job::{
-        AbandonStaleJobsResponse, DecryptedBackupJobDetailResponse, GetBackupJobDetailRequest,
-        GetLatestBackupJobResponse, GetResumableBackupJobRequest, GetResumableBackupJobResponse,
-        ListBackupJobsRequest, ListBackupJobsResponse,
+        DecryptedBackupJobDetailResponse, GetBackupJobDetailRequest, GetLatestBackupJobResponse,
+        GetResumableBackupJobRequest, GetResumableBackupJobResponse, ListBackupJobsRequest,
+        ListBackupJobsResponse,
     },
     dashboard::GetDashboardStatsResponse,
     email_verification::{
@@ -233,6 +233,10 @@ pub async fn setup_encryption(
 /// the desktop the device step may still be pending or the computer may turn out to
 /// be a replaced, restore-only one. The scheduler is started by
 /// [`auto_start_scheduler_if_enabled`] once the device has been resolved.
+///
+/// For the same reason it does not close backup jobs left 'running' by an earlier
+/// app run: that is per device, so [`close_stale_backup_jobs`] runs where the device
+/// is resolved.
 #[tauri::command]
 #[tracing::instrument(skip(state, request))]
 pub async fn unlock_encryption(
@@ -253,12 +257,38 @@ pub async fn unlock_encryption(
     *state.dek_cache.write().await = Some(dek);
     *state.derived_keys_cache.write().await = Some(derived_keys);
 
-    // Mark any jobs that were running when the app was last killed as interrupted
-    if let Err(e) = state.env.backup_job_api().abandon_stale_jobs().await {
-        tracing::warn!("Failed to abandon stale backup jobs on unlock: {}", e);
-    }
-
     Ok(())
+}
+
+/// Fails the backup jobs this device left 'running' when the app last closed or
+/// crashed, once per device per app process.
+///
+/// Call it where the current device has just been resolved, BEFORE writing it to
+/// `device_id_cache`: until then no backup (button, tray, scheduler) can start for
+/// it in this process, so every running job of this device is a leftover. Only this
+/// device's jobs are failed; another computer of the same account may be backing up
+/// right now (FIX-1: this used to run at unlock, before the device was known, and
+/// failed every device's running backups).
+///
+/// A failure is logged, never returned: it must not stop the device step or the
+/// app. The leftover jobs then stay 'running' (the scheduler skips their configs)
+/// until the next resolution retries. A server from before the fix answers 404.
+pub(crate) async fn close_stale_backup_jobs(state: &AppState, device_id: uuid::Uuid) {
+    use cloudless_core::applications::backup::stale_jobs::abandon_stale_backup_jobs_once;
+
+    if let Err(e) = abandon_stale_backup_jobs_once(
+        state.env.backup_job_api(),
+        &state.backup_stale_jobs_cleanup,
+        device_id,
+    )
+    .await
+    {
+        tracing::warn!(
+            %device_id,
+            "Couldn't close this device's backup jobs left running by an earlier app run: {}",
+            e
+        );
+    }
 }
 
 /// Whether the auto-backup scheduler may be started right now, before asking the
@@ -403,6 +433,7 @@ pub async fn register_local_device(
     )
     .await?;
 
+    close_stale_backup_jobs(&state, response.id).await;
     *state.device_id_cache.write().await = Some(response.id);
 
     Ok(response)
@@ -451,6 +482,7 @@ pub async fn get_or_create_device(
     )
     .await?;
 
+    close_stale_backup_jobs(&state, response.id).await;
     *state.device_id_cache.write().await = Some(response.id);
     // `get_or_create` hands back a replaced (retired) device unchanged (DEV-1): that
     // machine may restore but not back up, so switch to restore-only.
@@ -775,6 +807,7 @@ pub async fn resolve_desktop_device(
     };
 
     if let Some((device_id, restore_only)) = session_device_for_step(&step) {
+        close_stale_backup_jobs(&state, device_id).await;
         *state.device_id_cache.write().await = Some(device_id);
         set_restore_only(&state, restore_only).await;
         // Only reached with a resolved device; the gate also refuses restore-only.
@@ -810,6 +843,7 @@ pub async fn replace_device(
     )
     .await?;
 
+    close_stale_backup_jobs(&state, response.device.id).await;
     *state.device_id_cache.write().await = Some(response.device.id);
     set_restore_only(&state, false).await;
     // This machine is now the active computer: auto-backup may start.
@@ -842,6 +876,7 @@ pub async fn resolve_mobile_device(
         .await;
 
         if let Ok(device) = lookup {
+            close_stale_backup_jobs(&state, device.id).await;
             *state.device_id_cache.write().await = Some(device.id);
             auto_start_scheduler_if_enabled(&state, &app).await;
             return Ok(DeviceResolutionResult::Resolved {
@@ -882,6 +917,7 @@ pub async fn resolve_mobile_device(
                 .next()
                 .expect("checked len == 1");
 
+            close_stale_backup_jobs(&state, device.id).await;
             *state.device_id_cache.write().await = Some(device.id);
 
             // Auto-select and save to store
@@ -2002,15 +2038,6 @@ pub async fn get_latest_backup_job(
     state: State<'_, AppState>,
 ) -> TauriResult<GetLatestBackupJobResponse> {
     Ok(state.env.backup_job_api().get_latest_job().await?)
-}
-
-#[tauri::command]
-pub async fn abandon_stale_backup_jobs(
-    state: State<'_, AppState>,
-) -> TauriResult<AbandonStaleJobsResponse> {
-    let response = state.env.backup_job_api().abandon_stale_jobs().await?;
-    tracing::info!("Abandoned {} stale backup job(s)", response.count);
-    Ok(response)
 }
 
 #[tauri::command]

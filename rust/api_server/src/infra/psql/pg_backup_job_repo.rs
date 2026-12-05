@@ -1,10 +1,10 @@
 use api_types::backup_job::{
-    AbandonStaleJobsResponse, BackupJobDetail, BackupJobFileSummary, BackupJobSummary,
-    CompleteBackupJobFileRequest, CompleteBackupJobRequest, CreateBackupJobFileRequest,
-    CreateBackupJobFileResponse, CreateBackupJobRequest, CreateBackupJobResponse,
-    GetBackupJobDetailResponse, GetLatestBackupJobResponse, GetResumableBackupJobRequest,
-    GetResumableBackupJobResponse, ListBackupJobsRequest, ListBackupJobsResponse,
-    LogCleanupFilesRequest, ResumableBackupJob,
+    AbandonStaleBackupJobsRequest, AbandonStaleJobsResponse, BackupJobDetail, BackupJobFileSummary,
+    BackupJobSummary, CompleteBackupJobFileRequest, CompleteBackupJobRequest,
+    CreateBackupJobFileRequest, CreateBackupJobFileResponse, CreateBackupJobRequest,
+    CreateBackupJobResponse, GetBackupJobDetailResponse, GetLatestBackupJobResponse,
+    GetResumableBackupJobRequest, GetResumableBackupJobResponse, ListBackupJobsRequest,
+    ListBackupJobsResponse, LogCleanupFilesRequest, ResumableBackupJob,
 };
 use async_trait::async_trait;
 use sqlx::PgPool;
@@ -23,6 +23,41 @@ pub struct PgBackupJobRepo {
 impl PgBackupJobRepo {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// Marks the given jobs 'failed' as interrupted, reusing `complete_job` so the
+    /// totals are computed from the job's files exactly like a normal completion.
+    async fn fail_interrupted_jobs(
+        &self,
+        user_id: Uuid,
+        job_ids: Vec<Uuid>,
+    ) -> CoreResult<AbandonStaleJobsResponse> {
+        let count = u32::try_from(job_ids.len()).unwrap_or(u32::MAX);
+        for job_id in job_ids {
+            self.complete_job(
+                user_id,
+                CompleteBackupJobRequest {
+                    id: job_id,
+                    status: "failed".to_string(),
+                    error_message: Some(INTERRUPTED_BACKUP_MESSAGE.to_string()),
+                },
+            )
+            .await?;
+        }
+        Ok(AbandonStaleJobsResponse { count })
+    }
+}
+
+/// Error message on a backup job failed by the stale-job cleanup.
+const INTERRUPTED_BACKUP_MESSAGE: &str = "Backup was interrupted when the app closed";
+
+/// The device-scoped cleanup only runs for a device the caller owns; anything else
+/// (another user's device, a deleted or made-up id) is NotFound, never "0 jobs".
+fn require_owned_device(owned: bool) -> CoreResult<()> {
+    if owned {
+        Ok(())
+    } else {
+        Err(CoreError::not_found("device not found"))
     }
 }
 
@@ -377,6 +412,8 @@ impl BackupJobRepo for PgBackupJobRepo {
         Ok(GetResumableBackupJobResponse { job })
     }
 
+    /// Legacy, user-wide: fails every 'running' job of the user on all devices. Only
+    /// apps from before the device-scoped endpoint call it (see the port docs).
     async fn abandon_stale_jobs(&self, user_id: Uuid) -> CoreResult<AbandonStaleJobsResponse> {
         // Fetch all jobs stuck in 'running' for this user
         let job_ids = sqlx::query_scalar!(
@@ -387,21 +424,46 @@ impl BackupJobRepo for PgBackupJobRepo {
         .await
         .map_err(map_sqlx_error)?;
 
-        let count = job_ids.len() as u32;
-        for job_id in job_ids {
-            // Reuse complete_job to compute aggregates and set terminal status
-            self.complete_job(
-                user_id,
-                CompleteBackupJobRequest {
-                    id: job_id,
-                    status: "failed".to_string(),
-                    error_message: Some("Backup was interrupted when the app closed".to_string()),
-                },
-            )
-            .await?;
-        }
+        self.fail_interrupted_jobs(user_id, job_ids).await
+    }
 
-        Ok(AbandonStaleJobsResponse { count })
+    /// Fails the 'running' jobs of one device: the jobs of its backup configs. Every
+    /// backup job has a config (NOT NULL FK) and every config a device (NOT NULL), so
+    /// each job belongs to exactly one device and none is left without one.
+    async fn abandon_stale_device_jobs(
+        &self,
+        user_id: Uuid,
+        req: AbandonStaleBackupJobsRequest,
+    ) -> CoreResult<AbandonStaleJobsResponse> {
+        // Refuse another user's (or an unknown) device loudly instead of reporting
+        // "0 jobs": the caller has the wrong device and should find out.
+        let owned = sqlx::query_scalar!(
+            r#"SELECT EXISTS(SELECT 1 FROM local_devices WHERE id = $1 AND user_id = $2) AS "owned!""#,
+            req.device_id,
+            user_id,
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        require_owned_device(owned)?;
+
+        // Both tables are matched on user_id too, so even a mismatched row could
+        // never pull in another user's job.
+        let job_ids = sqlx::query_scalar!(
+            r#"
+            SELECT bj.id
+            FROM backup_jobs bj
+            JOIN backup_config bc ON bc.id = bj.backup_config_id AND bc.user_id = bj.user_id
+            WHERE bj.user_id = $1 AND bc.local_device_id = $2 AND bj.status = 'running'
+            "#,
+            user_id,
+            req.device_id,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+
+        self.fail_interrupted_jobs(user_id, job_ids).await
     }
 
     async fn log_cleanup_files(
@@ -451,5 +513,25 @@ impl BackupJobRepo for PgBackupJobRepo {
         .map_err(map_sqlx_error)?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The caller's own device: the cleanup goes ahead.
+    #[test]
+    fn require_owned_device_ok_for_own_device() {
+        assert!(require_owned_device(true).is_ok());
+    }
+
+    /// Someone else's or an unknown device: NotFound, so a wrong device id is
+    /// reported instead of silently closing nothing.
+    #[test]
+    fn require_owned_device_not_found_otherwise() {
+        let err = require_owned_device(false).expect_err("must fail");
+        assert!(matches!(err, CoreError::NotFound { .. }), "got {err:?}");
+        assert!(err.to_string().contains("device not found"));
     }
 }

@@ -35,6 +35,35 @@ in storage. A full re-backup after DEK rotation avoids this issue.
 **Proper fix:** Change `ON CONFLICT DO NOTHING` to `ON CONFLICT DO UPDATE SET storage_meta = ...`
 so the encryption metadata is always updated to match the latest upload.
 
+## Old Desktop Apps Still Fail Every Device's Running Backup Jobs
+
+**File:** `rust/api_server/src/web/routes/backup_job_route.rs` (`/api/backup_job/abandon_stale`)
+**Severity:** Medium while desktop apps older than the FIX-1 change are in use
+
+Apps released after FIX-1 close only their own device's leftover 'running' backup jobs,
+through `/api/backup_job/abandon_stale_for_device`, once per device per app run. The old
+`/api/backup_job/abandon_stale` endpoint is kept unchanged for apps that predate it, and it
+still fails every 'running' backup job of the user. So when someone unlocks an old app on
+one computer while a backup runs on another, that other backup is marked failed. (Its
+uploaded chunks and finished file versions are kept; the job record ends failed.)
+
+**Why it is kept:** an old app has no other way to close its own leftover jobs. A no-op
+endpoint would leave them 'running' and the scheduler would skip those folders ("backup
+already in progress") until the app is upgraded. Removing it, or making it a no-op, is a
+decision for when old apps are gone.
+
+**Also:** a new app talking to a server without the new endpoint (server-v0.3.0) gets a
+404, logs a warning and carries on; its leftover jobs stay 'running' until the server is
+upgraded. Release the server first.
+
+## Two OS Accounts on One Computer Share a Device
+
+**Severity:** Low
+
+The device id comes from the machine id, so two OS user accounts on one computer signed in
+to the same CloudLess account are one device. Starting the app in one account closes that
+device's 'running' backup jobs, including one the other account's app is running right now.
+
 ---
 
 ## Not Yet Covered by E2E Integration Tests

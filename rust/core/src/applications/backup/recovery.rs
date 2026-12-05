@@ -137,10 +137,10 @@ mod tests {
             UpdateExclusionConfigRequest, UpdateExclusionConfigResponse,
         },
         backup_job::{
-            AbandonStaleJobsResponse, CompleteBackupJobFileRequest, CompleteBackupJobRequest,
-            CreateBackupJobFileRequest, CreateBackupJobFileResponse, CreateBackupJobRequest,
-            CreateBackupJobResponse, GetBackupJobDetailRequest, GetBackupJobDetailResponse,
-            GetLatestBackupJobResponse, GetResumableBackupJobRequest,
+            AbandonStaleBackupJobsRequest, AbandonStaleJobsResponse, CompleteBackupJobFileRequest,
+            CompleteBackupJobRequest, CreateBackupJobFileRequest, CreateBackupJobFileResponse,
+            CreateBackupJobRequest, CreateBackupJobResponse, GetBackupJobDetailRequest,
+            GetBackupJobDetailResponse, GetLatestBackupJobResponse, GetResumableBackupJobRequest,
             GetResumableBackupJobResponse, ListBackupJobsRequest, ListBackupJobsResponse,
             LogCleanupFilesRequest,
         },
@@ -455,7 +455,10 @@ mod tests {
         async fn log_cleanup_files(&self, _: LogCleanupFilesRequest) -> ApiResult<()> {
             unimplemented!()
         }
-        async fn abandon_stale_jobs(&self) -> ApiResult<AbandonStaleJobsResponse> {
+        async fn abandon_stale_jobs(
+            &self,
+            _: AbandonStaleBackupJobsRequest,
+        ) -> ApiResult<AbandonStaleJobsResponse> {
             unimplemented!()
         }
     }

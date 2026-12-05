@@ -61,10 +61,30 @@ pub struct LogCleanupFilesRequest {
     pub files: Vec<CleanupFileEntry>,
 }
 
-/// Returned after marking stale running jobs as interrupted.
+/// Server path of the device-scoped stale-job cleanup.
+///
+/// It is a new path, not the old `api/backup_job/abandon_stale`, on purpose: a
+/// server from before the fix ignores any body on the old path and fails the
+/// running backups of every device of the user. On the new path such a server
+/// answers 404, so a new app never fails another device's backup, whatever server
+/// it talks to.
+pub const ABANDON_STALE_FOR_DEVICE_PATH: &str = "api/backup_job/abandon_stale_for_device";
+
+/// Marks this device's backup jobs still 'running' as 'failed' ("interrupted when
+/// the app closed"). Call once per app run per device, as soon as the device is
+/// known and before any backup can start in this process: a job can only still be
+/// running from a previous process if that process died. Other devices' jobs are
+/// never touched, because they may be running right now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbandonStaleBackupJobsRequest {
+    /// The caller's current device. The server refuses a device the user doesn't own.
+    pub device_id: Uuid,
+}
+
+/// Returned after closing stale running jobs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AbandonStaleJobsResponse {
-    /// Number of jobs that were transitioned to "interrupted".
+    /// Number of jobs moved from 'running' to 'failed'.
     pub count: u32,
 }
 
@@ -259,6 +279,31 @@ mod tests {
         assert_eq!(display_job_status("interrupted"), "Interrupted");
         // Unknown values return "Unknown" rather than leaking internal tokens.
         assert_eq!(display_job_status("some_future_state"), "Unknown");
+    }
+
+    /// The request is sent as `{"device_id": "..."}`; a body without a device must
+    /// not deserialize, so the server can never fall back to "all devices".
+    #[test]
+    fn abandon_stale_request_requires_device_id() {
+        let device_id = Uuid::now_v7();
+        let json =
+            serde_json::to_value(AbandonStaleBackupJobsRequest { device_id }).expect("serialize");
+        assert_eq!(json, serde_json::json!({ "device_id": device_id }));
+        assert!(serde_json::from_str::<AbandonStaleBackupJobsRequest>("{}").is_err());
+    }
+
+    /// The device-scoped cleanup must not reuse the old path, which a server from
+    /// before the fix answers by failing every device's running backups.
+    #[test]
+    fn abandon_stale_for_device_path_differs_from_the_old_path() {
+        assert_eq!(
+            ABANDON_STALE_FOR_DEVICE_PATH,
+            "api/backup_job/abandon_stale_for_device"
+        );
+        assert_ne!(
+            ABANDON_STALE_FOR_DEVICE_PATH,
+            "api/backup_job/abandon_stale"
+        );
     }
 
     #[test]

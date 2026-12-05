@@ -798,7 +798,10 @@ mod tests {
         async fn log_cleanup_files(&self, _: LogCleanupFilesRequest) -> ApiResult<()> {
             unimplemented!()
         }
-        async fn abandon_stale_jobs(&self) -> ApiResult<AbandonStaleJobsResponse> {
+        async fn abandon_stale_jobs(
+            &self,
+            _: AbandonStaleBackupJobsRequest,
+        ) -> ApiResult<AbandonStaleJobsResponse> {
             unimplemented!()
         }
     }

@@ -47,6 +47,11 @@ pub struct AppState {
     /// Set once this process has marked the device's leftover 'running' restore jobs
     /// as interrupted. Doing that again later could flag a restore that is live now.
     pub restore_stale_jobs_abandoned: Arc<AtomicBool>,
+    /// Devices whose backup jobs left 'running' by an earlier app run were already
+    /// failed in this process. Cleaning up again later could fail a backup that is
+    /// live now; see [`close_stale_backup_jobs`](crate::commands::close_stale_backup_jobs).
+    pub backup_stale_jobs_cleanup:
+        Arc<cloudless_core::applications::backup::stale_jobs::StaleBackupJobCleanup>,
     /// Recovery key shown to the user but not yet confirmed. It lives only in memory
     /// and is stored on the server only by `confirm_recovery_key`, after the user has
     /// typed it back correctly. Until then the account's existing key is untouched.

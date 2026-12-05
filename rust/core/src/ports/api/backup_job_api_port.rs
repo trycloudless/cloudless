@@ -1,9 +1,10 @@
 use api_types::backup_job::{
-    AbandonStaleJobsResponse, CompleteBackupJobFileRequest, CompleteBackupJobRequest,
-    CreateBackupJobFileRequest, CreateBackupJobFileResponse, CreateBackupJobRequest,
-    CreateBackupJobResponse, GetBackupJobDetailRequest, GetBackupJobDetailResponse,
-    GetLatestBackupJobResponse, GetResumableBackupJobRequest, GetResumableBackupJobResponse,
-    ListBackupJobsRequest, ListBackupJobsResponse, LogCleanupFilesRequest,
+    AbandonStaleBackupJobsRequest, AbandonStaleJobsResponse, CompleteBackupJobFileRequest,
+    CompleteBackupJobRequest, CreateBackupJobFileRequest, CreateBackupJobFileResponse,
+    CreateBackupJobRequest, CreateBackupJobResponse, GetBackupJobDetailRequest,
+    GetBackupJobDetailResponse, GetLatestBackupJobResponse, GetResumableBackupJobRequest,
+    GetResumableBackupJobResponse, ListBackupJobsRequest, ListBackupJobsResponse,
+    LogCleanupFilesRequest,
 };
 use async_trait::async_trait;
 
@@ -31,5 +32,11 @@ pub trait BackupJobApiPort: Send + Sync {
 
     async fn log_cleanup_files(&self, req: LogCleanupFilesRequest) -> ApiResult<()>;
 
-    async fn abandon_stale_jobs(&self) -> ApiResult<AbandonStaleJobsResponse>;
+    /// Fails this device's backup jobs left 'running' by an earlier app run. Only
+    /// the given device's jobs: another device may be backing up right now. Call it
+    /// once per app run per device, before any backup can start in this process.
+    async fn abandon_stale_jobs(
+        &self,
+        req: AbandonStaleBackupJobsRequest,
+    ) -> ApiResult<AbandonStaleJobsResponse>;
 }
