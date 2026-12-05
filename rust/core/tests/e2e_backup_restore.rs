@@ -48,7 +48,7 @@ use api_types::{
     backup::BackupResult,
     backup_config::BackupExclusionConfig,
     encrypted_dek::DekKeyType,
-    gc::UpdateRetentionSettingsRequest,
+    gc::{GcRunStatus, ListGcRunsRequest, UpdateRetentionSettingsRequest},
     local_device::GetOrCreateLocalDeviceRequest,
     remote_file_version::MoveVersionToBinRequest,
     remote_storage::{
@@ -532,6 +532,62 @@ async fn local_filesystem_backup_config_pipeline() {
         stored_objects > 0,
         "Expected local filesystem storage to contain uploaded chunk objects"
     );
+}
+
+/// A GC run that finds nothing to collect must still end "completed" on the server.
+///
+/// Regression test for runs stuck as "Running" in GC history: `run_gc` used to return
+/// early when collect found no orphaned chunks and never sent the confirm call, which
+/// is what closes the run server-side. A fresh user has no versions or chunks, so
+/// this exercises exactly that path against a real API server. No storage needed.
+#[tokio::test]
+async fn e2e_gc_with_nothing_to_collect_marks_run_completed() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    let index_dir = TempDir::new().expect("Failed to create temp index dir");
+    let local_index = SqliteLocalIndex::open(&index_dir.path().join(".cloudless_index.db"))
+        .await
+        .expect("SQLite index creation failed");
+    let env = AppEnv::new(api_base_url(), local_index);
+    let (dek, _derived_keys, _device_id) =
+        setup_e2e_user_dek_and_device(&env, "gc_nothing_to_collect").await;
+
+    let summary = gc_app::run_gc(&env, &dek)
+        .await
+        .expect("run_gc with nothing to collect should succeed");
+    assert_eq!(
+        summary.versions_deleted, 0,
+        "fresh user has no expired versions"
+    );
+    assert_eq!(
+        summary.chunks_deleted, 0,
+        "fresh user has no orphaned chunks"
+    );
+
+    // The server's history is the source of truth for the run's state.
+    let runs = gc_app::list_gc_runs(&env, ListGcRunsRequest { limit: Some(10) })
+        .await
+        .expect("list_gc_runs failed")
+        .runs;
+    let run = runs
+        .iter()
+        .find(|r| r.id == summary.gc_run_id)
+        .expect("the GC run just started should be in the history");
+    assert_eq!(
+        run.status,
+        GcRunStatus::Completed,
+        "a GC run with nothing to collect must not stay Running"
+    );
+    assert!(
+        run.completed_at.is_some(),
+        "a completed run has a completion time"
+    );
+    assert_eq!(run.chunks_deleted, 0);
+    assert_eq!(run.storage_freed_bytes, 0);
 }
 
 #[tokio::test]

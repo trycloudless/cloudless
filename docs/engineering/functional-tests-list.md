@@ -1,6 +1,6 @@
 # Functional Test Cases
 
-> Last updated: 2026-12-05 (UX-2 run 5: compact dates in job tables, update banner in the page flow, add-folder buttons open the Backups wizard, no unwrap/expect in leptos_ui, CloudLess spelling lint, plain job report errors with technical details, Name required only after touch, restore file count hidden until known; run 4: friendly error text with user-facing Tauri errors, Bin confirmation with Undo and retention note, cleanup confirmation and retention warning, wizard Back/Continue reusing the connected storage and Sign out, one OAuth wait at a time with timeout and cancel, labelled inputs and search fields, `aria-current` navigation, Settings tabs, switch and progress bar roles, visible focus rings, plan name in the checkout modal, skipped files reported apart from restored and one restore at a time, factual security summary; run 3: accessible dialogs on shared `Modal` with a11y-modals e2e, disable/bin/discard/sign-out confirmations, Lock and Sign out clear the session, cancel backup and restore, resumable restore failures, Keep both by default, first-backup choice after setup, storage probe steps, forgot-password errors, plan check errors, UX lints and token contrast; run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
+> Last updated: 2026-12-05 (UX-2 GC fix: a GC run with nothing to collect, or whose storage deletes all fail, is still confirmed and ends completed; a failed confirm is an error; restore-resume integration test counts skipped files; run 5: compact dates in job tables, update banner in the page flow, add-folder buttons open the Backups wizard, no unwrap/expect in leptos_ui, CloudLess spelling lint, plain job report errors with technical details, Name required only after touch, restore file count hidden until known; run 4: friendly error text with user-facing Tauri errors, Bin confirmation with Undo and retention note, cleanup confirmation and retention warning, wizard Back/Continue reusing the connected storage and Sign out, one OAuth wait at a time with timeout and cancel, labelled inputs and search fields, `aria-current` navigation, Settings tabs, switch and progress bar roles, visible focus rings, plan name in the checkout modal, skipped files reported apart from restored and one restore at a time, factual security summary; run 3: accessible dialogs on shared `Modal` with a11y-modals e2e, disable/bin/discard/sign-out confirmations, Lock and Sign out clear the session, cancel backup and restore, resumable restore failures, Keep both by default, first-backup choice after setup, storage probe steps, forgot-password errors, plan check errors, UX lints and token contrast; run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
 > All test suites listed by layer and file. Update this file whenever tests are added or removed.
 
 ---
@@ -53,7 +53,7 @@ This section maps supported product features to the tests that currently protect
 | Auto-backup settings UI | Partial | Settings E2E validates presence; Tauri commands exist for enable, disable, and read |
 | Backup scheduler events | Partial | Scheduler unit tests cover defaults and event serialization |
 | Retention settings | Covered | `settings.e2e.ts`, GC application functions |
-| Garbage collection | Covered | `settings.e2e.ts`, Rust integration GC phase, cleanup unit tests |
+| Garbage collection | Covered | `settings.e2e.ts`, Rust integration GC phase, `e2e_gc_with_nothing_to_collect_marks_run_completed`, GC application unit tests, cleanup unit tests |
 | Subscription tier display | Covered | `settings.e2e.ts`, subscription API type tests |
 | Subscription tier limits | Covered | `e2e_tier_gate_enforcement`, API local device and backup config unit tests, subscription type tests |
 | Checkout, billing portal, and webhooks | Partial | DoDo webhook unit tests and payment application tests; checkout policy gate covered by `get_checkout_policy` unit tests; no Stripe/Dodo checkout or portal E2E |
@@ -270,11 +270,14 @@ A restore that loses the network now ends `Interrupted` (resumable) instead of f
   - restore with the network cut after the first `FileCompleted`: `Failed` reported, no `Completed`; every file on disk is complete and byte-for-byte correct; no `.cloudless.tmp` left
   - resume after the network returns:
     - `find_interrupted_restore` (abandoning stale jobs) finds the job marked `interrupted`, and its pending count equals 4 minus the files recorded before the drop
-    - `resume_restore` reports no failures, and `Completed` counts exactly the pending files
+    - `resume_restore` reports no failures; in `Completed`, restored plus skipped equals the pending files, and skipped equals the files already on disk but not recorded before the drop (one `FileSkipped` event each, all for files that were present)
     - all files match byte for byte and no `.cloudless.tmp` file is left
     - the same job ends up `completed`, and no interrupted job remains
     - a second `resume_restore` of the same job fails with `Failed` (conflict)
   - a restore re-run with `SkipIfExists` skips all 4 files, and the contents still match
+
+### Garbage Collection Run State (`e2e_backup_restore.rs`)
+- **e2e_gc_with_nothing_to_collect_marks_run_completed**: no storage needed; a fresh user runs GC with nothing to collect: `run_gc` succeeds with 0 versions and 0 chunks, and the server's GC history shows that run as `Completed` with a completion time (it used to stay `Running`)
 
 ### Token Expiry (`e2e_backup_restore.rs`)
 - **e2e_token_expiry_backup_and_restore_span_refreshes** (`#[ignore]`; CI starts a second API server with `JWT_ACCESS_TTL_SECS=5` on port 9098 and runs it with `--ignored`): API traffic goes through a `RefreshCountingProxy` that adds 60 ms per client→server read and counts `POST /auth/refresh` requests on the wire; storage is the local filesystem; 6 random files of 5 MiB + 17 bytes
@@ -426,6 +429,15 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 #### Dashboard Application (`rust/core/src/applications/dashboard/application.rs`)
 - **test_get_dashboard_stats_success / failure**: stats fetch happy/sad path
 - **test_get_dashboard_stats_returns_correct_byte_counts**: byte totals match backed-up data
+
+#### GC Application (`rust/core/src/applications/gc/application.rs`)
+- **no_orphans_still_confirms_with_empty_list_to_close_the_run**: nothing to delete from storage, but GC still confirms once with an empty list so the server closes the run
+- **no_orphans_confirm_failure_is_an_error_that_keeps_the_summary**: if that confirm fails, GC returns an error (not a success) naming the run id, the versions deleted and the chunks removed
+- **confirm_failure_keeps_the_error_kind**: a 401 on confirm is still `PermissionDenied`
+- **all_storage_deletes_failing_still_confirms_with_empty_list**: orphans whose storage delete fails are left out, and the run is still confirmed
+- **only_successfully_deleted_chunks_are_confirmed**: with one delete succeeding and one failing, only the deleted chunk is confirmed and the summary shows the server's counts
+- **confirm_failure_after_deletes_reports_chunks_removed**: a failed confirm after storage deletes reports how many chunks were removed
+- **prepend_error_context_keeps_variant_and_adds_context**: the error context helper keeps the variant and source
 
 ### Backup Module
 
