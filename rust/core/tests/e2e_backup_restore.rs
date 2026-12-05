@@ -2251,6 +2251,346 @@ async fn e2e_tier_gate_enforcement() {
     println!("Tier gate enforcement test PASSED ✓");
 }
 
+// ─── Replacement computer (DEV-1) ─────────────────────────────────────────────
+
+/// A free user moves to a new computer: the new one replaces the old one, restores
+/// its files and backs up on its own, while the old one becomes read-only history.
+///
+/// Free tier allows one device and one folder, so before DEV-1 the new computer
+/// could neither register nor back up anything. This walks the whole flow against a
+/// real API server, with two `AppEnv`s (two "machines", each with its own local
+/// index) logged in as the same user. Local filesystem storage, so no S3 needed.
+///
+/// Checks, in order:
+/// 1. Old registers, backs up a folder.
+/// 2. New is refused by `get_or_create` with a 409 that names the device limit.
+/// 3. New replaces Old; replaying the same request returns the same answer.
+/// 4. `list_all` shows Old retired, replaced by New.
+/// 5. New restores Old's folder byte-for-byte (restore across devices = read only).
+/// 6. Old is refused every write with 409: a backup run (job create), a new folder,
+///    re-enabling its paused folder, and a direct file-version create.
+/// 7. New creates its own folder (Old's no longer counts towards the 1-folder limit).
+/// 8. Old's versions are all still there, and GC collects nothing.
+#[tokio::test]
+async fn e2e_replace_device_free_tier_restore() {
+    use api_types::{
+        backup_config::ToggleBackupConfigRequest,
+        error::ApiError,
+        local_device::ReplaceLocalDeviceRequest,
+        remote_file_version::{CreateFileVersionRequest, FileVersionStatus},
+    };
+    use cloudless_core::{model::app_error::AppError, ports::api::ApiClientError};
+
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    // Server's RETIRED_DEVICE_MESSAGE starts with this; matching on it proves the
+    // 409 came from the retired-device guard, not some other conflict.
+    const RETIRED: &str = "This computer was replaced by another computer";
+
+    // ── Two machines, one free user ──────────────────────────────────────────
+    let old_index_dir = TempDir::new().expect("old index dir");
+    let new_index_dir = TempDir::new().expect("new index dir");
+    let env_old = AppEnv::new(
+        api_base_url(),
+        SqliteLocalIndex::open(&old_index_dir.path().join(".cloudless_index.db"))
+            .await
+            .expect("old SQLite index"),
+    );
+    let env_new = AppEnv::new(
+        api_base_url(),
+        SqliteLocalIndex::open(&new_index_dir.path().join(".cloudless_index.db"))
+            .await
+            .expect("new SQLite index"),
+    );
+
+    let password = "replace-device-test-password!";
+    let email = format!("replace-device-{}@cloudless.test", Uuid::now_v7());
+    user_app::create_user(
+        &env_old,
+        UserCreateRequest {
+            name: "Replace Device Test".to_string(),
+            email: email.clone(),
+            password: password.to_string(),
+        },
+    )
+    .await
+    .expect("User creation failed");
+    for env in [&env_old, &env_new] {
+        user_app::login(
+            env,
+            LoginRequest {
+                email: email.clone(),
+                password: password.to_string(),
+            },
+        )
+        .await
+        .expect("Login failed");
+    }
+    let dek = Dek::generate().expect("DEK generation failed");
+    user_app::update_dek(&env_old, dek.clone(), password, DekKeyType::Password)
+        .await
+        .expect("DEK storage failed");
+    let derived_keys = DerivedKeys::derive(&dek).expect("DerivedKeys derivation failed");
+
+    // ── 1. Old registers and backs up a folder ───────────────────────────────
+    let old_device = config_app::get_or_create_local_device(
+        &env_old,
+        GetOrCreateLocalDeviceRequest {
+            physical_device_id: format!("replace-old-{}", Uuid::now_v7()),
+            display_name: Some("Old Computer".to_string()),
+            platform: "test".to_string(),
+        },
+    )
+    .await
+    .expect("Old device registration failed");
+
+    let old_source = TempDir::new().expect("old source dir");
+    let old_source_path = old_source.path().to_string_lossy().to_string();
+    let storage_dir = TempDir::new().expect("storage dir");
+    let original_files = create_test_files(old_source.path());
+    let storage_id = register_storage(
+        &env_old,
+        &dek,
+        "E2E Replace Device Storage",
+        RemoteStorageType::LocalFilesystem,
+        RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+            root_path: storage_dir.path().to_string_lossy().to_string(),
+        }),
+    )
+    .await;
+    let old_config_id = create_backup_config_on_storage(
+        &env_old,
+        &derived_keys,
+        old_device.id,
+        &old_source_path,
+        storage_id,
+        "Old Computer Documents",
+    )
+    .await;
+    assert_backup_config_initial_run(
+        env_old.clone(),
+        dek.clone(),
+        derived_keys.clone(),
+        old_device.id,
+        old_config_id,
+        original_files.len(),
+    )
+    .await;
+
+    // ── 2. New can't register: free plan is full ─────────────────────────────
+    let new_physical_id = format!("replace-new-{}", Uuid::now_v7());
+    let refused = config_app::get_or_create_local_device(
+        &env_new,
+        GetOrCreateLocalDeviceRequest {
+            physical_device_id: new_physical_id.clone(),
+            display_name: Some("New Computer".to_string()),
+            platform: "test".to_string(),
+        },
+    )
+    .await
+    .expect_err("a second device must be refused on the free plan");
+    assert!(
+        matches!(&refused, AppError::Conflict { message, .. } if message.contains("device limit reached")),
+        "Expected 409 with the device-limit message, got: {refused:?}"
+    );
+
+    // ── 3. New replaces Old (and a retry replays the same answer) ────────────
+    let replace_request = ReplaceLocalDeviceRequest {
+        replaced_device_id: old_device.id,
+        physical_device_id: new_physical_id.clone(),
+        display_name: Some("New Computer".to_string()),
+        platform: "test".to_string(),
+    };
+    let replaced = config_app::replace_local_device(&env_new, replace_request.clone())
+        .await
+        .expect("replace should succeed on the free plan");
+    assert_eq!(replaced.replaced_device_id, old_device.id);
+    assert_ne!(
+        replaced.device.id, old_device.id,
+        "namespaces are never merged"
+    );
+    assert_eq!(replaced.device.physical_device_id, new_physical_id);
+    assert!(replaced.device.retired_at.is_none());
+    let new_device_id = replaced.device.id;
+
+    let replay = config_app::replace_local_device(&env_new, replace_request)
+        .await
+        .expect("replaying the same replace must succeed (lost response, retried)");
+    assert_eq!(replay.device.id, new_device_id);
+    assert_eq!(replay.replaced_device_id, old_device.id);
+    assert_eq!(replay.replaced_at, replaced.replaced_at);
+    assert!(!replay.device.was_created, "a replay creates nothing");
+
+    // ── 4. list_all: Old is retired, replaced by New ─────────────────────────
+    let devices = config_app::list_all_devices(&env_new)
+        .await
+        .expect("list_all failed")
+        .devices;
+    let old_summary = devices
+        .iter()
+        .find(|d| d.id == old_device.id)
+        .expect("retired devices stay listed (their history is restorable)");
+    assert_eq!(old_summary.replaced_by_device_id, Some(new_device_id));
+    assert!(old_summary.retired_at.is_some());
+    assert!(
+        old_summary.last_backup_at.is_some(),
+        "Old's last backup time helps the user recognise it"
+    );
+    let new_summary = devices
+        .iter()
+        .find(|d| d.id == new_device_id)
+        .expect("new device listed");
+    assert!(new_summary.retired_at.is_none());
+
+    // ── 5. New restores Old's folder ─────────────────────────────────────────
+    assert_restore_all_matches_originals(
+        &env_new,
+        &dek,
+        &derived_keys,
+        new_device_id,
+        old_config_id,
+        &old_source_path,
+        &original_files,
+    )
+    .await;
+
+    // ── 6. Old is refused every write ────────────────────────────────────────
+    // 6a. A backup run: add a file so there is a candidate and the run gets as far
+    //     as creating the job, which the server refuses.
+    write_file(
+        old_source.path(),
+        "after-replace.txt",
+        b"written after replace",
+    );
+    let results = drain_backup_results(start_backup(
+        env_old.clone(),
+        dek.clone(),
+        derived_keys.clone(),
+        old_device.id,
+        old_config_id,
+        CancellationToken::new(),
+    ))
+    .await;
+    let failure = results
+        .iter()
+        .find_map(|r| match r {
+            BackupResult::Failed { reason, .. } => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("a backup on the retired computer must fail");
+    assert!(
+        failure.contains(RETIRED),
+        "backup failure should say the computer was replaced, got: {failure}"
+    );
+
+    // 6b. A new folder on Old (done before New makes its own, so the folder limit
+    //     can't be what refuses it).
+    let other_source = TempDir::new().expect("other source dir");
+    let config_err = config_app::create_backup_config(
+        &env_old,
+        encrypt_create_config_request(
+            &other_source.path().to_string_lossy(),
+            storage_id,
+            "Old Computer Pictures".to_string(),
+            old_device.id,
+            Default::default(),
+            &BackupExclusionConfig::default(),
+            &derived_keys,
+        )
+        .expect("encrypt config request"),
+    )
+    .await
+    .expect_err("a retired computer can't add folders");
+    assert!(
+        matches!(&config_err, AppError::Conflict { message, .. } if message.contains(RETIRED)),
+        "Expected 409 retired-device error, got: {config_err:?}"
+    );
+
+    // 6c. Re-enabling Old's folder (replace paused it).
+    let toggle_err = config_app::toggle_backup_config(
+        &env_old,
+        ToggleBackupConfigRequest {
+            id: old_config_id,
+            is_active: true,
+        },
+    )
+    .await
+    .expect_err("a retired computer's folders can't be re-enabled");
+    assert!(
+        matches!(&toggle_err, AppError::Conflict { message, .. } if message.contains(RETIRED)),
+        "Expected 409 retired-device error, got: {toggle_err:?}"
+    );
+
+    // 6d. A file version created directly, bypassing the backup job.
+    let mut name_bytes = vec![0_u8; 32];
+    rand::rng().fill_bytes(&mut name_bytes);
+    let version_err = env_old
+        .remote_file_version_api()
+        .create(CreateFileVersionRequest {
+            backup_config_id: old_config_id,
+            device_id: old_device.id,
+            storage_id,
+            size: 1,
+            status: FileVersionStatus::Uploading,
+            local_file_updated_at: chrono::Utc::now(),
+            base_version: None,
+            idempotency_key: Uuid::now_v7(),
+            encrypted_name: name_bytes.clone(),
+            name_nonce: vec![0_u8; 12],
+            name_blind_index: name_bytes,
+        })
+        .await
+        .expect_err("a retired computer can't create file versions");
+    assert!(
+        matches!(&version_err, ApiClientError::Api(ApiError::Conflict { message }) if message.contains(RETIRED)),
+        "Expected 409 retired-device error, got: {version_err:?}"
+    );
+
+    // ── 7. New backs up on its own ───────────────────────────────────────────
+    let new_source = TempDir::new().expect("new source dir");
+    let new_files = create_test_files(new_source.path());
+    let new_config_id = create_backup_config_on_storage(
+        &env_new,
+        &derived_keys,
+        new_device_id,
+        &new_source.path().to_string_lossy(),
+        storage_id,
+        "New Computer Documents",
+    )
+    .await;
+    assert_backup_config_initial_run(
+        env_new.clone(),
+        dek.clone(),
+        derived_keys.clone(),
+        new_device_id,
+        new_config_id,
+        new_files.len(),
+    )
+    .await;
+
+    // ── 8. Old's history is intact; GC deletes nothing ───────────────────────
+    let old_files = list_backed_up_files(&env_new, old_config_id, None, 50, &derived_keys)
+        .await
+        .expect("list Old's files")
+        .files;
+    assert_eq!(
+        old_files.len(),
+        original_files.len(),
+        "Old's backed-up files must all survive the replace"
+    );
+
+    let summary = gc_app::run_gc(&env_new, &dek).await.expect("run_gc failed");
+    assert_eq!(
+        summary.versions_deleted, 0,
+        "GC must not touch Old's versions"
+    );
+    assert_eq!(summary.chunks_deleted, 0, "GC must not touch Old's chunks");
+}
+
 // ─── Large-File Integration Test (nightly) ───────────────────────────────────
 
 /// Default size of the large test file: 1 GiB plus a 123-byte tail, so the last

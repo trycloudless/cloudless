@@ -1,6 +1,6 @@
 # Functional Test Cases
 
-> Last updated: 2026-12-05 (DEP-1: SFTP backup pipeline now also restores and compares every file; SFTP adaptor tests for OpenSSH host-key fingerprints and private key formats; UX-2 GC fix: a GC run with nothing to collect, or whose storage deletes all fail, is still confirmed and ends completed; a failed confirm is an error; restore-resume integration test counts skipped files; run 5: compact dates in job tables, update banner in the page flow, add-folder buttons open the Backups wizard, no unwrap/expect in leptos_ui, CloudLess spelling lint, plain job report errors with technical details, Name required only after touch, restore file count hidden until known; run 4: friendly error text with user-facing Tauri errors, Bin confirmation with Undo and retention note, cleanup confirmation and retention warning, wizard Back/Continue reusing the connected storage and Sign out, one OAuth wait at a time with timeout and cancel, labelled inputs and search fields, `aria-current` navigation, Settings tabs, switch and progress bar roles, visible focus rings, plan name in the checkout modal, skipped files reported apart from restored and one restore at a time, factual security summary; run 3: accessible dialogs on shared `Modal` with a11y-modals e2e, disable/bin/discard/sign-out confirmations, Lock and Sign out clear the session, cancel backup and restore, resumable restore failures, Keep both by default, first-backup choice after setup, storage probe steps, forgot-password errors, plan check errors, UX lints and token contrast; run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
+> Last updated: 2026-12-05 (DEV-1 run 1: replacing a computer: `e2e_replace_device_free_tier_restore`, device and folder limits now 409 Conflict with a message instead of 403, `decide_device_step` table, replace HTTP adapter error mapping, replace application and api_types tests; DEP-1: SFTP backup pipeline now also restores and compares every file; SFTP adaptor tests for OpenSSH host-key fingerprints and private key formats; UX-2 GC fix: a GC run with nothing to collect, or whose storage deletes all fail, is still confirmed and ends completed; a failed confirm is an error; restore-resume integration test counts skipped files; run 5: compact dates in job tables, update banner in the page flow, add-folder buttons open the Backups wizard, no unwrap/expect in leptos_ui, CloudLess spelling lint, plain job report errors with technical details, Name required only after touch, restore file count hidden until known; run 4: friendly error text with user-facing Tauri errors, Bin confirmation with Undo and retention note, cleanup confirmation and retention warning, wizard Back/Continue reusing the connected storage and Sign out, one OAuth wait at a time with timeout and cancel, labelled inputs and search fields, `aria-current` navigation, Settings tabs, switch and progress bar roles, visible focus rings, plan name in the checkout modal, skipped files reported apart from restored and one restore at a time, factual security summary; run 3: accessible dialogs on shared `Modal` with a11y-modals e2e, disable/bin/discard/sign-out confirmations, Lock and Sign out clear the session, cancel backup and restore, resumable restore failures, Keep both by default, first-backup choice after setup, storage probe steps, forgot-password errors, plan check errors, UX lints and token contrast; run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
 > All test suites listed by layer and file. Update this file whenever tests are added or removed.
 
 ---
@@ -18,6 +18,7 @@ This section maps supported product features to the tests that currently protect
 | Recovery key creation and recovery unlock | Covered (create/confirm); recovery unlock still Partial | Wizard E2E creates and confirms the key by retyping (stored only after confirmation); Settings E2E covers Replace confirmation, mismatch rejection and cancel; core `store_recovery_key`/`confirm_recovery_secret` and Tauri pending-key tests; recovery unlock covered by core tests only |
 | Encryption password change | Partial | Settings E2E opens dialog; user application tests cover password rotation behavior |
 | Device registration and device limits | Covered | signup wizard E2E, local storage wizard E2E, `e2e_tier_gate_enforcement`, local device unit tests |
+| Replacing a computer (retire old device, restore on the new one) | Partial (core and server; desktop UI in DEV-1 run 2) | `e2e_replace_device_free_tier_restore`, `decide_device_step` unit tests, replace application and HTTP adapter unit tests |
 | Mobile device resolution and confirmation | Not covered | Tauri commands exist; no automated tests listed |
 | Remote storage registration | Covered | signup wizard E2E, config application tests |
 | AWS S3 storage | Covered | full Rust backup and restore integration flow uses S3 when configured; S3 connection is exposed through Tauri |
@@ -305,10 +306,21 @@ CI starts an `atmoz/sftp` container on 127.0.0.1:2223 (ed25519 client key) and s
 ### Subscription Tier Enforcement (`e2e_backup_restore.rs`)
 - **e2e_tier_gate_enforcement**: validates server-side Free tier limits end to end:
   - registering the first device succeeds
-  - registering a second distinct device returns PermissionDenied / HTTP 403
+  - registering a second distinct device returns Conflict / HTTP 409 with the "device limit reached" message (was a message-less 403 before DEV-1)
   - re-registering the same physical device succeeds and bypasses the limit
   - creating the first backup config succeeds
-  - creating a second backup config returns PermissionDenied / HTTP 403
+  - creating a second backup config returns Conflict / HTTP 409 with the "backup config limit reached" message
+
+### Replacing a Computer (`e2e_backup_restore.rs`)
+- **e2e_replace_device_free_tier_restore**: no S3 needed (local filesystem storage); one free user on two machines (two `AppEnv`s, each with its own local index):
+  - Old registers and backs up 5 files
+  - New's `get_or_create` is refused with Conflict / 409 naming the device limit
+  - New replaces Old; replaying the same replace returns the same device and `replaced_at` with `was_created = false`
+  - `list_all` still lists Old, retired, `replaced_by_device_id` = New, with a `last_backup_at`
+  - New restores Old's folder: 0 missing chunks, every file byte-for-byte
+  - Old is refused every write with Conflict / 409 and the "This computer was replaced" message: a backup run (job create), a new folder, re-enabling its paused folder, a direct file-version create
+  - New creates and backs up its own folder (Old's no longer counts towards the 1-folder limit)
+  - Old's files are all still listed, and GC deletes 0 versions and 0 chunks
 
 ---
 
@@ -363,6 +375,12 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 
 - **clear_tokens_clears_every_shared_clone**: Sign out clears the tokens in every clone of the HTTP client
 
+#### HTTP Local Device API (`rust/core/src/adapters/api/http_local_device_api.rs`)
+- **empty_404_from_old_server_means_replace_unsupported**: an empty 404 (a server without `/api/local_device/replace`) becomes a Validation error saying the server needs updating
+- **json_not_found_is_passed_through**: a JSON `NotFound { resource: "device" }` stays NotFound
+- **json_conflict_keeps_its_message**: a 409 keeps its message for the UI
+- **non_json_502_is_not_reported_as_unsupported**: a non-404 failure without a JSON body is not mistaken for an old server
+
 #### Transient Retry (`rust/core/src/adapters/transient_retry.rs`)
 - **backoff_doubles_then_caps**: delay doubles per retry and is capped at `max_delay`
 - **backoff_applies_and_clamps_jitter**: full jitter scales the delay; out-of-range jitter clamped
@@ -395,6 +413,15 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **test_list_devices_by_platform_success / failure**: platform-filtered device list
 - **test_list_all_devices_success / failure**: all devices for user
 - **test_toggle_backup_config_success / failure**: enable/disable config
+- **test_replace_local_device_success**: replace returns the new device and the replaced device id
+- **test_replace_local_device_conflict_is_typed**: a server 409 (e.g. cooldown) reaches the UI as `AppError::Conflict` with its message
+- **decide_known_active_machine_proceeds**: this machine's active device: carry on
+- **decide_known_retired_machine_is_retired**: this machine was replaced: restore only, with who replaced it and when
+- **decide_unknown_machine_on_empty_account_registers**: no devices yet: register
+- **decide_unknown_machine_with_room_offers_choice**: room for another device: choose "new computer" or "replaces X"
+- **decide_unknown_machine_when_full_must_replace**: plan full: must replace to back up
+- **decide_ignores_retired_devices**: retired devices neither count towards the limit nor are offered for replacement
+- **decide_unlimited_plan_never_forces_replace**: unlimited (self-hosted) never forces a replace
 - **test_validate_cleanup_days_bounds**: delete-after days must be 1 to 3650
 - **test_validate_cleanup_type_no_cleanup_is_always_ok**: NoCleanup needs no days check
 - **test_create_backup_config_rejects_invalid_cleanup_days_before_api**: an out-of-range value is rejected before the server is called
@@ -644,7 +671,7 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 
 #### Backup Config API Application (`rust/api_server/src/core/backup_config/application.rs`)
 - **test_create_config_under_limit**: user can create a config below tier limit
-- **test_create_config_at_limit_is_rejected**: tier config limit is enforced
+- **test_create_config_at_limit_is_rejected**: tier config limit is enforced with a Conflict (409) carrying a message
 - **test_create_config_pro_tier_no_limit**: Pro tier can create additional configs
 
 #### Local Device API Application (`rust/api_server/src/core/local_device/application.rs`)
@@ -655,6 +682,14 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **test_get_or_create_new_device_under_limit**: get-or-create can create a new device below limit
 - **test_get_or_create_new_device_at_limit_is_rejected**: get-or-create rejects new devices at tier limit
 - **test_get_or_create_pro_tier_no_limit**: Pro tier get-or-create allows additional devices
+- (the at-limit tests above now expect Conflict / 409 with the "device limit reached" message)
+- **test_get_or_create_returns_retired_device_unchanged**: a retired machine gets its device back with the retirement fields, so the app can switch to restore-only
+- **test_replace_succeeds_on_free_plan_at_device_limit**: replacing works even when the plan is full
+- **test_replace_on_capped_plan_passes_30_day_cooldown_window**: on a capped plan the repo gets a 30-day cooldown window
+- **test_replace_on_unlimited_plan_has_no_cooldown**: unlimited plans have no cooldown
+- **test_replace_inside_cooldown_is_conflict_with_next_date**: a replace inside the cooldown is a Conflict naming the date it is allowed again
+- **test_replace_device_of_another_user_is_not_found**: another user's device is NotFound
+- **test_replace_without_physical_device_id_is_rejected_before_repo**: an empty machine id is a validation error and never reaches the repo
 
 #### Restore Job Repository (`rust/api_server/src/infra/psql/pg_restore_job_repo.rs`)
 - **require_affected_ok_when_a_row_matched**: a write that matched a row succeeds
@@ -922,6 +957,12 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **validate_cleanup_days_accepts_bounds_and_rejects_outside**: 1 and 3650 pass; 0 and 3651 fail
 - **cleanup_days_error_message_is_user_facing**: the error reads "Delete-after days must be between 1 and 3650"
 - **cleanup_type_validate_only_checks_days_when_enabled**: NoCleanup always passes
+
+#### Local Device Types (`rust/api_types/src/local_device.rs`, `security_event.rs`)
+- **device_json_from_older_server_defaults_retirement_fields_to_none**: a device from an older server parses with no retirement fields
+- **get_or_create_json_from_older_server_parses**: an older get-or-create response still parses
+- **replace_request_round_trips**: the replace request serializes and parses back unchanged
+- **event_type_strings_round_trip** (`security_event.rs`): every security event type, including `replace_device`, round-trips through its string
 
 #### Restorable Versions (`rust/api_types/src/remote_file_version.rs`)
 - **newest_first_input_returns_highest_version**: the latest version is picked by number, not list order
