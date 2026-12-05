@@ -31,6 +31,39 @@ async function closeModal(): Promise<void> {
   }
 }
 
+/** Multipliers for the units `format_bytes` (shared_ui) produces. */
+const BYTE_UNITS: Record<string, number> = { B: 1, KB: 1024, MB: 1024 ** 2, GB: 1024 ** 3 };
+
+/**
+ * Parses a size as rendered by `format_bytes` ("512 B", "64.1 KB", "1.25 GB")
+ * into bytes. Returns null for anything else ("--", empty, unknown unit), so a
+ * missing or malformed value fails the caller instead of passing silently.
+ */
+function parseFormattedBytes(text: string): number | null {
+  const m = text.trim().match(/^(\d+(?:\.\d+)?)\s*(B|KB|MB|GB)$/);
+  if (!m) return null;
+  return parseFloat(m[1]) * BYTE_UNITS[m[2]];
+}
+
+/**
+ * Reads the value of one Security-tab metric row: the span that directly
+ * follows the span whose text is exactly `label`. Fails if the row is missing
+ * or its value is not a byte size.
+ */
+async function metricBytes(label: string): Promise<number> {
+  const value = await $(
+    `//span[normalize-space()='${label}']/following-sibling::span[1]`
+  );
+  await value.waitForExist({
+    timeout: 10000,
+    timeoutMsg: `Metric row "${label}" not found`,
+  });
+  const text = await value.getText();
+  const bytes = parseFormattedBytes(text);
+  assert.notEqual(bytes, null, `${label} value is not a byte size: "${text}"`);
+  return bytes as number;
+}
+
 describe("Settings", () => {
   before(async () => {
     await navigateTo("Settings");
@@ -115,13 +148,15 @@ describe("Settings", () => {
         { timeout: 10000, timeoutMsg: "Security metrics section not found" }
       );
 
-      const bodyText = await $("body").getText();
       // Both size metrics must show a real value — "0 B" for either means the
-      // consistency invariant is violated.
-      const originalZero = bodyText.match(/Original data[\s\S]*?0\s*B/);
-      const storageZero = bodyText.match(/Storage used[\s\S]*?0\s*B/);
-      expect(originalZero).toBeNull();
-      expect(storageZero).toBeNull();
+      // consistency invariant is violated. Read each metric's own value cell
+      // (the span next to its label) rather than searching the whole page
+      // text: a page-wide regex once matched a runner hostname ending in
+      // "...0B" while both metrics showed 64.1 KB.
+      for (const label of ["Original data", "Storage used"]) {
+        const bytes = await metricBytes(label);
+        assert.ok(bytes > 0, `${label} must be non-zero, got ${bytes} bytes`);
+      }
     });
 
     it("should mask device IDs (not show full UUIDs in primary view)", async () => {
