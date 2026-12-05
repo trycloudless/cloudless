@@ -108,21 +108,149 @@ impl EmailPort for SesEmailAdapter {
     }
 }
 
-/// Log-based email adapter for local development.
-/// Logs the email details instead of actually sending.
-#[derive(Clone)]
-pub struct LogEmailAdapter;
+/// Name of the env setting that opts in to logging email bodies with the log adapter.
+pub const EMAIL_LOG_BODY_ENV: &str = "EMAIL_LOG_BODY";
+
+/// Placeholder written in place of the recipient address wherever it appears.
+const REDACTED_ADDRESS: &str = "[redacted-email]";
+
+/// Parse the `EMAIL_LOG_BODY` setting.
+///
+/// Only an explicit "on" value (`1`, `true`, `yes`, `on`, any case, surrounding
+/// whitespace ignored) turns body logging on. Unset, empty and unrecognised values
+/// mean off: the body carries live password reset links, so a typo must never turn
+/// it on by accident.
+pub fn email_log_body_enabled(raw: Option<&str>) -> bool {
+    match raw {
+        Some(value) => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        None => false,
+    }
+}
+
+/// Percent-encode `input`, leaving the bytes for which `keep` is true as they are.
+/// Used to build the encoded forms an address can take inside a link.
+fn percent_encode_with(input: &str, keep: impl Fn(u8) -> bool) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for byte in input.bytes() {
+        if keep(byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// HTML-escape `input` the way Tera's autoescape does (`& < > " ' /`), so an address
+/// rendered into a template is still recognised.
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            '/' => out.push_str("&#x2F;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Replace every ASCII-case-insensitive occurrence of `needle` in `haystack`.
+///
+/// ASCII lowercasing never changes byte lengths or touches non-ASCII bytes, so
+/// match offsets found in the lowercased copy are valid in the original.
+fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_string();
+    }
+    let lower_haystack = haystack.to_ascii_lowercase();
+    let lower_needle = needle.to_ascii_lowercase();
+    let mut out = String::with_capacity(haystack.len());
+    let mut last = 0;
+    for (start, _) in lower_haystack.match_indices(&lower_needle) {
+        out.push_str(&haystack[last..start]);
+        out.push_str(replacement);
+        last = start + needle.len();
+    }
+    out.push_str(&haystack[last..]);
+    out
+}
+
+/// Remove the recipient address from `text`: the plain address, its HTML-escaped form,
+/// and its percent-encoded forms (strict RFC 3986, and `encodeURIComponent`-style),
+/// all matched ignoring ASCII case so `%40` and `%40`/`%2b`/`%2B` variants are covered.
+pub fn redact_address(text: &str, address: &str) -> String {
+    let address = address.trim();
+    if address.is_empty() {
+        return text.to_string();
+    }
+    let unreserved = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~');
+    let uri_component = |b: u8| unreserved(b) || matches!(b, b'!' | b'\'' | b'(' | b')' | b'*');
+    let mut variants = vec![
+        address.to_string(),
+        html_escape(address),
+        percent_encode_with(address, unreserved),
+        percent_encode_with(address, uri_component),
+    ];
+    // Longest first, so a longer encoded form is not partly consumed by a shorter one.
+    variants.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    variants.dedup();
+    variants.iter().fold(text.to_string(), |acc, variant| {
+        replace_ascii_case_insensitive(&acc, variant, REDACTED_ADDRESS)
+    })
+}
+
+/// Log-based email adapter for local development (`EMAIL_PROVIDER=log`).
+///
+/// Nothing is sent. The recipient address is never logged, at any level. By default
+/// only the redacted subject and the body length are logged; the body itself (which
+/// holds live password reset links) is logged only when `EMAIL_LOG_BODY` is turned
+/// on, and even then with the recipient address redacted.
+#[derive(Clone, Debug, Default)]
+pub struct LogEmailAdapter {
+    log_body: bool,
+}
+
+impl LogEmailAdapter {
+    /// Create the adapter; `log_body` comes from [`email_log_body_enabled`].
+    pub fn new(log_body: bool) -> Self {
+        Self { log_body }
+    }
+
+    /// Build the lines this adapter logs for one email: a summary line, and the body
+    /// only when body logging is on. Kept pure so the tests can check exactly what
+    /// would be written to the log.
+    fn log_lines(&self, to: &str, subject: &str, body_html: &str) -> (String, Option<String>) {
+        let summary = format!(
+            "EMAIL [dev mode] subject={}, body_length={}, body_logged={}",
+            redact_address(subject, to),
+            body_html.len(),
+            self.log_body
+        );
+        let body = self
+            .log_body
+            .then(|| format!("EMAIL body:\n{}", redact_address(body_html, to)));
+        (summary, body)
+    }
+}
 
 #[async_trait]
 impl EmailPort for LogEmailAdapter {
     async fn send_email(&self, to: &str, subject: &str, body_html: &str) -> CoreResult<()> {
-        tracing::info!(
-            "EMAIL [dev mode] to={}, subject={}, body_length={}",
-            to,
-            subject,
-            body_html.len()
-        );
-        tracing::debug!("EMAIL body:\n{}", body_html);
+        let (summary, body) = self.log_lines(to, subject, body_html);
+        tracing::info!("{}", summary);
+        if let Some(body) = body {
+            // Explicit opt-in, so log at info: the self-hosted compose runs with
+            // RUST_LOG=info and must be able to show it.
+            tracing::info!("{}", body);
+        }
         Ok(())
     }
 }
@@ -160,8 +288,22 @@ impl EmailAdapter {
                 ))
             }
             _ => {
-                tracing::info!("Using log email adapter (no real emails sent)");
-                Self::Log(LogEmailAdapter)
+                let log_body = email_log_body_enabled(config.email_log_body.as_deref());
+                if log_body {
+                    tracing::warn!(
+                        "Using log email adapter (no real emails sent). {}=on: email bodies, \
+                         including live password reset links, are written to the log. \
+                         Use only for local or trusted setups.",
+                        EMAIL_LOG_BODY_ENV
+                    );
+                } else {
+                    tracing::info!(
+                        "Using log email adapter (no real emails sent; bodies not logged, \
+                         set {}=true to log them)",
+                        EMAIL_LOG_BODY_ENV
+                    );
+                }
+                Self::Log(LogEmailAdapter::new(log_body))
             }
         }
     }
@@ -264,5 +406,122 @@ mod tests {
         .await;
 
         assert_eq!(probe.await.expect("probe task"), Some(TLS_HANDSHAKE_RECORD));
+    }
+}
+
+#[cfg(test)]
+mod log_email_adapter_tests {
+    //! The log adapter is what local and self-hosted installs use by default. These
+    //! tests pin down two promises: the recipient address never reaches the log, and
+    //! the body (with its live reset link) is logged only after an explicit opt-in.
+
+    use super::*;
+
+    const TO: &str = "Jane.Doe+backup@Example.com";
+
+    /// A reset email whose subject and body mention the recipient in every form a
+    /// template could produce: plain, different case, HTML-escaped and URL-encoded.
+    fn sample_email() -> (&'static str, String) {
+        let subject = "Reset the password for Jane.Doe+backup@Example.com";
+        let body = format!(
+            "<p>Hi jane.doe+backup@example.com</p>\
+             <a href=\"https://app.test/reset-password?token=tok123&email={}\">reset</a>\
+             <a href=\"https://app.test/x?e={}\">lower-hex</a>",
+            "Jane.Doe%2Bbackup%40Example.com", "jane.doe%2bbackup%40example.com"
+        );
+        (subject, body)
+    }
+
+    /// Fail with a clear message if any form of the address survived.
+    fn assert_no_address(text: &str) {
+        let lower = text.to_ascii_lowercase();
+        for needle in ["jane.doe", "%40example.com", "@example.com"] {
+            assert!(
+                !lower.contains(needle),
+                "address leaked ({needle}) in: {text}"
+            );
+        }
+    }
+
+    /// Unset and empty settings mean off: body logging is opt-in only.
+    #[test]
+    fn body_logging_is_off_by_default() {
+        assert!(!email_log_body_enabled(None));
+        assert!(!email_log_body_enabled(Some("")));
+        assert!(!email_log_body_enabled(Some("   ")));
+    }
+
+    /// The documented "on" values, in any case and with stray whitespace, turn it on.
+    #[test]
+    fn explicit_on_values_enable_body_logging() {
+        for value in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(
+                email_log_body_enabled(Some(value)),
+                "{value:?} should be on"
+            );
+        }
+    }
+
+    /// Typos and other values must not turn on logging of live reset links.
+    #[test]
+    fn unrecognised_values_mean_off() {
+        for value in ["0", "false", "off", "no", "ture", "enable", "2", "y"] {
+            assert!(
+                !email_log_body_enabled(Some(value)),
+                "{value:?} should be off"
+            );
+        }
+    }
+
+    /// Default adapter: one summary line, no body, and no address anywhere.
+    #[test]
+    fn default_adapter_logs_no_body_and_no_address() {
+        let (subject, body) = sample_email();
+        let (summary, logged_body) = LogEmailAdapter::default().log_lines(TO, subject, &body);
+        assert!(logged_body.is_none(), "body must not be logged when off");
+        assert_no_address(&summary);
+        assert!(summary.contains(&format!("body_length={}", body.len())));
+        assert!(summary.contains("body_logged=false"));
+    }
+
+    /// Opted in: the body is logged with the reset token intact (so local password
+    /// reset still works from the log) but with every form of the address removed.
+    #[test]
+    fn opted_in_adapter_logs_redacted_body_with_working_link() {
+        let (subject, body) = sample_email();
+        let (summary, logged_body) = LogEmailAdapter::new(true).log_lines(TO, subject, &body);
+        let logged_body = logged_body.expect("body must be logged when on");
+        assert_no_address(&summary);
+        assert_no_address(&logged_body);
+        assert!(logged_body.contains("https://app.test/reset-password?token=tok123"));
+        assert!(logged_body.contains(REDACTED_ADDRESS));
+    }
+
+    /// Tera autoescape turns `'` into `&#x27;` and `/` into `&#x2F;`; that form of an
+    /// address must be redacted too.
+    #[test]
+    fn html_escaped_address_is_redacted() {
+        let to = "o'neil/x@example.org";
+        let text = "Hi o&#x27;neil&#x2F;x@example.org and O'NEIL/X@EXAMPLE.ORG";
+        let out = redact_address(text, to);
+        assert_eq!(out, format!("Hi {REDACTED_ADDRESS} and {REDACTED_ADDRESS}"));
+    }
+
+    /// An empty address leaves the text alone instead of inserting placeholders
+    /// between every character.
+    #[test]
+    fn empty_address_leaves_text_unchanged() {
+        assert_eq!(redact_address("hello", ""), "hello");
+        assert_eq!(redact_address("hello", "  "), "hello");
+    }
+
+    /// Non-ASCII text around the address must not shift offsets or panic.
+    #[test]
+    fn redaction_keeps_non_ascii_text_intact() {
+        let out = redact_address("Grüße, a@b.de — ünd A@B.DE", "a@b.de");
+        assert_eq!(
+            out,
+            format!("Grüße, {REDACTED_ADDRESS} — ünd {REDACTED_ADDRESS}")
+        );
     }
 }
