@@ -2716,17 +2716,53 @@ async fn e2e_network_drop_backup_rerun_and_restore_resume() {
     );
     let results = drain_restore_results(rx).await;
     assert_no_restore_failures(&results);
-    let total = results
+    // Since UX-FILES-01, `total_files` counts only files actually written and
+    // `skipped_files` counts files left alone because they already existed.
+    let (restored, skipped) = results
         .iter()
         .find_map(|r| match r {
-            RestoreResult::Completed { total_files, .. } => Some(*total_files),
+            RestoreResult::Completed {
+                total_files,
+                skipped_files,
+                ..
+            } => Some((*total_files, *skipped_files)),
             _ => None,
         })
         .expect("Expected Completed event on resume");
+    // Every pending file is accounted for exactly once: written or skipped.
     assert_eq!(
-        total, summary.pending_files,
-        "Resume must process exactly the pending files"
+        restored + skipped,
+        summary.pending_files,
+        "Resume must process exactly the pending files (restored {restored} + skipped {skipped})"
     );
+    // A pending file is skipped only if it was already on disk: the drop can cut
+    // the network after a file was renamed into place but before the server
+    // recorded it. Those are exactly the files present but not recorded.
+    let present_but_unrecorded = present.len() - recorded_before_drop;
+    assert_eq!(
+        skipped, present_but_unrecorded,
+        "Only files written before the drop but never recorded may be skipped on resume"
+    );
+    let skipped_paths: Vec<&str> = results
+        .iter()
+        .filter_map(|r| match r {
+            RestoreResult::FileSkipped { file_path } => Some(relative(file_path, &source_path)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        skipped_paths.len(),
+        skipped,
+        "One FileSkipped event per skipped file"
+    );
+    for rel in &skipped_paths {
+        // A skipped file must be one that was already on disk after the drop, and
+        // (checked for all files just below) hold the original content.
+        assert!(
+            present.contains(rel),
+            "Skipped {rel}, which was not on disk before the resume"
+        );
+    }
 
     for (rel, content) in &originals {
         assert_file_content(&restore_dir.path().join(rel), content);
