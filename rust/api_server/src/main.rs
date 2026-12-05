@@ -48,7 +48,8 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     tracing::info!("Starting CloudLess self-hosted API...");
-    tracing::info!("Connecting to database at {}", config.database_url);
+    // Do not log the database URL: it contains the database password.
+    tracing::info!("Connecting to database...");
 
     let pg_pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(30)
