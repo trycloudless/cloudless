@@ -1,6 +1,6 @@
 # Functional Test Cases
 
-> Last updated: 2026-12-05 (DEV-1 run 1: replacing a computer: `e2e_replace_device_free_tier_restore`, device and folder limits now 409 Conflict with a message instead of 403, `decide_device_step` table, replace HTTP adapter error mapping, replace application and api_types tests; DEP-1: SFTP backup pipeline now also restores and compares every file; SFTP adaptor tests for OpenSSH host-key fingerprints and private key formats; UX-2 GC fix: a GC run with nothing to collect, or whose storage deletes all fail, is still confirmed and ends completed; a failed confirm is an error; restore-resume integration test counts skipped files; run 5: compact dates in job tables, update banner in the page flow, add-folder buttons open the Backups wizard, no unwrap/expect in leptos_ui, CloudLess spelling lint, plain job report errors with technical details, Name required only after touch, restore file count hidden until known; run 4: friendly error text with user-facing Tauri errors, Bin confirmation with Undo and retention note, cleanup confirmation and retention warning, wizard Back/Continue reusing the connected storage and Sign out, one OAuth wait at a time with timeout and cancel, labelled inputs and search fields, `aria-current` navigation, Settings tabs, switch and progress bar roles, visible focus rings, plan name in the checkout modal, skipped files reported apart from restored and one restore at a time, factual security summary; run 3: accessible dialogs on shared `Modal` with a11y-modals e2e, disable/bin/discard/sign-out confirmations, Lock and Sign out clear the session, cancel backup and restore, resumable restore failures, Keep both by default, first-backup choice after setup, storage probe steps, forgot-password errors, plan check errors, UX lints and token contrast; run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
+> Last updated: 2026-12-05 (DEV-1 run 2: desktop device step ("New computer?" / "Replace a computer", replace dialog, replaced-computer screen), restore-only mode, device cards and replaced-folder labels in Files and Settings, `DeviceStep` and restore-only Tauri tests; DEV-1 run 1: replacing a computer: `e2e_replace_device_free_tier_restore`, device and folder limits now 409 Conflict with a message instead of 403, `decide_device_step` table, replace HTTP adapter error mapping, replace application and api_types tests; DEP-1: SFTP backup pipeline now also restores and compares every file; SFTP adaptor tests for OpenSSH host-key fingerprints and private key formats; UX-2 GC fix: a GC run with nothing to collect, or whose storage deletes all fail, is still confirmed and ends completed; a failed confirm is an error; restore-resume integration test counts skipped files; run 5: compact dates in job tables, update banner in the page flow, add-folder buttons open the Backups wizard, no unwrap/expect in leptos_ui, CloudLess spelling lint, plain job report errors with technical details, Name required only after touch, restore file count hidden until known; run 4: friendly error text with user-facing Tauri errors, Bin confirmation with Undo and retention note, cleanup confirmation and retention warning, wizard Back/Continue reusing the connected storage and Sign out, one OAuth wait at a time with timeout and cancel, labelled inputs and search fields, `aria-current` navigation, Settings tabs, switch and progress bar roles, visible focus rings, plan name in the checkout modal, skipped files reported apart from restored and one restore at a time, factual security summary; run 3: accessible dialogs on shared `Modal` with a11y-modals e2e, disable/bin/discard/sign-out confirmations, Lock and Sign out clear the session, cancel backup and restore, resumable restore failures, Keep both by default, first-backup choice after setup, storage probe steps, forgot-password errors, plan check errors, UX lints and token contrast; run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
 > All test suites listed by layer and file. Update this file whenever tests are added or removed.
 
 ---
@@ -18,7 +18,7 @@ This section maps supported product features to the tests that currently protect
 | Recovery key creation and recovery unlock | Covered (create/confirm); recovery unlock still Partial | Wizard E2E creates and confirms the key by retyping (stored only after confirmation); Settings E2E covers Replace confirmation, mismatch rejection and cancel; core `store_recovery_key`/`confirm_recovery_secret` and Tauri pending-key tests; recovery unlock covered by core tests only |
 | Encryption password change | Partial | Settings E2E opens dialog; user application tests cover password rotation behavior |
 | Device registration and device limits | Covered | signup wizard E2E, local storage wizard E2E, `e2e_tier_gate_enforcement`, local device unit tests |
-| Replacing a computer (retire old device, restore on the new one) | Partial (core and server; desktop UI in DEV-1 run 2) | `e2e_replace_device_free_tier_restore`, `decide_device_step` unit tests, replace application and HTTP adapter unit tests |
+| Replacing a computer (retire old device, restore on the new one) | Covered (core, server and Tauri); desktop UI by unit tests only, no WebDriver E2E | `e2e_replace_device_free_tier_restore`, `decide_device_step` unit tests, replace application and HTTP adapter unit tests, Tauri `session_device_for_each_device_step` / `restore_only_refuses_backups_with_the_replaced_message`, leptos_ui device card, device step, backup card action and session tests |
 | Mobile device resolution and confirmation | Not covered | Tauri commands exist; no automated tests listed |
 | Remote storage registration | Covered | signup wizard E2E, config application tests |
 | AWS S3 storage | Covered | full Rust backup and restore integration flow uses S3 when configured; S3 connection is exposed through Tauri |
@@ -422,6 +422,7 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **decide_unknown_machine_when_full_must_replace**: plan full: must replace to back up
 - **decide_ignores_retired_devices**: retired devices neither count towards the limit nor are offered for replacement
 - **decide_unlimited_plan_never_forces_replace**: unlimited (self-hosted) never forces a replace
+- **decide_retired_machine_without_known_successor**: a replaced machine whose replacement is not in the list is still Retired, with no successor named
 - **test_validate_cleanup_days_bounds**: delete-after days must be 1 to 3650
 - **test_validate_cleanup_type_no_cleanup_is_always_ok**: NoCleanup needs no days check
 - **test_create_backup_config_rejects_invalid_cleanup_days_before_api**: an out-of-range value is rejected before the server is called
@@ -740,6 +741,8 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **recovery_store_mode_mapping**: UI Create/Replace map to core CreateOnly/Replace
 - **forgetting_session_clears_caches_and_cancels_jobs**: Lock and Sign out cancel running backups and restores and clear the cached key, derived keys, device id and pending recovery key
 - **second_restore_is_refused_while_one_runs**: starting a restore while one runs returns Conflict with a plain message and leaves the running restore alone
+- **session_device_for_each_device_step**: `resolve_desktop_device` caches the device id for Proceed (backups allowed) and Retired (restore-only), and nothing for the steps that still need a choice
+- **restore_only_refuses_backups_with_the_replaced_message**: in restore-only mode every backup path is refused with the "This computer was replaced" message
 
 #### Tauri Errors (`rust/tauri/src/error.rs`)
 - **classic_codes_serialise_unchanged / new_kinds_are_internal_with_a_flag**: existing error codes are unchanged; user-facing and network errors are sent as `internal` with a flag so older UI builds still parse them
@@ -898,6 +901,20 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **compact_label_is_short_in_both_clock_styles**: job tables show a short date in 12- and 24-hour styles
 - **report_error_summary_is_plain_and_matches_status**: job reports lead with a plain sentence for the status; the raw message is under Technical details
 
+#### Replace a Computer (`components/device_card.rs`, `setup/device_registration.rs`, `main_layout/backup_view.rs`, `main_layout/main_layout.rs`, `state.rs`)
+- **device_name_falls_back_to_platform**: a device without a name shows "Unnamed {platform} computer"
+- **replaced_and_last_backup_texts**: device cards show "Replaced on {date}" and "Last backup {date}" or "No backups yet"
+- **folder_labels_name_the_other_computer**: Files labels a replaced computer's folder "{name} (replaced)"; this computer's and unknown devices' folders get no label
+- **replace_confirmation_texts**: the dialog asks "Replace {old} with this computer?" and says the old folders are paused, backups kept and one replacement per 30 days on capped plans
+- **retired_headline_variants**: the replaced-computer screen names the replacement and date when known
+- **folder_device_is_found_by_id**: a folder's device is looked up by its device id
+- **files_view_keeps_replaced_computers_paused_folders**: Files still lists a replaced computer's paused folders (and all folders when the device list failed to load) so they stay restorable
+- **replace_step_intro_matches_the_choice**: with room on the plan the step offers a new computer; at the limit it only offers replacing
+- **take_back_note_says_folders_stay_paused**: "Make this my computer again" warns that the folders stay paused
+- **backup_card_action_for_each_case**: Settings › Backups offers "Run Now" only on this computer with the folder on and the computer not replaced; a replaced computer's folder says "Computer replaced — restore only"
+- **restore_only_hint_points_at_devices**: the restore-only banner points at Settings › Storage › Devices
+- **use_device_sets_device_and_restore_only_and_closes_step / signed_out_session_keeps_device_fields**: choosing a device sets the session's device and restore-only flag and closes the device step; Sign out clears restore-only and the step
+
 #### Signup Name Error (`rust/shared_ui/src/forms.rs`)
 - **name_error_only_after_the_field_is_touched**: "Name is required" appears only after the name field was touched
 
@@ -962,6 +979,7 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **device_json_from_older_server_defaults_retirement_fields_to_none**: a device from an older server parses with no retirement fields
 - **get_or_create_json_from_older_server_parses**: an older get-or-create response still parses
 - **replace_request_round_trips**: the replace request serializes and parses back unchanged
+- **device_step_round_trips_with_type_tag**: every `DeviceStep` variant serializes with its `type` tag and parses back unchanged (Tauri → UI)
 - **event_type_strings_round_trip** (`security_event.rs`): every security event type, including `replace_device`, round-trips through its string
 
 #### Restorable Versions (`rust/api_types/src/remote_file_version.rs`)
@@ -1014,6 +1032,7 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 
 The following flows have no automated test coverage. Candidates for a future sprint:
 
+- **Replace a computer in the desktop UI**: the device step, replace dialog, replaced-computer screen and restore-only mode have unit tests only; no WebDriver E2E drives them (a functional test needs a free-plan account at its device limit and a second machine id)
 - **Multi-device dedup**: two devices sharing same S3 bucket, verify shared chunk references across devices
 - **Interrupted-restore banner UI**: the Resume/Discard banner is covered only by its message unit tests; no WebDriver E2E clicks it
 - **Network drop inside one chunk download**: the network-drop E2E uses local storage, so a drop mid-chunk is covered only by the restore-writer unit tests

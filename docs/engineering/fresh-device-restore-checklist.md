@@ -1,6 +1,8 @@
 # Fresh-Device Restore Checklist (manual)
 
-> Last updated: 2026-12-04 (written against `main` at b4975c5, desktop app 0.6.0)
+> Last updated: 2026-12-05 (updated for the recovery-key UX work (UX-2) and "Replace a
+> computer" (DEV-1) on branch `agent/DEP-1-dependabot` at 03ef604 plus the DEV-1 UI commit;
+> first written against `main` at b4975c5, desktop app 0.6.0)
 
 This checklist proves that a user who loses their computer can install CloudLess on a
 new machine, sign in, unlock, and get back **byte-identical** files, using either the
@@ -22,7 +24,6 @@ Steps that can only be confirmed on a real machine are tagged.
 |-----|---------|
 | **[RISK]** | This step can damage existing backups, keys or files. Read the warning first. |
 | **[GAP]** | The app cannot do what this step needs, or does something unexpected. Code references are given. Record what you see. |
-| **[UX-CHANGE]** | This screen is expected to change in the planned desktop encryption/recovery-key UX work. Re-check the labels after that lands. |
 | **[REAL-MACHINE]** | Cannot be verified from code; only a real run shows the answer. Write what you observe in the Notes column. |
 
 ---
@@ -32,7 +33,8 @@ Steps that can only be confirmed on a real machine are tagged.
 1. **Use a dedicated test account** (a new email address used for nothing else) and
    **dedicated test storage**: an empty S3 bucket and/or a Google account whose Drive
    holds nothing you care about. Never run this against your real account. Several steps
-   change keys and passwords for the whole account (sections 2.6 and 6).
+   change keys and passwords for the whole account (section 6), and step 4.3 retires a
+   device on the account.
 2. **Use generated test data only** (section 2.1). Never point a test backup or restore at
    a folder holding real files.
 3. **Restore only into a new, empty folder** via "Custom path". Do not pick "Original
@@ -85,17 +87,24 @@ build is unsigned and not notarized, so expect a macOS Gatekeeper prompt for a b
 
 ### 1.2 Which server and account
 
-The new machine registers as a **new device** when you unlock (there is no device picker,
-see step 4.4). The server refuses a new device when the account is at its plan's device
-limit, and **the free plan allows one device**
-(`rust/api_server/src/core/local_device/application.rs:43-75`,
-`rust/api_server/src/core/subscription/application.rs`). There is also **no way to remove a
-device** (`rust/api_server/src/web/routes/local_device_route.rs:14-21` has create, get,
-get-or-create and list routes only). Use one of:
+After unlock on a machine the account does not know yet, the desktop app shows a device
+step (step 4.3). **The free plan allows one computer**, so a free account must replace the
+original computer with the fresh one: the old computer stops backing up, its folders are
+paused, and its backups stay restorable from the new one. Plans with a computer limit
+allow one replacement every 30 days
+(`rust/api_server/src/core/local_device/application.rs`, `POST /api/local_device/replace`).
+
+**Main path: a free-plan test account on a server with `BILLING_MODE=enforce`.** This is the
+real situation of a user who lost their only computer. Alternatives, which skip the "must
+replace" case:
 
 - a self-hosted or local API server with `BILLING_MODE=disabled` (README "API server" and
-  "Self-Hosting"; unlimited devices), **or**
-- a test account on a plan with more than one device.
+  "Self-Hosting"; unlimited devices; the device step then offers "Set up as a new
+  computer" as well), **or**
+- a test account on a plan with more than one computer.
+
+The 30-day limit means a free test account can replace a computer only once a month. Use a
+new test account per run.
 
 On a VM, `localhost` is the VM itself: point `API_BASE_URL` at an address both machines can
 reach, and have the server listen on it.
@@ -158,16 +167,24 @@ scripts/restore-hash-manifest.sh manifest ~/cloudless-restore-test/source ~/clou
 **2.3 Sign up.** Click "Sign Up", fill "Name", "Email", "Password", click "Sign Up".
 Enter the code at "We sent a 6-digit code to …" in "Verification Code" and click "Verify
 Email". If shown, accept "Before you continue" with "I Accept".
-- Expected: the setup wizard opens with the step indicator "Encryption, Device, Storage,
-  Backup" on "Set Encryption Password".
+- Expected: the setup wizard opens with the step indicator "Encryption, Recovery key,
+  Device, Storage, Backup" on "Set Encryption Password".
 - [ ] Pass [ ] Fail
 
-**2.4 Set the encryption password.** **[UX-CHANGE]** Enter a password (at least 12
-characters; the requirement list turns green, `setup/encryption_setup.rs:7,185-189`),
+**2.4 Set the encryption password and save the recovery key.** **[RISK]** Enter a
+password (at least 12 characters, `api_types::encryption::validate_new_encryption_password`),
 re-enter it ("Re-enter your password") and click "Continue". Write the password down for
 the test.
-- Expected: the button shows "Securing..." and the wizard moves to "Register Device";
-  keep the default "Device Name" or type one, then continue.
+- Expected: the button shows "Securing..." and the wizard moves to "Save Your Recovery
+  Key". Click "Copy to Clipboard" or "Download .txt", tick both "I understand that
+  CloudLess cannot recover this key." and "I understand that CloudLess cannot reset my
+  encryption password.", click "I've saved it, continue", paste the key at "Type your
+  recovery key to confirm you saved it correctly." and click "Confirm and save". Expect
+  "Recovery key saved", then "Done".
+- Then the wizard moves to the Device step ("Register Device"): keep the default "Device
+  Name" or type one, then continue.
+- Keep the `CLRK-…` key for section 6. Nothing is stored on the server until "Confirm and
+  save" (`components/recovery_key_flow.rs`), so cancelling leaves the account as it was.
 - [ ] Pass [ ] Fail
 
 **2.5 Connect storage.** On "Choose backup storage":
@@ -181,23 +198,12 @@ the test.
 - Expected: the Dashboard opens. Settings › Storage lists the storage.
 - [ ] Pass [ ] Fail
 
-**2.6 Save the recovery key, exactly once.** **[RISK] [UX-CHANGE]** Settings › Security,
-click "Save Recovery Key" (shown as "Show Recovery Key" if one was saved before). In the
-"Save Recovery Key" dialog: "Copy to Clipboard" or "Download .txt", tick "I understand
-that CloudLess cannot recover this key for me.", click "I've saved it — Continue", paste
-the key ("Enter your recovery key below to confirm you've saved it correctly."), click
-"Verify & Save", then "Done".
-- Expected: "Recovery key verified and saved"; the "Recovery Key" row shows "Verified …".
-- **Warning [GAP]:** opening this dialog **generates and stores a new recovery key straight
-  away**, which invalidates any key saved earlier, even if you cancel
-  (`rust/leptos_ui/src/components/main_layout/settings_view.rs:3268-3270` →
-  `export_recovery_key`, `rust/tauri/src/commands.rs:2239-2257`,
-  `rust/core/src/applications/user/application.rs:84-100`). "Show Recovery Key" does
-  not show the old key; it replaces it. Keep only the key from the **last** time you
-  opened the dialog. Never open it on a real account just to look.
-- Note: the "Verified" date lives in this machine's browser storage
-  (`cloudless_rk_verified_at`, `settings_view.rs:2997`), so a fresh device shows "Not
-  exported"/"Exported" even when a key exists.
+**2.6 Recovery key in Settings (check only).** A new account already saved its key in
+step 2.4, so do **not** create another one. Open Settings › Security and look at the
+"Recovery Key" row.
+- Expected: the row shows a saved key and offers "Replace Recovery Key". Do not click it:
+  replacing invalidates the key from step 2.4 once the new one is confirmed. (Old G4 is
+  fixed: opening the dialog no longer replaces the key; only "Confirm and save" does.)
 - [ ] Pass [ ] Fail
 
 **2.7 Run the backup.** Dashboard › "Quick Actions" › "Backup" next to the config.
@@ -242,34 +248,47 @@ ls -la ~/.local/share/cloudless ~/.local/share/com.cloudless.app 2>&1
 
 ## 4. Fresh device: unlock, device, storage
 
-**4.1 Unlock with the encryption password.** **[UX-CHANGE]** Type it in "Encryption
-Password", click "Unlock".
-- Expected: "Unlocking..." then the Dashboard. No "Unlock with Biometrics" button (only
-  shown when biometrics are available *and* enabled on this machine; never on Linux).
+**4.1 Unlock with the encryption password.** Type it in "Encryption Password", click
+"Unlock".
+- Expected: "Unlocking..." then the device step of step 4.3 (the fresh machine is unknown
+  to the account). No "Unlock with Biometrics" button (only shown when biometrics are
+  available *and* enabled on this machine; never on Linux).
 - macOS: [ ] Pass [ ] Fail   Linux: [ ] Pass [ ] Fail
 
 **4.2 Wrong password is refused** (optional, do it before 4.1 if you want): a wrong
 password keeps you on "Unlock Encryption" with an error.
 - macOS: [ ] Pass [ ] Fail   Linux: [ ] Pass [ ] Fail
 
-**4.3 Device limit** (only if you ignored 1.2): on a one-device plan the unlock stops with
-"Failed to register device: …" mentioning "device limit reached for your current plan",
-and you cannot reach the Dashboard. **[GAP]** A free-plan user who replaces their only
-computer cannot restore, and no route exists to remove the old device
-(`rust/api_server/src/core/local_device/application.rs:69-75`,
-`rust/api_server/src/web/routes/local_device_route.rs:14-21`). Record "N/A" if you used a
-billing-disabled server.
-- macOS: [ ] Pass [ ] Fail [ ] N/A   Linux: [ ] Pass [ ] Fail [ ] N/A
+**4.3 Replace a computer.** **[RISK]** (retires the original device on the account; test
+account only). After unlock the device step appears
+(`components/setup/device_registration.rs`, `ReplaceComputerStep`):
+- Free plan (main path): heading **"Replace a computer"**, intro "Your plan covers the
+  computers you already have. To back up this one, choose the computer it replaces. …".
+  There is no "Set up as a new computer" button.
+- Room on the plan (paid plan or `BILLING_MODE=disabled`): heading **"New computer?"**
+  with a "Set up as a new computer" button as well. For this test, still replace.
+- "Name for this computer" is prefilled with the hostname; keep it or type a name.
+- The original computer is listed as a card (its name, platform, a masked id, "Added …",
+  "Last backup …"). Click **"This computer replaces it"** on it.
+- The dialog **"Replace {old name} with this computer?"** says the old computer will stop
+  backing up, its folders will be paused, its backups are kept, and plans with a computer
+  limit allow one replacement every 30 days. Click **"Replace computer"**.
+- Expected: the Dashboard opens. Settings › Storage › Devices lists the fresh machine with
+  "This device" and the original with "Replaced on {date}".
+- Optional: "Sign out" on the step returns to the login screen without changing anything.
+- **[REAL-MACHINE]** On a free account that already replaced a computer in the last 30 days,
+  "Replace computer" shows the server's refusal inside the dialog; record the text.
+- macOS: [ ] Pass [ ] Fail   Linux: [ ] Pass [ ] Fail
 
-**4.4 Device selection.** **[GAP]** The desktop app has **no device-selection screen**.
-After unlock it silently reuses or creates a device record for this machine using the
-hostname as its name (`rust/leptos_ui/src/components/auth/unlock_form.rs:157-240`,
-`rust/tauri/src/commands.rs:321-355`). The "Select Device" picker exists only on mobile
-(`rust/leptos_ui/src/components/setup/device_registration.rs:224-329`).
-- Expected: no picker appears; go to Files. The original folder's card (named "Default
-  Backup", with the abbreviated source path) is listed **without** the "This device" badge
-  (`main_layout/files_view.rs:778`), which shows the fresh machine is a separate device.
-  Cards from other devices do not show which device they belong to.
+**4.4 Folders of the replaced computer.** Go to Files.
+- Expected: the original folder's card ("Default Backup", with the abbreviated source path)
+  is listed **without** the "This device" badge and with the line **"{old name}
+  (replaced)"**, which shows which computer it came from. Settings › Backups shows the
+  same folder with "Device: {old name}", a "Replaced on …" badge and "Computer replaced —
+  restore only" instead of a run button. (Old G2 and G10 are fixed.)
+- Adding a new folder on the fresh machine works (Settings › Backups › "Add Folder to Protect",
+  then "Run Now"); remove it again afterwards so section 5 still sees 17 files in "Default
+  Backup".
 - macOS: [ ] Pass [ ] Fail   Linux: [ ] Pass [ ] Fail
 
 **4.5 Storage reconnect.** Settings › Storage.
@@ -345,6 +364,28 @@ ls -la ~/cloudless-restore-test/restored ~/cloudless-restore-test/restored/permi
   their execute bit. Record it; it is a known limitation, not a test failure.
 - macOS: [ ] Pass [ ] Fail   Linux: [ ] Pass [ ] Fail
 
+**5.7 The replaced computer comes back** (on the original device; only after step 4.3
+replaced it). Quit CloudLess on the fresh machine first (section 0, rule 4). Launch
+CloudLess on the original device, sign in and unlock.
+- Expected: the device step shows **"This computer was replaced by {fresh name} on
+  {date}."** and "This computer was replaced by another computer, so it can't back up any
+  more. Its backups are kept and can still be restored.", with **"Browse and restore
+  files"**, **"Make this my computer again"** (only while the fresh machine is the active
+  replacement) and **"Sign out"** (`RetiredComputerStep`).
+- Click "Browse and restore files": the app opens in restore-only mode with a banner
+  carrying the same message and a hint to Settings › Storage › Devices. Dashboard "Quick
+  Actions", Settings › Backups ("Computer replaced — restore only") and the auto-backup
+  switch do not start a backup; backups started from the tray menu and the scheduler are
+  refused as well (`AppState::restore_only`, `rust/tauri/src/commands.rs`).
+- Restore one file into a new empty folder ("Custom path", as in 5.4): it completes.
+- Do **not** click "Make this my computer again" unless you mean to continue the test from
+  the original device: it replaces the fresh machine in turn (and counts against the
+  30-day limit). If you do: its folders stay paused until you turn them back on in
+  Settings › Backups.
+- **[REAL-MACHINE]** Whole step: the retired-device screen, restore-only mode and the tray
+  refusal have unit tests only.
+- [ ] Pass [ ] Fail
+
 ---
 
 ## 6. Recovery key path (from a clean state)
@@ -365,9 +406,9 @@ rm -rf ~/Library/Application\ Support/cloudless ~/Library/Application\ Support/c
 # Linux
 rm -rf ~/.local/share/cloudless ~/.local/share/com.cloudless.app ~/cloudless-restore-test/restored ~/cloudless-restore-test/restored.manifest
 ```
-"Sign Out" in the sidebar is **not** a clean state: it only resets the screen; the
-unlocked key, login tokens and device registration stay in the running process
-(`main_layout/sidebar.rs:62-66`). Quit the app.
+"Sign out" in the sidebar now forgets the unlocked key, the login tokens and the device
+cache (`sign_out`, `rust/tauri/src/commands.rs`), but it leaves the app data folder, so it
+is still not a clean state. Quit the app.
 - Expected: re-running the commands in 3.1 shows no CloudLess folders.
 - macOS: [ ] Pass [ ] Fail   Linux: [ ] Pass [ ] Fail
 
@@ -375,20 +416,22 @@ unlocked key, login tokens and device registration stay in the running process
 - Expected: "Unlock Encryption".
 - macOS: [ ] Pass [ ] Fail   Linux: [ ] Pass [ ] Fail
 
-**6.3 Recover.** **[UX-CHANGE]** Click "Forgot password? Use Recovery Key". On "Recovery
-Key" ("Enter your recovery key to unlock your encryption") paste the key from step 2.6
+**6.3 Recover.** Click "Forgot password? Use Recovery Key". On "Recovery
+Key" ("Enter your recovery key to unlock your encryption") paste the key from step 2.4
 (`CLRK-…`) and click "Recover".
 - Expected: "Recovering..." then **"Set New Password"** ("Recovery successful. Please set
   a new encryption password."). There is no way to skip this screen.
 - A wrong key keeps you on "Recovery Key" with an error (optional check).
 - macOS: [ ] Pass [ ] Fail   Linux: [ ] Pass [ ] Fail
 
-**6.4 Set the new password.** **[RISK] [UX-CHANGE]** Fill "New Password" and "Confirm
-Password", click "Set Password & Continue". Use at least 12 characters anyway.
-- Expected: the Dashboard opens (device registration as in 4.4).
-- **[GAP]** This screen only requires 8 characters and matching entries
-  (`auth/unlock_form.rs:330-338`), while first-time setup requires 12 characters plus
-  complexity (`setup/encryption_setup.rs:7`). Write down the new password.
+**6.4 Set the new password.** **[RISK]** Fill "New Password" and "Confirm Password",
+click "Set Password & Continue".
+- Expected: the Dashboard opens. This machine is already this account's computer after
+  step 4.3, so no device step appears. If you reverted the VM, the machine has the same
+  `machine_uid` and is recognised the same way.
+- The same 12-character rule as first-time setup applies
+  (`validate_new_encryption_password`, `auth/unlock_form.rs`); a shorter password is
+  refused. Write down the new password. (Old G5 is fixed.)
 - macOS: [ ] Pass [ ] Fail   Linux: [ ] Pass [ ] Fail
 
 **6.5 Restore** exactly as in 5.1-5.4 into a new empty `~/cloudless-restore-test/restored`.
@@ -457,12 +500,12 @@ ls -la ~/.local/share/cloudless ~/.local/share/com.cloudless.app
 
 Use one row per run. "Original → Fresh" is the OS pair (e.g. macOS → Linux).
 
-| Run | Original → Fresh | Storage | App commit | 1.4 | 2.x backup | 3.x sign in | 4.1 unlock | 4.4 device | 4.5 storage | 5.4 restore | 5.5 hashes | 5.6 perms | 6.3-6.4 recovery | 6.6 hashes | 6.7 old pw | 7.x keychain/files | Notes |
-|-----|------------------|---------|------------|-----|-----------|-------------|-----------|-----------|-------------|-------------|-----------|-----------|------------------|-----------|-----------|-------------------|-------|
-| 1 | → macOS | S3 | | | | | | | | | | | | | | | |
-| 2 | → Linux | S3 | | | | | | | | | | | | | | | |
-| 3 | → macOS | Google Drive | | | | | | | | | | | | | | | |
-| 4 | → Linux | Google Drive | | | | | | | | | | | | | | | |
+| Run | Original → Fresh | Storage | App commit | 1.4 | 2.x backup | 3.x sign in | 4.1 unlock | 4.3-4.4 replace | 4.5 storage | 5.4 restore | 5.5 hashes | 5.6 perms | 5.7 old computer | 6.3-6.4 recovery | 6.6 hashes | 6.7 old pw | 7.x keychain/files | Notes |
+|-----|------------------|---------|------------|-----|-----------|-------------|-----------|-----------------|-------------|-------------|-----------|-----------|------------------|------------------|-----------|-----------|-------------------|-------|
+| 1 | → macOS | S3 | | | | | | | | | | | | | | | | |
+| 2 | → Linux | S3 | | | | | | | | | | | | | | | | |
+| 3 | → macOS | Google Drive | | | | | | | | | | | | | | | | |
+| 4 | → Linux | Google Drive | | | | | | | | | | | | | | | | |
 
 Tester: ______ Date: ______ Server (self-hosted/hosted, billing on/off): ______
 
@@ -481,20 +524,23 @@ Tester: ______ Date: ______ Server (self-hosted/hosted, billing on/off): ______
 
 ## 10. Known gaps found while writing this checklist
 
+Status as of 2026-12-05: G2, G3, G4, G5, G6 and G10 are **fixed** (UX-2 and DEV-1);
+G12 is partly covered.
+
 | # | Gap | Where |
 |---|-----|-------|
 | G1 | No installable desktop build or release workflow; testers must build from source. | `.github/workflows/` (test workflows only) |
-| G2 | No device-selection step on desktop; unlock silently creates a device for the machine. | `leptos_ui/src/components/auth/unlock_form.rs:157-240`, `tauri/src/commands.rs:321-355` |
-| G3 | Free plan (1 device): a replacement machine is refused at unlock, so the user cannot restore; no API to remove a device. | `api_server/src/core/local_device/application.rs:43-75`, `api_server/src/web/routes/local_device_route.rs:14-21` |
-| G4 | Opening "Show Recovery Key" generates and stores a new key, invalidating the saved one, even on cancel. | `leptos_ui/src/components/main_layout/settings_view.rs:3268-3270`, `tauri/src/commands.rs:2239-2257`, `core/src/applications/user/application.rs:84-100` |
-| G5 | Password set after recovery needs only 8 characters (setup needs 12 + complexity). | `leptos_ui/src/components/auth/unlock_form.rs:330-338`, `leptos_ui/src/components/setup/encryption_setup.rs:7` |
-| G6 | "Sign Out" does not clear the unlocked key, tokens or device cache; only quitting does. | `leptos_ui/src/components/main_layout/sidebar.rs:62-66`, `tauri/src/lib.rs:38-42` |
+| G2 | **Fixed (DEV-1).** No device-selection step on desktop; unlock silently creates a device for the machine. Now an unknown machine gets the "New computer?" / "Replace a computer" step. | `leptos_ui/src/components/auth/unlock_form.rs:157-240`, `tauri/src/commands.rs:321-355` |
+| G3 | **Fixed (DEV-1).** Free plan (1 device): a replacement machine is refused at unlock, so the user cannot restore; no API to remove a device. Now the new machine replaces the old one (`POST /api/local_device/replace`, one replacement per 30 days on capped plans). | `api_server/src/core/local_device/application.rs:43-75`, `api_server/src/web/routes/local_device_route.rs:14-21` |
+| G4 | **Fixed (UX-2).** Opening "Show Recovery Key" generates and stores a new key, invalidating the saved one, even on cancel. Now nothing is stored until "Confirm and save". | `leptos_ui/src/components/main_layout/settings_view.rs:3268-3270`, `tauri/src/commands.rs:2239-2257`, `core/src/applications/user/application.rs:84-100` |
+| G5 | **Fixed (UX-2).** Password set after recovery needs only 8 characters (setup needs 12 + complexity). Both now use `validate_new_encryption_password`. | `leptos_ui/src/components/auth/unlock_form.rs:330-338`, `leptos_ui/src/components/setup/encryption_setup.rs:7` |
+| G6 | **Fixed (UX-2).** "Sign Out" does not clear the unlocked key, tokens or device cache; only quitting does. Now `sign_out` forgets them (app data folder stays). | `leptos_ui/src/components/main_layout/sidebar.rs:62-66`, `tauri/src/lib.rs:38-42` |
 | G7 | Restore does not keep permission bits, mtimes, symlinks or empty folders; 600 files come back 644. | `core/src/applications/backup/filesystem_scan.rs:297-299`; no permission/mtime call in `core/src/applications/restore/` |
 | G8 | "Downloads folder" restore writes files loose into Downloads (no subfolder). | `core/src/applications/restore/restore_job.rs:1012-1022,1036-1087` |
 | G9 | No reconnect / edit-credentials action for S3 storage. | `leptos_ui/src/components/main_layout/settings_view.rs:2807` |
-| G10 | Config cards from other devices do not say which device they came from. | `leptos_ui/src/components/main_layout/files_view.rs:731-790` |
+| G10 | **Fixed (DEV-1).** Config cards from other devices do not say which device they came from. Now replaced computers' folders show "{name} (replaced)" in Files and "Device: {name}" in Settings › Backups. | `leptos_ui/src/components/main_layout/files_view.rs:731-790` |
 | G11 | App data files get umask-default modes; `local_index.db` stores plaintext paths. | `tauri/src/lib.rs:165-178` (no chmod anywhere) |
-| G12 | Cross-device restore and Google Drive have no automated E2E coverage. | `docs/engineering/functional-tests-list.md` |
+| G12 | **Partly covered.** Cross-device restore and Google Drive have no automated E2E coverage. The integration test `e2e_replace_device_free_tier_restore` (`core/tests/e2e_backup_restore.rs`) covers replace + cross-device restore on local storage; Google Drive and the desktop UI still have none. | `docs/engineering/functional-tests-list.md` |
 
 ## Appendix: the hash helper
 
