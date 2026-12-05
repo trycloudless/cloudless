@@ -14,7 +14,7 @@ use crate::{
             },
         },
     },
-    infra::dodo::types::*,
+    infra::{dodo::types::*, redact::redact_emails},
 };
 
 /// HTTP client wrapper for the Dodo Payments REST API.
@@ -64,20 +64,28 @@ impl DodoClient {
             .json(body)
             .send()
             .await
-            .map_err(|e| CoreError::internal(format!("Dodo HTTP error: {e}")))?;
+            .map_err(|e| {
+                CoreError::internal(format!(
+                    "Dodo HTTP error: {}",
+                    redact_emails(&e.to_string())
+                ))
+            })?;
 
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
             return Err(CoreError::internal(format!(
-                "Dodo API returned {status}: {body}"
+                "Dodo API returned {status}: {}",
+                redact_emails(&body)
             )));
         }
 
-        response
-            .json::<Res>()
-            .await
-            .map_err(|e| CoreError::internal(format!("Dodo response parse error: {e}")))
+        response.json::<Res>().await.map_err(|e| {
+            CoreError::internal(format!(
+                "Dodo response parse error: {}",
+                redact_emails(&e.to_string())
+            ))
+        })
     }
 
     async fn get<Res>(&self, path: &str) -> CoreResult<Res>
@@ -90,20 +98,28 @@ impl DodoClient {
             .bearer_auth(&self.api_key)
             .send()
             .await
-            .map_err(|e| CoreError::internal(format!("Dodo HTTP error: {e}")))?;
+            .map_err(|e| {
+                CoreError::internal(format!(
+                    "Dodo HTTP error: {}",
+                    redact_emails(&e.to_string())
+                ))
+            })?;
 
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
             return Err(CoreError::internal(format!(
-                "Dodo API returned {status}: {body}"
+                "Dodo API returned {status}: {}",
+                redact_emails(&body)
             )));
         }
 
-        response
-            .json::<Res>()
-            .await
-            .map_err(|e| CoreError::internal(format!("Dodo response parse error: {e}")))
+        response.json::<Res>().await.map_err(|e| {
+            CoreError::internal(format!(
+                "Dodo response parse error: {}",
+                redact_emails(&e.to_string())
+            ))
+        })
     }
 }
 
@@ -250,8 +266,12 @@ impl PaymentWebhookVerifier for DodoClient {
         let raw_payload: serde_json::Value =
             serde_json::from_slice(raw_body).unwrap_or(serde_json::Value::Null);
 
-        let dodo_event: DodoWebhookEvent = serde_json::from_slice(raw_body)
-            .map_err(|e| CoreError::validation(format!("Invalid webhook JSON: {e}")))?;
+        let dodo_event: DodoWebhookEvent = serde_json::from_slice(raw_body).map_err(|e| {
+            CoreError::validation(format!(
+                "Invalid webhook JSON: {}",
+                redact_emails(&e.to_string())
+            ))
+        })?;
 
         let event = dodo_event_to_payment_event(&dodo_event.event_type, dodo_event.data)?;
 
@@ -291,39 +311,60 @@ fn dodo_event_to_payment_event(
         | "subscription.updated"
         | "subscription.plan_changed" => {
             let d: DodoWebhookSubscriptionData = serde_json::from_value(data).map_err(|e| {
-                CoreError::internal(format!("Failed to parse subscription event: {e}"))
+                CoreError::internal(format!(
+                    "Failed to parse subscription event: {}",
+                    redact_emails(&e.to_string())
+                ))
             })?;
             Ok(PaymentEvent::SubscriptionActive(dodo_sub_to_normalized(d)))
         }
         "subscription.on_hold" => {
-            let d: DodoWebhookSubscriptionData = serde_json::from_value(data)
-                .map_err(|e| CoreError::internal(format!("Failed to parse on_hold event: {e}")))?;
+            let d: DodoWebhookSubscriptionData = serde_json::from_value(data).map_err(|e| {
+                CoreError::internal(format!(
+                    "Failed to parse on_hold event: {}",
+                    redact_emails(&e.to_string())
+                ))
+            })?;
             Ok(PaymentEvent::SubscriptionOnHold(dodo_sub_to_normalized(d)))
         }
         "subscription.cancelled" => {
             let d: DodoWebhookSubscriptionData = serde_json::from_value(data).map_err(|e| {
-                CoreError::internal(format!("Failed to parse cancelled event: {e}"))
+                CoreError::internal(format!(
+                    "Failed to parse cancelled event: {}",
+                    redact_emails(&e.to_string())
+                ))
             })?;
             Ok(PaymentEvent::SubscriptionCancelled(dodo_sub_to_normalized(
                 d,
             )))
         }
         "subscription.expired" | "subscription.failed" => {
-            let d: DodoWebhookSubscriptionData = serde_json::from_value(data)
-                .map_err(|e| CoreError::internal(format!("Failed to parse expired event: {e}")))?;
+            let d: DodoWebhookSubscriptionData = serde_json::from_value(data).map_err(|e| {
+                CoreError::internal(format!(
+                    "Failed to parse expired event: {}",
+                    redact_emails(&e.to_string())
+                ))
+            })?;
             Ok(PaymentEvent::SubscriptionExpired(dodo_sub_to_normalized(d)))
         }
         "payment.succeeded" => {
             let d: DodoWebhookPaymentData = serde_json::from_value(data).map_err(|e| {
-                CoreError::internal(format!("Failed to parse payment.succeeded: {e}"))
+                CoreError::internal(format!(
+                    "Failed to parse payment.succeeded: {}",
+                    redact_emails(&e.to_string())
+                ))
             })?;
             Ok(PaymentEvent::PaymentSucceeded(dodo_payment_to_normalized(
                 d,
             )))
         }
         "payment.failed" => {
-            let d: DodoWebhookPaymentData = serde_json::from_value(data)
-                .map_err(|e| CoreError::internal(format!("Failed to parse payment.failed: {e}")))?;
+            let d: DodoWebhookPaymentData = serde_json::from_value(data).map_err(|e| {
+                CoreError::internal(format!(
+                    "Failed to parse payment.failed: {}",
+                    redact_emails(&e.to_string())
+                ))
+            })?;
             Ok(PaymentEvent::PaymentFailed(dodo_payment_to_normalized(d)))
         }
         other => Ok(PaymentEvent::Unknown {
@@ -626,6 +667,138 @@ mod tests {
         assert!(
             d.cancel_at_period_end,
             "cancel_at_next_billing_date=true must become cancel_at_period_end=true"
+        );
+    }
+
+    // ── provider text in errors: no email addresses ─────────────────────────
+    //
+    // Dodo error bodies and serde errors (which quote the offending value) can carry
+    // customer email addresses. These errors are logged by `web_app_error.rs` (the
+    // Display chain) and by `{:?}` log lines, so the address must be gone from both
+    // while the kind, status and rest of the message stay as they were.
+
+    /// Assert that neither the logged chain nor Debug of `err` mentions an address.
+    fn assert_no_address(err: &CoreError) -> String {
+        let chain = crate::web::web_app_error::format_error_chain(err);
+        let debug = format!("{err:?}");
+        for logged in [&chain, &debug] {
+            for leaked in ["rcpt", "example.com", "example.org"] {
+                assert!(!logged.contains(leaked), "{leaked:?} leaked into {logged}");
+            }
+        }
+        chain
+    }
+
+    /// Non-2xx Dodo response (POST path): status and error code kept, the
+    /// addresses in the body (plain and percent-encoded) redacted, still Internal.
+    #[tokio::test]
+    async fn test_failed_response_body_is_redacted() {
+        let body = r#"{"code":"INVALID_REQUEST_BODY","message":"customer rcpt@example.com already exists (ref rcpt%40example.org)"}"#;
+        let base = crate::infra::redact::test_http::serve_once(
+            "400 Bad Request",
+            &[("content-type", "application/json")],
+            body.to_string(),
+        )
+        .await;
+        let client = DodoClient::new(base, "test-key", None);
+
+        let err = client
+            .create_customer_portal_session("cus_test")
+            .await
+            .expect_err("a 400 response is an error");
+
+        let chain = assert_no_address(&err);
+        assert!(matches!(err, CoreError::Internal { .. }));
+        assert_eq!(
+            chain,
+            r#"Internal error: Dodo API returned 400 Bad Request: {"code":"INVALID_REQUEST_BODY","message":"customer [redacted-email] already exists (ref [redacted-email])"}"#
+        );
+    }
+
+    /// 2xx Dodo response that does not parse (GET path): still an Internal
+    /// "Dodo response parse error", with no address in it.
+    #[tokio::test]
+    async fn test_response_parse_error_is_redacted() {
+        let base = crate::infra::redact::test_http::serve_once(
+            "200 OK",
+            &[("content-type", "application/json")],
+            r#""rcpt@example.com""#.to_string(),
+        )
+        .await;
+        let client = DodoClient::new(base, "test-key", None);
+
+        let err = client
+            .fetch_subscription("sub_test")
+            .await
+            .err()
+            .expect("a JSON string is not a subscription");
+
+        let chain = assert_no_address(&err);
+        assert!(matches!(err, CoreError::Internal { .. }));
+        assert!(
+            chain.starts_with("Internal error: Dodo response parse error: "),
+            "{chain}"
+        );
+    }
+
+    /// Webhook data whose field holds an address in the wrong type: serde quotes
+    /// the value, the redacted error keeps the field problem.
+    #[test]
+    fn test_webhook_parse_error_is_redacted() {
+        let data = json!({
+            "payment_id": "pay_test",
+            "customer": { "customer_id": "cus_test" },
+            "status": "succeeded",
+            "total_amount": "rcpt@example.com"
+        });
+
+        let err = dodo_event_to_payment_event("payment.succeeded", data)
+            .err()
+            .expect("a string total_amount is invalid");
+
+        let chain = assert_no_address(&err);
+        assert!(matches!(err, CoreError::Internal { .. }));
+        assert!(
+            chain.starts_with(
+                r#"Internal error: Failed to parse payment.succeeded: invalid type: string "[redacted-email]""#
+            ),
+            "{chain}"
+        );
+    }
+
+    /// A correctly signed webhook whose body is not a Dodo event: still a
+    /// Validation "Invalid webhook JSON" error, with the quoted address redacted.
+    #[test]
+    fn test_invalid_webhook_json_is_redacted() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+        use hmac::{Hmac, Mac};
+
+        let secret_b64 = BASE64.encode(b"test-only-webhook-secret");
+        let client = DodoClient::new("http://127.0.0.1:1", "test-key", Some(secret_b64.clone()));
+        let body = r#""rcpt@example.com""#;
+        let ts = chrono::Utc::now().timestamp().to_string();
+        let key = BASE64.decode(&secret_b64).expect("test secret is base64");
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&key).expect("hmac key");
+        mac.update(format!("msg_test.{ts}.{body}").as_bytes());
+        let signature = format!("v1,{}", BASE64.encode(mac.finalize().into_bytes()));
+        let headers = HashMap::from([
+            ("webhook-id".to_string(), "msg_test".to_string()),
+            ("webhook-timestamp".to_string(), ts),
+            ("webhook-signature".to_string(), signature),
+        ]);
+
+        let err = client
+            .verify_and_parse(&headers, body.as_bytes())
+            .err()
+            .expect("a JSON string is not a webhook event");
+
+        let chain = assert_no_address(&err);
+        assert!(matches!(err, CoreError::Validation { .. }));
+        assert!(
+            chain.starts_with(
+                r#"Validation error: Invalid webhook JSON: invalid type: string "[redacted-email]""#
+            ),
+            "{chain}"
         );
     }
 }
