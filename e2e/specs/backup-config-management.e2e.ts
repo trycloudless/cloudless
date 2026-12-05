@@ -93,6 +93,53 @@ describe("Backup Config Management", () => {
     );
   });
 
+  // UX-NAV-01: "Add Folder to Protect" lands on Settings > Backups with the
+  // add-folder wizard open, even when Settings was last left on another tab.
+  // The Files view shows that button only when no backup is active, so the
+  // config is disabled first and re-enabled at the end.
+  it("should open the add-folder wizard on the Backups tab from Files", async () => {
+    const disableBtn = await $("//button[normalize-space()='Disable']");
+    await disableBtn.waitForClickable({ timeout: 10000 });
+    await disableBtn.click();
+    const confirmBtn = await $('//*[@role="dialog"]//button[normalize-space()="Disable backup"]');
+    await confirmBtn.waitForClickable({ timeout: 5000 });
+    await confirmBtn.click();
+    await browser.waitUntil(async () => await hasText("Disabled"), {
+      timeout: 10000,
+      timeoutMsg: "Config did not show Disabled badge after confirming",
+    });
+
+    // Leave Settings on the Security tab.
+    await (await $('[role="tab"][id="settings-tab-security"]')).click();
+    await browser.waitUntil(
+      async () => (await (await $('[id="settings-tab-security"]')).getAttribute("aria-selected")) === "true",
+      { timeout: 5000, timeoutMsg: "Security tab was not selected" },
+    );
+
+    await navigateTo("Files");
+    const addFolder = await $('[data-testid="add-folder-to-protect"]');
+    await addFolder.waitForClickable({ timeout: 10000 });
+    await addFolder.click();
+
+    await waitForHeading(Headings.settings);
+    await browser.waitUntil(
+      async () => (await (await $('[id="settings-tab-system"]')).getAttribute("aria-selected")) === "true",
+      { timeout: 5000, timeoutMsg: "Add Folder to Protect did not select the Backups tab" },
+    );
+    await (await $('[data-testid="config-wizard"]')).waitForDisplayed({ timeout: 5000 });
+
+    // Close the wizard and re-enable the config for the next tests.
+    await clickButton("Cancel");
+    await (await $('[data-testid="config-wizard"]')).waitForExist({ reverse: true, timeout: 5000 });
+    const enableBtn = await $("//button[normalize-space()='Enable']");
+    await enableBtn.waitForClickable({ timeout: 5000 });
+    await enableBtn.click();
+    await browser.waitUntil(
+      async () => (await $("//button[normalize-space()='Disable']")).isExisting(),
+      { timeout: 10000, timeoutMsg: "Config did not return to enabled after Enable" },
+    );
+  });
+
   it("should update the cleanup policy on a backup config", async () => {
     const editBtn = await $("//button[normalize-space()='Edit']");
     if (!(await editBtn.isExisting()) || !(await editBtn.isClickable())) return;

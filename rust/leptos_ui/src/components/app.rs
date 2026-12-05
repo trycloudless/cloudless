@@ -48,6 +48,7 @@ pub fn App() -> impl IntoView {
     provide_context::<IsUnlockedSignal>(is_unlocked);
     let toasts: ToastSignal = RwSignal::new(Vec::new());
     provide_context::<ToastSignal>(toasts);
+    provide_context(OpenConfigWizardSignal(RwSignal::new(false)));
     register_toasts(toasts);
 
     // ── Startup update check ────────────────────────────────────────
@@ -174,7 +175,14 @@ pub fn App() -> impl IntoView {
             let dismissed = update_banner_dismissed.get();
             if let (Some(v), false) = (version, dismissed) {
                 view! {
-                    <div class="fixed top-0 left-0 right-0 z-50 flex items-center justify-between gap-4 px-4 py-2 bg-primary text-white text-sm shadow-lg">
+                    // UX-LAYOUT-02: in normal page flow (sticky, not fixed) so it no
+                    // longer covers the sidebar logo and page headers. The body
+                    // already pads for the safe-area top inset (input.css).
+                    <div
+                        class="sticky top-0 z-40 flex items-center justify-between gap-4 px-4 py-2 bg-primary text-white text-sm shadow-lg"
+                        role="status"
+                        data-testid="update-banner"
+                    >
                         <span>
                             "CloudLess v"{v}" is available. "
                             <button
@@ -188,9 +196,10 @@ pub fn App() -> impl IntoView {
                             </button>
                         </span>
                         <button
+                            type="button"
                             class="opacity-70 hover:opacity-100 transition-opacity"
                             on:click=move |_| set_update_banner_dismissed.set(true)
-                            aria-label="Dismiss"
+                            aria-label="Dismiss update notice"
                         >
                             "✕"
                         </button>

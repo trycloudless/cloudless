@@ -314,6 +314,8 @@ fn ProtectionStatusBar(session: ReadSignal<SessionInfo>) -> impl IntoView {
         leptos::logging::error!("ProtectionStatusBar rendered without PhaseSignal context");
         return ().into_any();
     };
+    // UX-NAV-01: "Add folder" goes to Settings > Backups with the wizard open.
+    let add_folder = AddFolderNav::from_context();
     let inputs: RwSignal<LoadState<ProtectionInputs>> = RwSignal::new(LoadState::Loading);
 
     // Load configs, then as many pages of jobs as needed to find each active
@@ -389,7 +391,7 @@ fn ProtectionStatusBar(session: ReadSignal<SessionInfo>) -> impl IntoView {
                     <button
                         type="button"
                         class="text-xs font-medium text-primary hover:text-primary-hover underline"
-                        on:click=move |_| set_phase.set(AppPhase::Main(MainView::Settings))
+                        on:click=move |_| go_to_add_folder(add_folder, set_phase)
                     >
                         "Choose a folder to protect"
                     </button>
@@ -798,7 +800,7 @@ fn RestoreProgressWidget() -> impl IntoView {
                                 <span role="status" class="font-semibold">{title}</span>
                             </div>
                             <span class="text-sm text-text-secondary">
-                                {rp.file_count_text()}
+                                {rp.known_file_count_text()}
                             </span>
                         </div>
                         <div class="mb-4">
@@ -828,6 +830,8 @@ fn RestoreProgressWidget() -> impl IntoView {
 #[component]
 fn QuickActionsWidget(session: ReadSignal<SessionInfo>) -> impl IntoView {
     let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
+    // UX-NAV-01: "Add folder" goes to Settings > Backups with the wizard open.
+    let add_folder = AddFolderNav::from_context();
     let is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
     let configs: RwSignal<Vec<DecryptedBackupConfigWithRemoteStorage>> = RwSignal::new(Vec::new());
     let loading: RwSignal<bool> = RwSignal::new(true);
@@ -898,7 +902,7 @@ fn QuickActionsWidget(session: ReadSignal<SessionInfo>) -> impl IntoView {
 
                 if current_configs.is_empty() {
                     let navigate_to_settings = move |_: leptos::ev::MouseEvent| {
-                        set_phase.set(AppPhase::Main(MainView::Settings));
+                        go_to_add_folder(add_folder, set_phase);
                     };
                     return view! {
                         <div class="text-center py-2">

@@ -250,6 +250,13 @@ pub const SIGNUP_EMAIL_ERROR_ID: &str = "signup-email-error";
 /// Id of the signup password field's error text (target of `aria-describedby`).
 pub const SIGNUP_PASSWORD_ERROR_ID: &str = "signup-password-error";
 
+/// Whether the signup form shows "Name is required": only once the user has
+/// touched the field (typed or left it) and it is still blank. Showing it on
+/// first render read as an error before the user did anything (UX-COPY-05).
+pub fn name_error_visible(value: &str, touched: bool) -> bool {
+    touched && value.trim().is_empty()
+}
+
 /// Shared signup form that works in both SSR and CSR modes.
 #[component]
 pub fn SignupFormView(
@@ -286,7 +293,8 @@ pub fn SignupFormView(
     let (name_value, set_name_value) = signal(String::new());
     let (email_value, set_email_value) = signal(String::new());
     let (password_value, set_password_value) = signal(String::new());
-    let name_invalid = move || name_value.get().trim().is_empty();
+    let (name_touched, set_name_touched) = signal(false);
+    let name_invalid = move || name_error_visible(&name_value.get(), name_touched.get());
     let email_invalid = move || {
         let email = email_value.get();
         !email.is_empty() && !(email.contains('@') && email.contains('.'))
@@ -308,11 +316,15 @@ pub fn SignupFormView(
                     aria-label="Signup Name"
                     placeholder="John Doe"
                     class=styles::INPUT_CLASS
-                    on:input=move |ev| set_name_value.set(event_target_value(&ev))
+                    on:input=move |ev| {
+                        set_name_touched.set(true);
+                        set_name_value.set(event_target_value(&ev));
+                    }
+                    on:blur=move |_| set_name_touched.set(true)
                     required
                 />
                 {move || name_invalid().then(|| view! {
-                    <p class="text-xs text-text-secondary mt-1">"Name is required"</p>
+                    <p class="text-xs text-text-secondary mt-1" data-testid="signup-name-required">"Name is required"</p>
                 })}
             </div>
 
@@ -400,6 +412,17 @@ mod tests {
     fn password_toggle_label_names_the_next_action() {
         assert_eq!(password_toggle_label(false), "Show password");
         assert_eq!(password_toggle_label(true), "Hide password");
+    }
+
+    /// UX-COPY-05: "Name is required" is hidden on first render (untouched),
+    /// shown once the user leaves the field blank, and hidden again once a
+    /// name is typed. Whitespace alone still counts as blank.
+    #[test]
+    fn name_error_only_after_the_field_is_touched() {
+        assert!(!name_error_visible("", false));
+        assert!(name_error_visible("", true));
+        assert!(name_error_visible("   ", true));
+        assert!(!name_error_visible("Ada", true));
     }
 
     /// The error ids are distinct so two fields never describe each other.

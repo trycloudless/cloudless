@@ -51,6 +51,22 @@ describe("Signup Flow", () => {
     expect(await submitButton.getText()).toBe("Sign Up");
   });
 
+  // UX-COPY-05: the empty form shows no "Name is required" before the user
+  // touches the field; leaving the field blank shows it.
+  it("should not show 'Name is required' until the name field is touched", async () => {
+    const signUpBtn = await $(Selectors.signUpToggle);
+    await signUpBtn.waitForClickable();
+    await signUpBtn.click();
+    expect(await getPageHeading()).toBe(Headings.signup);
+
+    expect(await $('[data-testid="signup-name-required"]').isExisting()).toBe(false);
+
+    const nameInput = await $(Selectors.nameInput);
+    await nameInput.click();
+    await $(Selectors.emailInput).click();
+    await $('[data-testid="signup-name-required"]').waitForExist({ timeout: 5000 });
+  });
+
   it("should toggle from signup to login", async () => {
     const signUpBtn = await $(Selectors.signUpToggle);
     await signUpBtn.waitForClickable();

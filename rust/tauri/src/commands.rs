@@ -2761,7 +2761,7 @@ pub async fn biometric_unlock(
         .get_data(GetDataOptions {
             domain: BIOMETRIC_KEYCHAIN_DOMAIN.to_string(),
             name: BIOMETRIC_KEYCHAIN_NAME.to_string(),
-            reason: "Unlock your Cloudless encryption".to_string(),
+            reason: "Unlock your CloudLess encryption".to_string(),
             cancel_title: None,
         })
         .map_err(|e| TauriError::from(format!("Biometric authentication failed: {}", e)))?;

@@ -42,11 +42,17 @@ use web_sys::wasm_bindgen::JsValue;
 // ── Helpers ─────────────────────────────────────────────────────────
 
 async fn sleep_ms(ms: u32) {
+    // If there is no window or the timer can't be set, resolve at once (and log)
+    // rather than panic or wait forever (UX-CODE-01).
     let promise = js_sys::Promise::new(&mut |resolve, _| {
-        web_sys::window()
-            .unwrap()
-            .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms as i32)
-            .unwrap();
+        let scheduled = web_sys::window().is_some_and(|w| {
+            w.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms as i32)
+                .is_ok()
+        });
+        if !scheduled {
+            leptos::logging::error!("sleep_ms: couldn't set a timer; continuing without the delay");
+            let _ = resolve.call0(&JsValue::NULL);
+        }
     });
     JsFuture::from(promise).await.ok();
 }
@@ -875,6 +881,36 @@ fn BackupConfigsSection() -> impl IntoView {
     // Wizard state (replaces the old flat show_form)
     let (show_wizard, set_show_wizard) = signal(false);
     let (wizard_step, set_wizard_step) = signal(1u8); // 1=Source 2=Storage 3=Exclusions 4=Cleanup 5=Review
+    // Opens the add-config wizard at step 1 and loads the storages it offers.
+    // Shared by "+ Add Config" and the "Add folder to protect" buttons elsewhere.
+    let open_wizard = move || {
+        set_show_wizard.set(true);
+        set_wizard_step.set(1);
+        spawn_local(async move {
+            match tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await {
+                Ok(resp) => {
+                    let _ = set_storages.try_set(resp.list);
+                }
+                Err(e) => report_refresh_failure("your storage locations", &e),
+            }
+        });
+    };
+    // UX-NAV-01: another view asked for the wizard (AddFolderNav). Open it once
+    // and clear the request; on a plan at its folder limit, only clear it, and
+    // the "Plan limit reached" note explains why no wizard opened.
+    if let Some(OpenConfigWizardSignal(request)) = use_context::<OpenConfigWizardSignal>() {
+        Effect::new(move |_| {
+            if !request.get() {
+                return;
+            }
+            request.set(false);
+            if can_add_config.get_untracked() && !show_wizard.get_untracked() {
+                open_wizard();
+            }
+        });
+    } else {
+        leptos::logging::error!("BackupConfigsSection: OpenConfigWizardSignal context missing");
+    }
     let (form_error, set_form_error) = signal(Option::<String>::None);
     let (form_loading, set_form_loading) = signal(false);
     // Config waiting for the "Disable this backup?" confirmation: (id, name).
@@ -1367,18 +1403,7 @@ fn BackupConfigsSection() -> impl IntoView {
                     view! {
                         <button
                             class="text-sm font-medium text-primary-light hover:text-primary transition-colors"
-                            on:click=move |_| {
-                                set_show_wizard.set(true);
-                                set_wizard_step.set(1);
-                                spawn_local(async move {
-                                    match tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await {
-                                        Ok(resp) => {
-                                            let _ = set_storages.try_set(resp.list);
-                                        }
-                                        Err(e) => report_refresh_failure("your storage locations", &e),
-                                    }
-                                });
-                            }
+                            on:click=move |_| open_wizard()
                         >
                             "+ Add Config"
                         </button>
@@ -1403,7 +1428,7 @@ fn BackupConfigsSection() -> impl IntoView {
             {move || show_wizard.get().then(|| {
                 let step = wizard_step.get();
                 view! {
-                    <div class="mb-6 p-4 bg-bg/50 border border-border rounded-xl space-y-4">
+                    <div class="mb-6 p-4 bg-bg/50 border border-border rounded-xl space-y-4" data-testid="config-wizard">
                         // Step indicator
                         <div class="flex items-center justify-between text-xs text-text-secondary">
                             {[("1","Source"),("2","Storage"),("3","Exclusions"),("4","Cleanup"),("5","Review")].iter().enumerate().map(|(i, (n, label))| {
@@ -1537,9 +1562,9 @@ fn BackupConfigsSection() -> impl IntoView {
                                                             <input type="checkbox" class="w-4 h-4 accent-primary"
                                                                 prop:checked=move || sig.get()
                                                                 on:change=move |ev| {
-                                                                    let checked = ev.target().unwrap()
-                                                                        .unchecked_into::<web_sys::HtmlInputElement>()
-                                                                        .checked();
+                                                                    let Some(checked) = crate::components::common::event_checked(&ev) else {
+                                                                        return;
+                                                                    };
                                                                     set_sig.set(checked);
                                                                 }
                                                             />
@@ -1586,9 +1611,9 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                             aria-label="Rule enabled"
                                                                             prop:checked=enabled
                                                                             on:change=move |ev| {
-                                                                                let checked = ev.target().unwrap()
-                                                                                    .unchecked_into::<web_sys::HtmlInputElement>()
-                                                                                    .checked();
+                                                                                let Some(checked) = crate::components::common::event_checked(&ev) else {
+                                                                                    return;
+                                                                                };
                                                                                 let mut rules = wiz_custom_rules.get_untracked();
                                                                                 if let Some(r) = rules.get_mut(idx) {
                                                                                     r.enabled = checked;
@@ -1727,9 +1752,9 @@ fn BackupConfigsSection() -> impl IntoView {
                                                 <input type="checkbox" class="w-4 h-4 accent-primary"
                                                     prop:checked=move || form_cleanup_enabled.get()
                                                     on:change=move |ev| {
-                                                        let checked = ev.target().unwrap()
-                                                            .unchecked_into::<web_sys::HtmlInputElement>()
-                                                            .checked();
+                                                        let Some(checked) = crate::components::common::event_checked(&ev) else {
+                                                            return;
+                                                        };
                                                         set_form_cleanup_enabled.set(checked);
                                                     }
                                                 />
@@ -2063,10 +2088,9 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                 class="w-3.5 h-3.5 accent-primary"
                                                                 prop:checked=move || editing_cleanup_enabled.get()
                                                                 on:change=move |ev| {
-                                                                    use wasm_bindgen::JsCast;
-                                                                    let checked = ev.target().unwrap()
-                                                                        .unchecked_into::<web_sys::HtmlInputElement>()
-                                                                        .checked();
+                                                                    let Some(checked) = crate::components::common::event_checked(&ev) else {
+                                                                        return;
+                                                                    };
                                                                     set_editing_cleanup_enabled.set(checked);
                                                                 }
                                                             />
@@ -2177,7 +2201,9 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                         <input type="checkbox" class="w-3.5 h-3.5 accent-primary"
                                                                             prop:checked=move || edit_excl_preset_temp_cache.get()
                                                                             on:change=move |ev| {
-                                                                                let checked = ev.target().unwrap().unchecked_into::<web_sys::HtmlInputElement>().checked();
+                                                                                let Some(checked) = crate::components::common::event_checked(&ev) else {
+                                                                                    return;
+                                                                                };
                                                                                 set_edit_excl_preset_temp_cache.set(checked);
                                                                             }
                                                                         />
@@ -2187,7 +2213,9 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                         <input type="checkbox" class="w-3.5 h-3.5 accent-primary"
                                                                             prop:checked=move || edit_excl_preset_installers.get()
                                                                             on:change=move |ev| {
-                                                                                let checked = ev.target().unwrap().unchecked_into::<web_sys::HtmlInputElement>().checked();
+                                                                                let Some(checked) = crate::components::common::event_checked(&ev) else {
+                                                                                    return;
+                                                                                };
                                                                                 set_edit_excl_preset_installers.set(checked);
                                                                             }
                                                                         />
@@ -2197,7 +2225,9 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                         <input type="checkbox" class="w-3.5 h-3.5 accent-primary"
                                                                             prop:checked=move || edit_excl_preset_dev_deps.get()
                                                                             on:change=move |ev| {
-                                                                                let checked = ev.target().unwrap().unchecked_into::<web_sys::HtmlInputElement>().checked();
+                                                                                let Some(checked) = crate::components::common::event_checked(&ev) else {
+                                                                                    return;
+                                                                                };
                                                                                 set_edit_excl_preset_dev_deps.set(checked);
                                                                             }
                                                                         />
@@ -2207,7 +2237,9 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                         <input type="checkbox" class="w-3.5 h-3.5 accent-primary"
                                                                             prop:checked=move || edit_excl_preset_os_meta.get()
                                                                             on:change=move |ev| {
-                                                                                let checked = ev.target().unwrap().unchecked_into::<web_sys::HtmlInputElement>().checked();
+                                                                                let Some(checked) = crate::components::common::event_checked(&ev) else {
+                                                                                    return;
+                                                                                };
                                                                                 set_edit_excl_preset_os_meta.set(checked);
                                                                             }
                                                                         />

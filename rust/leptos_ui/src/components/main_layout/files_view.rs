@@ -1087,6 +1087,8 @@ fn ConfigGrid(
         leptos::logging::error!("ConfigGrid: PhaseSignal context missing");
         return ().into_any();
     };
+    // UX-NAV-01: "Add folder" goes to Settings > Backups with the wizard open.
+    let add_folder = AddFolderNav::from_context();
 
     (move || {
         let physical_device_id = session.get().physical_device_id.clone();
@@ -1108,8 +1110,10 @@ fn ConfigGrid(
                 <div class="flex flex-col items-center justify-center h-64 gap-3 text-center">
                     <p class="text-text-secondary text-sm">"No folders are being protected yet"</p>
                     <button
+                        type="button"
+                        data-testid="add-folder-to-protect"
                         class="px-4 py-2 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-primary-tint hover:text-primary hover:border-primary-glow transition-all"
-                        on:click=move |_| set_phase.set(AppPhase::Main(MainView::Settings))
+                        on:click=move |_| go_to_add_folder(add_folder, set_phase)
                     >
                         "Add Folder to Protect"
                     </button>

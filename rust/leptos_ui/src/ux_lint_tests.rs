@@ -35,6 +35,13 @@
 //! 9. No faint focus ring, UX-A11Y-07: no `ring-primary-tint` /
 //!    `ring-primary-ring` as a focus ring; inputs use
 //!    `focus-visible:ring-2 focus-visible:ring-primary` like `INPUT_CLASS`.
+//! 10. No `.unwrap()` / `.expect(` anywhere in leptos_ui production code,
+//!     UX-CODE-01, except straight after `use_context::<T>()`: a missing context
+//!     is a wiring bug that fails at startup (D13). A panic in WASM kills the
+//!     whole UI, so everything else handles the `None`/`Err`.
+//! 11. The brand is spelled "CloudLess", UX-COPY-04: the word "Cloudless" never
+//!     appears in leptos_ui, shared_ui or the Tauri commands (strings the user
+//!     sees, including OS prompts).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -323,6 +330,50 @@ fn report(src: &Source, pos: usize) -> String {
     let line_no = line_of(&src.code, pos);
     let text = src.code.lines().nth(line_no - 1).unwrap_or("").trim();
     format!("{}:{}: {}", src.label, line_no, text)
+}
+
+/// All scanned Tauri crate source files (only rule 11 covers them).
+fn tauri_sources() -> Vec<Source> {
+    load_crate(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../tauri"),
+        "tauri",
+    )
+}
+
+/// Whether the `.unwrap()` / `.expect(` at `pos` directly follows
+/// `use_context::<T>()` (whitespace and line breaks allowed in between). Those
+/// are the only allowed panics in leptos_ui (rule 10, D13).
+fn follows_use_context(code: &str, pos: usize) -> bool {
+    let before = &code[..pos];
+    let Some(start) = before.rfind("use_context::<") else {
+        return false;
+    };
+    let between = &before[start..];
+    !between.contains(';') && between.trim_end().ends_with(">()")
+}
+
+/// Byte offsets of `.unwrap()` and `.expect(` calls that are not on a
+/// `use_context::<T>()` result (rule 10).
+fn disallowed_panics(code: &str) -> Vec<usize> {
+    let mut hits: Vec<usize> = find_all(code, ".unwrap()")
+        .into_iter()
+        .chain(find_all(code, ".expect("))
+        .filter(|&p| !follows_use_context(code, p))
+        .collect();
+    hits.sort_unstable();
+    hits
+}
+
+/// Byte offsets of the word "Cloudless" (not part of a longer identifier).
+fn wrong_brand_case(code: &str) -> Vec<usize> {
+    let b = code.as_bytes();
+    find_all(code, "Cloudless")
+        .into_iter()
+        .filter(|&p| {
+            let end = p + "Cloudless".len();
+            (p == 0 || !is_word_byte(b[p - 1])) && (end >= b.len() || !is_word_byte(b[end]))
+        })
+        .collect()
 }
 
 /// Byte offsets of every occurrence of `needle` in `hay`.
@@ -716,6 +767,38 @@ fn no_unwrap_in_auth_forms() {
     assert_no_violations("`.unwrap()` in an auth form", &violations);
 }
 
+/// Rule 10 (UX-CODE-01): leptos_ui never panics on a missing DOM node, form,
+/// window or parse result; only `use_context::<T>().unwrap()` is allowed.
+#[test]
+fn no_unwrap_or_expect_outside_use_context() {
+    let violations: Vec<String> = leptos_sources()
+        .iter()
+        .flat_map(|src| {
+            disallowed_panics(&src.code)
+                .into_iter()
+                .map(move |p| report(src, p))
+        })
+        .collect();
+    assert_no_violations("`.unwrap()`/`.expect(` outside use_context", &violations);
+}
+
+/// Rule 11 (UX-COPY-04): the brand is always "CloudLess".
+#[test]
+fn brand_is_spelled_cloudless_with_capital_l() {
+    let mut sources = leptos_sources();
+    sources.extend(shared_ui_sources());
+    sources.extend(tauri_sources());
+    let violations: Vec<String> = sources
+        .iter()
+        .flat_map(|src| {
+            wrong_brand_case(&src.code)
+                .into_iter()
+                .map(move |p| report(src, p))
+        })
+        .collect();
+    assert_no_violations("\"Cloudless\" (spell it CloudLess)", &violations);
+}
+
 /// Rule 1 (UX-A11Y-01): only `Modal` in dialog.rs renders a full-screen overlay.
 #[test]
 fn fixed_inset_0_only_in_dialog() {
@@ -985,4 +1068,31 @@ fn input_label_matcher() {
         unlabelled_inputs(r#"<label>"A"</label><input type="text" />"#).len(),
         1
     );
+}
+
+/// Rule 10 matcher: `use_context::<T>().unwrap()` is allowed (also split over
+/// lines); any other unwrap or expect is reported.
+#[test]
+fn disallowed_panics_allows_only_use_context() {
+    assert!(disallowed_panics("let a = use_context::<Foo>().unwrap();").is_empty());
+    assert!(disallowed_panics("let a = use_context::<Foo>()\n    .expect(\"x\");").is_empty());
+    assert_eq!(disallowed_panics("let w = window().unwrap();").len(), 1);
+    assert_eq!(
+        disallowed_panics("let t = ev.target().expect(\"t\");").len(),
+        1
+    );
+    // A use_context earlier in the function does not excuse a later unwrap.
+    assert_eq!(
+        disallowed_panics("let a = use_context::<Foo>().unwrap(); let b = x.unwrap();").len(),
+        1
+    );
+}
+
+/// Rule 11 matcher: "Cloudless" as a word is reported; "CloudLess" and longer
+/// identifiers are not.
+#[test]
+fn wrong_brand_case_finds_only_the_word() {
+    assert_eq!(wrong_brand_case(r#""Unlock your Cloudless key""#).len(), 1);
+    assert!(wrong_brand_case(r#""Unlock your CloudLess key""#).is_empty());
+    assert!(wrong_brand_case("struct CloudlessThing;").is_empty());
 }

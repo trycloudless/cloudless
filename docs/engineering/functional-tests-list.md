@@ -1,6 +1,6 @@
 # Functional Test Cases
 
-> Last updated: 2026-12-05 (UX-2 run 4: friendly error text with user-facing Tauri errors, Bin confirmation with Undo and retention note, cleanup confirmation and retention warning, wizard Back/Continue reusing the connected storage and Sign out, one OAuth wait at a time with timeout and cancel, labelled inputs and search fields, `aria-current` navigation, Settings tabs, switch and progress bar roles, visible focus rings, plan name in the checkout modal, skipped files reported apart from restored and one restore at a time, factual security summary; run 3: accessible dialogs on shared `Modal` with a11y-modals e2e, disable/bin/discard/sign-out confirmations, Lock and Sign out clear the session, cancel backup and restore, resumable restore failures, Keep both by default, first-backup choice after setup, storage probe steps, forgot-password errors, plan check errors, UX lints and token contrast; run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
+> Last updated: 2026-12-05 (UX-2 run 5: compact dates in job tables, update banner in the page flow, add-folder buttons open the Backups wizard, no unwrap/expect in leptos_ui, CloudLess spelling lint, plain job report errors with technical details, Name required only after touch, restore file count hidden until known; run 4: friendly error text with user-facing Tauri errors, Bin confirmation with Undo and retention note, cleanup confirmation and retention warning, wizard Back/Continue reusing the connected storage and Sign out, one OAuth wait at a time with timeout and cancel, labelled inputs and search fields, `aria-current` navigation, Settings tabs, switch and progress bar roles, visible focus rings, plan name in the checkout modal, skipped files reported apart from restored and one restore at a time, factual security summary; run 3: accessible dialogs on shared `Modal` with a11y-modals e2e, disable/bin/discard/sign-out confirmations, Lock and Sign out clear the session, cancel backup and restore, resumable restore failures, Keep both by default, first-backup choice after setup, storage probe steps, forgot-password errors, plan check errors, UX lints and token contrast; run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
 > All test suites listed by layer and file. Update this file whenever tests are added or removed.
 
 ---
@@ -84,6 +84,7 @@ This section maps supported product features to the tests that currently protect
 - **should display the signup form when toggled**: all signup fields render after toggle
 - **should toggle from signup to login**: reverse toggle hides name field
 - **should successfully sign up and reach encryption setup**: full signup routes to Set Encryption Password
+- **should not show 'Name is required' until the name field is touched**: the empty-name error is hidden on load and appears after the field is focused and left empty
 
 ### Signup Wizard (`signup-wizard.e2e.ts`)
 - **should complete the entire signup wizard end to end**: 6-step flow: account creation → encryption setup → recovery key (shown, both acknowledgements ticked, confirmed by retyping, stored only after confirmation) → device registration → storage configuration → backup setup → first-backup choice ("Start first backup now" is offered; the spec picks "Later"); lands on Dashboard
@@ -203,6 +204,7 @@ This section maps supported product features to the tests that currently protect
 - **should ask before disabling, and do nothing on Cancel**: Disable opens the "Disable this backup?" dialog; Cancel closes it and the config stays enabled
 - **should disable after confirming, then re-enable**: "Disable backup" in the dialog shows the "Disabled" badge; Enable (no confirmation) turns it back on
 - **should update the cleanup policy on a backup config**: opens Edit inline form, checks "Delete after" checkbox, enters 7 days, saves, accepts the "Confirm cleanup" dialog when it appears (turning cleanup on or shortening it), verifies persisted
+- **should open the add-folder wizard on the Backups tab from Files**: with the config disabled and Settings left on Security, "Add Folder to Protect" on Files opens Settings on the Backups tab with the add-folder wizard shown
 
 ### Accessible Dialogs (`a11y-modals.e2e.ts`)
 Runs after Backup Config Management in the same session; uses the "Disable this backup?" dialog and cancels it, so no data changes.
@@ -830,7 +832,18 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **no_faint_focus_ring**: inputs use the visible focus ring
 - **no_unwrap_in_auth_forms**: auth forms have no `unwrap()`
 - **no_raw_palette_classes / error_box_class_only_in_display**: colours come from theme tokens; error boxes use the shared alert
+- **no_unwrap_or_expect_outside_use_context / disallowed_panics_allows_only_use_context**: leptos_ui production code has no `.unwrap()` or `.expect(` except on `use_context::<T>()`
+- **brand_is_spelled_cloudless_with_capital_l / wrong_brand_case_finds_only_the_word**: leptos_ui, shared_ui and the Tauri commands spell the brand "CloudLess"
 - **scanner_finds_both_crates / strip_comments_keeps_strings_and_lines / blank_test_modules_only_blanks_test_mods / palette_matcher_follows_the_regex / clickable_tag_matcher / invoke_matchers**: the scanner itself
+
+#### Add Folder Navigation and Report Errors (`state.rs`, `components/common.rs`, `main_layout/backup_view.rs`)
+- **add_folder_nav_selects_backups_tab_and_requests_the_wizard / go_to_add_folder_without_context_still_opens_settings**: every "Add folder to protect" button lands on Settings > Backups with the wizard requested; without the context it still opens Settings
+- **file_count_hidden_until_the_total_is_known**: the restore panel shows no "0 of 0 files" before the total is known
+- **compact_label_is_short_in_both_clock_styles**: job tables show a short date in 12- and 24-hour styles
+- **report_error_summary_is_plain_and_matches_status**: job reports lead with a plain sentence for the status; the raw message is under Technical details
+
+#### Signup Name Error (`rust/shared_ui/src/forms.rs`)
+- **name_error_only_after_the_field_is_touched**: "Name is required" appears only after the name field was touched
 
 #### Policy Markdown Renderer (`rust/leptos_ui/src/markdown.rs`)
 - **renders_headings_paragraphs_and_lists**: policy markdown renders headings, paragraphs (soft-wrapped lines joined) and lists

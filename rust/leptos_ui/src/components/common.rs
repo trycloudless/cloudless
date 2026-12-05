@@ -246,10 +246,16 @@ fn local_utc_offset_secs() -> i32 {
     -js_offset_minutes * 60 // convert to east-of-UTC seconds
 }
 
+/// The user's local offset as a `FixedOffset`, falling back to UTC if the JS
+/// offset is out of range (no `unwrap`, UX-CODE-01).
+fn local_offset() -> chrono::FixedOffset {
+    chrono::FixedOffset::east_opt(local_utc_offset_secs())
+        .unwrap_or_else(|| chrono::Offset::fix(&Utc))
+}
+
 /// Formats a `DateTime<Utc>` as a date string (`YYYY-MM-DD`) in the user's local timezone.
 pub fn format_local_date(dt: &DateTime<Utc>) -> String {
-    let offset = chrono::FixedOffset::east_opt(local_utc_offset_secs())
-        .unwrap_or(chrono::FixedOffset::east_opt(0).unwrap());
+    let offset = local_offset();
     dt.with_timezone(&offset).format("%Y-%m-%d").to_string()
 }
 
@@ -265,8 +271,7 @@ fn is_24h_format() -> bool {
 /// Formats a `DateTime<Utc>` as a date+time string in the user's local timezone.
 /// Respects the 12h/24h preference stored in localStorage.
 pub fn format_local_datetime(dt: &DateTime<Utc>) -> String {
-    let offset = chrono::FixedOffset::east_opt(local_utc_offset_secs())
-        .unwrap_or(chrono::FixedOffset::east_opt(0).unwrap());
+    let offset = local_offset();
     let local = dt.with_timezone(&offset);
     if is_24h_format() {
         local.format("%Y-%m-%d %H:%M").to_string()
@@ -278,14 +283,31 @@ pub fn format_local_datetime(dt: &DateTime<Utc>) -> String {
 /// Formats a `DateTime<Utc>` as a date+time+seconds string in the user's local timezone.
 /// Respects the 12h/24h preference stored in localStorage.
 pub fn format_local_datetime_sec(dt: &DateTime<Utc>) -> String {
-    let offset = chrono::FixedOffset::east_opt(local_utc_offset_secs())
-        .unwrap_or(chrono::FixedOffset::east_opt(0).unwrap());
+    let offset = local_offset();
     let local = dt.with_timezone(&offset);
     if is_24h_format() {
         local.format("%Y-%m-%d %H:%M:%S").to_string()
     } else {
         local.format("%Y-%m-%d %I:%M:%S %p").to_string()
     }
+}
+
+/// Compact date and time for narrow table cells, e.g. "Dec 04, 13:30" or
+/// "Dec 04, 01:30 PM" (UX-LAYOUT-01). Pure so it can be unit-tested; the full
+/// date belongs in the cell's `title`.
+pub fn compact_datetime_label(local: &DateTime<chrono::FixedOffset>, use_24h: bool) -> String {
+    if use_24h {
+        local.format("%b %d, %H:%M").to_string()
+    } else {
+        local.format("%b %d, %I:%M %p").to_string()
+    }
+}
+
+/// Formats a `DateTime<Utc>` with [`compact_datetime_label`] in the user's local
+/// timezone and 12h/24h preference. Used in report tables, where the full
+/// `format_local_datetime` string does not fit the column.
+pub fn format_local_datetime_compact(dt: &DateTime<Utc>) -> String {
+    compact_datetime_label(&dt.with_timezone(&local_offset()), is_24h_format())
 }
 
 /// Returns a human-readable relative time string, e.g. "just now", "5 minutes ago", "2 hours ago", "yesterday".
@@ -360,6 +382,20 @@ where
 }
 
 // ── Shared UI Helpers ──────────────────────────────────────────────
+
+/// Reads `checked` from the checkbox that fired `ev`. Returns `None` (and logs)
+/// if the event has no input target, so the handler leaves its state alone
+/// instead of panicking the WASM app (UX-CODE-01).
+pub fn event_checked(ev: &web_sys::Event) -> Option<bool> {
+    let checked = ev
+        .target()
+        .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
+        .map(|input| input.checked());
+    if checked.is_none() {
+        leptos::logging::error!("change event without a checkbox target");
+    }
+    checked
+}
 
 /// Formats byte count into human-readable string (delegates to shared_ui).
 pub fn format_bytes(bytes: u64) -> String {
@@ -508,6 +544,24 @@ pub fn file_type_icon(filename: &str) -> &'static str {
         _ => {
             r#"<svg class="w-4 h-4 text-text-secondary flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>"#
         }
+    }
+}
+
+#[cfg(test)]
+mod compact_datetime_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    /// UX-LAYOUT-01: the table date is short enough for the 132 px "Started"
+    /// column in both clock styles, and keeps month, day, hour and minute.
+    #[test]
+    fn compact_label_is_short_in_both_clock_styles() {
+        let offset = chrono::FixedOffset::east_opt(0).unwrap();
+        let dt = offset.with_ymd_and_hms(2026, 12, 4, 13, 30, 0).unwrap();
+        assert_eq!(compact_datetime_label(&dt, true), "Dec 04, 13:30");
+        assert_eq!(compact_datetime_label(&dt, false), "Dec 04, 01:30 PM");
+        // The old full format was "2026-12-04 01:30 PM" (19 chars) and overflowed.
+        assert!(compact_datetime_label(&dt, false).chars().count() <= 16);
     }
 }
 

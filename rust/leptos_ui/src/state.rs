@@ -379,6 +379,12 @@ impl RestoreProgress {
             format!("{base} ({} skipped, already there)", self.skipped_files)
         }
     }
+    /// [`Self::file_count_text`], or `None` while the total is still 0 (the
+    /// engine hasn't reported it yet), so the UI never shows "0 / 0 files"
+    /// (UX-COPY-06).
+    pub fn known_file_count_text(&self) -> Option<String> {
+        (self.total_files > 0).then(|| self.file_count_text())
+    }
 }
 
 /// How a finished restore ended (UX-SAFE-04, D5, D6).
@@ -543,6 +549,59 @@ pub type TrayNavSignal = RwSignal<Option<Uuid>>;
 /// True after the user has successfully unlocked encryption; false on lock or logout.
 /// All data-fetching Effects gate on this to avoid firing before the DEK is available.
 pub type IsUnlockedSignal = RwSignal<bool>;
+
+/// Set to `true` to ask Settings > Backups to open the add-folder wizard; the
+/// Backups section opens it and clears the flag (UX-NAV-01). A newtype so it
+/// can't collide with another `RwSignal<bool>` context.
+#[derive(Clone, Copy)]
+pub struct OpenConfigWizardSignal(pub RwSignal<bool>);
+
+/// The tab id of Settings > Backups, where folders are added.
+pub const SETTINGS_BACKUPS_TAB: &str = "system";
+
+/// Sends the user to Settings > Backups with the add-folder wizard open
+/// (UX-NAV-01). Used by every "Add folder to protect" button so they all land
+/// in the same place, whatever Settings tab was used last.
+#[derive(Clone, Copy)]
+pub struct AddFolderNav {
+    pub(crate) set_phase: WriteSignal<AppPhase>,
+    pub(crate) set_tab: WriteSignal<&'static str>,
+    pub(crate) open_wizard: OpenConfigWizardSignal,
+}
+
+impl AddFolderNav {
+    /// Reads the three signals from context. Logs and returns `None` if one is
+    /// missing (a wiring bug); callers then fall back to plain navigation.
+    pub fn from_context() -> Option<Self> {
+        let nav = use_context::<PhaseSignal>()
+            .zip(use_context::<SettingsTabSignal>())
+            .zip(use_context::<OpenConfigWizardSignal>());
+        if nav.is_none() {
+            leptos::logging::error!("AddFolderNav: phase, settings tab or wizard context missing");
+        }
+        nav.map(|(((_, set_phase), (_, set_tab)), open_wizard)| Self {
+            set_phase,
+            set_tab,
+            open_wizard,
+        })
+    }
+
+    /// Selects the Backups tab, asks for the wizard, then shows Settings. The
+    /// tab and flag are set first so Settings renders the right tab at once.
+    pub fn go(&self) {
+        self.set_tab.set(SETTINGS_BACKUPS_TAB);
+        self.open_wizard.0.set(true);
+        self.set_phase.set(AppPhase::Main(MainView::Settings));
+    }
+}
+
+/// Runs `nav.go()`, or just opens Settings if the context was missing.
+pub fn go_to_add_folder(nav: Option<AddFolderNav>, set_phase: WriteSignal<AppPhase>) {
+    match nav {
+        Some(nav) => nav.go(),
+        None => set_phase.set(AppPhase::Main(MainView::Settings)),
+    }
+}
 
 /// Toasts on screen (UX-FAIL-01). Push through [`show_toast`], not directly.
 pub type ToastSignal = RwSignal<Vec<shared_ui::display::ToastItem>>;
@@ -828,6 +887,20 @@ mod tests {
         assert_eq!(rp.outcome, Some(RestoreOutcome::Succeeded));
     }
 
+    /// UX-COPY-06: a restore that has just started (total not known yet) shows
+    /// no "0 / 0 files"; once the total is known, the count appears.
+    #[test]
+    fn file_count_hidden_until_the_total_is_known() {
+        let mut rp = RestoreProgress {
+            is_running: true,
+            phase: "Starting...".to_string(),
+            ..RestoreProgress::default()
+        };
+        assert_eq!(rp.known_file_count_text(), None);
+        rp.total_files = 3;
+        assert_eq!(rp.known_file_count_text().as_deref(), Some("0 / 3 files"));
+    }
+
     /// D5: a cancelled backup ends with the Cancelled outcome and stops running.
     #[test]
     fn cancelled_backup_has_cancelled_outcome() {
@@ -881,5 +954,48 @@ mod tests {
         assert!(state.is_loading());
         assert!(!state.is_empty_ready());
         assert!(state.error().is_none());
+    }
+}
+
+#[cfg(test)]
+mod add_folder_nav_tests {
+    use super::*;
+
+    /// UX-NAV-01: "Add folder to protect" lands on Settings > Backups with the
+    /// wizard requested, even if the user last used the Security tab.
+    #[test]
+    fn add_folder_nav_selects_backups_tab_and_requests_the_wizard() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let (phase, set_phase) = signal(AppPhase::Auth);
+            let (tab, set_tab) = signal("security");
+            let open = OpenConfigWizardSignal(RwSignal::new(false));
+            let nav = AddFolderNav {
+                set_phase,
+                set_tab,
+                open_wizard: open,
+            };
+            nav.go();
+            assert_eq!(tab.get_untracked(), SETTINGS_BACKUPS_TAB);
+            assert!(open.0.get_untracked());
+            assert!(matches!(
+                phase.get_untracked(),
+                AppPhase::Main(MainView::Settings)
+            ));
+        });
+    }
+
+    /// Without the context the button still opens Settings (no dead click).
+    #[test]
+    fn go_to_add_folder_without_context_still_opens_settings() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let (phase, set_phase) = signal(AppPhase::Auth);
+            go_to_add_folder(None, set_phase);
+            assert!(matches!(
+                phase.get_untracked(),
+                AppPhase::Main(MainView::Settings)
+            ));
+        });
     }
 }

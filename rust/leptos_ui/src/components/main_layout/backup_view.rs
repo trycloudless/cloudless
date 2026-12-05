@@ -2,15 +2,15 @@ use super::backup_outcome_panel::{
     BackupOutcomePanel, CancelBackupButton, PanelState, panel_state, start_backup,
 };
 use crate::components::common::{
-    file_basename, format_local_datetime, format_local_datetime_sec, tauri_invoke,
-    tauri_invoke_no_args, tauri_invoke_with_args,
+    file_basename, format_local_datetime, format_local_datetime_compact, format_local_datetime_sec,
+    tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args,
 };
 use crate::state::*;
 use api_types::backup_config::DecryptedBackupConfigWithRemoteStorage;
 use api_types::backup_job::{
     BackupJobSummary, DecryptedBackupJobDetail, DecryptedBackupJobDetailResponse,
-    GetBackupJobDetailRequest, GetResumableBackupJobRequest, GetResumableBackupJobResponse,
-    ListBackupJobsRequest, ListBackupJobsResponse, display_file_status, display_job_status,
+    GetBackupJobDetailRequest, ListBackupJobsRequest, ListBackupJobsResponse, display_file_status,
+    display_job_status,
 };
 use api_types::file_filter::is_system_file;
 use api_types::remote_storage::RemoteStorageType;
@@ -287,6 +287,8 @@ fn BackupsTab(
     session: ReadSignal<SessionInfo>,
 ) -> impl IntoView {
     let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
+    // UX-NAV-01: "Add folder" goes to Settings > Backups with the wizard open.
+    let add_folder = AddFolderNav::from_context();
 
     view! {
         <div>
@@ -324,8 +326,10 @@ fn BackupsTab(
                         <div class="glass bg-surface border border-border rounded-2xl p-6 md:p-8 flex flex-col items-center gap-4">
                             <p class="text-text-secondary">"No folders are being protected yet."</p>
                             <button
+                                type="button"
+                                data-testid="add-folder-to-protect"
                                 class="px-4 py-2 bg-primary text-white rounded-lg text-sm font-medium hover:bg-primary-light transition-colors"
-                                on:click=move |_| set_phase.set(AppPhase::Main(MainView::Settings))
+                                on:click=move |_| go_to_add_folder(add_folder, set_phase)
                             >
                                 "Add Folder to Protect"
                             </button>
@@ -605,7 +609,8 @@ fn BackupJobsList(
                                             "completed_with_errors" => "bg-warning-tint text-warning",
                                             _ => "bg-warning-tint text-warning",
                                         };
-                                        let started = format_local_datetime(&job.started_at);
+                                        let started = format_local_datetime_compact(&job.started_at);
+                                        let started_full = format_local_datetime(&job.started_at);
                                         let display_total_files = if is_running { bp.total_files } else { job.total_files as usize };
                                         let display_uploaded_bytes = if is_running { bp.uploaded_bytes } else { job.uploaded_bytes as u64 };
                                         let savings = if is_running {
@@ -616,8 +621,8 @@ fn BackupJobsList(
                                         let duration = report_duration_label(job.started_at, job.completed_at);
                                         view! {
                                             <tr class="border-b border-border-alpha hover:bg-bg/30 transition-colors">
-                                                <td class="p-2 whitespace-nowrap overflow-hidden">
-                                                    <span class={format!("px-2 py-0.5 rounded-full text-xs font-medium {}", status_class)}>
+                                                <td class="p-2">
+                                                    <span class={format!("inline-block px-2 py-0.5 rounded-full text-xs font-medium {}", status_class)}>
                                                         {display_job_status(job.status.as_str())}
                                                     </span>
                                                 </td>
@@ -636,7 +641,7 @@ fn BackupJobsList(
                                                         {format!("{} -> {}", short_path(&identity.source_directory), identity.storage_label)}
                                                     </div>
                                                 </td>
-                                                <td class="p-2 whitespace-nowrap">{started}</td>
+                                                <td class="p-2 whitespace-nowrap" title=started_full>{started}</td>
                                                 <td class="p-2 text-right whitespace-nowrap">{display_total_files}</td>
                                                 <td class="p-2 text-right whitespace-nowrap">{format_bytes(display_uploaded_bytes)}</td>
                                                 <td class="p-2 text-right whitespace-nowrap text-success">{savings}</td>
@@ -790,7 +795,6 @@ fn BackupJobDetailView<F: Fn() + 'static>(
     let show_system = RwSignal::new(false);
     let file_status_filter = RwSignal::new(FileStatusFilter::All);
     let (backup_progress, _) = use_context::<BackupProgressSignal>().unwrap();
-    let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
 
     // Fetch job detail on mount and refresh every 5 s while the job is running.
     // This keeps the file table up to date without requiring per-file event tracking.
@@ -821,15 +825,28 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                     // Without this guard, a job stuck in "running" state (e.g. after the
                     // app was force-killed) causes infinite polling on every open.
                     if still_running && backup_progress.get_untracked().is_running {
-                        let window = web_sys::window().unwrap();
-                        let cb = wasm_bindgen::closure::Closure::once(move || {
-                            refresh_tick.update(|n| *n += 1);
-                        });
-                        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                            cb.as_ref().unchecked_ref(),
-                            5_000,
-                        );
-                        cb.forget();
+                        // No window means no poll; log it instead of panicking (UX-CODE-01).
+                        if let Some(window) = web_sys::window() {
+                            let cb = wasm_bindgen::closure::Closure::once(move || {
+                                refresh_tick.update(|n| *n += 1);
+                            });
+                            if window
+                                .set_timeout_with_callback_and_timeout_and_arguments_0(
+                                    cb.as_ref().unchecked_ref(),
+                                    5_000,
+                                )
+                                .is_err()
+                            {
+                                leptos::logging::error!(
+                                    "backup report: couldn't schedule the next refresh"
+                                );
+                            }
+                            cb.forget();
+                        } else {
+                            leptos::logging::error!(
+                                "backup report: no window, progress won't refresh"
+                            );
+                        }
                     }
                 }
                 Err(e) => {
@@ -949,8 +966,6 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                         let job_short_id = short_job_id(job.id);
                         let device_short_label = short_device_label(&identity.device_label);
 
-                        let is_interrupted = job.status == "interrupted";
-
                         view! {
                             <div>
                                 <div class="mb-5">
@@ -977,18 +992,10 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                         <span class={format!("px-2.5 py-1 rounded-full text-xs font-medium {}", status_class)}>
                                             {display_job_status(job.status.as_str())}
                                         </span>
-                                        {job.error_message.clone().map(|e| view! {
-                                            <span class="text-sm text-error">{e}</span>
-                                        })}
-                                        {is_interrupted.then(|| view! {
-                                            <button
-                                                class="ml-auto text-xs font-medium px-3 py-1.5 rounded-lg bg-warning-tint text-warning border border-warning-border hover:bg-warning/10 transition-colors"
-                                                on:click=move |_| set_phase.set(AppPhase::Main(MainView::Backup))
-                                            >
-                                                "Resume Backup"
-                                            </button>
-                                        })}
                                     </div>
+                                    {job.error_message.clone().map(|raw| view! {
+                                        <ReportErrorNote kind=ReportKind::Backup status=job.status.clone() raw=raw />
+                                    })}
 
                                     // Default KPIs — simple and user-facing
                                     <div class="grid grid-cols-2 md:grid-cols-3 gap-4 text-sm">
@@ -1348,7 +1355,6 @@ fn BackupConfigCard(
     let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
     let (error, set_error) = signal(Option::<String>::None);
     let (btn_loading, set_btn_loading) = signal(false);
-    let (has_interrupted_job, set_has_interrupted_job) = signal(false);
 
     let config_id = config.config_id;
     let display_name = config.display_name.clone();
@@ -1360,44 +1366,6 @@ fn BackupConfigCard(
         .physical_device_id
         .clone()
         .unwrap_or_else(|| "Unknown device".to_string());
-
-    // On mount, check for a running job for this config.
-    let is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
-    if is_current_device && is_active {
-        Effect::new(move || {
-            if !is_unlocked.get() {
-                return;
-            }
-            spawn_local(async move {
-                let req = GetResumableBackupJobRequest {
-                    backup_config_id: config_id,
-                };
-                match tauri_invoke::<_, GetResumableBackupJobResponse>(
-                    "get_resumable_job_for_config",
-                    "request",
-                    req,
-                )
-                .await
-                {
-                    Ok(resp) => {
-                        if resp
-                            .job
-                            .as_ref()
-                            .is_some_and(|j| j.job.status == "interrupted")
-                        {
-                            let _ = set_has_interrupted_job.try_set(true);
-                        }
-                    }
-                    // Without this check the card can't say the last backup was
-                    // interrupted; tell the user rather than show nothing.
-                    Err(e) => show_error_toast(format!(
-                        "Couldn't check whether the last backup of this folder finished. {}",
-                        e.user_message()
-                    )),
-                }
-            });
-        });
-    }
 
     let on_start = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
@@ -1419,12 +1387,6 @@ fn BackupConfigCard(
 
     view! {
         <div class={format!("glass bg-elevation-1 border border-elevation-1-border shadow-elevation-1 rounded-2xl p-4 md:p-5 hover-lift {}", card_opacity)}>
-            // Interrupted job warning strip
-            {move || has_interrupted_job.get().then(|| view! {
-                <div class="flex items-center gap-2 mb-3 px-3 py-2 rounded-xl bg-warning-tint border border-warning-border text-warning text-xs font-medium">
-                    <span>"Last backup was interrupted"</span>
-                </div>
-            })}
             // Header row: icon, name, status badge
             <div class="flex items-start gap-3">
                 // Storage type icon
@@ -1513,8 +1475,6 @@ fn BackupConfigCard(
                                                 {move || {
                                                     if btn_loading.try_get().unwrap_or(false) {
                                                         "Starting..."
-                                                    } else if has_interrupted_job.get() {
-                                                        "Resume"
                                                     } else {
                                                         "Run Now"
                                                     }
@@ -1729,12 +1689,13 @@ fn RestoreJobsList(
                                             "completed_with_errors" => "bg-warning-tint text-warning",
                                             _ => "bg-warning-tint text-warning",
                                         };
-                                        let started = format_local_datetime(&job.started_at);
+                                        let started = format_local_datetime_compact(&job.started_at);
+                                        let started_full = format_local_datetime(&job.started_at);
                                         let duration = report_duration_label(job.started_at, job.completed_at);
                                         view! {
                                             <tr class="border-b border-border-alpha hover:bg-bg/30 transition-colors">
-                                                <td class="p-2 whitespace-nowrap overflow-hidden">
-                                                    <span class={format!("px-2 py-0.5 rounded-full text-xs font-medium {}", status_class)}>
+                                                <td class="p-2">
+                                                    <span class={format!("inline-block px-2 py-0.5 rounded-full text-xs font-medium {}", status_class)}>
                                                         {display_job_status(job.status.as_str())}
                                                     </span>
                                                 </td>
@@ -1753,7 +1714,7 @@ fn RestoreJobsList(
                                                         {format!("{} -> {}", short_path(&identity.source_directory), identity.storage_label)}
                                                     </div>
                                                 </td>
-                                                <td class="p-2 whitespace-nowrap">{started}</td>
+                                                <td class="p-2 whitespace-nowrap" title=started_full>{started}</td>
                                                 <td class="p-2 text-right whitespace-nowrap">{job.total_files}</td>
                                                 <td class="p-2 text-right whitespace-nowrap">{format_bytes(job.restored_bytes as u64)}</td>
                                                 <td class="hidden lg:table-cell p-2 text-right whitespace-nowrap">{duration}</td>
@@ -1957,10 +1918,10 @@ fn RestoreJobDetailView<F: Fn() + 'static>(
                                         <span class={format!("px-2.5 py-1 rounded-full text-xs font-medium {}", status_class)}>
                                             {display_job_status(job.status.as_str())}
                                         </span>
-                                        {job.error_message.clone().map(|e| view! {
-                                            <span class="text-sm text-error">{e}</span>
-                                        })}
                                     </div>
+                                    {job.error_message.clone().map(|raw| view! {
+                                        <ReportErrorNote kind=ReportKind::Restore status=job.status.clone() raw=raw />
+                                    })}
 
                                     <div class="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
                                         <div>
@@ -2110,6 +2071,49 @@ fn RestoreJobDetailView<F: Fn() + 'static>(
     }
 }
 
+/// Which report a [`ReportErrorNote`] belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReportKind {
+    Backup,
+    Restore,
+}
+
+/// Plain sentence for a job that stored an error message, chosen by status, so
+/// the report never leads with the raw engine text (UX-COPY-01, run 4 note).
+pub(crate) fn report_error_summary(kind: ReportKind, status: &str) -> &'static str {
+    match (kind, status) {
+        (ReportKind::Backup, "completed_with_errors") => {
+            "Some files couldn't be backed up. The rest were saved."
+        }
+        (ReportKind::Restore, "completed_with_errors") => {
+            "Some files couldn't be restored. The rest were restored."
+        }
+        (ReportKind::Backup, "interrupted") => "The backup stopped before it finished.",
+        (ReportKind::Restore, "interrupted") => {
+            "The restore stopped before it finished. You can resume it."
+        }
+        (ReportKind::Backup, "failed") => "The backup stopped because of an error.",
+        (ReportKind::Restore, "failed") => "The restore stopped because of an error.",
+        (ReportKind::Backup, _) => "Something went wrong during this backup.",
+        (ReportKind::Restore, _) => "Something went wrong during this restore.",
+    }
+}
+
+/// Error note in a job report: a plain summary, with the stored engine message
+/// kept under a collapsed "Technical details" for support.
+#[component]
+fn ReportErrorNote(kind: ReportKind, status: String, raw: String) -> impl IntoView {
+    view! {
+        <div class="mb-4 text-sm" role="note" data-testid="report-error-note">
+            <p class="text-error">{report_error_summary(kind, &status)}</p>
+            <details class="mt-1 text-xs text-text-secondary">
+                <summary class="cursor-pointer select-none">"Technical details"</summary>
+                <p class="mt-1 break-words font-mono">{raw}</p>
+            </details>
+        </div>
+    }
+}
+
 fn format_bytes(bytes: u64) -> String {
     shared_ui::utils::format_bytes(bytes)
 }
@@ -2117,6 +2121,25 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run 4 note / UX-COPY-01: a report with a stored engine error leads with a
+    /// plain sentence that matches the status; the raw text is only in the
+    /// collapsed details. Restore wording mentions Resume only when it applies.
+    #[test]
+    fn report_error_summary_is_plain_and_matches_status() {
+        assert_eq!(
+            report_error_summary(ReportKind::Backup, "completed_with_errors"),
+            "Some files couldn't be backed up. The rest were saved."
+        );
+        assert_eq!(
+            report_error_summary(ReportKind::Backup, "failed"),
+            "The backup stopped because of an error."
+        );
+        assert!(report_error_summary(ReportKind::Restore, "interrupted").contains("resume"));
+        assert!(!report_error_summary(ReportKind::Restore, "failed").contains("resume"));
+        // Unknown statuses still get a plain sentence, never an empty string.
+        assert!(!report_error_summary(ReportKind::Restore, "weird").is_empty());
+    }
     use api_types::{
         backup_config::CleanupType,
         common::{Base64EncryptedData, EncryptionAlgorithm},

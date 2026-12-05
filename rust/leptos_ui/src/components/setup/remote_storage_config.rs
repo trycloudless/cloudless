@@ -389,8 +389,8 @@ pub fn RemoteStorageConfig() -> impl IntoView {
     let label_class = "block text-sm font-medium text-text-secondary mb-1";
     let helper_class = "text-xs text-text-secondary mt-1 mb-3";
 
-    let active_class = "flex-1 py-2.5 px-4 rounded-xl bg-primary-tint text-primary-light font-medium text-sm border border-primary-glow transition-all";
-    let inactive_class = "flex-1 py-2.5 px-4 rounded-xl text-text-secondary text-sm border border-border hover:border-primary-glow transition-all";
+    let active_class = "py-2.5 px-2 rounded-xl bg-primary-tint text-primary-light font-medium text-sm border border-primary-glow transition-all";
+    let inactive_class = "py-2.5 px-2 rounded-xl text-text-secondary text-sm border border-border hover:border-primary-glow transition-all";
 
     let on_skip = move |_: leptos::ev::MouseEvent| {
         is_unlocked.set(true);
@@ -436,7 +436,7 @@ pub fn RemoteStorageConfig() -> impl IntoView {
             // Provider selector: one choice out of five (A11Y-04 / A11Y-06).
             <div class="mb-6">
                 <p class=label_class id="storage-provider-label">"Storage provider"</p>
-                <div class="flex gap-2 mt-2" role="radiogroup" aria-labelledby="storage-provider-label">
+                <div class="grid grid-cols-3 sm:grid-cols-5 gap-2 mt-2" role="radiogroup" aria-labelledby="storage-provider-label">
                     {PROVIDERS.iter().map(|&(key, label)| view! {
                         <button
                             type="button"
