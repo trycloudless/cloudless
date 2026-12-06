@@ -71,6 +71,14 @@ impl HttpApi {
         *self.inner.write().await = None;
     }
 
+    /// Clears the tokens like [`HttpApi::clear_tokens`] and returns what was stored,
+    /// in one step. Sign-out uses it so the local session is gone before the
+    /// (best-effort) server revocation is even attempted, and no other task can
+    /// pick the tokens up in between.
+    pub async fn take_tokens(&self) -> Option<Tokens> {
+        self.inner.write().await.take()
+    }
+
     /// Creates a new `HttpApi` that shares the same HTTP client and base URL
     /// but has its own isolated token store. Use this in multi-user SSR contexts
     /// to avoid cross-request token leakage.
@@ -523,6 +531,21 @@ mod tests {
 
     /// Sign out: clearing tokens on one handle clears them for every clone (each
     /// API adapter holds a clone), and leaves isolated `with_tokens` stores alone.
+    #[tokio::test]
+    async fn take_tokens_returns_the_pair_and_signs_every_clone_out() {
+        // Sign-out takes the tokens to revoke them on the server; after that, no
+        // clone of the client may still hold them.
+        let api = HttpApi::new(reqwest::Url::parse("http://localhost:1/").expect("url"));
+        let clone = api.clone();
+        api.set_tokens("access".to_string(), "refresh".to_string())
+            .await;
+
+        let taken = clone.take_tokens().await.expect("tokens were set");
+        assert_eq!(taken.refresh_token, "refresh");
+        assert!(api.get_tokens().await.is_none());
+        assert!(clone.take_tokens().await.is_none(), "second take is empty");
+    }
+
     #[tokio::test]
     async fn clear_tokens_clears_every_shared_clone() {
         let api = HttpApi::new(reqwest::Url::parse("http://localhost:1/").unwrap());

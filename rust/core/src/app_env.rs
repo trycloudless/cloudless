@@ -86,6 +86,13 @@ impl AppEnv {
         self.http_api.clear_tokens().await;
     }
 
+    /// Signs every API adapter out and returns the tokens that were in use, so the
+    /// caller can ask the server to revoke the refresh token (see
+    /// `applications::user::application::revoke_session`).
+    pub async fn take_tokens(&self) -> Option<api_types::auth::Tokens> {
+        self.http_api.take_tokens().await
+    }
+
     pub fn subscription_api(&self) -> &HttpSubscriptionApi {
         &self.subscription_api
     }

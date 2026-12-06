@@ -6,7 +6,7 @@ use api_types::{
     user::{UserCreateRequest, UserCreateResponse},
 };
 use argon2::password_hash::{SaltString, rand_core::OsRng};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::{
     applications::user::env::UserEnv,
@@ -20,7 +20,9 @@ use crate::{
         base::{AppResult, EncryptedData},
     },
     ports::api::{
-        ApiClientError, encrypted_dek_api_port::EncryptedDekApiPort, user_api_port::UserApiPort,
+        ApiClientError,
+        encrypted_dek_api_port::EncryptedDekApiPort,
+        user_api_port::{LOGOUT_ROUTE_RESOURCE, UserApiPort},
     },
 };
 
@@ -39,6 +41,61 @@ pub async fn login<E: UserEnv>(env: &E, request: LoginRequest) -> AppResult<Logi
     let response = user_api.login(request).await?;
     info!(user_id = %response.user_id, email = %response.email, "User logged in");
     Ok(response)
+}
+
+/// How long sign-out waits for the server to revoke the session before giving up.
+const REVOKE_SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What happened when sign-out asked the server to revoke the session. Returned for
+/// logging and tests only: sign-out has already finished locally, whatever this is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionRevocation {
+    /// The server revoked the refresh token (or it was already invalid).
+    Revoked,
+    /// The server has no logout route (servers up to v0.3.1). The token stays valid
+    /// on the server until it expires, as before.
+    Unsupported,
+    /// Offline, timed out or a server error. The token stays valid until it expires.
+    Failed(String),
+}
+
+/// Best-effort server side of sign-out: ask the server to revoke `refresh_token`.
+///
+/// Never returns an error and never panics, so it can never stop a sign-out: the
+/// caller must already have cleared the tokens and keys locally before calling it.
+/// The call is bounded by [`REVOKE_SESSION_TIMEOUT`]. Failures are logged as
+/// warnings (not silently dropped) and returned as [`SessionRevocation`].
+/// Lock must not call this: a locked app keeps its session.
+pub async fn revoke_session<E: UserEnv>(env: &E, refresh_token: &str) -> SessionRevocation {
+    revoke_session_within(env, refresh_token, REVOKE_SESSION_TIMEOUT).await
+}
+
+/// [`revoke_session`] with an explicit time limit (tests use a short one).
+async fn revoke_session_within<E: UserEnv>(
+    env: &E,
+    refresh_token: &str,
+    limit: std::time::Duration,
+) -> SessionRevocation {
+    let outcome = match tokio::time::timeout(limit, env.user_api().logout(refresh_token)).await {
+        Ok(Ok(())) => SessionRevocation::Revoked,
+        Ok(Err(ApiClientError::Api(ApiError::NotFound { resource })))
+            if resource == LOGOUT_ROUTE_RESOURCE =>
+        {
+            SessionRevocation::Unsupported
+        }
+        Ok(Err(e)) => SessionRevocation::Failed(e.to_string()),
+        Err(_) => SessionRevocation::Failed("timed out".to_string()),
+    };
+    match &outcome {
+        SessionRevocation::Revoked => info!("Session revoked on the server"),
+        SessionRevocation::Unsupported => {
+            warn!("Server does not support sign-out revocation; session expires on its own")
+        }
+        SessionRevocation::Failed(reason) => {
+            warn!(%reason, "Could not revoke the session on the server; signed out locally")
+        }
+    }
+    outcome
 }
 
 pub async fn update_dek<E: UserEnv>(
@@ -296,6 +353,8 @@ mod tests {
     struct MockUserApi {
         should_fail: bool,
         fail_message: Option<String>,
+        logout_mode: LogoutMode,
+        logout_calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl MockUserApi {
@@ -303,6 +362,8 @@ mod tests {
             Self {
                 should_fail: false,
                 fail_message: None,
+                logout_mode: LogoutMode::Ok,
+                logout_calls: Default::default(),
             }
         }
 
@@ -310,6 +371,14 @@ mod tests {
             Self {
                 should_fail: true,
                 fail_message: Some(message.to_string()),
+                ..Self::new()
+            }
+        }
+
+        fn with_logout(mode: LogoutMode) -> Self {
+            Self {
+                logout_mode: mode,
+                ..Self::new()
             }
         }
     }
@@ -374,6 +443,33 @@ mod tests {
         async fn refresh(&self, _: &str) -> ApiResult<Tokens> {
             unimplemented!()
         }
+
+        /// Behaves per `logout_mode`; records the token it was asked to revoke.
+        async fn logout(&self, refresh_token: &str) -> ApiResult<()> {
+            if let Ok(mut seen) = self.logout_calls.lock() {
+                seen.push(refresh_token.to_string());
+            }
+            match self.logout_mode {
+                LogoutMode::Ok => Ok(()),
+                LogoutMode::OldServer => Err(ApiClientError::Api(ApiError::NotFound {
+                    resource: LOGOUT_ROUTE_RESOURCE.to_string(),
+                })),
+                LogoutMode::Offline => Err(ApiClientError::InvalidUrl("offline".to_string())),
+                LogoutMode::Hang => {
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// How [`MockUserApi::logout`] answers.
+    #[derive(Clone, Copy)]
+    enum LogoutMode {
+        Ok,
+        OldServer,
+        Offline,
+        Hang,
     }
 
     struct MockEncryptedDekApi {
@@ -1235,5 +1331,66 @@ mod tests {
         let cipher_rk = Aes256Gcm::new_from_slice(&keys_rk.content_key[..]).unwrap();
         let decrypted_rk = cipher_rk.decrypt(nonce, encrypted.as_ref()).unwrap();
         assert_eq!(decrypted_rk, test_data);
+    }
+
+    // ── revoke_session (best-effort server side of sign-out) ───────────────
+
+    /// A current server revokes the token it was given.
+    #[tokio::test]
+    async fn revoke_session_reports_revoked_and_sends_the_token() {
+        let env = MockUserEnv::new(
+            MockUserApi::with_logout(LogoutMode::Ok),
+            MockEncryptedDekApi::new(false),
+        );
+        assert_eq!(
+            revoke_session(&env, "refresh-1").await,
+            SessionRevocation::Revoked
+        );
+        assert_eq!(
+            *env.user_api.logout_calls.lock().unwrap(),
+            vec!["refresh-1".to_string()]
+        );
+    }
+
+    /// A server without the logout route (v0.3.1 and older) is "unsupported", not
+    /// an error: sign-out carries on exactly as it did before the route existed.
+    #[tokio::test]
+    async fn revoke_session_against_old_server_is_unsupported() {
+        let env = MockUserEnv::new(
+            MockUserApi::with_logout(LogoutMode::OldServer),
+            MockEncryptedDekApi::new(false),
+        );
+        assert_eq!(
+            revoke_session(&env, "r").await,
+            SessionRevocation::Unsupported
+        );
+    }
+
+    /// Offline (or any other error) is reported as Failed, never returned as an
+    /// error that could stop the sign-out.
+    #[tokio::test]
+    async fn revoke_session_offline_is_failed_not_an_error() {
+        let env = MockUserEnv::new(
+            MockUserApi::with_logout(LogoutMode::Offline),
+            MockEncryptedDekApi::new(false),
+        );
+        assert!(matches!(
+            revoke_session(&env, "r").await,
+            SessionRevocation::Failed(_)
+        ));
+    }
+
+    /// A server that never answers cannot hold sign-out up: the call gives up after
+    /// the time limit (a short one here, so the test stays fast).
+    #[tokio::test]
+    async fn revoke_session_gives_up_on_a_hanging_server() {
+        let env = MockUserEnv::new(
+            MockUserApi::with_logout(LogoutMode::Hang),
+            MockEncryptedDekApi::new(false),
+        );
+        assert_eq!(
+            revoke_session_within(&env, "r", std::time::Duration::from_millis(50)).await,
+            SessionRevocation::Failed("timed out".to_string())
+        );
     }
 }

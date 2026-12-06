@@ -65,6 +65,7 @@ This section maps supported product features to the tests that currently protect
 | Subscription reconciliation | Covered | payment application reconciliation unit tests |
 | Theme preferences | Partial | Settings E2E validates UI presence |
 | Lock, unlock, and sign out navigation | Covered | `navigation.e2e.ts` |
+| Sign out revokes the session on the server | Covered (core and server); the background call from the Tauri `sign_out` command is not covered by an automated test | `e2e_logout_revokes_only_this_session`, server `logout` unit tests, core `revoke_session` and `logout_error` unit tests |
 | Folder picker and open file/path commands | Not covered | Tauri commands exist; no automated tests listed |
 | Biometric unlock | Not covered | Tauri commands exist; no automated tests listed |
 | Desktop update check and install | Not covered | Tauri commands exist; no automated tests listed |
@@ -316,6 +317,13 @@ A restore that loses the network now ends `Interrupted` (resumable) instead of f
   - completing an id that exists nowhere is NotFound for the owner as well
   - cleanup totals are not readable through the API, so cleanup logging checks the refusal only
 
+### Sign-out Revocation (`e2e_backup_restore.rs`)
+- **e2e_logout_revokes_only_this_session**: one user signed in on two computers (two `AppEnv`s); no storage needed
+  - computer A signs out the way the Tauri `sign_out` command does (`take_tokens`, then `revoke_session`): `Revoked`, and A holds no tokens
+  - A's old refresh token is refused by `POST /auth/refresh` (401)
+  - computer B's refresh token still works
+  - repeating A's sign-out, and signing out with a token the server never issued, both succeed (204)
+
 ### Restore Job Ownership (`e2e_backup_restore.rs`)
 - **e2e_restore_job_writes_check_ownership**: two users with one device and one backup config each (runs on the default `BILLING_MODE=enforce` server). The owner backs up `a.txt` twice, so it has versions 1 and 2
   - the other user creating a restore job on the owner's config is 404 NotFound, and the other user still has no restore job
@@ -409,6 +417,12 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **revoked_refresh_token_fails_loudly**: a refresh token the server rejects surfaces as `Unauthorized` (the user must sign in again), never a silent success
 
 - **clear_tokens_clears_every_shared_clone**: Sign out clears the tokens in every clone of the HTTP client
+- **take_tokens_returns_the_pair_and_signs_every_clone_out**: sign-out takes the token pair to revoke it; afterwards no clone holds tokens and a second take is empty
+
+#### HTTP User API (`rust/core/src/adapters/api/http_user_api.rs`)
+- **empty_404_from_old_server_means_logout_unsupported**: a server without `/auth/logout` (v0.3.1 and older) answers an empty 404, mapped to `NotFound { resource: LOGOUT_ROUTE_RESOURCE }`
+- **json_error_body_is_passed_through**: a JSON error body from the logout route is returned unchanged
+- **non_json_non_404_is_an_error**: a proxy error page is an error, never success or "route missing"
 
 #### HTTP Local Device API (`rust/core/src/adapters/api/http_local_device_api.rs`)
 - **empty_404_from_old_server_means_replace_unsupported**: an empty 404 (a server without `/api/local_device/replace`) becomes a Validation error saying the server needs updating
@@ -473,6 +487,10 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **test_create_user_returns_valid_uuid**: returned ID is valid UUID
 - **test_login_returns_tokens**: login response includes access + refresh tokens
 - **test_login_returns_user_info**: login response includes user metadata
+- **revoke_session_reports_revoked_and_sends_the_token**: sign-out sends the taken refresh token to the server and reports `Revoked`
+- **revoke_session_against_old_server_is_unsupported**: a server without the logout route is `Unsupported`, not an error
+- **revoke_session_offline_is_failed_not_an_error**: offline or any other error is reported as `Failed`, never returned as an error that could stop sign-out
+- **revoke_session_gives_up_on_a_hanging_server**: a server that never answers cannot hold sign-out up; the call gives up after its time limit
 - **test_update_dek_success / failure**: DEK storage happy/sad path
 - **test_new_recovery_secret_stores_nothing**: generating a recovery secret makes no API call
 - **test_confirm_recovery_secret_exact_match / normalises_formatting**: the retyped key matches with or without dashes, spaces or case differences
@@ -714,6 +732,11 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **test_process_chunks_logic**: chunk ordering and ID assignment are correct
 
 ### API Server
+
+#### Auth Application (`rust/api_server/src/core/auth/application.rs`)
+- **logout_revokes_only_the_presented_session**: sign-out revokes only the presented refresh token; the same user's other session and another user's session stay valid
+- **refresh_fails_after_logout**: a signed-out refresh token can no longer be exchanged for new tokens
+- **logout_is_safe_to_repeat_and_ignores_unknown_tokens**: repeating sign-out, an unknown token and an empty token all succeed and change nothing
 
 #### DoDo Webhook (`rust/api_server/src/infra/dodo/webhook.rs`)
 Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features billing-dodo`.

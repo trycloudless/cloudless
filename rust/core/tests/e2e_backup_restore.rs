@@ -4876,3 +4876,97 @@ async fn e2e_concurrent_devices_restore_other_device_backup() {
 
     println!("Cross-device restore test PASSED ✓");
 }
+
+/// Sign-out revokes exactly the session that signs out (SEC-1 item 1).
+///
+/// One user signs in on two "computers" (two `AppEnv`s, two refresh tokens).
+///
+/// | Step | Action | Expected |
+/// |---|---|---|
+/// | 1 | computer A signs out (`take_tokens` + `revoke_session`) | `Revoked`; A holds no tokens |
+/// | 2 | refresh with A's old token | Unauthorized: the server revoked it |
+/// | 3 | refresh with B's token | works: B stays signed in |
+/// | 4 | A's sign-out repeated, and a never-issued token | both `Revoked` (204, safe to repeat) |
+///
+/// No S3 and no storage needed.
+#[tokio::test]
+async fn e2e_logout_revokes_only_this_session() {
+    use api_types::error::ApiError;
+    use cloudless_core::{
+        applications::user::application::SessionRevocation,
+        ports::api::{ApiClientError, user_api_port::UserApiPort},
+    };
+
+    let password = "e2e-test-password-secure!";
+    let email = format!("e2e-logout-{}@cloudless.test", Uuid::now_v7());
+    let dirs: Vec<TempDir> = (0..2).map(|_| TempDir::new().expect("temp dir")).collect();
+    let mut envs = Vec::new();
+    for dir in &dirs {
+        envs.push(AppEnv::new(
+            api_base_url(),
+            SqliteLocalIndex::open(&dir.path().join(".cloudless_index.db"))
+                .await
+                .expect("SQLite index"),
+        ));
+    }
+    let (computer_a, computer_b) = (&envs[0], &envs[1]);
+
+    user_app::create_user(
+        computer_a,
+        UserCreateRequest {
+            name: "E2E Logout User".to_string(),
+            email: email.clone(),
+            password: password.to_string(),
+        },
+    )
+    .await
+    .expect("User creation failed");
+    for env in [computer_a, computer_b] {
+        user_app::login(
+            env,
+            LoginRequest {
+                email: email.clone(),
+                password: password.to_string(),
+            },
+        )
+        .await
+        .expect("Login failed");
+    }
+
+    // Step 1: computer A signs out, the same way the Tauri `sign_out` command does.
+    let a_tokens = computer_a.take_tokens().await.expect("A was signed in");
+    assert!(
+        computer_a.take_tokens().await.is_none(),
+        "A holds no tokens"
+    );
+    assert_eq!(
+        user_app::revoke_session(computer_a, &a_tokens.refresh_token).await,
+        SessionRevocation::Revoked
+    );
+
+    // Step 2: A's refresh token no longer works on the server.
+    let refreshed = computer_a.user_api().refresh(&a_tokens.refresh_token).await;
+    assert!(
+        matches!(refreshed, Err(ApiClientError::Api(ApiError::Unauthorized))),
+        "revoked refresh token must be refused, got {refreshed:?}"
+    );
+
+    // Step 3: computer B's session is untouched.
+    let b_tokens = computer_b.take_tokens().await.expect("B was signed in");
+    computer_b
+        .user_api()
+        .refresh(&b_tokens.refresh_token)
+        .await
+        .expect("the other computer's session must stay valid");
+
+    // Step 4: repeating the sign-out, or sending a token the server never issued,
+    // is accepted and changes nothing.
+    assert_eq!(
+        user_app::revoke_session(computer_a, &a_tokens.refresh_token).await,
+        SessionRevocation::Revoked
+    );
+    assert_eq!(
+        user_app::revoke_session(computer_a, "never-issued").await,
+        SessionRevocation::Revoked
+    );
+}
