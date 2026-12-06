@@ -122,6 +122,11 @@ export const config: Options.Testrunner = {
   ],
   logLevel: "warn",
   waitforTimeout: 60000,
+  // wdio 10 makes `$` throw StrictSelectorError when a selector matches more
+  // than one element. The specs were written against wdio 9, where `$` returns
+  // the first match (e.g. text selectors that also hit a heading or a toast).
+  // Keep the wdio 9 behaviour; tightening individual selectors is a follow-up.
+  strictSelectors: false,
   connectionRetryTimeout: 120000,
   connectionRetryCount: 3,
   hostname: "127.0.0.1",
