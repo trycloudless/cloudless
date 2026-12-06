@@ -758,6 +758,10 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **refresh_fails_after_logout**: a signed-out refresh token can no longer be exchanged for new tokens
 - **logout_is_safe_to_repeat_and_ignores_unknown_tokens**: repeating sign-out, an unknown token and an empty token all succeed and change nothing
 
+#### Server Config (`rust/api_server/src/config.rs`)
+- **debug_redacts_every_secret**: `AppServerConfig` Debug output (plain and pretty) contains no database URL, JWT secret, Resend API key or AWS key, while ordinary settings stay visible
+- **debug_shows_whether_optional_secrets_are_set**: an unset optional secret shows as `None`, a set one as `Some("<redacted>")`
+
 #### Encrypted DEK Application (`rust/api_server/src/core/encrypted_dek/application.rs`)
 - **create_refuses_when_a_key_exists_and_keeps_it**: create on an account that already has that key type is Conflict and the stored key is unchanged
 - **create_is_per_user_and_key_type**: create succeeds for another key type or another user
