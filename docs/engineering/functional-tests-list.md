@@ -66,6 +66,7 @@ This section maps supported product features to the tests that currently protect
 | Theme preferences | Partial | Settings E2E validates UI presence |
 | Lock, unlock, and sign out navigation | Covered | `navigation.e2e.ts` |
 | Sign out revokes the session on the server | Covered (core and server); the background call from the Tauri `sign_out` command is not covered by an automated test | `e2e_logout_revokes_only_this_session`, server `logout` unit tests, core `revoke_session` and `logout_error` unit tests |
+| First-time encryption setup cannot overwrite an existing key | Covered (core and server) | `e2e_encryption_key_create_only` (two concurrent creates: one wins, one 409), `e2e_concurrent_setup_encryption_keeps_one_key`, server `create` unit tests, core `create_key_once` and `create_error` unit tests |
 | Folder picker and open file/path commands | Not covered | Tauri commands exist; no automated tests listed |
 | Biometric unlock | Not covered | Tauri commands exist; no automated tests listed |
 | Desktop update check and install | Not covered | Tauri commands exist; no automated tests listed |
@@ -324,6 +325,14 @@ A restore that loses the network now ends `Interrupted` (resumable) instead of f
   - computer B's refresh token still works
   - repeating A's sign-out, and signing out with a token the server never issued, both succeed (204)
 
+### Create-only Encryption Key (`e2e_backup_restore.rs`)
+- **e2e_encryption_key_create_only**: one user signed in on two computers; no storage needed
+  - both computers call `POST /api/encrypted_dek/create` at the same moment: exactly one succeeds, the other gets 409 Conflict
+  - only the winner's password unlocks, and it gives the winner's key
+  - a later `setup_encryption` from the other computer is Conflict and the key is unchanged
+  - the older `POST /api/encrypted_dek/store` (password change) still replaces the key
+- **e2e_concurrent_setup_encryption_keeps_one_key**: two computers run first-time `setup_encryption` at the same moment; one succeeds, the other gets Conflict, and the winner's password unlocks the stored key
+
 ### Restore Job Ownership (`e2e_backup_restore.rs`)
 - **e2e_restore_job_writes_check_ownership**: two users with one device and one backup config each (runs on the default `BILLING_MODE=enforce` server). The owner backs up `a.txt` twice, so it has versions 1 and 2
   - the other user creating a restore job on the owner's config is 404 NotFound, and the other user still has no restore job
@@ -424,6 +433,11 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **json_error_body_is_passed_through**: a JSON error body from the logout route is returned unchanged
 - **non_json_non_404_is_an_error**: a proxy error page is an error, never success or "route missing"
 
+#### HTTP Encrypted DEK API (`rust/core/src/adapters/api/http_encrypted_dek_api.rs`)
+- **empty_404_from_old_server_means_create_unsupported**: a server without `/api/encrypted_dek/create` (v0.3.1 and older) answers an empty 404, mapped to `NotFound { resource: CREATE_DEK_ROUTE_RESOURCE }`
+- **conflict_body_is_passed_through**: the server's 409 "already set up" stays a Conflict
+- **non_json_non_404_is_not_treated_as_missing_route**: a proxy error page is an error, never "route missing"
+
 #### HTTP Local Device API (`rust/core/src/adapters/api/http_local_device_api.rs`)
 - **empty_404_from_old_server_means_replace_unsupported**: an empty 404 (a server without `/api/local_device/replace`) becomes a Validation error saying the server needs updating
 - **json_not_found_is_passed_through**: a JSON `NotFound { resource: "device" }` stays NotFound
@@ -505,6 +519,12 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **test_setup_encryption_conflicts_when_key_exists**: setup with an existing password key returns Conflict and keeps the original key
 - **test_setup_encryption_propagates_check_error**: a failed existence check is returned and nothing is stored
 - **test_setup_encryption_rejects_short_password**: setup rejects an 11-character password
+- **setup_encryption_uses_create_not_upsert**: first-time setup saves through the create-only route, never the replacing store
+- **setup_encryption_loses_the_race_without_overwriting**: when another computer saved its key after our check, setup returns the "already set up" Conflict and the other key still unlocks
+- **setup_encryption_on_old_server_falls_back_to_store**: against a server without the create route, setup falls back to check-then-store and works
+- **create_key_once_on_old_server_refuses_existing_key**: the old-server fallback still refuses when a key exists and does not store
+- **create_key_once_other_errors_do_not_fall_back**: any other create failure is returned and never falls back to the store
+- **recovery_create_only_uses_create_and_replace_uses_store**: a first recovery key is saved create-only; Replace keeps using the store
 - **test_change_password_rejects_short_password_and_keeps_old**: change password rejects 11 characters and the old password still unlocks
 - **test_unlock_with_recovery_key_success**: correct phrase decrypts DEK
 - **test_unlock_with_recovery_key_invalid_format**: malformed phrase rejected
@@ -737,6 +757,11 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **logout_revokes_only_the_presented_session**: sign-out revokes only the presented refresh token; the same user's other session and another user's session stay valid
 - **refresh_fails_after_logout**: a signed-out refresh token can no longer be exchanged for new tokens
 - **logout_is_safe_to_repeat_and_ignores_unknown_tokens**: repeating sign-out, an unknown token and an empty token all succeed and change nothing
+
+#### Encrypted DEK Application (`rust/api_server/src/core/encrypted_dek/application.rs`)
+- **create_refuses_when_a_key_exists_and_keeps_it**: create on an account that already has that key type is Conflict and the stored key is unchanged
+- **create_is_per_user_and_key_type**: create succeeds for another key type or another user
+- **store_still_replaces**: the older store keeps replacing an existing key
 
 #### DoDo Webhook (`rust/api_server/src/infra/dodo/webhook.rs`)
 Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features billing-dodo`.

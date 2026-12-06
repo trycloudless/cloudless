@@ -148,6 +148,14 @@ Not covered:
 - **Website sign-out does not revoke yet.** The website's `POST /logout` handler
   (`website/src/pages/login_page.rs`) only removes its cookies. It should also send the
   `mvs_refresh` cookie's token to `/auth/logout`, best effort, like the desktop app.
+- **Older apps still save the encryption key with a replacing store.** First-time
+  setup and a first recovery key now use `POST /api/encrypted_dek/create`, which the
+  server refuses atomically when a key already exists. Apps released before this
+  change only know `POST /api/encrypted_dek/store`, which replaces: they check first,
+  then store, so two computers setting up at the same moment could still overwrite
+  each other's key. The new app against a server up to v0.3.1 (no create route) falls
+  back to the same check-then-store, so it is never less safe than before. Password
+  change and recovery key Replace keep using `/store` by design.
 
 ### Network Failure Recovery
 
