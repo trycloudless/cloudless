@@ -2685,13 +2685,29 @@ pub async fn lock_app(state: State<'_, AppState>) -> TauriResult<()> {
 }
 
 /// Signs out: everything `lock_app` does, plus clearing the API access and refresh
-/// tokens so no further request is made as this user.
+/// tokens so no further request is made as this user, and then asking the server
+/// to revoke the refresh token.
+///
+/// The revocation is best effort and runs in the background after the local
+/// sign-out has finished: being offline, a server error or an older server without
+/// the logout route never delays or blocks signing out or clearing the keys.
 #[tauri::command]
 pub async fn sign_out(state: State<'_, AppState>) -> TauriResult<()> {
     stop_scheduler_internal(&state).await;
     UnlockedSession::of(&state).forget().await;
-    state.env.clear_tokens().await;
+    let tokens = state.env.take_tokens().await;
     tracing::info!("Signed out");
+
+    if let Some(tokens) = tokens {
+        let env = state.env.clone();
+        tauri::async_runtime::spawn(async move {
+            cloudless_core::applications::user::application::revoke_session(
+                &*env,
+                &tokens.refresh_token,
+            )
+            .await;
+        });
+    }
     Ok(())
 }
 

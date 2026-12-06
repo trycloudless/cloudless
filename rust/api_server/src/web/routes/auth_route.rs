@@ -9,7 +9,7 @@ use api_types::auth::*;
 use api_types::email_verification::*;
 use api_types::encrypted_dek::DekKeyType;
 use api_types::user::{UserCreateRequest, UserCreateResponse};
-use axum::{Json, Router, extract::State, routing::post};
+use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
 
 use crate::app_env::AppEnv;
 
@@ -55,6 +55,20 @@ pub async fn refresh_handler(
 ) -> WebAppResult<Json<Tokens>> {
     let tokens = application::refresh(&env, req).await?;
     Ok(Json(tokens))
+}
+
+/// `POST /auth/logout`: revokes the presented refresh token and answers
+/// `204 No Content`.
+///
+/// Outside the JWT layer on purpose: an app whose access token has already
+/// expired must still be able to end its session. The answer is the same for a
+/// live, revoked or unknown token, so the call is retry-safe and reveals nothing.
+pub async fn logout_handler(
+    State(env): State<AppEnv>,
+    Json(req): Json<LogoutRequest>,
+) -> WebAppResult<StatusCode> {
+    application::logout(&env, req).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn signup_handler(
@@ -110,6 +124,7 @@ pub fn create_router() -> Router<AppEnv> {
     Router::new()
         .route("/login", post(login_handler))
         .route("/refresh", post(refresh_handler))
+        .route("/logout", post(logout_handler))
         .route("/signup", post(signup_handler))
         .route("/verify-email", post(verify_email_handler))
         .route("/resend-verification", post(resend_verification_handler))

@@ -4876,3 +4876,252 @@ async fn e2e_concurrent_devices_restore_other_device_backup() {
 
     println!("Cross-device restore test PASSED ✓");
 }
+
+/// Sign-out revokes exactly the session that signs out (SEC-1 item 1).
+///
+/// One user signs in on two "computers" (two `AppEnv`s, two refresh tokens).
+///
+/// | Step | Action | Expected |
+/// |---|---|---|
+/// | 1 | computer A signs out (`take_tokens` + `revoke_session`) | `Revoked`; A holds no tokens |
+/// | 2 | refresh with A's old token | Unauthorized: the server revoked it |
+/// | 3 | refresh with B's token | works: B stays signed in |
+/// | 4 | A's sign-out repeated, and a never-issued token | both `Revoked` (204, safe to repeat) |
+///
+/// No S3 and no storage needed.
+#[tokio::test]
+async fn e2e_logout_revokes_only_this_session() {
+    use api_types::error::ApiError;
+    use cloudless_core::{
+        applications::user::application::SessionRevocation,
+        ports::api::{ApiClientError, user_api_port::UserApiPort},
+    };
+
+    let password = "e2e-test-password-secure!";
+    let email = format!("e2e-logout-{}@cloudless.test", Uuid::now_v7());
+    let dirs: Vec<TempDir> = (0..2).map(|_| TempDir::new().expect("temp dir")).collect();
+    let mut envs = Vec::new();
+    for dir in &dirs {
+        envs.push(AppEnv::new(
+            api_base_url(),
+            SqliteLocalIndex::open(&dir.path().join(".cloudless_index.db"))
+                .await
+                .expect("SQLite index"),
+        ));
+    }
+    let (computer_a, computer_b) = (&envs[0], &envs[1]);
+
+    user_app::create_user(
+        computer_a,
+        UserCreateRequest {
+            name: "E2E Logout User".to_string(),
+            email: email.clone(),
+            password: password.to_string(),
+        },
+    )
+    .await
+    .expect("User creation failed");
+    for env in [computer_a, computer_b] {
+        user_app::login(
+            env,
+            LoginRequest {
+                email: email.clone(),
+                password: password.to_string(),
+            },
+        )
+        .await
+        .expect("Login failed");
+    }
+
+    // Step 1: computer A signs out, the same way the Tauri `sign_out` command does.
+    let a_tokens = computer_a.take_tokens().await.expect("A was signed in");
+    assert!(
+        computer_a.take_tokens().await.is_none(),
+        "A holds no tokens"
+    );
+    assert_eq!(
+        user_app::revoke_session(computer_a, &a_tokens.refresh_token).await,
+        SessionRevocation::Revoked
+    );
+
+    // Step 2: A's refresh token no longer works on the server.
+    let refreshed = computer_a.user_api().refresh(&a_tokens.refresh_token).await;
+    assert!(
+        matches!(refreshed, Err(ApiClientError::Api(ApiError::Unauthorized))),
+        "revoked refresh token must be refused, got {refreshed:?}"
+    );
+
+    // Step 3: computer B's session is untouched.
+    let b_tokens = computer_b.take_tokens().await.expect("B was signed in");
+    computer_b
+        .user_api()
+        .refresh(&b_tokens.refresh_token)
+        .await
+        .expect("the other computer's session must stay valid");
+
+    // Step 4: repeating the sign-out, or sending a token the server never issued,
+    // is accepted and changes nothing.
+    assert_eq!(
+        user_app::revoke_session(computer_a, &a_tokens.refresh_token).await,
+        SessionRevocation::Revoked
+    );
+    assert_eq!(
+        user_app::revoke_session(computer_a, "never-issued").await,
+        SessionRevocation::Revoked
+    );
+}
+
+/// Signs a fresh user in on two "computers" (two `AppEnv`s) for the
+/// create-only key tests. Returns the temp dirs too so they outlive the envs.
+async fn two_signed_in_computers(label: &str) -> (Vec<TempDir>, Vec<AppEnv>) {
+    let password = "e2e-test-password-secure!";
+    let email = format!("e2e-{label}-{}@cloudless.test", Uuid::now_v7());
+    let dirs: Vec<TempDir> = (0..2).map(|_| TempDir::new().expect("temp dir")).collect();
+    let mut envs = Vec::new();
+    for dir in &dirs {
+        envs.push(AppEnv::new(
+            api_base_url(),
+            SqliteLocalIndex::open(&dir.path().join(".cloudless_index.db"))
+                .await
+                .expect("SQLite index"),
+        ));
+    }
+    user_app::create_user(
+        &envs[0],
+        UserCreateRequest {
+            name: "E2E Key Create User".to_string(),
+            email: email.clone(),
+            password: password.to_string(),
+        },
+    )
+    .await
+    .expect("User creation failed");
+    for env in &envs {
+        user_app::login(
+            env,
+            LoginRequest {
+                email: email.clone(),
+                password: password.to_string(),
+            },
+        )
+        .await
+        .expect("Login failed");
+    }
+    (dirs, envs)
+}
+
+/// Builds a create/store request wrapping `dek` with `password`, the way the app
+/// does for the password key.
+fn password_key_request(
+    dek: &Dek,
+    password: &str,
+) -> api_types::encrypted_dek::StoreEncryptedDekRequest {
+    let salt =
+        argon2::password_hash::SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
+    let kek = cloudless_core::domain::kek::Kek::derive(password, &salt).expect("derive kek");
+    api_types::encrypted_dek::StoreEncryptedDekRequest {
+        key_type: DekKeyType::Password,
+        encrypted_key: dek.encrypt_dek(&kek).expect("wrap dek").into(),
+        salt: salt.to_string(),
+    }
+}
+
+/// The create-only key save refuses atomically when a key exists (SEC-1 item 2).
+///
+/// | Step | Action | Expected |
+/// |---|---|---|
+/// | 1 | both computers call the create route at the same moment | exactly one succeeds, the other gets Conflict (409) |
+/// | 2 | unlock with each password | only the winner's password unlocks, giving the winner's key |
+/// | 3 | a later create from the loser | Conflict; the stored key is unchanged |
+/// | 4 | the older `/store` route (password change) | still replaces the key |
+///
+/// No S3 and no storage needed.
+#[tokio::test]
+async fn e2e_encryption_key_create_only() {
+    use api_types::error::ApiError;
+    use cloudless_core::model::app_error::AppError;
+    use cloudless_core::ports::api::{ApiClientError, encrypted_dek_api_port::EncryptedDekApiPort};
+
+    let (_dirs, envs) = two_signed_in_computers("key-create").await;
+    let (computer_a, computer_b) = (&envs[0], &envs[1]);
+    let (pw_a, pw_b) = ("computer-a-password!", "computer-b-password!");
+    let (dek_a, dek_b) = (Dek::generate().expect("dek"), Dek::generate().expect("dek"));
+
+    // Step 1: two concurrent creates.
+    let (res_a, res_b) = tokio::join!(
+        computer_a
+            .encrypted_dek_api()
+            .create(password_key_request(&dek_a, pw_a)),
+        computer_b
+            .encrypted_dek_api()
+            .create(password_key_request(&dek_b, pw_b)),
+    );
+    let is_conflict = |r: &Result<_, ApiClientError>| {
+        matches!(r, Err(ApiClientError::Api(ApiError::Conflict { .. })))
+    };
+    let (winner_pw, winner_dek, loser_pw, loser_env) = match (&res_a, &res_b) {
+        (Ok(_), r) if is_conflict(r) => (pw_a, &dek_a, pw_b, computer_b),
+        (r, Ok(_)) if is_conflict(r) => (pw_b, &dek_b, pw_a, computer_a),
+        _ => panic!("expected exactly one success and one Conflict, got {res_a:?} / {res_b:?}"),
+    };
+
+    // Step 2: the stored key is the winner's.
+    let unlocked = user_app::unlock_dek(computer_a, winner_pw, DekKeyType::Password)
+        .await
+        .expect("winner's password unlocks");
+    assert_eq!(unlocked.key[..], winner_dek.key[..]);
+    assert!(
+        user_app::unlock_dek(computer_a, loser_pw, DekKeyType::Password)
+            .await
+            .is_err(),
+        "the losing password must not unlock"
+    );
+
+    // Step 3: a later create is refused too, through the app's setup path.
+    let again = user_app::setup_encryption(loser_env, loser_pw).await;
+    assert!(
+        matches!(again, Err(AppError::Conflict { .. })),
+        "setup on an account with a key must conflict, got {again:?}"
+    );
+    let still = user_app::unlock_dek(computer_b, winner_pw, DekKeyType::Password)
+        .await
+        .expect("key unchanged");
+    assert_eq!(still.key[..], winner_dek.key[..]);
+
+    // Step 4: the older store route still replaces (used by password change and
+    // by apps that predate the create route).
+    let new_pw = "changed-password-123!";
+    user_app::update_dek(computer_a, still.clone(), new_pw, DekKeyType::Password)
+        .await
+        .expect("store still replaces");
+    let after = user_app::unlock_dek(computer_b, new_pw, DekKeyType::Password)
+        .await
+        .expect("new password unlocks");
+    assert_eq!(after.key[..], winner_dek.key[..]);
+}
+
+/// Two computers running first-time encryption setup at the same moment: exactly
+/// one sets up, the other gets the "already set up" Conflict and the account
+/// keeps one key (SEC-1 item 2, the app-level path).
+#[tokio::test]
+async fn e2e_concurrent_setup_encryption_keeps_one_key() {
+    use cloudless_core::model::app_error::AppError;
+
+    let (_dirs, envs) = two_signed_in_computers("setup-race").await;
+    let (computer_a, computer_b) = (&envs[0], &envs[1]);
+    let (pw_a, pw_b) = ("computer-a-password!", "computer-b-password!");
+
+    let (res_a, res_b) = tokio::join!(
+        user_app::setup_encryption(computer_a, pw_a),
+        user_app::setup_encryption(computer_b, pw_b),
+    );
+    let (winner_pw, winner_dek) = match (res_a, res_b) {
+        (Ok(dek), Err(AppError::Conflict { .. })) => (pw_a, dek),
+        (Err(AppError::Conflict { .. }), Ok(dek)) => (pw_b, dek),
+        (a, b) => panic!("expected one success and one Conflict, got {a:?} / {b:?}"),
+    };
+    let unlocked = user_app::unlock_dek(computer_a, winner_pw, DekKeyType::Password)
+        .await
+        .expect("winner's password unlocks");
+    assert_eq!(unlocked.key[..], winner_dek.key[..]);
+}

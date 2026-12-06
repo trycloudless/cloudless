@@ -139,6 +139,23 @@ Not covered:
   with the same token could, rarely, both succeed and leave two valid refresh tokens. The
   client fix stops our own app from doing this. Making it atomic would need an
   `UPDATE ... WHERE revoked = false RETURNING` query.
+  `auth::logout` (sign-out) uses the same two-step read and revoke. If a refresh with
+  the same token runs at the same instant as sign-out, the refresh can still issue a new
+  token pair; the signing-out app has already dropped its tokens and never receives it.
+- **Sign-out against servers up to v0.3.1.** Those servers have no `/auth/logout` route.
+  The app still signs out locally and clears its keys, but the refresh token stays valid
+  on the server until it expires (30 days), as before. The app logs a warning.
+- **Website sign-out does not revoke yet.** The website's `POST /logout` handler
+  (`website/src/pages/login_page.rs`) only removes its cookies. It should also send the
+  `mvs_refresh` cookie's token to `/auth/logout`, best effort, like the desktop app.
+- **Older apps still save the encryption key with a replacing store.** First-time
+  setup and a first recovery key now use `POST /api/encrypted_dek/create`, which the
+  server refuses atomically when a key already exists. Apps released before this
+  change only know `POST /api/encrypted_dek/store`, which replaces: they check first,
+  then store, so two computers setting up at the same moment could still overwrite
+  each other's key. The new app against a server up to v0.3.1 (no create route) falls
+  back to the same check-then-store, so it is never less safe than before. Password
+  change and recovery key Replace keep using `/store` by design.
 
 ### Network Failure Recovery
 

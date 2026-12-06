@@ -407,7 +407,18 @@ pub enum ReplaceDeviceOutcome {
 
 #[async_trait]
 pub trait EncryptedDekRepo {
+    /// Inserts or replaces the user's key of `request.key_type` (upsert). Used by
+    /// password change, recovery key replacement and older apps.
     async fn store(
+        &self,
+        user_id: Uuid,
+        request: StoreEncryptedDekRequest,
+    ) -> CoreResult<StoreEncryptedDekResponse>;
+
+    /// Inserts the user's key of `request.key_type` only if none exists, in one
+    /// atomic statement. `Conflict` if a key of that type already exists, which is
+    /// then left unchanged.
+    async fn create(
         &self,
         user_id: Uuid,
         request: StoreEncryptedDekRequest,

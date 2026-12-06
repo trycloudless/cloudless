@@ -1,6 +1,6 @@
 # Functional Test Cases
 
-> Last updated: 2026-12-05 (FIX-1: restore job writes check the ids they reference: a restore job only for the caller's own backup config, a restore job file only for the caller's own file version, otherwise NotFound; the owner can still restore an older version of a single file, and another of the user's devices can restore a device's backups (`e2e_restore_job_writes_check_ownership`, `e2e_concurrent_devices_restore_other_device_backup`); FIX-1: backup job writes check ownership: creating a job, adding or completing a job file, completing a job and logging cleanup files are NotFound for another user's job or config and still work for the owner, including retried completions (`e2e_backup_job_writes_check_ownership`, `require_affected` now shared in `infra/psql/mod.rs`); FIX-1: closing backup jobs an earlier app run left 'running' is per device: only the resolved device's own jobs, only for a device the user owns, once per device per app process (`e2e_concurrent_devices_stale_backup_cleanup_is_per_device`, stale-job cleanup unit tests, `require_owned_device`, api_types request tests); Settings e2e reads the Original data and Storage used values from their own rows instead of matching page text; Scheduler start after device resolution: auto-backup no longer starts in `unlock_encryption` but after the device step (`Proceed`), registering this device, replacing a computer or mobile resolution, never while the step is pending or on a restore-only computer (scheduler start-gate tests); Email log opt-in: `EMAIL_PROVIDER=log` never logs recipient addresses and logs bodies only with `EMAIL_LOG_BODY` on, recipient redacted (log email adapter tests); SMALL-1: S3 reconnect with new keys tested before saving (`rekey_s3_credentials`, `reconnect_remote_storage`, redacted request Debug, reconnect form); SMALL-1: a resumed "Keep both" restore recognises a file already written before the drop by its size and per-chunk SHA-256 and records it as skipped instead of writing a `name (n)` duplicate (`already_restored` tests, Keep-both resume tests, network-drop Phase 6); SMALL-1: GC closes the run even when a storage can't be fetched, decrypted or opened, then reports that storage as an error; local-folder delete of an already-missing object succeeds only while the storage folder and the object's folder are present; DEV-1 run 2: desktop device step ("New computer?" / "Replace a computer", replace dialog, replaced-computer screen), restore-only mode, device cards and replaced-folder labels in Files and Settings, `DeviceStep` and restore-only Tauri tests; DEV-1 run 1: replacing a computer: `e2e_replace_device_free_tier_restore`, device and folder limits now 409 Conflict with a message instead of 403, `decide_device_step` table, replace HTTP adapter error mapping, replace application and api_types tests; DEP-1: SFTP backup pipeline now also restores and compares every file; SFTP adaptor tests for OpenSSH host-key fingerprints and private key formats; UX-2 GC fix: a GC run with nothing to collect, or whose storage deletes all fail, is still confirmed and ends completed; a failed confirm is an error; restore-resume integration test counts skipped files; run 5: compact dates in job tables, update banner in the page flow, add-folder buttons open the Backups wizard, no unwrap/expect in leptos_ui, CloudLess spelling lint, plain job report errors with technical details, Name required only after touch, restore file count hidden until known; run 4: friendly error text with user-facing Tauri errors, Bin confirmation with Undo and retention note, cleanup confirmation and retention warning, wizard Back/Continue reusing the connected storage and Sign out, one OAuth wait at a time with timeout and cancel, labelled inputs and search fields, `aria-current` navigation, Settings tabs, switch and progress bar roles, visible focus rings, plan name in the checkout modal, skipped files reported apart from restored and one restore at a time, factual security summary; run 3: accessible dialogs on shared `Modal` with a11y-modals e2e, disable/bin/discard/sign-out confirmations, Lock and Sign out clear the session, cancel backup and restore, resumable restore failures, Keep both by default, first-backup choice after setup, storage probe steps, forgot-password errors, plan check errors, UX lints and token contrast; run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
+> Last updated: 2026-12-06 (SEC-1: sign-out revokes the session on the server, only that session, safe to repeat, best effort from the app (`e2e_logout_revokes_only_this_session`, auth `logout` and `revoke_session` tests); SEC-1: first-time encryption setup and a first recovery key are saved create-only, so two concurrent setups keep one key (`e2e_encryption_key_create_only`, `e2e_concurrent_setup_encryption_keeps_one_key`, create-only unit tests); SEC-1: server config Debug output redacts secrets (config Debug tests); FIX-1: restore job writes check the ids they reference: a restore job only for the caller's own backup config, a restore job file only for the caller's own file version, otherwise NotFound; the owner can still restore an older version of a single file, and another of the user's devices can restore a device's backups (`e2e_restore_job_writes_check_ownership`, `e2e_concurrent_devices_restore_other_device_backup`); FIX-1: backup job writes check ownership: creating a job, adding or completing a job file, completing a job and logging cleanup files are NotFound for another user's job or config and still work for the owner, including retried completions (`e2e_backup_job_writes_check_ownership`, `require_affected` now shared in `infra/psql/mod.rs`); FIX-1: closing backup jobs an earlier app run left 'running' is per device: only the resolved device's own jobs, only for a device the user owns, once per device per app process (`e2e_concurrent_devices_stale_backup_cleanup_is_per_device`, stale-job cleanup unit tests, `require_owned_device`, api_types request tests); Settings e2e reads the Original data and Storage used values from their own rows instead of matching page text; Scheduler start after device resolution: auto-backup no longer starts in `unlock_encryption` but after the device step (`Proceed`), registering this device, replacing a computer or mobile resolution, never while the step is pending or on a restore-only computer (scheduler start-gate tests); Email log opt-in: `EMAIL_PROVIDER=log` never logs recipient addresses and logs bodies only with `EMAIL_LOG_BODY` on, recipient redacted (log email adapter tests); SMALL-1: S3 reconnect with new keys tested before saving (`rekey_s3_credentials`, `reconnect_remote_storage`, redacted request Debug, reconnect form); SMALL-1: a resumed "Keep both" restore recognises a file already written before the drop by its size and per-chunk SHA-256 and records it as skipped instead of writing a `name (n)` duplicate (`already_restored` tests, Keep-both resume tests, network-drop Phase 6); SMALL-1: GC closes the run even when a storage can't be fetched, decrypted or opened, then reports that storage as an error; local-folder delete of an already-missing object succeeds only while the storage folder and the object's folder are present; DEV-1 run 2: desktop device step ("New computer?" / "Replace a computer", replace dialog, replaced-computer screen), restore-only mode, device cards and replaced-folder labels in Files and Settings, `DeviceStep` and restore-only Tauri tests; DEV-1 run 1: replacing a computer: `e2e_replace_device_free_tier_restore`, device and folder limits now 409 Conflict with a message instead of 403, `decide_device_step` table, replace HTTP adapter error mapping, replace application and api_types tests; DEP-1: SFTP backup pipeline now also restores and compares every file; SFTP adaptor tests for OpenSSH host-key fingerprints and private key formats; UX-2 GC fix: a GC run with nothing to collect, or whose storage deletes all fail, is still confirmed and ends completed; a failed confirm is an error; restore-resume integration test counts skipped files; run 5: compact dates in job tables, update banner in the page flow, add-folder buttons open the Backups wizard, no unwrap/expect in leptos_ui, CloudLess spelling lint, plain job report errors with technical details, Name required only after touch, restore file count hidden until known; run 4: friendly error text with user-facing Tauri errors, Bin confirmation with Undo and retention note, cleanup confirmation and retention warning, wizard Back/Continue reusing the connected storage and Sign out, one OAuth wait at a time with timeout and cancel, labelled inputs and search fields, `aria-current` navigation, Settings tabs, switch and progress bar roles, visible focus rings, plan name in the checkout modal, skipped files reported apart from restored and one restore at a time, factual security summary; run 3: accessible dialogs on shared `Modal` with a11y-modals e2e, disable/bin/discard/sign-out confirmations, Lock and Sign out clear the session, cancel backup and restore, resumable restore failures, Keep both by default, first-backup choice after setup, storage probe steps, forgot-password errors, plan check errors, UX lints and token contrast; run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
 > All test suites listed by layer and file. Update this file whenever tests are added or removed.
 
 ---
@@ -65,6 +65,8 @@ This section maps supported product features to the tests that currently protect
 | Subscription reconciliation | Covered | payment application reconciliation unit tests |
 | Theme preferences | Partial | Settings E2E validates UI presence |
 | Lock, unlock, and sign out navigation | Covered | `navigation.e2e.ts` |
+| Sign out revokes the session on the server | Covered (core and server); the background call from the Tauri `sign_out` command is not covered by an automated test | `e2e_logout_revokes_only_this_session`, server `logout` unit tests, core `revoke_session` and `logout_error` unit tests |
+| First-time encryption setup cannot overwrite an existing key | Covered (core and server) | `e2e_encryption_key_create_only` (two concurrent creates: one wins, one 409), `e2e_concurrent_setup_encryption_keeps_one_key`, server `create` unit tests, core `create_key_once` and `create_error` unit tests |
 | Folder picker and open file/path commands | Not covered | Tauri commands exist; no automated tests listed |
 | Biometric unlock | Not covered | Tauri commands exist; no automated tests listed |
 | Desktop update check and install | Not covered | Tauri commands exist; no automated tests listed |
@@ -316,6 +318,21 @@ A restore that loses the network now ends `Interrupted` (resumable) instead of f
   - completing an id that exists nowhere is NotFound for the owner as well
   - cleanup totals are not readable through the API, so cleanup logging checks the refusal only
 
+### Sign-out Revocation (`e2e_backup_restore.rs`)
+- **e2e_logout_revokes_only_this_session**: one user signed in on two computers (two `AppEnv`s); no storage needed
+  - computer A signs out the way the Tauri `sign_out` command does (`take_tokens`, then `revoke_session`): `Revoked`, and A holds no tokens
+  - A's old refresh token is refused by `POST /auth/refresh` (401)
+  - computer B's refresh token still works
+  - repeating A's sign-out, and signing out with a token the server never issued, both succeed (204)
+
+### Create-only Encryption Key (`e2e_backup_restore.rs`)
+- **e2e_encryption_key_create_only**: one user signed in on two computers; no storage needed
+  - both computers call `POST /api/encrypted_dek/create` at the same moment: exactly one succeeds, the other gets 409 Conflict
+  - only the winner's password unlocks, and it gives the winner's key
+  - a later `setup_encryption` from the other computer is Conflict and the key is unchanged
+  - the older `POST /api/encrypted_dek/store` (password change) still replaces the key
+- **e2e_concurrent_setup_encryption_keeps_one_key**: two computers run first-time `setup_encryption` at the same moment; one succeeds, the other gets Conflict, and the winner's password unlocks the stored key
+
 ### Restore Job Ownership (`e2e_backup_restore.rs`)
 - **e2e_restore_job_writes_check_ownership**: two users with one device and one backup config each (runs on the default `BILLING_MODE=enforce` server). The owner backs up `a.txt` twice, so it has versions 1 and 2
   - the other user creating a restore job on the owner's config is 404 NotFound, and the other user still has no restore job
@@ -409,6 +426,17 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **revoked_refresh_token_fails_loudly**: a refresh token the server rejects surfaces as `Unauthorized` (the user must sign in again), never a silent success
 
 - **clear_tokens_clears_every_shared_clone**: Sign out clears the tokens in every clone of the HTTP client
+- **take_tokens_returns_the_pair_and_signs_every_clone_out**: sign-out takes the token pair to revoke it; afterwards no clone holds tokens and a second take is empty
+
+#### HTTP User API (`rust/core/src/adapters/api/http_user_api.rs`)
+- **empty_404_from_old_server_means_logout_unsupported**: a server without `/auth/logout` (v0.3.1 and older) answers an empty 404, mapped to `NotFound { resource: LOGOUT_ROUTE_RESOURCE }`
+- **json_error_body_is_passed_through**: a JSON error body from the logout route is returned unchanged
+- **non_json_non_404_is_an_error**: a proxy error page is an error, never success or "route missing"
+
+#### HTTP Encrypted DEK API (`rust/core/src/adapters/api/http_encrypted_dek_api.rs`)
+- **empty_404_from_old_server_means_create_unsupported**: a server without `/api/encrypted_dek/create` (v0.3.1 and older) answers an empty 404, mapped to `NotFound { resource: CREATE_DEK_ROUTE_RESOURCE }`
+- **conflict_body_is_passed_through**: the server's 409 "already set up" stays a Conflict
+- **non_json_non_404_is_not_treated_as_missing_route**: a proxy error page is an error, never "route missing"
 
 #### HTTP Local Device API (`rust/core/src/adapters/api/http_local_device_api.rs`)
 - **empty_404_from_old_server_means_replace_unsupported**: an empty 404 (a server without `/api/local_device/replace`) becomes a Validation error saying the server needs updating
@@ -473,6 +501,10 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **test_create_user_returns_valid_uuid**: returned ID is valid UUID
 - **test_login_returns_tokens**: login response includes access + refresh tokens
 - **test_login_returns_user_info**: login response includes user metadata
+- **revoke_session_reports_revoked_and_sends_the_token**: sign-out sends the taken refresh token to the server and reports `Revoked`
+- **revoke_session_against_old_server_is_unsupported**: a server without the logout route is `Unsupported`, not an error
+- **revoke_session_offline_is_failed_not_an_error**: offline or any other error is reported as `Failed`, never returned as an error that could stop sign-out
+- **revoke_session_gives_up_on_a_hanging_server**: a server that never answers cannot hold sign-out up; the call gives up after its time limit
 - **test_update_dek_success / failure**: DEK storage happy/sad path
 - **test_new_recovery_secret_stores_nothing**: generating a recovery secret makes no API call
 - **test_confirm_recovery_secret_exact_match / normalises_formatting**: the retyped key matches with or without dashes, spaces or case differences
@@ -487,6 +519,12 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **test_setup_encryption_conflicts_when_key_exists**: setup with an existing password key returns Conflict and keeps the original key
 - **test_setup_encryption_propagates_check_error**: a failed existence check is returned and nothing is stored
 - **test_setup_encryption_rejects_short_password**: setup rejects an 11-character password
+- **setup_encryption_uses_create_not_upsert**: first-time setup saves through the create-only route, never the replacing store
+- **setup_encryption_loses_the_race_without_overwriting**: when another computer saved its key after our check, setup returns the "already set up" Conflict and the other key still unlocks
+- **setup_encryption_on_old_server_falls_back_to_store**: against a server without the create route, setup falls back to check-then-store and works
+- **create_key_once_on_old_server_refuses_existing_key**: the old-server fallback still refuses when a key exists and does not store
+- **create_key_once_other_errors_do_not_fall_back**: any other create failure is returned and never falls back to the store
+- **recovery_create_only_uses_create_and_replace_uses_store**: a first recovery key is saved create-only; Replace keeps using the store
 - **test_change_password_rejects_short_password_and_keeps_old**: change password rejects 11 characters and the old password still unlocks
 - **test_unlock_with_recovery_key_success**: correct phrase decrypts DEK
 - **test_unlock_with_recovery_key_invalid_format**: malformed phrase rejected
@@ -714,6 +752,20 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **test_process_chunks_logic**: chunk ordering and ID assignment are correct
 
 ### API Server
+
+#### Auth Application (`rust/api_server/src/core/auth/application.rs`)
+- **logout_revokes_only_the_presented_session**: sign-out revokes only the presented refresh token; the same user's other session and another user's session stay valid
+- **refresh_fails_after_logout**: a signed-out refresh token can no longer be exchanged for new tokens
+- **logout_is_safe_to_repeat_and_ignores_unknown_tokens**: repeating sign-out, an unknown token and an empty token all succeed and change nothing
+
+#### Server Config (`rust/api_server/src/config.rs`)
+- **debug_redacts_every_secret**: `AppServerConfig` Debug output (plain and pretty) contains no database URL, JWT secret, Resend API key or AWS key, while ordinary settings stay visible
+- **debug_shows_whether_optional_secrets_are_set**: an unset optional secret shows as `None`, a set one as `Some("<redacted>")`
+
+#### Encrypted DEK Application (`rust/api_server/src/core/encrypted_dek/application.rs`)
+- **create_refuses_when_a_key_exists_and_keeps_it**: create on an account that already has that key type is Conflict and the stored key is unchanged
+- **create_is_per_user_and_key_type**: create succeeds for another key type or another user
+- **store_still_replaces**: the older store keeps replacing an existing key
 
 #### DoDo Webhook (`rust/api_server/src/infra/dodo/webhook.rs`)
 Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features billing-dodo`.

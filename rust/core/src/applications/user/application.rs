@@ -6,7 +6,7 @@ use api_types::{
     user::{UserCreateRequest, UserCreateResponse},
 };
 use argon2::password_hash::{SaltString, rand_core::OsRng};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::{
     applications::user::env::UserEnv,
@@ -20,7 +20,9 @@ use crate::{
         base::{AppResult, EncryptedData},
     },
     ports::api::{
-        ApiClientError, encrypted_dek_api_port::EncryptedDekApiPort, user_api_port::UserApiPort,
+        ApiClientError,
+        encrypted_dek_api_port::{CREATE_DEK_ROUTE_RESOURCE, EncryptedDekApiPort},
+        user_api_port::{LOGOUT_ROUTE_RESOURCE, UserApiPort},
     },
 };
 
@@ -41,26 +43,129 @@ pub async fn login<E: UserEnv>(env: &E, request: LoginRequest) -> AppResult<Logi
     Ok(response)
 }
 
+/// How long sign-out waits for the server to revoke the session before giving up.
+const REVOKE_SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What happened when sign-out asked the server to revoke the session. Returned for
+/// logging and tests only: sign-out has already finished locally, whatever this is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionRevocation {
+    /// The server revoked the refresh token (or it was already invalid).
+    Revoked,
+    /// The server has no logout route (servers up to v0.3.1). The token stays valid
+    /// on the server until it expires, as before.
+    Unsupported,
+    /// Offline, timed out or a server error. The token stays valid until it expires.
+    Failed(String),
+}
+
+/// Best-effort server side of sign-out: ask the server to revoke `refresh_token`.
+///
+/// Never returns an error and never panics, so it can never stop a sign-out: the
+/// caller must already have cleared the tokens and keys locally before calling it.
+/// The call is bounded by [`REVOKE_SESSION_TIMEOUT`]. Failures are logged as
+/// warnings (not silently dropped) and returned as [`SessionRevocation`].
+/// Lock must not call this: a locked app keeps its session.
+pub async fn revoke_session<E: UserEnv>(env: &E, refresh_token: &str) -> SessionRevocation {
+    revoke_session_within(env, refresh_token, REVOKE_SESSION_TIMEOUT).await
+}
+
+/// [`revoke_session`] with an explicit time limit (tests use a short one).
+async fn revoke_session_within<E: UserEnv>(
+    env: &E,
+    refresh_token: &str,
+    limit: std::time::Duration,
+) -> SessionRevocation {
+    let outcome = match tokio::time::timeout(limit, env.user_api().logout(refresh_token)).await {
+        Ok(Ok(())) => SessionRevocation::Revoked,
+        Ok(Err(ApiClientError::Api(ApiError::NotFound { resource })))
+            if resource == LOGOUT_ROUTE_RESOURCE =>
+        {
+            SessionRevocation::Unsupported
+        }
+        Ok(Err(e)) => SessionRevocation::Failed(e.to_string()),
+        Err(_) => SessionRevocation::Failed("timed out".to_string()),
+    };
+    match &outcome {
+        SessionRevocation::Revoked => info!("Session revoked on the server"),
+        SessionRevocation::Unsupported => {
+            warn!("Server does not support sign-out revocation; session expires on its own")
+        }
+        SessionRevocation::Failed(reason) => {
+            warn!(%reason, "Could not revoke the session on the server; signed out locally")
+        }
+    }
+    outcome
+}
+
 pub async fn update_dek<E: UserEnv>(
     env: &E,
     dek: Dek,
     password: &str,
     key_type: DekKeyType,
 ) -> AppResult<()> {
-    let password_salt = SaltString::generate(&mut OsRng);
-    let password_kek = Kek::derive(password, &password_salt)?;
-    let password_encrypted_dek = dek.encrypt_dek(&password_kek)?;
-
     env.encrypted_dek_api()
-        .store(StoreEncryptedDekRequest {
-            key_type: key_type.clone(),
-            encrypted_key: password_encrypted_dek.into(),
-            salt: password_salt.to_string(),
-        })
+        .store(password_wrapped_request(&dek, password, key_type.clone())?)
         .await?;
 
     info!(key_type = ?key_type, "DEK encrypted and stored");
     Ok(())
+}
+
+/// Encrypts `dek` with a key derived from `password` (fresh salt) and builds the
+/// request that stores it as `key_type`.
+fn password_wrapped_request(
+    dek: &Dek,
+    password: &str,
+    key_type: DekKeyType,
+) -> AppResult<StoreEncryptedDekRequest> {
+    let salt = SaltString::generate(&mut OsRng);
+    let kek = Kek::derive(password, &salt)?;
+    let encrypted = dek.encrypt_dek(&kek)?;
+    Ok(StoreEncryptedDekRequest {
+        key_type,
+        encrypted_key: encrypted.into(),
+        salt: salt.to_string(),
+    })
+}
+
+/// Stores a key only if the account has none of that type yet.
+///
+/// Uses the server's create-only route, which checks and inserts in one atomic
+/// step, so two computers setting up at the same moment cannot overwrite each
+/// other's key: the second gets `Conflict` (with `conflict_message`) and stores
+/// nothing. Against a server without that route (v0.3.1 and older) it falls back
+/// to what those servers allow: ask whether the key exists, store only on a
+/// definite "not found". That fallback is exactly the earlier behaviour, so it is
+/// never less safe than before, but it keeps the small race between the two
+/// requests.
+async fn create_key_once<E: UserEnv>(
+    env: &E,
+    request: StoreEncryptedDekRequest,
+    conflict_message: &str,
+) -> AppResult<()> {
+    let conflict = || AppError::Conflict {
+        message: conflict_message.to_string(),
+        source: None,
+    };
+    match env.encrypted_dek_api().create(request.clone()).await {
+        Ok(_) => Ok(()),
+        Err(ApiClientError::Api(ApiError::Conflict { .. })) => Err(conflict()),
+        Err(ApiClientError::Api(ApiError::NotFound { resource }))
+            if resource == CREATE_DEK_ROUTE_RESOURCE =>
+        {
+            warn!(
+                key_type = %request.key_type,
+                "Server has no create-only key route; using check-then-store"
+            );
+            if key_type_exists(env, request.key_type.clone()).await? {
+                return Err(conflict());
+            }
+            env.encrypted_dek_api().store(request).await?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 pub async fn unlock_dek<E: UserEnv>(
@@ -150,34 +255,41 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// With [`RecoveryKeyStoreMode::CreateOnly`] the server is asked first whether a
 /// recovery key exists; if it does, nothing is stored and `Conflict` is returned. If
 /// that check fails for any reason other than "not found", the error is returned and
-/// nothing is stored: we never guess. The check and the store are two requests, so two
-/// clients creating at the same moment could both pass the check; the later write
-/// wins, and each client only reports success after its own write.
+/// nothing is stored: we never guess. The store itself is create-only
+/// ([`create_key_once`]), so two clients creating at the same moment cannot both
+/// succeed on a current server; on servers up to v0.3.1 the later write still wins.
 pub async fn store_recovery_key<E: UserEnv>(
     env: &E,
     dek: &Dek,
     secret: &RecoverySecret,
     mode: RecoveryKeyStoreMode,
 ) -> AppResult<()> {
+    const RECOVERY_EXISTS: &str = "A recovery key already exists for this account";
     if mode == RecoveryKeyStoreMode::CreateOnly
         && key_type_exists(env, DekKeyType::Recovery).await?
     {
         return Err(AppError::Conflict {
-            message: "A recovery key already exists for this account".to_string(),
+            message: RECOVERY_EXISTS.to_string(),
             source: None,
         });
     }
 
     let rk = RecoveryKey::derive(secret)?;
     let encrypted = rk.encrypt_dek(dek)?;
+    let request = StoreEncryptedDekRequest {
+        key_type: DekKeyType::Recovery,
+        encrypted_key: encrypted.into(),
+        salt: RECOVERY_SALT_SENTINEL.to_string(),
+    };
 
-    env.encrypted_dek_api()
-        .store(StoreEncryptedDekRequest {
-            key_type: DekKeyType::Recovery,
-            encrypted_key: encrypted.into(),
-            salt: RECOVERY_SALT_SENTINEL.to_string(),
-        })
-        .await?;
+    match mode {
+        RecoveryKeyStoreMode::CreateOnly => {
+            create_key_once(env, request, RECOVERY_EXISTS).await?;
+        }
+        RecoveryKeyStoreMode::Replace => {
+            env.encrypted_dek_api().store(request).await?;
+        }
+    }
 
     info!(mode = ?mode, "Recovery key stored");
     Ok(())
@@ -204,23 +316,33 @@ async fn key_type_exists<E: UserEnv>(env: &E, key_type: DekKeyType) -> AppResult
 /// Steps: check the password against the shared rule, then ask the server whether a
 /// password-encrypted DEK already exists. If it does, return `Conflict` and do not
 /// generate or store anything: storing would replace the account's key and make every
-/// existing backup unreadable. Only a definite "not found" leads to generating and
-/// storing a new DEK; any other error is returned unchanged.
+/// existing backup unreadable. Only a definite "not found" leads to generating a new
+/// DEK; any other error is returned unchanged.
+///
+/// The new DEK is saved create-only ([`create_key_once`]): if another computer set
+/// up encryption between the check and the save, the server refuses atomically, this
+/// returns the same `Conflict`, and the other computer's key stays. On servers up to
+/// v0.3.1 (no create route) the save falls back to the earlier check-then-store.
 pub async fn setup_encryption<E: UserEnv>(env: &E, password: &str) -> AppResult<Dek> {
     validate_new_password(password)?;
 
     if key_type_exists(env, DekKeyType::Password).await? {
         return Err(AppError::Conflict {
-            message: "Encryption is already set up for this account".to_string(),
+            message: ENCRYPTION_ALREADY_SET_UP.to_string(),
             source: None,
         });
     }
 
     let dek = Dek::generate()?;
-    update_dek(env, dek.clone(), password, DekKeyType::Password).await?;
+    let request = password_wrapped_request(&dek, password, DekKeyType::Password)?;
+    create_key_once(env, request, ENCRYPTION_ALREADY_SET_UP).await?;
     info!("Encryption set up with a new DEK");
     Ok(dek)
 }
+
+/// `Conflict` message when encryption setup finds the account already has a key.
+/// The UI shows its "already set up" path for this error.
+pub const ENCRYPTION_ALREADY_SET_UP: &str = "Encryption is already set up for this account";
 
 /// Map the shared password rule onto a core validation error.
 fn validate_new_password(password: &str) -> AppResult<()> {
@@ -296,6 +418,8 @@ mod tests {
     struct MockUserApi {
         should_fail: bool,
         fail_message: Option<String>,
+        logout_mode: LogoutMode,
+        logout_calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl MockUserApi {
@@ -303,6 +427,8 @@ mod tests {
             Self {
                 should_fail: false,
                 fail_message: None,
+                logout_mode: LogoutMode::Ok,
+                logout_calls: Default::default(),
             }
         }
 
@@ -310,6 +436,14 @@ mod tests {
             Self {
                 should_fail: true,
                 fail_message: Some(message.to_string()),
+                ..Self::new()
+            }
+        }
+
+        fn with_logout(mode: LogoutMode) -> Self {
+            Self {
+                logout_mode: mode,
+                ..Self::new()
             }
         }
     }
@@ -374,9 +508,43 @@ mod tests {
         async fn refresh(&self, _: &str) -> ApiResult<Tokens> {
             unimplemented!()
         }
+
+        /// Behaves per `logout_mode`; records the token it was asked to revoke.
+        async fn logout(&self, refresh_token: &str) -> ApiResult<()> {
+            if let Ok(mut seen) = self.logout_calls.lock() {
+                seen.push(refresh_token.to_string());
+            }
+            match self.logout_mode {
+                LogoutMode::Ok => Ok(()),
+                LogoutMode::OldServer => Err(ApiClientError::Api(ApiError::NotFound {
+                    resource: LOGOUT_ROUTE_RESOURCE.to_string(),
+                })),
+                LogoutMode::Offline => Err(ApiClientError::InvalidUrl("offline".to_string())),
+                LogoutMode::Hang => {
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// How [`MockUserApi::logout`] answers.
+    #[derive(Clone, Copy)]
+    enum LogoutMode {
+        Ok,
+        OldServer,
+        Offline,
+        Hang,
     }
 
     struct MockEncryptedDekApi {
+        /// Simulates a server up to v0.3.1: `create` answers "route missing".
+        create_unsupported: bool,
+        /// `get` always answers NotFound, as if another computer stored its key
+        /// just after our check (the race the create-only route closes).
+        hide_from_get: bool,
+        /// Number of `store` (upsert) calls, to prove which path was taken.
+        store_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         should_fail: bool,
         /// When true, `get` fails with a transport-style error (not NotFound) while
         /// `store` still works. Used to prove callers never treat "could not check"
@@ -392,6 +560,9 @@ mod tests {
     impl MockEncryptedDekApi {
         fn new(should_fail: bool) -> Self {
             Self {
+                create_unsupported: false,
+                hide_from_get: false,
+                store_calls: Default::default(),
                 should_fail,
                 fail_get_only: false,
                 storage: std::sync::Arc::new(std::sync::Mutex::new(
@@ -426,11 +597,37 @@ mod tests {
             if self.should_fail {
                 return Err(ApiClientError::InvalidUrl("store failed".to_string()));
             }
+            self.store_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let key = request.key_type.to_string();
             self.storage
                 .lock()
                 .unwrap()
                 .insert(key, (request.encrypted_key, request.salt));
+            Ok(api_types::encrypted_dek::StoreEncryptedDekResponse { id: Uuid::now_v7() })
+        }
+
+        /// Mirrors the server's atomic create: insert only when absent, else 409.
+        async fn create(
+            &self,
+            request: api_types::encrypted_dek::StoreEncryptedDekRequest,
+        ) -> ApiResult<api_types::encrypted_dek::StoreEncryptedDekResponse> {
+            if self.create_unsupported {
+                return Err(ApiClientError::Api(ApiError::NotFound {
+                    resource: CREATE_DEK_ROUTE_RESOURCE.to_string(),
+                }));
+            }
+            if self.should_fail {
+                return Err(ApiClientError::InvalidUrl("create failed".to_string()));
+            }
+            let mut storage = self.storage.lock().unwrap();
+            let key = request.key_type.to_string();
+            if storage.contains_key(&key) {
+                return Err(ApiClientError::Api(ApiError::Conflict {
+                    message: "exists".to_string(),
+                }));
+            }
+            storage.insert(key, (request.encrypted_key, request.salt));
             Ok(api_types::encrypted_dek::StoreEncryptedDekResponse { id: Uuid::now_v7() })
         }
 
@@ -442,6 +639,11 @@ mod tests {
                 return Err(ApiClientError::InvalidUrl("get failed".to_string()));
             }
             let key = request.key_type.to_string();
+            if self.hide_from_get {
+                return Err(ApiClientError::Api(api_types::error::ApiError::NotFound {
+                    resource: format!("encrypted_dek/{key}"),
+                }));
+            }
             let storage = self.storage.lock().unwrap();
             match storage.get(&key) {
                 Some((encrypted_key, salt)) => {
@@ -1235,5 +1437,215 @@ mod tests {
         let cipher_rk = Aes256Gcm::new_from_slice(&keys_rk.content_key[..]).unwrap();
         let decrypted_rk = cipher_rk.decrypt(nonce, encrypted.as_ref()).unwrap();
         assert_eq!(decrypted_rk, test_data);
+    }
+
+    // ── revoke_session (best-effort server side of sign-out) ───────────────
+
+    /// A current server revokes the token it was given.
+    #[tokio::test]
+    async fn revoke_session_reports_revoked_and_sends_the_token() {
+        let env = MockUserEnv::new(
+            MockUserApi::with_logout(LogoutMode::Ok),
+            MockEncryptedDekApi::new(false),
+        );
+        assert_eq!(
+            revoke_session(&env, "refresh-1").await,
+            SessionRevocation::Revoked
+        );
+        assert_eq!(
+            *env.user_api.logout_calls.lock().unwrap(),
+            vec!["refresh-1".to_string()]
+        );
+    }
+
+    /// A server without the logout route (v0.3.1 and older) is "unsupported", not
+    /// an error: sign-out carries on exactly as it did before the route existed.
+    #[tokio::test]
+    async fn revoke_session_against_old_server_is_unsupported() {
+        let env = MockUserEnv::new(
+            MockUserApi::with_logout(LogoutMode::OldServer),
+            MockEncryptedDekApi::new(false),
+        );
+        assert_eq!(
+            revoke_session(&env, "r").await,
+            SessionRevocation::Unsupported
+        );
+    }
+
+    /// Offline (or any other error) is reported as Failed, never returned as an
+    /// error that could stop the sign-out.
+    #[tokio::test]
+    async fn revoke_session_offline_is_failed_not_an_error() {
+        let env = MockUserEnv::new(
+            MockUserApi::with_logout(LogoutMode::Offline),
+            MockEncryptedDekApi::new(false),
+        );
+        assert!(matches!(
+            revoke_session(&env, "r").await,
+            SessionRevocation::Failed(_)
+        ));
+    }
+
+    /// A server that never answers cannot hold sign-out up: the call gives up after
+    /// the time limit (a short one here, so the test stays fast).
+    #[tokio::test]
+    async fn revoke_session_gives_up_on_a_hanging_server() {
+        let env = MockUserEnv::new(
+            MockUserApi::with_logout(LogoutMode::Hang),
+            MockEncryptedDekApi::new(false),
+        );
+        assert_eq!(
+            revoke_session_within(&env, "r", std::time::Duration::from_millis(50)).await,
+            SessionRevocation::Failed("timed out".to_string())
+        );
+    }
+
+    // ── create-only key save (setup_encryption, recovery CreateOnly) ──────
+
+    impl MockEncryptedDekApi {
+        fn old_server() -> Self {
+            Self {
+                create_unsupported: true,
+                ..Self::new(false)
+            }
+        }
+
+        fn stores(&self) -> usize {
+            self.store_calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// On a current server, first-time setup saves through the create-only route,
+    /// never through the upsert.
+    #[tokio::test]
+    async fn setup_encryption_uses_create_not_upsert() {
+        let env = MockUserEnv::new(MockUserApi::new(), MockEncryptedDekApi::new(false));
+        setup_encryption(&env, "correct horse battery")
+            .await
+            .expect("setup");
+        assert!(env.dek_api.has(DekKeyType::Password));
+        assert_eq!(env.dek_api.stores(), 0, "the upsert must not be used");
+    }
+
+    /// The race: our existence check said "no key", but another computer saved its
+    /// key before our save. The server refuses; setup returns the "already set up"
+    /// Conflict and the other computer's key is untouched.
+    #[tokio::test]
+    async fn setup_encryption_loses_the_race_without_overwriting() {
+        let env = MockUserEnv::new(
+            MockUserApi::new(),
+            MockEncryptedDekApi {
+                hide_from_get: true,
+                ..MockEncryptedDekApi::new(false)
+            },
+        );
+        let other = Dek::generate().unwrap();
+        env.dek_api
+            .create(
+                password_wrapped_request(&other, "other computer pw", DekKeyType::Password)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let result = setup_encryption(&env, "this computer pw").await;
+
+        assert!(
+            matches!(&result, Err(AppError::Conflict { message, .. }) if message == ENCRYPTION_ALREADY_SET_UP),
+            "{result:?}"
+        );
+        // The other computer's key still unlocks with its password.
+        let env_visible = MockUserEnv::new(
+            MockUserApi::new(),
+            MockEncryptedDekApi {
+                hide_from_get: false,
+                ..MockEncryptedDekApi::new(false)
+            },
+        );
+        *env_visible.dek_api.storage.lock().unwrap() = env.dek_api.storage.lock().unwrap().clone();
+        let unlocked = unlock_dek(&env_visible, "other computer pw", DekKeyType::Password)
+            .await
+            .unwrap();
+        assert_eq!(unlocked.key[..], other.key[..]);
+        assert_eq!(env.dek_api.stores(), 0);
+    }
+
+    /// Against a server up to v0.3.1 (no create route) setup falls back to the
+    /// earlier check-then-store and still works.
+    #[tokio::test]
+    async fn setup_encryption_on_old_server_falls_back_to_store() {
+        let env = MockUserEnv::new(MockUserApi::new(), MockEncryptedDekApi::old_server());
+        let dek = setup_encryption(&env, "correct horse battery")
+            .await
+            .expect("setup");
+        assert_eq!(env.dek_api.stores(), 1);
+        let unlocked = unlock_dek(&env, "correct horse battery", DekKeyType::Password)
+            .await
+            .unwrap();
+        assert_eq!(unlocked.key[..], dek.key[..]);
+    }
+
+    /// The old-server fallback is never less safe than before: if the key exists it
+    /// still refuses with Conflict and does not call the upsert.
+    #[tokio::test]
+    async fn create_key_once_on_old_server_refuses_existing_key() {
+        let env = MockUserEnv::new(MockUserApi::new(), MockEncryptedDekApi::old_server());
+        let first = Dek::generate().unwrap();
+        env.dek_api
+            .store(
+                password_wrapped_request(&first, "first password!", DekKeyType::Password).unwrap(),
+            )
+            .await
+            .unwrap();
+        let second = Dek::generate().unwrap();
+        let result = create_key_once(
+            &env,
+            password_wrapped_request(&second, "second password", DekKeyType::Password).unwrap(),
+            ENCRYPTION_ALREADY_SET_UP,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(AppError::Conflict { .. })),
+            "{result:?}"
+        );
+        assert_eq!(env.dek_api.stores(), 1, "only the first, direct store");
+    }
+
+    /// Any other create failure is returned as an error and never falls back to
+    /// the upsert.
+    #[tokio::test]
+    async fn create_key_once_other_errors_do_not_fall_back() {
+        let env = MockUserEnv::new(MockUserApi::new(), MockEncryptedDekApi::new(true));
+        let dek = Dek::generate().unwrap();
+        let result = create_key_once(
+            &env,
+            password_wrapped_request(&dek, "some password!", DekKeyType::Password).unwrap(),
+            ENCRYPTION_ALREADY_SET_UP,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(AppError::Internal { .. })),
+            "{result:?}"
+        );
+        assert_eq!(env.dek_api.stores(), 0);
+    }
+
+    /// Creating a first recovery key also goes through the create-only route, and
+    /// Replace keeps using the upsert.
+    #[tokio::test]
+    async fn recovery_create_only_uses_create_and_replace_uses_store() {
+        let env = MockUserEnv::new(MockUserApi::new(), MockEncryptedDekApi::new(false));
+        let dek = Dek::generate().unwrap();
+        let first = new_recovery_secret().unwrap();
+        store_recovery_key(&env, &dek, &first, RecoveryKeyStoreMode::CreateOnly)
+            .await
+            .unwrap();
+        assert_eq!(env.dek_api.stores(), 0);
+
+        let second = new_recovery_secret().unwrap();
+        store_recovery_key(&env, &dek, &second, RecoveryKeyStoreMode::Replace)
+            .await
+            .unwrap();
+        assert_eq!(env.dek_api.stores(), 1);
     }
 }

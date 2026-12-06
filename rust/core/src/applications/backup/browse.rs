@@ -221,6 +221,9 @@ mod tests {
     struct StubUserApi;
     #[async_trait]
     impl UserApiPort for StubUserApi {
+        async fn logout(&self, _: &str) -> ApiResult<()> {
+            unimplemented!()
+        }
         async fn create_user(&self, _: UserCreateRequest) -> ApiResult<UserCreateResponse> {
             unimplemented!()
         }

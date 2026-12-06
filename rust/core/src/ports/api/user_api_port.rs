@@ -21,6 +21,10 @@ pub trait UserApiPort: Send + Sync {
     /// Exchanges a valid refresh token for a new access + refresh token pair.
     /// The old refresh token is revoked server-side (token rotation).
     async fn refresh(&self, refresh_token: &str) -> ApiResult<Tokens>;
+    /// Asks the server to revoke this refresh token (sign-out). Needs no access
+    /// token. A server that predates the logout route answers with an
+    /// `ApiError::NotFound` (see `LOGOUT_ROUTE_RESOURCE`).
+    async fn logout(&self, refresh_token: &str) -> ApiResult<()>;
     async fn list_all_users(
         &self,
         token: &str,
@@ -33,3 +37,7 @@ pub trait UserApiPort: Send + Sync {
         request: ResendVerificationRequest,
     ) -> ApiResult<ResendVerificationResponse>;
 }
+
+/// `resource` of the `ApiError::NotFound` returned by [`UserApiPort::logout`] when
+/// the server has no `/auth/logout` route yet (servers up to v0.3.1).
+pub const LOGOUT_ROUTE_RESOURCE: &str = "logout route";
