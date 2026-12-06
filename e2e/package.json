@@ -8,11 +8,11 @@
     "e2e:run": "npm run e2e:up && npm test; npm run e2e:down"
   },
   "devDependencies": {
-    "@wdio/cli": "^9",
-    "@wdio/globals": "^9",
-    "@wdio/local-runner": "^9",
-    "@wdio/mocha-framework": "^9",
-    "@wdio/spec-reporter": "^9",
+    "@wdio/cli": "^10.2.0",
+    "@wdio/globals": "^10.2.0",
+    "@wdio/local-runner": "^10.2.0",
+    "@wdio/mocha-framework": "^10.2.0",
+    "@wdio/spec-reporter": "^10.2.0",
     "ts-node": "^10",
     "typescript": "^5"
   },
