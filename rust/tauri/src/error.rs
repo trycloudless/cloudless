@@ -1,3 +1,4 @@
+use api_types::capabilities::LimitKind;
 use api_types::error::ApiError;
 use cloudless_core::model::app_error::AppError;
 use cloudless_core::ports::api::ApiClientError;
@@ -5,7 +6,8 @@ use serde::Serialize;
 use std::fmt;
 
 /// Error returned by every Tauri command. Sent to the UI as
-/// `{"code": "...", "message": "...", "user_facing"?: true, "network"?: true}`.
+/// `{"code": "...", "message": "...", "user_facing"?: true, "network"?: true,
+/// "limit"?: "...", "upgrade_url"?: "..."}`.
 ///
 /// `UserFacing` and `Network` are sent with code `"internal"` plus a flag, so an
 /// older UI build that only knows the five codes still parses them (UX-COPY-01).
@@ -35,6 +37,13 @@ pub enum TauriError {
     Network {
         message: String,
     },
+    /// The account's capabilities don't allow this. `message` is plan-free and
+    /// safe to show as-is; `upgrade_url` is the page the server offered, if any.
+    LimitReached {
+        limit: LimitKind,
+        message: String,
+        upgrade_url: Option<String>,
+    },
 }
 
 impl TauriError {
@@ -62,6 +71,7 @@ impl TauriError {
             Self::Conflict { message } => ("conflict", message, false, false),
             Self::UserFacing { message } => ("internal", message, true, false),
             Self::Network { message } => ("internal", message, false, true),
+            Self::LimitReached { message, .. } => ("limit_reached", message, false, false),
         }
     }
 }
@@ -75,7 +85,17 @@ impl Serialize for TauriError {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         let (code, message, user_facing, network) = self.wire();
-        let len = 2 + usize::from(user_facing) + usize::from(network);
+        let (limit, upgrade_url) = match self {
+            Self::LimitReached {
+                limit, upgrade_url, ..
+            } => (Some(limit), upgrade_url.as_deref()),
+            _ => (None, None),
+        };
+        let len = 2
+            + usize::from(user_facing)
+            + usize::from(network)
+            + usize::from(limit.is_some())
+            + usize::from(upgrade_url.is_some());
         let mut map = serializer.serialize_map(Some(len))?;
         map.serialize_entry("code", code)?;
         map.serialize_entry("message", message)?;
@@ -84,6 +104,12 @@ impl Serialize for TauriError {
         }
         if network {
             map.serialize_entry("network", &true)?;
+        }
+        if let Some(limit) = limit {
+            map.serialize_entry("limit", limit)?;
+        }
+        if let Some(url) = upgrade_url {
+            map.serialize_entry("upgrade_url", url)?;
         }
         map.end()
     }
@@ -107,6 +133,15 @@ impl From<AppError> for TauriError {
                 message: format!("Auth token expired for storage {}", storage_id),
             },
             AppError::Network { message, .. } => Self::Network { message },
+            AppError::LimitReached {
+                limit,
+                message,
+                upgrade_url,
+            } => Self::LimitReached {
+                limit,
+                message,
+                upgrade_url,
+            },
             AppError::Internal { message, .. } | AppError::Integrity { message, .. } => {
                 Self::Internal { message }
             }
@@ -130,6 +165,13 @@ impl From<ApiClientError> for TauriError {
                 },
                 ApiError::Conflict { .. } => Self::Conflict {
                     message: api_err.to_string(),
+                },
+                ApiError::LimitReached {
+                    limit, upgrade_url, ..
+                } => Self::LimitReached {
+                    limit: *limit,
+                    message: api_err.to_string(),
+                    upgrade_url: upgrade_url.clone(),
                 },
                 _ => Self::Internal {
                     message: api_err.to_string(),
@@ -256,5 +298,53 @@ mod tests {
         assert!(
             matches!(e, TauriError::UserFacing { ref message } if message == NOT_UNLOCKED_MESSAGE)
         );
+    }
+    /// A limit refusal goes out as code "limit_reached" with the limit kind and,
+    /// only when the server offered one, the upgrade URL. No plan name or price
+    /// is ever added here: the message is whatever core/server produced.
+    #[test]
+    fn limit_reached_serialises_kind_and_optional_url() {
+        let v = serde_json::to_value(TauriError::LimitReached {
+            limit: LimitKind::MaxDevices,
+            message: "Your plan includes up to 1 computer.".into(),
+            upgrade_url: Some("https://example.com/up".into()),
+        })
+        .expect("serialise");
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "code": "limit_reached",
+                "message": "Your plan includes up to 1 computer.",
+                "limit": "max_devices",
+                "upgrade_url": "https://example.com/up"
+            })
+        );
+
+        // Without an upgrade URL the key is omitted entirely (self-hosted).
+        let v = serde_json::to_value(TauriError::LimitReached {
+            limit: LimitKind::ScheduledBackups,
+            message: "m".into(),
+            upgrade_url: None,
+        })
+        .expect("serialise");
+        assert_eq!(
+            v,
+            serde_json::json!({"code": "limit_reached", "message": "m", "limit": "scheduled_backups"})
+        );
+    }
+
+    /// Core's LimitReached keeps its kind, message and URL through the mapping.
+    #[test]
+    fn app_limit_reached_maps_to_tauri_limit_reached() {
+        let e = TauriError::from(AppError::LimitReached {
+            limit: LimitKind::ReplaceCooldown,
+            message: "wait".into(),
+            upgrade_url: None,
+        });
+        assert!(matches!(
+            e,
+            TauriError::LimitReached { limit: LimitKind::ReplaceCooldown, ref message, upgrade_url: None }
+                if message == "wait"
+        ));
     }
 }

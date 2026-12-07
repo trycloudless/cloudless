@@ -89,12 +89,14 @@ pub fn replace_confirm_title(old_name: &str) -> String {
 }
 
 /// What replacing a computer does, shown in the confirmation dialog before the
-/// user commits (plan option A, D2 cooldown wording).
+/// user commits (plan option A). How often a computer may be replaced is a
+/// server capability (`replace_cooldown_days`), so no number is hard-coded here;
+/// if the server refuses, its own message says when the next replace is allowed.
 pub fn replace_consequences_text(old_name: &str) -> String {
     format!(
         "{old_name} will stop backing up and its folders will be paused. Its backups are \
-         kept, and you can restore its files from this computer. Plans with a computer \
-         limit allow one replacement every 30 days."
+         kept, and you can restore its files from this computer. Your plan may limit how \
+         often a computer can be replaced."
     )
 }
 
@@ -364,7 +366,9 @@ mod tests {
         let body = replace_consequences_text("MacBook-Old");
         assert!(body.starts_with("MacBook-Old will stop backing up"));
         assert!(body.contains("Its backups are kept"));
-        assert!(body.contains("30 days"));
+        // The cooldown is a server capability: no fixed number of days here.
+        assert!(body.contains("how often a computer can be replaced"));
+        assert!(!body.contains("30 days"));
     }
 
     /// The retired-computer headline names the replacing computer and the date

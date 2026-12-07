@@ -4,7 +4,6 @@ use crate::components::common::{
     write_local_storage,
 };
 use crate::components::device_card::{DeviceCard, ReplaceComputerDialog, device_name};
-use crate::components::main_layout::checkout_policy_modal::CheckoutPolicyModal;
 use crate::components::recovery_key_flow::RecoveryKeyFlow;
 use crate::components::storage::connection_probe::ConnectionProbeResult;
 use crate::components::storage::s3_reconnect_form::S3ReconnectForm;
@@ -20,6 +19,7 @@ use api_types::backup_config::{
     ToggleBackupConfigRequest, ToggleBackupConfigResponse, UpdateCleanupTypeRequest,
     UpdateCleanupTypeResponse, UpdateExclusionConfigResponse, validate_cleanup_days,
 };
+use api_types::capabilities::{Capabilities, CapabilitiesResponse, LimitKind};
 use api_types::dashboard::GetDashboardStatsResponse;
 use api_types::encryption::RecoveryKeyMode;
 use api_types::gc::{GcRunStatus, GcRunSummary, GetRetentionSettingsResponse, ListGcRunsResponse};
@@ -30,7 +30,6 @@ use api_types::remote_storage::{
     ConnectionProbeReport, CreateRemoteStorageResponse, ListRemoteStoragesResponse,
     ReauthRemoteStorageResponse, RemoteStorageStatus, RemoteStorageSummary, RemoteStorageType,
 };
-use api_types::subscription::{SubscriptionResponse, SubscriptionStatus, SubscriptionTier};
 use leptos::portal::Portal;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -38,26 +37,9 @@ use shared_ui::dialog::{ConfirmDialog, Modal};
 use shared_ui::display::{ErrorAlert, LoadError, SuccessAlert};
 use shared_ui::theme;
 use uuid::Uuid;
-use wasm_bindgen_futures::{JsFuture, spawn_local};
-use web_sys::wasm_bindgen::JsValue;
+use wasm_bindgen_futures::spawn_local;
 
 // ── Helpers ─────────────────────────────────────────────────────────
-
-async fn sleep_ms(ms: u32) {
-    // If there is no window or the timer can't be set, resolve at once (and log)
-    // rather than panic or wait forever (UX-CODE-01).
-    let promise = js_sys::Promise::new(&mut |resolve, _| {
-        let scheduled = web_sys::window().is_some_and(|w| {
-            w.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms as i32)
-                .is_ok()
-        });
-        if !scheduled {
-            leptos::logging::error!("sleep_ms: couldn't set a timer; continuing without the delay");
-            let _ = resolve.call0(&JsValue::NULL);
-        }
-    });
-    JsFuture::from(promise).await.ok();
-}
 
 /// Whether a plan-gated feature can be used, as far as the UI knows (UX-PAY-02).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,13 +48,14 @@ enum PlanGate {
     Allowed,
     /// The plan was loaded and does not include the feature: offer an upgrade.
     UpgradeRequired,
-    /// The plan couldn't be loaded. Don't block (the user may be paying) and don't
-    /// show the Free upsell; show "Couldn't check your plan" with Retry instead.
+    /// The capabilities couldn't be loaded. Don't block (the server still enforces
+    /// its limits) and don't show a limit note; show "Couldn't check your plan"
+    /// with Retry instead.
     Unknown,
 }
 
-/// Maps "does the plan allow this?" to a gate. `None` means the subscription
-/// couldn't be loaded, which must never be treated as Free (UX-PAY-02).
+/// Maps "does the plan allow this?" to a gate. `None` means the capabilities
+/// couldn't be loaded, which must never be treated as "not allowed" (UX-PAY-02).
 fn plan_gate(allowed: Option<bool>) -> PlanGate {
     match allowed {
         Some(true) => PlanGate::Allowed,
@@ -81,14 +64,49 @@ fn plan_gate(allowed: Option<bool>) -> PlanGate {
     }
 }
 
-/// Whether another backup config fits the plan. `tier` is `None` when the plan
-/// is unknown; `max_configs` is `None` for unlimited plans.
-fn config_limit_allowed(
-    tier: Option<SubscriptionTier>,
-    max_configs: Option<u32>,
-    config_count: usize,
-) -> Option<bool> {
-    tier.map(|_| max_configs.is_none_or(|max| (config_count as u32) < max))
+/// Whether another backup config fits the account's capabilities. `caps` is
+/// `None` while they are unknown (loading or failed), which gives `None`.
+fn config_limit_allowed(caps: Option<&Capabilities>, config_count: usize) -> Option<bool> {
+    let count = u32::try_from(config_count).unwrap_or(u32::MAX);
+    caps.map(|c| c.allows_another_backup_config(count))
+}
+
+/// Opens the server's upgrade page in the system browser. The Tauri side
+/// re-reads the URL from the server and opens only http(s), so nothing the
+/// WebView holds can be opened this way. A failure is shown as a toast.
+fn open_upgrade_page() {
+    spawn_local(async move {
+        if let Err(e) = tauri_invoke::<_, ()>("open_plan_page", "page", "upgrade").await {
+            show_error_toast(e.ui_message("Couldn't open the upgrade page"));
+        }
+    });
+}
+
+/// A note for a feature the plan doesn't include: the plan-free `message`, plus
+/// an "Upgrade" link only when the server offered an upgrade page. No plan name
+/// or price is ever shown here; any such wording comes from the server.
+#[component]
+fn LimitNote(
+    #[prop(into)] message: String,
+    #[prop(into)] upgrade_url: Signal<Option<String>>,
+    #[prop(optional, into)] test_id: Option<&'static str>,
+) -> impl IntoView {
+    view! {
+        <span class="text-xs text-text-secondary" data-testid=test_id.unwrap_or("limit-note")>
+            {message}
+            {move || upgrade_url.get().is_some().then(|| view! {
+                " "
+                <button
+                    type="button"
+                    class="text-primary-light hover:underline bg-transparent border-0 p-0 cursor-pointer text-xs"
+                    data-testid="limit-upgrade"
+                    on:click=move |_| open_upgrade_page()
+                >
+                    "Upgrade"
+                </button>
+            })}
+        </span>
+    }
 }
 
 /// `aria-invalid` value for a field: "true" when it has an error.
@@ -119,7 +137,7 @@ fn disable_confirm_body(name: &str) -> String {
 /// `LoadError` adds the Retry button after it.
 const PLAN_UNKNOWN_MESSAGE: &str = "Couldn't check your plan \u{2014}";
 
-/// Message for a failed subscription load, with the user-safe reason.
+/// Message for a failed capabilities load, with the user-safe reason.
 fn plan_unknown_message(e: &TauriClientError) -> String {
     format!("{PLAN_UNKNOWN_MESSAGE} {}", e.user_message())
 }
@@ -363,109 +381,27 @@ fn SystemTab() -> impl IntoView {
     }
 }
 
-/// Polls `get_subscription` every 3 s until `effective_tier` differs from
-/// `starting_tier` or about 5 minutes pass. A failed poll is a retry, not the
-/// end: it is logged and the last reason is shown if the wait times out, so a
-/// broken connection is never reported as a plain "timed out" (UX-FAIL-01).
-/// Returns the new subscription, or `Err(banner text)` on timeout.
-async fn wait_for_tier_change(
-    starting_tier: SubscriptionTier,
-) -> Result<SubscriptionResponse, String> {
-    const MAX_POLLS: u32 = 100; // ~5 minutes at 3s intervals
-    let mut last_error: Option<String> = None;
-    for _ in 0..MAX_POLLS {
-        sleep_ms(3_000).await;
-        match tauri_invoke_no_args::<SubscriptionResponse>("get_subscription").await {
-            Ok(sub) if sub.effective_tier != starting_tier => return Ok(sub),
-            Ok(_) => last_error = None,
-            Err(e) => {
-                leptos::logging::warn!("Settings: subscription poll failed: {e}");
-                last_error = Some(e.user_message().to_string());
-            }
-        }
-    }
-    Err(payment_timeout_banner(last_error.as_deref()))
-}
-
-/// Banner text when the upgrade wasn't confirmed in time, with the last
-/// failure reason when the final polls were failing.
-fn payment_timeout_banner(last_error: Option<&str>) -> String {
-    let base = "Payment timed out \u{2014} please check your email or visit billing settings.";
-    match last_error {
-        Some(reason) => format!("{base} Last check failed: {reason}"),
-        None => base.to_string(),
-    }
-}
-
-/// Banner shown once the plan change is confirmed.
-const UPGRADE_SUCCESS_BANNER: &str = "Upgrade successful! Your plan limits have been updated.";
-
-/// Waits for the upgrade, then updates the backup-configs section signals and
-/// shows a banner.
-async fn poll_subscription_for_upgrade(
-    starting_tier: SubscriptionTier,
-    set_polling: WriteSignal<bool>,
-    set_banner: WriteSignal<Option<String>>,
-    set_max_configs_limit: WriteSignal<Option<u32>>,
-    set_current_tier: WriteSignal<Option<SubscriptionTier>>,
-) {
-    match wait_for_tier_change(starting_tier).await {
-        Ok(sub) => {
-            let _ = set_max_configs_limit.try_set(sub.limits.max_backup_configs);
-            let _ = set_current_tier.try_set(Some(sub.effective_tier));
-            let _ = set_banner.try_set(Some(UPGRADE_SUCCESS_BANNER.to_string()));
-        }
-        Err(banner) => {
-            let _ = set_banner.try_set(Some(banner));
-        }
-    }
-    let _ = set_polling.try_set(false);
-}
-
-/// Same as `poll_subscription_for_upgrade` but for the auto-backup section.
-async fn poll_subscription_for_upgrade_auto_backup(
-    starting_tier: SubscriptionTier,
-    set_polling: WriteSignal<bool>,
-    set_banner: WriteSignal<Option<String>>,
-    set_auto_backup_allowed: WriteSignal<Option<bool>>,
-) {
-    match wait_for_tier_change(starting_tier).await {
-        Ok(sub) => {
-            let _ = set_auto_backup_allowed.try_set(Some(sub.limits.auto_backup_enabled));
-            let _ = set_banner.try_set(Some(UPGRADE_SUCCESS_BANNER.to_string()));
-        }
-        Err(banner) => {
-            let _ = set_banner.try_set(Some(banner));
-        }
-    }
-    let _ = set_polling.try_set(false);
-}
-
-/// Whether a checkout banner message reports a failure, in which case it is
-/// rendered as an `ErrorAlert` (role="alert") instead of an info banner.
-fn is_error_banner(msg: &str) -> bool {
-    msg.starts_with("Failed")
-        || msg.starts_with("Payment failed")
-        || msg.starts_with("Payment timed out")
-}
-
 // ── Auto-Backup Section ────────────────────────────────────────────
 
-/// Loads whether the plan includes auto-backup. On failure the plan is
-/// unknown (`None`) and the reason is stored for the "Couldn't check your plan"
-/// notice; it is never treated as Free (UX-PAY-02).
+/// Loads whether the account's capabilities include scheduled backups, and the
+/// server's upgrade page (if any). On failure the answer is unknown (`None`) and
+/// the reason is stored for the "Couldn't check your plan" notice; it is never
+/// treated as "not allowed" (UX-PAY-02).
 async fn load_auto_backup_plan(
     set_allowed: WriteSignal<Option<bool>>,
+    set_upgrade_url: WriteSignal<Option<String>>,
     set_plan_error: WriteSignal<Option<String>>,
 ) {
     let _ = set_plan_error.try_set(None);
-    match tauri_invoke_no_args::<SubscriptionResponse>("get_subscription").await {
-        Ok(sub) => {
-            let _ = set_allowed.try_set(Some(sub.limits.auto_backup_enabled));
+    match tauri_invoke_no_args::<CapabilitiesResponse>("get_capabilities").await {
+        Ok(resp) => {
+            let _ = set_allowed.try_set(Some(resp.capabilities.scheduled_backups));
+            let _ = set_upgrade_url.try_set(resp.upgrade_url().map(str::to_string));
         }
         Err(e) => {
-            leptos::logging::warn!("Settings: failed to load subscription: {e}");
+            leptos::logging::warn!("Settings: failed to load capabilities: {e}");
             let _ = set_allowed.try_set(None);
+            let _ = set_upgrade_url.try_set(None);
             let _ = set_plan_error.try_set(Some(plan_unknown_message(&e)));
         }
     }
@@ -484,23 +420,23 @@ fn AutoBackupSection() -> impl IntoView {
     let (error, set_error) = signal(Option::<String>::None);
     let (enabled, set_enabled) = signal(false);
     let (interval, set_interval) = signal(60u64);
-    // None = still loading; Some(true) = allowed; Some(false) = not allowed (free/expired)
+    // None = still loading or unknown; Some(true) = allowed; Some(false) = not in the plan.
     let (auto_backup_allowed, set_auto_backup_allowed) = signal(Option::<bool>::None);
-    let (checkout_polling, set_checkout_polling) = signal(false);
-    let (checkout_banner, set_checkout_banner) = signal(Option::<String>::None);
-    let (show_checkout_modal, set_show_checkout_modal) = signal(false);
+    // The server's upgrade page, if it offered one.
+    let (upgrade_url, set_upgrade_url) = signal(Option::<String>::None);
 
     // Why the plan couldn't be loaded (UX-PAY-02); shown with Retry.
     let (plan_error, set_plan_error) = signal(Option::<String>::None);
     let retry_plan = Callback::new(move |_: ()| {
         spawn_local(load_auto_backup_plan(
             set_auto_backup_allowed,
+            set_upgrade_url,
             set_plan_error,
         ));
     });
 
     spawn_local(async move {
-        load_auto_backup_plan(set_auto_backup_allowed, set_plan_error).await;
+        load_auto_backup_plan(set_auto_backup_allowed, set_upgrade_url, set_plan_error).await;
 
         match tauri_invoke_no_args::<AutoBackupSettings>("get_auto_backup_settings").await {
             Ok(settings) => {
@@ -590,40 +526,6 @@ fn AutoBackupSection() -> impl IntoView {
 
     view! {
         <div class="glass bg-elevation-1 border border-elevation-1-border shadow-elevation-1 rounded-2xl p-6">
-            {move || checkout_banner.get().map(|msg| {
-                if is_error_banner(&msg) {
-                    // Failures are announced (role="alert") via the shared ErrorAlert.
-                    return view! {
-                        <div class="mb-4">
-                            <ErrorAlert message=msg class="mb-2" />
-                            <button
-                                type="button"
-                                class="text-xs text-text-secondary hover:text-text-primary transition-colors"
-                                on:click=move |_| set_checkout_banner.set(None)
-                            >"Dismiss"</button>
-                        </div>
-                    }.into_any();
-                }
-                let banner_class = if msg.starts_with("Upgrade successful") {
-                    "rounded-xl px-4 py-3 text-sm mb-4 bg-success-tint border border-success text-success"
-                } else {
-                    "rounded-xl px-4 py-3 text-sm mb-4 bg-primary-tint border border-primary-glow text-primary-light"
-                };
-                view! {
-                    <div class=banner_class role="status">
-                        {msg}
-                        {(!checkout_polling.get()).then(|| view! {
-                            <button
-                                type="button"
-                                aria-label="Dismiss"
-                                class="ml-3 text-xs opacity-60 hover:opacity-100 transition-opacity"
-                                on:click=move |_| set_checkout_banner.set(None)
-                            >"✕"</button>
-                        })}
-                    </div>
-                }.into_any()
-            })}
-
             <div class="flex items-center gap-3 mb-4">
                 <div class="w-10 h-10 rounded-xl bg-primary-tint flex items-center justify-center">
                     <svg class="w-5 h-5 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -662,15 +564,12 @@ fn AutoBackupSection() -> impl IntoView {
                                     </p>
                                 })}
                                 {(gate == PlanGate::UpgradeRequired).then(|| view! {
-                                    <p class="text-xs text-text-secondary mt-0.5">
-                                        "Available on Starter and above. "
-                                        <button
-                                            class="text-primary-light hover:underline bg-transparent border-0 p-0 cursor-pointer text-xs"
-                                            disabled=move || checkout_polling.get()
-                                            on:click=move |_| set_show_checkout_modal.set(true)
-                                        >
-                                            "Upgrade"
-                                        </button>
+                                    <p class="mt-0.5">
+                                        <LimitNote
+                                            message=LimitKind::ScheduledBackups.default_message(None)
+                                            upgrade_url=upgrade_url
+                                            test_id="auto-backup-limit-note"
+                                        />
                                     </p>
                                 })}
                             </div>
@@ -773,39 +672,6 @@ fn AutoBackupSection() -> impl IntoView {
                 }
             })}
 
-            {move || show_checkout_modal.get().then(|| view! {
-                <CheckoutPolicyModal
-                    tier=SubscriptionTier::Starter
-                    on_close=Callback::new(move |accepted: bool| {
-                        set_show_checkout_modal.set(false);
-                        if accepted {
-                            spawn_local(async move {
-                                match tauri_invoke::<_, String>(
-                                    "open_checkout",
-                                    "tier",
-                                    SubscriptionTier::Starter,
-                                ).await {
-                                    Ok(_) => {
-                                        set_checkout_polling.set(true);
-                                        set_checkout_banner.set(Some("Payment opened in browser — waiting for confirmation…".to_string()));
-                                        spawn_local(async move {
-                                            poll_subscription_for_upgrade_auto_backup(
-                                                SubscriptionTier::Free,
-                                                set_checkout_polling,
-                                                set_checkout_banner,
-                                                set_auto_backup_allowed,
-                                            ).await;
-                                        });
-                                    }
-                                    Err(e) => {
-                                        set_checkout_banner.set(Some(format!("Failed to open checkout: {}", e.user_message())));
-                                    }
-                                }
-                            });
-                        }
-                    })
-                />
-            })}
         </div>
     }
 }
@@ -858,29 +724,30 @@ fn BackupConfigsSection() -> impl IntoView {
     let (configs, set_configs) = signal(Vec::<DecryptedBackupConfigWithRemoteStorage>::new());
     let (storages, set_storages) = signal(Vec::<RemoteStorageSummary>::new());
     let (loading, set_loading) = signal(true);
-    // None = unlimited, Some(n) = capped at n configs
-    let (max_configs_limit, set_max_configs_limit) = signal(Option::<u32>::None);
-    // None = plan not loaded (still loading, or the load failed). Never assume
-    // Free: that would show upsells to paying users (UX-PAY-02).
-    let (current_tier, set_current_tier) = signal(Option::<SubscriptionTier>::None);
-    // Why the plan couldn't be loaded; shown as "Couldn't check your plan" + Retry.
+    // None = capabilities not loaded (still loading, or the load failed). Never
+    // treated as "limit reached": that would block for no reason (UX-PAY-02).
+    let (capabilities, set_capabilities) = signal(Option::<CapabilitiesResponse>::None);
+    // Why the capabilities couldn't be loaded; shown as "Couldn't check your plan" + Retry.
     let (plan_error, set_plan_error) = signal(Option::<String>::None);
     let config_gate = Signal::derive(move || {
+        let caps = capabilities.get();
         plan_gate(config_limit_allowed(
-            current_tier.get(),
-            max_configs_limit.get(),
+            caps.as_ref().map(|c| &c.capabilities),
             configs.get().len(),
         ))
     });
     // An unknown plan never blocks adding a config; the server still enforces limits.
     let can_add_config = Signal::derive(move || config_gate.get() != PlanGate::UpgradeRequired);
-    let upgrade_tier = Signal::derive(move || match current_tier.get() {
-        Some(SubscriptionTier::Free) | None => SubscriptionTier::Starter,
-        Some(_) => SubscriptionTier::Pro,
+    let max_configs = Signal::derive(move || {
+        capabilities
+            .get()
+            .and_then(|c| c.capabilities.max_backup_configs)
     });
-    let (checkout_polling, set_checkout_polling) = signal(false);
-    let (checkout_banner, set_checkout_banner) = signal(Option::<String>::None);
-    let (show_checkout_modal, set_show_checkout_modal) = signal(false);
+    let upgrade_url = Signal::derive(move || {
+        capabilities
+            .get()
+            .and_then(|c| c.upgrade_url().map(str::to_string))
+    });
 
     // Wizard state (replaces the old flat show_form)
     let (show_wizard, set_show_wizard) = signal(false);
@@ -900,8 +767,8 @@ fn BackupConfigsSection() -> impl IntoView {
         });
     };
     // UX-NAV-01: another view asked for the wizard (AddFolderNav). Open it once
-    // and clear the request; on a plan at its folder limit, only clear it, and
-    // the "Plan limit reached" note explains why no wizard opened.
+    // and clear the request; at the folder limit, only clear it, and the
+    // limit note explains why no wizard opened.
     if let Some(OpenConfigWizardSignal(request)) = use_context::<OpenConfigWizardSignal>() {
         Effect::new(move |_| {
             if !request.get() {
@@ -1001,18 +868,16 @@ fn BackupConfigsSection() -> impl IntoView {
                     });
                 }
             }
-            // Plan limits. A failure leaves the plan unknown (no upsell, no block)
+            // Capabilities. A failure leaves them unknown (no limit note, no block)
             // and shows "Couldn't check your plan" with Retry (UX-PAY-02).
-            match tauri_invoke_no_args::<SubscriptionResponse>("get_subscription").await {
-                Ok(sub) => {
-                    let _ = set_max_configs_limit.try_set(sub.limits.max_backup_configs);
-                    let _ = set_current_tier.try_set(Some(sub.effective_tier));
+            match tauri_invoke_no_args::<CapabilitiesResponse>("get_capabilities").await {
+                Ok(resp) => {
+                    let _ = set_capabilities.try_set(Some(resp));
                     let _ = set_plan_error.try_set(None);
                 }
                 Err(e) => {
-                    leptos::logging::warn!("Settings: failed to load subscription: {}", e);
-                    let _ = set_current_tier.try_set(None);
-                    let _ = set_max_configs_limit.try_set(None);
+                    leptos::logging::warn!("Settings: failed to load capabilities: {}", e);
+                    let _ = set_capabilities.try_set(None);
                     let _ = set_plan_error.try_set(Some(plan_unknown_message(&e)));
                 }
             }
@@ -1354,40 +1219,6 @@ fn BackupConfigsSection() -> impl IntoView {
                     />
                 }
             })}
-            {move || checkout_banner.get().map(|msg| {
-                if is_error_banner(&msg) {
-                    // Failures are announced (role="alert") via the shared ErrorAlert.
-                    return view! {
-                        <div class="mb-4">
-                            <ErrorAlert message=msg class="mb-2" />
-                            <button
-                                type="button"
-                                class="text-xs text-text-secondary hover:text-text-primary transition-colors"
-                                on:click=move |_| set_checkout_banner.set(None)
-                            >"Dismiss"</button>
-                        </div>
-                    }.into_any();
-                }
-                let banner_class = if msg.starts_with("Upgrade successful") {
-                    "rounded-xl px-4 py-3 text-sm mb-4 bg-success-tint border border-success text-success"
-                } else {
-                    "rounded-xl px-4 py-3 text-sm mb-4 bg-primary-tint border border-primary-glow text-primary-light"
-                };
-                view! {
-                    <div class=banner_class role="status">
-                        {msg}
-                        {(!checkout_polling.get()).then(|| view! {
-                            <button
-                                type="button"
-                                aria-label="Dismiss"
-                                class="ml-3 text-xs opacity-60 hover:opacity-100 transition-opacity"
-                                on:click=move |_| set_checkout_banner.set(None)
-                            >"✕"</button>
-                        })}
-                    </div>
-                }.into_any()
-            })}
-
             {move || plan_error.get().map(|msg| view! {
                 <LoadError message=msg on_retry=Callback::new(move |_| load_section()) />
             })}
@@ -1414,16 +1245,11 @@ fn BackupConfigsSection() -> impl IntoView {
                     }.into_any()
                 } else {
                     view! {
-                        <span class="text-xs text-text-secondary">
-                            "Plan limit reached — "
-                            <button
-                                class="text-primary-light hover:underline bg-transparent border-0 p-0 cursor-pointer text-xs"
-                                disabled=move || checkout_polling.get()
-                                on:click=move |_| set_show_checkout_modal.set(true)
-                            >
-                                "Upgrade"
-                            </button>
-                        </span>
+                        <LimitNote
+                            message=LimitKind::MaxBackupConfigs.default_message(max_configs.get())
+                            upgrade_url=upgrade_url
+                            test_id="config-limit-note"
+                        />
                     }.into_any()
                 }}
             </div>
@@ -2482,44 +2308,6 @@ fn BackupConfigsSection() -> impl IntoView {
                 }.into_any()
             }}
 
-            {move || {
-                if !show_checkout_modal.get() {
-                    return None;
-                }
-                let tier = upgrade_tier.get();
-                // The Upgrade button only appears once the plan is known.
-                let starting_tier = current_tier.get()?;
-                Some(view! {
-                    <CheckoutPolicyModal
-                        tier=tier
-                        on_close=Callback::new(move |accepted: bool| {
-                            set_show_checkout_modal.set(false);
-                            if accepted {
-                                spawn_local(async move {
-                                    match tauri_invoke::<_, String>("open_checkout", "tier", tier).await {
-                                        Ok(_) => {
-                                            set_checkout_polling.set(true);
-                                            set_checkout_banner.set(Some("Payment opened in browser — waiting for confirmation…".to_string()));
-                                            spawn_local(async move {
-                                                poll_subscription_for_upgrade(
-                                                    starting_tier,
-                                                    set_checkout_polling,
-                                                    set_checkout_banner,
-                                                    set_max_configs_limit,
-                                                    set_current_tier,
-                                                ).await;
-                                            });
-                                        }
-                                        Err(e) => {
-                                            set_checkout_banner.set(Some(format!("Failed to open checkout: {}", e.user_message())));
-                                        }
-                                    }
-                                });
-                            }
-                        })
-                    />
-                })
-            }}
         </div>
     }
 }
@@ -4239,11 +4027,6 @@ fn DeviceSecuritySection() -> impl IntoView {
 
 // ── Account Section ────────────────────────────────────────────────
 
-const WEBSITE_BASE_URL: &str = match option_env!("WEBSITE_BASE_URL") {
-    Some(url) => url,
-    None => "http://localhost:3000",
-};
-
 #[component]
 fn AccountSection() -> impl IntoView {
     let Some((session, _)) = use_context::<SessionSignal>() else {
@@ -4251,7 +4034,7 @@ fn AccountSection() -> impl IntoView {
         return ().into_any();
     };
 
-    let (subscription, set_subscription) = signal(Option::<SubscriptionResponse>::None);
+    let (capabilities, set_capabilities) = signal(Option::<CapabilitiesResponse>::None);
     // Why the plan couldn't be loaded (UX-PAY-02); the plan row offers Retry.
     let (plan_error, set_plan_error) = signal(Option::<String>::None);
     let (portal_error, set_portal_error) = signal(Option::<String>::None);
@@ -4260,12 +4043,12 @@ fn AccountSection() -> impl IntoView {
     let load_plan = move || {
         let _ = set_plan_error.try_set(None);
         spawn_local(async move {
-            match tauri_invoke_no_args::<SubscriptionResponse>("get_subscription").await {
+            match tauri_invoke_no_args::<CapabilitiesResponse>("get_capabilities").await {
                 Ok(resp) => {
-                    let _ = set_subscription.try_set(Some(resp));
+                    let _ = set_capabilities.try_set(Some(resp));
                 }
                 Err(e) => {
-                    leptos::logging::warn!("Settings: failed to load subscription: {e}");
+                    leptos::logging::warn!("Settings: failed to load capabilities: {e}");
                     let _ = set_plan_error.try_set(Some(e.user_message().to_string()));
                 }
             }
@@ -4323,100 +4106,71 @@ fn AccountSection() -> impl IntoView {
                         }}
                     </div>
                 </div>
-                <div class="flex justify-between items-center py-2 border-b border-border">
-                    <span class="text-text-secondary text-sm">"Plan"</span>
-                    <div class="flex items-center gap-2">
-                        {move || {
-                            let Some(sub) = subscription.get() else {
-                                // Unknown plan: never show Free or an upgrade link (UX-PAY-02).
-                                if let Some(detail) = plan_error.get() {
-                                    return view! {
-                                        <span class="text-sm text-warning" role="alert" title=detail>
-                                            {PLAN_UNKNOWN_MESSAGE}" "
-                                            <button
-                                                type="button"
-                                                class="text-sm text-primary-light hover:underline"
-                                                on:click=move |_| load_plan()
-                                            >
-                                                {shared_ui::display::LOAD_ERROR_RETRY_LABEL}
-                                            </button>
-                                        </span>
-                                    }.into_any();
-                                }
-                                return view! { <span class="text-sm text-text-secondary">"\u{2014}"</span> }.into_any();
-                            };
-                            // Show the effective tier as the plan name so expired/past-period
-                            // users see their current access level, not a stale subscribed tier.
-                            let tier_label = sub.effective_tier.display_name();
-                            // For gracefully-cancelled subscriptions (still within paid period),
-                            // show an amber "Cancels at period end" badge rather than a red
-                            // "Canceled" badge — access is still active until the period expires.
-                            let is_graceful_cancel = sub.subscription.status == SubscriptionStatus::Canceled
-                                && sub.subscription.cancel_at_period_end
-                                && sub.effective_tier != SubscriptionTier::Free;
-                            let status_badge = if is_graceful_cancel {
-                                Some(("Cancels at period end", "bg-warning-tint text-warning border-warning-border"))
-                            } else {
-                                match sub.subscription.status {
-                                    SubscriptionStatus::Active => None,
-                                    SubscriptionStatus::OnHold => Some(("Payment issue", "bg-warning-tint text-warning border-warning-border")),
-                                    SubscriptionStatus::PastDue => Some(("Past due", "bg-warning-tint text-warning border-warning-border")),
-                                    SubscriptionStatus::Canceled => Some(("Canceled", "bg-error-tint text-error border-error-border")),
-                                    SubscriptionStatus::Expired => Some(("Expired", "bg-error-tint text-error border-error-border")),
-                                }
-                            };
-                            view! {
-                                <div class="flex items-center gap-2">
-                                    <span class="text-sm font-medium">{tier_label}</span>
-                                    {status_badge.map(|(label, cls)| view! {
-                                        <span class=format!("text-xs px-2 py-0.5 rounded-full border {}", cls)>{label}</span>
-                                    })}
-                                </div>
-                            }.into_any()
-                        }}
-                        {move || {
-                            // Hidden on self-hosted instances where billing is disabled.
-                            // Use effective_tier (not raw tier) so expired users see "Upgrade"
-                            // and cancellation-grace users keep "Manage Billing".
-                            let Some(sub) = subscription.get() else {
-                                return ().into_any();
-                            };
-                            if !sub.billing_enabled {
-                                return ().into_any();
-                            }
-                            match sub.effective_tier {
-                                SubscriptionTier::Free => view! {
-                                    <a
-                                        href=format!("{}/pricing", WEBSITE_BASE_URL)
-                                        target="_blank"
+                // The plan row appears only when the server describes a plan
+                // (label or plan pages) or the check failed. Self-hosted servers
+                // send no plan, so the row is hidden there. The label, if any, is
+                // the server's own wording; the app never names a plan or price.
+                {move || {
+                    if let Some(detail) = plan_error.get() {
+                        return view! {
+                            <div class="flex justify-between items-center py-2 border-b border-border">
+                                <span class="text-text-secondary text-sm">"Plan"</span>
+                                <span class="text-sm text-warning" role="alert" title=detail>
+                                    {PLAN_UNKNOWN_MESSAGE}" "
+                                    <button
+                                        type="button"
+                                        class="text-sm text-primary-light hover:underline"
+                                        on:click=move |_| load_plan()
+                                    >
+                                        {shared_ui::display::LOAD_ERROR_RETRY_LABEL}
+                                    </button>
+                                </span>
+                            </div>
+                        }.into_any();
+                    }
+                    let Some(plan) = capabilities.get().and_then(|c| c.plan) else {
+                        return ().into_any();
+                    };
+                    let has_upgrade = plan.upgrade_url.is_some();
+                    let has_manage = plan.manage_url.is_some();
+                    view! {
+                        <div class="flex justify-between items-center py-2 border-b border-border" data-testid="plan-row">
+                            <span class="text-text-secondary text-sm">"Plan"</span>
+                            <div class="flex items-center gap-2">
+                                <span class="text-sm font-medium">{plan.label.unwrap_or_else(|| "\u{2014}".to_string())}</span>
+                                {has_upgrade.then(|| view! {
+                                    <button
+                                        type="button"
                                         class="text-xs text-primary-light hover:underline"
+                                        data-testid="plan-upgrade"
+                                        on:click=move |_| open_upgrade_page()
                                     >
                                         "Upgrade"
-                                    </a>
-                                }.into_any(),
-                                SubscriptionTier::Lifetime => ().into_any(),
-                                _ => view! {
+                                    </button>
+                                })}
+                                {has_manage.then(|| view! {
                                     <button
+                                        type="button"
                                         class="text-xs text-primary-light hover:underline"
+                                        data-testid="plan-manage"
                                         on:click=move |_| {
                                             set_portal_error.set(None);
                                             spawn_local(async move {
-                                                if let Err(e) = tauri_invoke_no_args::<()>("open_billing_portal").await {
-                                                    let _ = set_portal_error.try_set(Some(format!(
-                                                        "Couldn't open billing. {}",
-                                                        e.user_message()
-                                                    )));
+                                                if let Err(e) = tauri_invoke::<_, ()>("open_plan_page", "page", "manage").await {
+                                                    let _ = set_portal_error.try_set(Some(
+                                                        e.ui_message("Couldn't open your plan page"),
+                                                    ));
                                                 }
                                             });
                                         }
                                     >
-                                        "Manage Billing"
+                                        "Manage plan"
                                     </button>
-                                }.into_any(),
-                            }
-                        }}
-                    </div>
-                </div>
+                                })}
+                            </div>
+                        </div>
+                    }.into_any()
+                }}
             </div>
             {move || portal_error.get().map(|e| view! {
                 <ErrorAlert message=e class="mt-2 mb-0" />
@@ -5397,5 +5151,61 @@ mod settings_tabs_tests {
         );
         assert_eq!(settings_tab_id("system"), "settings-tab-system");
         assert_ne!(settings_tab_id("system"), SETTINGS_TABPANEL_ID);
+    }
+}
+
+#[cfg(test)]
+mod plan_gate_tests {
+    //! The settings view gates "+ Add Config" and the auto-backup switch on the
+    //! account's capabilities. These tests pin the rules: unknown capabilities
+    //! never block, and the limit note text never names a plan or price.
+    use super::*;
+
+    /// Capabilities capped at `max` backup folders.
+    fn caps(max: Option<u32>) -> Capabilities {
+        Capabilities {
+            max_backup_configs: max,
+            ..Capabilities::unlimited()
+        }
+    }
+
+    /// Unknown capabilities (loading or failed) are `None`, which `plan_gate`
+    /// maps to `Unknown`: the button stays usable and the server decides.
+    #[test]
+    fn unknown_capabilities_never_block() {
+        assert_eq!(config_limit_allowed(None, 5), None);
+        assert_eq!(plan_gate(config_limit_allowed(None, 5)), PlanGate::Unknown);
+    }
+
+    /// Below the cap another folder is allowed; at the cap it is not.
+    #[test]
+    fn config_limit_follows_max_backup_configs() {
+        assert_eq!(config_limit_allowed(Some(&caps(Some(1))), 0), Some(true));
+        assert_eq!(config_limit_allowed(Some(&caps(Some(1))), 1), Some(false));
+        assert_eq!(
+            plan_gate(config_limit_allowed(Some(&caps(Some(1))), 1)),
+            PlanGate::UpgradeRequired
+        );
+    }
+
+    /// No cap (self-hosted default) never blocks, however many folders exist.
+    #[test]
+    fn unlimited_capabilities_always_allow() {
+        assert_eq!(config_limit_allowed(Some(&caps(None)), 10_000), Some(true));
+    }
+
+    /// The default limit notes the UI shows are plan-free: no tier names or prices.
+    #[test]
+    fn limit_note_defaults_name_no_plan() {
+        for msg in [
+            LimitKind::ScheduledBackups.default_message(None),
+            LimitKind::MaxBackupConfigs.default_message(Some(1)),
+            LimitKind::MaxBackupConfigs.default_message(None),
+        ] {
+            let lower = msg.to_lowercase();
+            for word in ["starter", "pro ", "free", "lifetime", "$", "€"] {
+                assert!(!lower.contains(word), "{msg} mentions {word}");
+            }
+        }
     }
 }
