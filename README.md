@@ -14,7 +14,7 @@ CloudLess is a backup engine, not a sync tool. Files are chunked, hashed, compre
 - **Content-addressed deduplication**: chunks deduplicated by SHA-256 of plaintext; duplicate content uploaded once per user.
 - **Multiple storage backends**: AWS S3, Google Drive, Microsoft OneDrive (all via user OAuth), SFTP, and local filesystem for dev/test.
 - **Per-device file versioning**: linear integer versions per `(backup_config_id, path)`. Each device is an independent namespace; files are never merged across devices.
-- **Self-hosted mode**: run your own server with Docker Compose. Billing is disabled; all users get full backup features.
+- **Self-hosted mode**: run your own server with Docker Compose. By default there are no limits: every account gets every backup feature (`LIMITS_MODE=unlimited`).
 - **Desktop and mobile clients**: Tauri + Leptos (WASM) client for macOS, Linux, and Windows, with Android and iOS support in progress.
 
 ---
@@ -153,7 +153,7 @@ cargo sqlx prepare --workspace
 
 ## Self-Hosting
 
-CloudLess ships a Docker Compose configuration for self-hosted deployments. Billing is always disabled in self-hosted mode: all users receive Pro-equivalent limits.
+CloudLess ships a Docker Compose configuration for self-hosted deployments. By default the server applies no limits (`LIMITS_MODE=unlimited`); set `LIMITS_MODE=fixed` with `LIMIT_*` variables to give every account the same limits.
 
 ### Prerequisites
 

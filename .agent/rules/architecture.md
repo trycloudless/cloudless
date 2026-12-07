@@ -423,13 +423,11 @@ There are no snapshots or DAGs.
 | `/api/gc/*` | 6 | Garbage collection lifecycle |
 | `/api/security_event/*` | 2 | Audit trail |
 | `/api/dashboard/*` | 1 | Stats |
-| `/api/policy/*` | 9 | Policy management and acceptance |
+| `/api/policy/*` | 8 | Policy management and acceptance |
 | `/api/account/capabilities` | 1 | What the signed-in account may do (see "Capabilities and limits" below) |
-| `/api/subscription/*` | 2 (+2 hosted) | Subscription history, checkout status; checkout and portal only when `RouterOptions::enable_checkout_routes` is set (hosted) |
 | `/api/blog/*` | 3 | Blog CRUD (admin) |
 | `/api/email_template/*` | 5 | Email template CRUD |
 | `/blog/*` | 2 | Public blog (no auth) |
-| `/webhooks/dodo` | 1 | Payment webhook (HMAC signature-verified, unauthenticated). Hosted only: mounted when `RouterOptions::enable_billing_webhooks` is set; the Dodo adapter is compiled only with the `api_server` `billing-dodo` feature |
 
 ### Capabilities and limits
 The public server knows nothing about plans or prices. What an account may do is a
@@ -460,12 +458,36 @@ Enforcement:
   except each file's newest version, which is always kept visible.
 - `scheduled_backups` is enforced in the app (the scheduler and the auto-backup
   switch); the server does not see schedules.
-- `min_schedule_interval_secs` is served but not used yet.
+- `min_schedule_interval_secs` is enforced in the app: the schedule picker greys out
+  shorter intervals, turning on auto-backup with a shorter interval is refused with
+  `limit_reached(schedule_interval)`, and at start the scheduler raises a saved
+  interval that is too short to the minimum.
 
 A refused request returns HTTP 409 with code `limit_reached` (`ApiError::LimitReached`:
 which `LimitKind`, the allowed value, a message and an optional upgrade URL). Messages
 never name a plan or price. The app shows the message and an "Upgrade" button only
 when the server sent a URL.
+
+
+### Extension points for a downstream server build
+The public `api_server` crate is also a library. A downstream binary (for example a
+hosted build) can add its own routes and limits without patching this repo:
+
+- `AppEnv<C: CapabilityProvider>`: the server environment. All fields are pub; build
+  it with a struct literal (as `main.rs` does) and set `capabilities` to your provider.
+- `core::ports::capabilities::CapabilityProvider`: `resolve(user_id)` returns the
+  account's `Entitlements` (capabilities plus optional plan display data);
+  `limit_message(kind, &capabilities)` lets the provider word refusals. Built-in adapters live in `infra::capabilities`.
+- `web::create_router_with_extra_routes(env, RouterOptions, extra: Router)`: the full
+  public router plus `extra`, merged before the CORS and trace layers so extra routes
+  get the same CORS and tracing. `web::create_router` is the same with no extras.
+- `web::require_auth(router, env)`: wraps any router in the JWT middleware
+  (`middlewares::jwt_auth`); handlers then read `Extension<AuthContext>`.
+- `core::CoreError` (implements `IntoResponse`) and `web::WebAppResult<T>`: the
+  error type and handler result, so extra routes answer with the same error shape.
+- `MIGRATOR`: the public migrations. Run them before your own.
+
+The public repo holds no plan, price or payment code; those belong downstream.
 
 ---
 

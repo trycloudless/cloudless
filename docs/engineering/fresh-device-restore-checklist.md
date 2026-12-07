@@ -509,7 +509,7 @@ Use one row per run. "Original → Fresh" is the OS pair (e.g. macOS → Linux).
 | 3 | → macOS | Google Drive | | | | | | | | | | | | | | | | |
 | 4 | → Linux | Google Drive | | | | | | | | | | | | | | | | |
 
-Tester: ______ Date: ______ Server (self-hosted/hosted, billing on/off): ______
+Tester: ______ Date: ______ Server (self-hosted/hosted, LIMITS_MODE): ______
 
 ---
 
