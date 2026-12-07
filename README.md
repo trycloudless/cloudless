@@ -89,7 +89,8 @@ Create `rust/api_server/.env`:
 DATABASE_URL=postgres://postgres:postgres@localhost:5432/cloudless
 JWT_SECRET=dev_secret_change_me
 FRONTEND_BASE_URL=http://localhost:3000
-BILLING_MODE=disabled
+# No account limits (default). See rust/api_server/.env.example for LIMITS_MODE=fixed.
+LIMITS_MODE=unlimited
 EMAIL_PROVIDER=log
 # Optional: print email bodies (password reset links) to the server log.
 # EMAIL_LOG_BODY=true
@@ -179,8 +180,6 @@ JWT_SECRET=change_me_strong_secret
 
 # The URL where users access the frontend (used for email links)
 FRONTEND_BASE_URL=https://backup.yourdomain.com
-
-BILLING_MODE=disabled
 
 # "log" sends nothing: no external service needed. Only the subject and length
 # of each email are logged, never the recipient.

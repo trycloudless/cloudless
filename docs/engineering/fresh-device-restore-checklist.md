@@ -88,22 +88,23 @@ build is unsigned and not notarized, so expect a macOS Gatekeeper prompt for a b
 ### 1.2 Which server and account
 
 After unlock on a machine the account does not know yet, the desktop app shows a device
-step (step 4.3). **The free plan allows one computer**, so a free account must replace the
-original computer with the fresh one: the old computer stops backing up, its folders are
-paused, and its backups stay restorable from the new one. Plans with a computer limit
-allow one replacement every 30 days
+step (step 4.3). **An account limited to one computer** must replace the original
+computer with the fresh one: the old computer stops backing up, its folders are paused,
+and its backups stay restorable from the new one. The account's `replace_cooldown_days`
+capability limits how often a computer can be replaced
 (`rust/api_server/src/core/local_device/application.rs`, `POST /api/local_device/replace`).
 
-**Main path: a free-plan test account on a server with `BILLING_MODE=enforce`.** This is the
-real situation of a user who lost their only computer. Alternatives, which skip the "must
-replace" case:
+**Main path: a test account on a server with `LIMITS_MODE=fixed`, `LIMIT_MAX_DEVICES=1`
+and `LIMIT_REPLACE_COOLDOWN_DAYS=30`** (as `run-functional-test.sh` and CI start it). This
+is the real situation of a user who lost their only computer. Alternatives, which skip the
+"must replace" case:
 
-- a self-hosted or local API server with `BILLING_MODE=disabled` (README "API server" and
-  "Self-Hosting"; unlimited devices; the device step then offers "Set up as a new
-  computer" as well), **or**
-- a test account on a plan with more than one computer.
+- a self-hosted or local API server with `LIMITS_MODE=unlimited` (the default; README "API
+  server" and "Self-Hosting"; unlimited devices; the device step then offers "Set up as a
+  new computer" as well), **or**
+- a test account whose capabilities allow more than one computer.
 
-The 30-day limit means a free test account can replace a computer only once a month. Use a
+With a 30-day cooldown a test account can replace a computer only once a month. Use a
 new test account per run.
 
 On a VM, `localhost` is the VM itself: point `API_BASE_URL` at an address both machines can
@@ -262,22 +263,23 @@ password keeps you on "Unlock Encryption" with an error.
 **4.3 Replace a computer.** **[RISK]** (retires the original device on the account; test
 account only). After unlock the device step appears
 (`components/setup/device_registration.rs`, `ReplaceComputerStep`):
-- Free plan (main path): heading **"Replace a computer"**, intro "Your plan covers the
+- One-computer limit (main path): heading **"Replace a computer"**, intro "Your plan covers the
   computers you already have. To back up this one, choose the computer it replaces. …".
   There is no "Set up as a new computer" button.
-- Room on the plan (paid plan or `BILLING_MODE=disabled`): heading **"New computer?"**
+- Room for another computer (`LIMITS_MODE=unlimited` or a higher `LIMIT_MAX_DEVICES`): heading **"New computer?"**
   with a "Set up as a new computer" button as well. For this test, still replace.
 - "Name for this computer" is prefilled with the hostname; keep it or type a name.
 - The original computer is listed as a card (its name, platform, a masked id, "Added …",
   "Last backup …"). Click **"This computer replaces it"** on it.
 - The dialog **"Replace {old name} with this computer?"** says the old computer will stop
-  backing up, its folders will be paused, its backups are kept, and plans with a computer
-  limit allow one replacement every 30 days. Click **"Replace computer"**.
+  backing up, its folders will be paused, its backups are kept, and the plan may limit how
+  often a computer can be replaced. Click **"Replace computer"**.
 - Expected: the Dashboard opens. Settings › Storage › Devices lists the fresh machine with
   "This device" and the original with "Replaced on {date}".
 - Optional: "Sign out" on the step returns to the login screen without changing anything.
-- **[REAL-MACHINE]** On a free account that already replaced a computer in the last 30 days,
-  "Replace computer" shows the server's refusal inside the dialog; record the text.
+- **[REAL-MACHINE]** On an account that already replaced a computer inside the cooldown,
+  "Replace computer" shows the server's `limit_reached` message inside the dialog (it must
+  not name a plan or price); record the text.
 - macOS: [ ] Pass [ ] Fail   Linux: [ ] Pass [ ] Fail
 
 **4.4 Folders of the replaced computer.** Go to Files.
@@ -380,7 +382,7 @@ CloudLess on the original device, sign in and unlock.
 - Restore one file into a new empty folder ("Custom path", as in 5.4): it completes.
 - Do **not** click "Make this my computer again" unless you mean to continue the test from
   the original device: it replaces the fresh machine in turn (and counts against the
-  30-day limit). If you do: its folders stay paused until you turn them back on in
+  replace cooldown). If you do: its folders stay paused until you turn them back on in
   Settings › Backups.
 - **[REAL-MACHINE]** Whole step: the retired-device screen, restore-only mode and the tray
   refusal have unit tests only.
@@ -531,7 +533,7 @@ G12 is partly covered.
 |---|-----|-------|
 | G1 | No installable desktop build or release workflow; testers must build from source. | `.github/workflows/` (test workflows only) |
 | G2 | **Fixed (DEV-1).** No device-selection step on desktop; unlock silently creates a device for the machine. Now an unknown machine gets the "New computer?" / "Replace a computer" step. | `leptos_ui/src/components/auth/unlock_form.rs:157-240`, `tauri/src/commands.rs:321-355` |
-| G3 | **Fixed (DEV-1).** Free plan (1 device): a replacement machine is refused at unlock, so the user cannot restore; no API to remove a device. Now the new machine replaces the old one (`POST /api/local_device/replace`, one replacement per 30 days on capped plans). | `api_server/src/core/local_device/application.rs:43-75`, `api_server/src/web/routes/local_device_route.rs:14-21` |
+| G3 | **Fixed (DEV-1).** One-computer limit: a replacement machine is refused at unlock, so the user cannot restore; no API to remove a device. Now the new machine replaces the old one (`POST /api/local_device/replace`, how often is limited by the account's `replace_cooldown_days`). | `api_server/src/core/local_device/application.rs:43-75`, `api_server/src/web/routes/local_device_route.rs:14-21` |
 | G4 | **Fixed (UX-2).** Opening "Show Recovery Key" generates and stores a new key, invalidating the saved one, even on cancel. Now nothing is stored until "Confirm and save". | `leptos_ui/src/components/main_layout/settings_view.rs:3268-3270`, `tauri/src/commands.rs:2239-2257`, `core/src/applications/user/application.rs:84-100` |
 | G5 | **Fixed (UX-2).** Password set after recovery needs only 8 characters (setup needs 12 + complexity). Both now use `validate_new_encryption_password`. | `leptos_ui/src/components/auth/unlock_form.rs:330-338`, `leptos_ui/src/components/setup/encryption_setup.rs:7` |
 | G6 | **Fixed (UX-2).** "Sign Out" does not clear the unlocked key, tokens or device cache; only quitting does. Now `sign_out` forgets them (app data folder stays). | `leptos_ui/src/components/main_layout/sidebar.rs:62-66`, `tauri/src/lib.rs:38-42` |
@@ -540,7 +542,7 @@ G12 is partly covered.
 | G9 | No reconnect / edit-credentials action for S3 storage. | `leptos_ui/src/components/main_layout/settings_view.rs:2807` |
 | G10 | **Fixed (DEV-1).** Config cards from other devices do not say which device they came from. Now replaced computers' folders show "{name} (replaced)" in Files and "Device: {name}" in Settings › Backups. | `leptos_ui/src/components/main_layout/files_view.rs:731-790` |
 | G11 | App data files get umask-default modes; `local_index.db` stores plaintext paths. | `tauri/src/lib.rs:165-178` (no chmod anywhere) |
-| G12 | **Partly covered.** Cross-device restore and Google Drive have no automated E2E coverage. The integration test `e2e_replace_device_free_tier_restore` (`core/tests/e2e_backup_restore.rs`) covers replace + cross-device restore on local storage; Google Drive and the desktop UI still have none. | `docs/engineering/functional-tests-list.md` |
+| G12 | **Partly covered.** Cross-device restore and Google Drive have no automated E2E coverage. The integration test `e2e_replace_device_with_limits_restore` (`core/tests/e2e_backup_restore.rs`) covers replace + cross-device restore on local storage; Google Drive and the desktop UI still have none. | `docs/engineering/functional-tests-list.md` |
 
 ## Appendix: the hash helper
 
