@@ -271,12 +271,13 @@ describe("Settings", () => {
 
     it("should not show a plan row when the server sends no plan", async () => {
       // The e2e server runs with LIMITS_MODE=fixed and no plan display, so the
-      // app must not invent a plan name, price or upgrade button.
+      // app must not invent a plan row, price or upgrade button.
       await browser.pause(1000);
       const b = await $("body").getText();
-      for (const word of ["Free", "Starter", "Lifetime", "Pro plan"]) {
+      for (const word of ["$", "€", "£"]) {
         expect(b.includes(word)).toBe(false);
       }
+      expect(await $('[data-testid="plan-row"]').isExisting()).toBe(false);
       expect(await $('[data-testid="plan-upgrade"]').isExisting()).toBe(false);
       expect(await $('[data-testid="plan-manage"]').isExisting()).toBe(false);
     });

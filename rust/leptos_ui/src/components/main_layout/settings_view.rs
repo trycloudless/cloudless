@@ -383,12 +383,14 @@ fn SystemTab() -> impl IntoView {
 
 // ── Auto-Backup Section ────────────────────────────────────────────
 
-/// Loads whether the account's capabilities include scheduled backups, and the
-/// server's upgrade page (if any). On failure the answer is unknown (`None`) and
+/// Loads whether the account's capabilities include scheduled backups, the
+/// shortest schedule interval allowed, and the server's upgrade page (if any).
+/// On failure the answer is unknown (`None`) and
 /// the reason is stored for the "Couldn't check your plan" notice; it is never
 /// treated as "not allowed" (UX-PAY-02).
 async fn load_auto_backup_plan(
     set_allowed: WriteSignal<Option<bool>>,
+    set_min_interval_secs: WriteSignal<Option<u32>>,
     set_upgrade_url: WriteSignal<Option<String>>,
     set_plan_error: WriteSignal<Option<String>>,
 ) {
@@ -396,15 +398,29 @@ async fn load_auto_backup_plan(
     match tauri_invoke_no_args::<CapabilitiesResponse>("get_capabilities").await {
         Ok(resp) => {
             let _ = set_allowed.try_set(Some(resp.capabilities.scheduled_backups));
+            let _ = set_min_interval_secs.try_set(resp.capabilities.min_schedule_interval_secs);
             let _ = set_upgrade_url.try_set(resp.upgrade_url().map(str::to_string));
         }
         Err(e) => {
             leptos::logging::warn!("Settings: failed to load capabilities: {e}");
             let _ = set_allowed.try_set(None);
+            // Unknown: don't grey out any option; the backend still checks.
+            let _ = set_min_interval_secs.try_set(None);
             let _ = set_upgrade_url.try_set(None);
             let _ = set_plan_error.try_set(Some(plan_unknown_message(&e)));
         }
     }
+}
+
+/// Whether the picker may offer a schedule of `mins` minutes, given the
+/// account's minimum interval (`None` = any). Shorter options are shown greyed
+/// out; `enable_auto_backup` refuses them too.
+fn schedule_option_allowed(min_interval_secs: Option<u32>, mins: u64) -> bool {
+    Capabilities {
+        min_schedule_interval_secs: min_interval_secs,
+        ..Capabilities::unlimited()
+    }
+    .allows_schedule_interval_minutes(mins)
 }
 
 #[component]
@@ -422,6 +438,8 @@ fn AutoBackupSection() -> impl IntoView {
     let (interval, set_interval) = signal(60u64);
     // None = still loading or unknown; Some(true) = allowed; Some(false) = not in the plan.
     let (auto_backup_allowed, set_auto_backup_allowed) = signal(Option::<bool>::None);
+    // Shortest schedule interval the account allows (None = any).
+    let (min_interval_secs, set_min_interval_secs) = signal(Option::<u32>::None);
     // The server's upgrade page, if it offered one.
     let (upgrade_url, set_upgrade_url) = signal(Option::<String>::None);
 
@@ -430,13 +448,20 @@ fn AutoBackupSection() -> impl IntoView {
     let retry_plan = Callback::new(move |_: ()| {
         spawn_local(load_auto_backup_plan(
             set_auto_backup_allowed,
+            set_min_interval_secs,
             set_upgrade_url,
             set_plan_error,
         ));
     });
 
     spawn_local(async move {
-        load_auto_backup_plan(set_auto_backup_allowed, set_upgrade_url, set_plan_error).await;
+        load_auto_backup_plan(
+            set_auto_backup_allowed,
+            set_min_interval_secs,
+            set_upgrade_url,
+            set_plan_error,
+        )
+        .await;
 
         match tauri_invoke_no_args::<AutoBackupSettings>("get_auto_backup_settings").await {
             Ok(settings) => {
@@ -522,6 +547,7 @@ fn AutoBackupSection() -> impl IntoView {
         (240, "Every 4 hours"),
         (720, "Every 12 hours"),
         (1440, "Every 24 hours"),
+        (10080, "Every week"),
     ];
 
     view! {
@@ -629,6 +655,7 @@ fn AutoBackupSection() -> impl IntoView {
                         {is_enabled.then(|| {
                             let current_interval = interval.get();
                             let options = interval_options.clone();
+                            let min_secs = min_interval_secs.get();
                             view! {
                                 <div>
                                     <label class="block text-sm font-medium text-text-secondary mb-1.5">"Backup frequency"</label>
@@ -639,9 +666,16 @@ fn AutoBackupSection() -> impl IntoView {
                                     >
                                         {options.into_iter().map(|(mins, label)| {
                                             let selected = mins == current_interval;
-                                            view! { <option value={mins.to_string()} selected=selected>{label}</option> }
+                                            let allowed = schedule_option_allowed(min_secs, mins);
+                                            view! { <option value={mins.to_string()} selected=selected disabled=!allowed>{label}</option> }
                                         }).collect_view()}
                                     </select>
+                                    {min_secs.map(|secs| view! {
+                                        <LimitNote
+                                            message=LimitKind::ScheduleInterval.default_message(Some(secs))
+                                            upgrade_url=upgrade_url
+                                        />
+                                    })}
                                 </div>
                             }
                         })}
@@ -5169,6 +5203,21 @@ mod plan_gate_tests {
         }
     }
 
+    /// The schedule picker greys out options shorter than the account's
+    /// minimum interval. With no minimum (self-hosted default, or capabilities
+    /// not loaded yet) every option stays selectable.
+    #[test]
+    fn schedule_options_follow_min_interval() {
+        // No minimum: even the shortest option is fine.
+        assert!(schedule_option_allowed(None, 15));
+        // Weekly minimum (604800 s): daily is too short, weekly is allowed.
+        assert!(!schedule_option_allowed(Some(604_800), 1440));
+        assert!(schedule_option_allowed(Some(604_800), 10_080));
+        // A minimum of exactly one hour allows the 60-minute option.
+        assert!(schedule_option_allowed(Some(3600), 60));
+        assert!(!schedule_option_allowed(Some(3600), 30));
+    }
+
     /// Unknown capabilities (loading or failed) are `None`, which `plan_gate`
     /// maps to `Unknown`: the button stays usable and the server decides.
     #[test]
@@ -5194,16 +5243,19 @@ mod plan_gate_tests {
         assert_eq!(config_limit_allowed(Some(&caps(None)), 10_000), Some(true));
     }
 
-    /// The default limit notes the UI shows are plan-free: no tier names or prices.
+    /// The default limit notes the UI shows are plan-free: they speak of "your
+    /// plan" generically and quote no price. (The exact sentences are pinned in
+    /// `api_types::capabilities` tests.)
     #[test]
     fn limit_note_defaults_name_no_plan() {
         for msg in [
             LimitKind::ScheduledBackups.default_message(None),
             LimitKind::MaxBackupConfigs.default_message(Some(1)),
             LimitKind::MaxBackupConfigs.default_message(None),
+            LimitKind::ScheduleInterval.default_message(Some(604_800)),
         ] {
             let lower = msg.to_lowercase();
-            for word in ["starter", "pro ", "free", "lifetime", "$", "€"] {
+            for word in ["$", "€", "£", "price"] {
                 assert!(!lower.contains(word), "{msg} mentions {word}");
             }
         }

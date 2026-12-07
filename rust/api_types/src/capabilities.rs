@@ -23,7 +23,8 @@ pub struct Capabilities {
     /// the server can't tell a scheduled backup from a manual one.
     pub scheduled_backups: bool,
     /// Shortest allowed schedule interval, in seconds. `None` means any interval.
-    /// Present in the contract for a later release; nothing enforces it yet.
+    /// Enforced by the app only (schedule picker and scheduler start), like
+    /// `scheduled_backups`.
     #[serde(default)]
     pub min_schedule_interval_secs: Option<u32>,
     /// How many days of version history the account can see. Older versions
@@ -58,6 +59,25 @@ impl Capabilities {
     pub fn allows_another_backup_config(&self, count: u32) -> bool {
         self.max_backup_configs.is_none_or(|max| count < max)
     }
+
+    /// Whether a schedule that runs every `interval_minutes` respects
+    /// `min_schedule_interval_secs`. Says nothing about `scheduled_backups`;
+    /// callers check that separately.
+    pub fn allows_schedule_interval_minutes(&self, interval_minutes: u64) -> bool {
+        self.min_schedule_interval_secs
+            .is_none_or(|min| interval_minutes.saturating_mul(60) >= u64::from(min))
+    }
+
+    /// `interval_minutes`, raised to the shortest allowed interval when it is
+    /// shorter (a saved schedule from before the limit applied). The minimum is
+    /// rounded up to whole minutes so the result always passes
+    /// [`Self::allows_schedule_interval_minutes`].
+    pub fn clamp_schedule_interval_minutes(&self, interval_minutes: u64) -> u64 {
+        match self.min_schedule_interval_secs {
+            Some(min) => interval_minutes.max(u64::from(min).div_ceil(60)),
+            None => interval_minutes,
+        }
+    }
 }
 
 impl Default for Capabilities {
@@ -77,7 +97,7 @@ pub struct PlanDisplay {
     /// Web page where the user can get more (opened in the browser).
     #[serde(default)]
     pub upgrade_url: Option<String>,
-    /// Web page where the user can manage billing (opened in the browser).
+    /// Web page where the user can manage their account (opened in the browser).
     #[serde(default)]
     pub manage_url: Option<String>,
 }
@@ -194,6 +214,49 @@ fn describe_interval(secs: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Capabilities with only a minimum schedule interval set.
+    fn with_min_interval(secs: Option<u32>) -> Capabilities {
+        Capabilities {
+            min_schedule_interval_secs: secs,
+            ..Capabilities::unlimited()
+        }
+    }
+
+    /// No minimum: every interval is allowed and nothing is clamped.
+    #[test]
+    fn schedule_interval_without_minimum_allows_anything() {
+        let caps = with_min_interval(None);
+        assert!(caps.allows_schedule_interval_minutes(1));
+        assert_eq!(caps.clamp_schedule_interval_minutes(15), 15);
+    }
+
+    /// A weekly minimum refuses daily schedules, accepts exactly a week and
+    /// longer, and raises a shorter saved interval to one week.
+    #[test]
+    fn schedule_interval_respects_weekly_minimum() {
+        let week_secs = 7 * 24 * 3600;
+        let caps = with_min_interval(Some(week_secs));
+        assert!(!caps.allows_schedule_interval_minutes(24 * 60));
+        assert!(caps.allows_schedule_interval_minutes(7 * 24 * 60));
+        assert!(caps.allows_schedule_interval_minutes(14 * 24 * 60));
+        assert_eq!(caps.clamp_schedule_interval_minutes(60), 7 * 24 * 60);
+        // Already long enough: unchanged.
+        assert_eq!(
+            caps.clamp_schedule_interval_minutes(14 * 24 * 60),
+            14 * 24 * 60
+        );
+    }
+
+    /// A minimum that isn't a whole number of minutes rounds up, so the
+    /// clamped interval is itself allowed.
+    #[test]
+    fn clamped_interval_is_always_allowed() {
+        let caps = with_min_interval(Some(90));
+        let clamped = caps.clamp_schedule_interval_minutes(1);
+        assert_eq!(clamped, 2);
+        assert!(caps.allows_schedule_interval_minutes(clamped));
+    }
 
     /// Self-hosted servers send this: nothing is capped and scheduling is on.
     #[test]

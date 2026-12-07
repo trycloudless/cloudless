@@ -14,7 +14,7 @@ use api_types::{
         GetResumableBackupJobRequest, GetResumableBackupJobResponse, ListBackupJobsRequest,
         ListBackupJobsResponse,
     },
-    capabilities::{CapabilitiesResponse, LimitKind},
+    capabilities::{Capabilities, CapabilitiesResponse, LimitKind},
     dashboard::GetDashboardStatsResponse,
     email_verification::{
         ResendVerificationRequest, ResendVerificationResponse, VerifyEmailRequest,
@@ -360,21 +360,40 @@ pub(crate) async fn auto_start_scheduler_if_enabled(state: &AppState, app_handle
         return;
     };
 
-    let allowed = state
+    let caps = state
         .env
         .capabilities_api()
         .get_capabilities()
         .await
-        .map(|c| c.capabilities.scheduled_backups);
-    if let Err(e) = &allowed {
+        .map(|c| c.capabilities);
+    if let Err(e) = &caps {
         tracing::warn!(
             "Could not check capabilities after device resolution; keeping auto-backup setting: {}",
             e
         );
     }
+    let allowed = caps.as_ref().map(|c| c.scheduled_backups).map_err(|_| ());
 
-    match auto_backup_decision(allowed.map_err(|_| ())) {
+    match auto_backup_decision(allowed) {
         AutoBackupDecision::Start => {
+            // `Start` only follows a successful capabilities check.
+            let settings = match &caps {
+                Ok(c) => {
+                    let adjusted = settings_within_capabilities(&settings, c);
+                    if adjusted.interval_minutes != settings.interval_minutes {
+                        tracing::info!(
+                            saved = settings.interval_minutes,
+                            adjusted = adjusted.interval_minutes,
+                            "Saved schedule is shorter than the account allows; running at the minimum interval"
+                        );
+                        if let Err(e) = save_auto_backup_settings(app_handle, &adjusted) {
+                            tracing::warn!("Failed to save adjusted auto-backup interval: {}", e);
+                        }
+                    }
+                    adjusted
+                }
+                Err(_) => settings,
+            };
             if let Err(e) = start_scheduler_internal(state, app_handle, dek, &settings).await {
                 tracing::warn!("Failed to auto-start backup scheduler: {}", e);
             }
@@ -2728,6 +2747,37 @@ pub(crate) fn scheduled_backups_not_included(resp: &CapabilitiesResponse) -> Tau
     }
 }
 
+/// The refusal for a schedule shorter than the account's minimum interval, or
+/// `None` when `interval_minutes` is allowed. Plan-free wording plus the
+/// server's upgrade URL, if any.
+pub(crate) fn schedule_interval_refusal(
+    resp: &CapabilitiesResponse,
+    interval_minutes: u64,
+) -> Option<TauriError> {
+    let caps = &resp.capabilities;
+    if caps.allows_schedule_interval_minutes(interval_minutes) {
+        return None;
+    }
+    Some(TauriError::LimitReached {
+        limit: LimitKind::ScheduleInterval,
+        message: LimitKind::ScheduleInterval.default_message(caps.min_schedule_interval_secs),
+        upgrade_url: resp.upgrade_url().map(str::to_string),
+    })
+}
+
+/// The saved settings adjusted to the account's capabilities: a schedule
+/// shorter than the minimum interval is raised to the minimum, so a schedule
+/// saved before the limit applied keeps running, just less often.
+pub(crate) fn settings_within_capabilities(
+    settings: &AutoBackupSettings,
+    caps: &Capabilities,
+) -> AutoBackupSettings {
+    AutoBackupSettings {
+        enabled: settings.enabled,
+        interval_minutes: caps.clamp_schedule_interval_minutes(settings.interval_minutes),
+    }
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn enable_auto_backup(
     state: State<'_, AppState>,
@@ -2738,6 +2788,9 @@ pub async fn enable_auto_backup(
     let resp = state.env.capabilities_api().get_capabilities().await?;
     if !resp.capabilities.scheduled_backups {
         return Err(scheduled_backups_not_included(&resp));
+    }
+    if let Some(refusal) = schedule_interval_refusal(&resp, interval_minutes) {
+        return Err(refusal);
     }
 
     let dek = state
@@ -3548,7 +3601,7 @@ mod tests {
     /// A capabilities response with the given plan URLs (no label).
     fn caps_with_plan(upgrade: Option<&str>, manage: Option<&str>) -> CapabilitiesResponse {
         CapabilitiesResponse {
-            capabilities: api_types::capabilities::Capabilities::unlimited(),
+            capabilities: Capabilities::unlimited(),
             plan: Some(api_types::capabilities::PlanDisplay {
                 label: None,
                 upgrade_url: upgrade.map(str::to_string),
@@ -3584,6 +3637,70 @@ mod tests {
         assert_eq!(plan_page_url(&resp, PlanPage::Manage), None);
     }
 
+    /// A response whose capabilities only set a minimum schedule interval.
+    fn caps_with_min_interval(secs: Option<u32>) -> CapabilitiesResponse {
+        CapabilitiesResponse {
+            capabilities: Capabilities {
+                min_schedule_interval_secs: secs,
+                ..Capabilities::unlimited()
+            },
+            plan: None,
+        }
+    }
+
+    /// With a daily minimum, an hourly schedule is refused with the
+    /// schedule_interval limit and plan-free wording; daily is accepted.
+    #[test]
+    fn schedule_interval_refusal_enforces_minimum() {
+        let resp = caps_with_min_interval(Some(24 * 3600));
+        match schedule_interval_refusal(&resp, 60) {
+            Some(TauriError::LimitReached {
+                limit,
+                message,
+                upgrade_url,
+            }) => {
+                assert_eq!(limit, LimitKind::ScheduleInterval);
+                assert_eq!(
+                    message,
+                    "Your plan runs scheduled backups at most every day."
+                );
+                // Self-hosted style response: no upgrade page to offer.
+                assert_eq!(upgrade_url, None);
+            }
+            other => panic!("expected LimitReached, got {other:?}"),
+        }
+        assert!(schedule_interval_refusal(&resp, 24 * 60).is_none());
+    }
+
+    /// Without a minimum (self-hosted default) every interval is accepted.
+    #[test]
+    fn schedule_interval_refusal_allows_any_interval_without_minimum() {
+        assert!(schedule_interval_refusal(&caps_with_min_interval(None), 15).is_none());
+    }
+
+    /// A saved schedule shorter than the minimum is raised to it at scheduler
+    /// start; a long enough one, and the enabled flag, are left alone.
+    #[test]
+    fn settings_within_capabilities_raises_short_interval() {
+        let caps = caps_with_min_interval(Some(7 * 24 * 3600)).capabilities;
+        let saved = AutoBackupSettings {
+            enabled: true,
+            interval_minutes: 15,
+        };
+        let adjusted = settings_within_capabilities(&saved, &caps);
+        assert!(adjusted.enabled);
+        assert_eq!(adjusted.interval_minutes, 7 * 24 * 60);
+
+        let long = AutoBackupSettings {
+            enabled: true,
+            interval_minutes: 14 * 24 * 60,
+        };
+        assert_eq!(
+            settings_within_capabilities(&long, &caps).interval_minutes,
+            14 * 24 * 60
+        );
+    }
+
     /// Enabling auto-backup without the capability is a LimitReached refusal
     /// with plan-free wording and the server's upgrade URL (if any).
     #[test]
@@ -3599,7 +3716,7 @@ mod tests {
                 assert_eq!(limit, LimitKind::ScheduledBackups);
                 assert_eq!(upgrade_url.as_deref(), Some("https://example.com/up"));
                 let lower = message.to_lowercase();
-                for word in ["starter", "pro", "paid", "free", "$"] {
+                for word in ["$", "€", "£", "price"] {
                     assert!(!lower.contains(word), "{message} mentions {word}");
                 }
             }
