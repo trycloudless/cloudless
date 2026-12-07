@@ -26,12 +26,23 @@ use crate::core::{
 // Checkout
 // ---------------------------------------------------------------------------
 
+/// Message for a checkout of a tier that has no product ID configured.
+///
+/// Pro is no longer sold, so it is not "on sale yet"; the current plans are.
+/// Uses the plan names users see ("Plus", "Plus Lifetime").
+pub fn not_on_sale_message(tier: SubscriptionTier) -> String {
+    match tier {
+        SubscriptionTier::Pro => "Pro is no longer offered.".to_string(),
+        tier => format!("{} isn't on sale yet.", tier.display_name()),
+    }
+}
+
 /// Create a hosted checkout session for the requested tier.
 ///
 /// Validates that:
 /// - the requested tier is a paid tier
 /// - the user does not already have an equal-or-higher active subscription
-/// - a product ID is configured for the tier
+/// - a product ID is configured for the tier (409 "isn't on sale yet" otherwise)
 pub async fn create_checkout<E>(
     env: &E,
     user_id: Uuid,
@@ -58,13 +69,18 @@ where
         ));
     }
 
-    // Map tier → configured product ID; fail early if unconfigured
-    let product_id = env.product_id_for_tier(requested_tier).ok_or_else(|| {
-        CoreError::internal(format!(
-            "Product ID not configured for tier: {}",
-            requested_tier
-        ))
-    })?;
+    // Map tier → configured product ID. No product ID means the plan is not on
+    // sale on this deployment (PRICE-1: plans are announced before checkout opens).
+    // That is an expected state, not a server fault: answer 409 with a sentence
+    // every client shows as-is, instead of a 500 the user sees as "Something went
+    // wrong".
+    let Some(product_id) = env.product_id_for_tier(requested_tier) else {
+        tracing::info!(
+            tier = %requested_tier,
+            "Checkout requested for a tier with no product ID configured"
+        );
+        return Err(CoreError::conflict(not_on_sale_message(requested_tier)));
+    };
 
     let checkout_id = Uuid::now_v7();
     let return_url = format!(
@@ -1165,6 +1181,48 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------------
+    // Env with no product IDs configured: the plans are not on sale yet (PRICE-1)
+    // ---------------------------------------------------------------------------
+
+    #[derive(Clone)]
+    struct MockNotOnSaleEnv {
+        repo: MockWebhookRepo,
+    }
+
+    impl SubscriptionEnv for MockNotOnSaleEnv {
+        type Repo = MockWebhookRepo;
+        fn subscription_repo(&self) -> &Self::Repo {
+            &self.repo
+        }
+    }
+
+    impl crate::core::subscription::env::PaymentEnv for MockNotOnSaleEnv {
+        type Provider = DisabledPaymentProvider;
+        type Verifier = DisabledPaymentProvider;
+
+        /// Never reached: checkout must stop before calling the provider.
+        fn payment_provider(&self) -> &Self::Provider {
+            unimplemented!()
+        }
+        fn payment_webhook_verifier(&self) -> &Self::Verifier {
+            unimplemented!()
+        }
+        /// No tier has a product ID: nothing is on sale.
+        fn product_id_for_tier(&self, _: SubscriptionTier) -> Option<String> {
+            None
+        }
+        fn payment_environment(&self) -> &str {
+            "test"
+        }
+        fn return_url_base(&self) -> &str {
+            "http://localhost"
+        }
+        fn cancel_url_base(&self) -> &str {
+            "http://localhost"
+        }
+    }
+
+    // ---------------------------------------------------------------------------
     // Fixture helpers
     // ---------------------------------------------------------------------------
 
@@ -1604,6 +1662,81 @@ mod tests {
         assert!(
             !repo.last_cancel_at_period_end().unwrap(),
             "cancel_at_period_end should be false when the grace period has elapsed"
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // create_checkout when the plan is not on sale (PRICE-1)
+    // ---------------------------------------------------------------------------
+
+    /// A Free user asking for Plus before its product ID is configured gets a
+    /// 409 with "Plus isn't on sale yet." (shown as-is by the desktop app and
+    /// the website), not a 500 that reads as "Something went wrong".
+    #[tokio::test]
+    async fn test_create_checkout_without_product_id_says_not_on_sale() {
+        let user_id = Uuid::now_v7();
+        let sub = test_subscription(user_id, SubscriptionTier::Free);
+        let env = MockNotOnSaleEnv {
+            repo: MockWebhookRepo::new(sub, "unused"),
+        };
+
+        let err = create_checkout(
+            &env,
+            user_id,
+            "user@example.com".to_string(),
+            "User".to_string(),
+            SubscriptionTier::Starter,
+        )
+        .await
+        .expect_err("checkout must fail when no product is configured");
+
+        match err {
+            CoreError::Conflict { message, .. } => {
+                assert_eq!(message, "Plus isn't on sale yet.")
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+    }
+
+    /// Same for Plus Lifetime, named the way users see it.
+    #[tokio::test]
+    async fn test_create_checkout_lifetime_without_product_id_says_not_on_sale() {
+        let user_id = Uuid::now_v7();
+        let sub = test_subscription(user_id, SubscriptionTier::Free);
+        let env = MockNotOnSaleEnv {
+            repo: MockWebhookRepo::new(sub, "unused"),
+        };
+
+        let err = create_checkout(
+            &env,
+            user_id,
+            "user@example.com".to_string(),
+            "User".to_string(),
+            SubscriptionTier::Lifetime,
+        )
+        .await
+        .expect_err("checkout must fail when no product is configured");
+
+        assert!(
+            matches!(&err, CoreError::Conflict { message, .. } if message == "Plus Lifetime isn't on sale yet."),
+            "got {err:?}"
+        );
+    }
+
+    /// Pro is not sold any more, so its message must not promise a sale.
+    #[test]
+    fn test_not_on_sale_message_wording() {
+        assert_eq!(
+            not_on_sale_message(SubscriptionTier::Starter),
+            "Plus isn't on sale yet."
+        );
+        assert_eq!(
+            not_on_sale_message(SubscriptionTier::Lifetime),
+            "Plus Lifetime isn't on sale yet."
+        );
+        assert_eq!(
+            not_on_sale_message(SubscriptionTier::Pro),
+            "Pro is no longer offered."
         );
     }
 }
