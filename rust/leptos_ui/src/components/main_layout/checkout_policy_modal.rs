@@ -246,7 +246,10 @@ mod tests {
     #[test]
     fn heading_names_the_plan_without_a_price() {
         // `starter` is sold as Plus and `lifetime` as Plus Lifetime (PRICE-1).
-        assert_eq!(upgrade_heading(SubscriptionTier::Starter), "Upgrade to Plus");
+        assert_eq!(
+            upgrade_heading(SubscriptionTier::Starter),
+            "Upgrade to Plus"
+        );
         assert_eq!(
             upgrade_heading(SubscriptionTier::Lifetime),
             "Upgrade to Plus Lifetime"
