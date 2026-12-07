@@ -8,14 +8,15 @@ use axum::{
     routing::post,
 };
 
+use crate::core::ports::capabilities::CapabilityProvider;
 use crate::{app_env::AppEnv, core::subscription::payment_application};
 
 /// Public routes — no JWT auth middleware.
 ///
 /// The path stays `/dodo` because it is the URL registered in the Dodo
 /// dashboard for the hosted service; the handler itself is provider-agnostic.
-pub fn create_router() -> Router<AppEnv> {
-    Router::new().route("/dodo", post(billing_webhook_handler))
+pub fn create_router<C: CapabilityProvider>() -> Router<AppEnv<C>> {
+    Router::new().route("/dodo", post(billing_webhook_handler::<C>))
 }
 
 /// Receive a payment-provider webhook event.
@@ -25,8 +26,8 @@ pub fn create_router() -> Router<AppEnv> {
 /// the application layer — the active `PaymentWebhookVerifier` extracts only
 /// the headers it needs.
 /// Responds 200 quickly; heavy processing runs in a background task.
-async fn billing_webhook_handler(
-    State(env): State<AppEnv>,
+async fn billing_webhook_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, crate::core::CoreError> {

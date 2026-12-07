@@ -1,4 +1,3 @@
-use api_types::subscription::{SubscriptionStatus, SubscriptionTier};
 use api_types::user::{AdminUserInfo, UserCreateRequest, UserCreateResponse, UserInfo};
 use argon2::{
     Argon2, PasswordHasher,
@@ -98,11 +97,8 @@ impl UserRepo for PgUserRepo {
                 u.name,
                 u.email,
                 u.created_at,
-                u.email_verified,
-                COALESCE(s.tier::text, 'free')   AS "tier!: String",
-                COALESCE(s.status::text, 'active') AS "status!: String"
+                u.email_verified
             FROM users u
-            LEFT JOIN subscriptions s ON s.user_id = u.id
             ORDER BY u.created_at DESC
             LIMIT $1 OFFSET $2
             "#,
@@ -121,8 +117,6 @@ impl UserRepo for PgUserRepo {
                 email: r.email,
                 created_at: r.created_at,
                 email_verified: r.email_verified,
-                plan: r.tier.parse::<SubscriptionTier>().unwrap_or_default(),
-                plan_status: r.status.parse::<SubscriptionStatus>().unwrap_or_default(),
             })
             .collect();
 

@@ -1,3 +1,4 @@
+use crate::core::ports::capabilities::CapabilityProvider;
 use crate::{
     app_env::AppEnv,
     core::{
@@ -8,7 +9,7 @@ use crate::{
 };
 use api_types::subscription::{
     CheckoutStatusResponse, CreateCheckoutRequest, CreateCheckoutResponse, CreatePortalResponse,
-    SubscriptionHistoryResponse, SubscriptionResponse,
+    SubscriptionHistoryResponse,
 };
 use api_types::user::UserRole;
 use axum::{
@@ -19,34 +20,34 @@ use axum::{
     routing::post,
 };
 
-/// Protected routes always mounted regardless of billing mode.
-/// Includes subscription status, history, and checkout session polling
-/// (the status poll is harmless when billing is disabled).
-pub fn protected_router() -> Router<AppEnv> {
+/// Protected routes always mounted regardless of billing mode: subscription
+/// history and checkout session polling (harmless when billing is disabled).
+/// What the account may do is served by `/api/account/capabilities` instead.
+pub fn protected_router<C: CapabilityProvider>() -> Router<AppEnv<C>> {
     Router::new()
-        .route("/current", get(get_subscription_handler))
-        .route("/history", get(get_history_handler))
+        .route("/history", get(get_history_handler::<C>))
         .route(
             "/checkout/{checkout_id}/status",
-            get(checkout_status_handler),
+            get(checkout_status_handler::<C>),
         )
 }
 
-/// Billing routes mounted only when billing is enabled (`BILLING_MODE=external`).
-/// Absent in self-hosted mode — callers receive 404 rather than a billing-disabled error.
-pub fn payment_router() -> Router<AppEnv> {
+/// Payment routes, mounted only when `RouterOptions::enable_checkout_routes`
+/// is set (hosted deployments). The public server never mounts them, so
+/// callers receive 404.
+pub fn payment_router<C: CapabilityProvider>() -> Router<AppEnv<C>> {
     Router::new()
-        .route("/checkout", post(checkout_handler))
-        .route("/portal", post(portal_handler))
+        .route("/checkout", post(checkout_handler::<C>))
+        .route("/portal", post(portal_handler::<C>))
 }
 
 /// Admin routes (behind jwt_auth middleware — caller must hold SuperAdmin role).
-pub fn admin_router() -> Router<AppEnv> {
-    Router::new().route("/{user_id}/reconcile", post(reconcile_handler))
+pub fn admin_router<C: CapabilityProvider>() -> Router<AppEnv<C>> {
+    Router::new().route("/{user_id}/reconcile", post(reconcile_handler::<C>))
 }
 
-async fn reconcile_handler(
-    State(env): State<AppEnv>,
+async fn reconcile_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
     Path(user_id): Path<uuid::Uuid>,
 ) -> WebAppResult<StatusCode> {
@@ -60,18 +61,9 @@ async fn reconcile_handler(
     Ok(StatusCode::OK)
 }
 
-/// Get the current user's subscription with computed limits.
-async fn get_subscription_handler(
-    State(env): State<AppEnv>,
-    Extension(ctx): Extension<AuthContext>,
-) -> WebAppResult<Json<SubscriptionResponse>> {
-    let resp = application::get_subscription(&env, ctx.user_id).await?;
-    Ok(Json(resp))
-}
-
 /// Get the current user's full subscription change history.
-async fn get_history_handler(
-    State(env): State<AppEnv>,
+async fn get_history_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
 ) -> WebAppResult<Json<SubscriptionHistoryResponse>> {
     let resp = application::get_history(&env, ctx.user_id).await?;
@@ -82,8 +74,8 @@ async fn get_history_handler(
 ///
 /// The client opens the returned `checkout_url` in the system browser.
 /// Entitlement changes happen only after webhook delivery.
-async fn checkout_handler(
-    State(env): State<AppEnv>,
+async fn checkout_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
     Json(req): Json<CreateCheckoutRequest>,
 ) -> WebAppResult<Json<CreateCheckoutResponse>> {
@@ -97,8 +89,8 @@ async fn checkout_handler(
 /// Create a customer portal session with the active payment provider.
 ///
 /// The client opens the returned `portal_url` in the system browser.
-async fn portal_handler(
-    State(env): State<AppEnv>,
+async fn portal_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
 ) -> WebAppResult<Json<CreatePortalResponse>> {
     let resp = payment_application::create_portal(&env, ctx.user_id).await?;
@@ -109,8 +101,8 @@ async fn portal_handler(
 ///
 /// Used by the billing return page to show real-time feedback instead of a
 /// static "processing" message. Scoped to the authenticated user's own sessions.
-async fn checkout_status_handler(
-    State(env): State<AppEnv>,
+async fn checkout_status_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
     Path(checkout_id): Path<uuid::Uuid>,
 ) -> WebAppResult<Json<CheckoutStatusResponse>> {

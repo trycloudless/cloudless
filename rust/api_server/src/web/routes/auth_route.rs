@@ -12,9 +12,10 @@ use api_types::user::{UserCreateRequest, UserCreateResponse};
 use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
 
 use crate::app_env::AppEnv;
+use crate::core::ports::capabilities::CapabilityProvider;
 
-pub async fn login_handler(
-    State(env): State<AppEnv>,
+pub async fn login_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Json(req): Json<LoginRequest>,
 ) -> WebAppResult<Json<LoginResponse>> {
     use crate::core::ports::AuthRepo;
@@ -49,8 +50,8 @@ pub async fn login_handler(
     Ok(Json(response))
 }
 
-pub async fn refresh_handler(
-    State(env): State<AppEnv>,
+pub async fn refresh_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Json(req): Json<RefreshRequest>,
 ) -> WebAppResult<Json<Tokens>> {
     let tokens = application::refresh(&env, req).await?;
@@ -63,16 +64,16 @@ pub async fn refresh_handler(
 /// Outside the JWT layer on purpose: an app whose access token has already
 /// expired must still be able to end its session. The answer is the same for a
 /// live, revoked or unknown token, so the call is retry-safe and reveals nothing.
-pub async fn logout_handler(
-    State(env): State<AppEnv>,
+pub async fn logout_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Json(req): Json<LogoutRequest>,
 ) -> WebAppResult<StatusCode> {
     application::logout(&env, req).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn signup_handler(
-    State(env): State<AppEnv>,
+pub async fn signup_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Json(req): Json<UserCreateRequest>,
 ) -> WebAppResult<Json<UserCreateResponse>> {
     use crate::core::ports::UserRepo;
@@ -104,28 +105,31 @@ pub async fn signup_handler(
     }))
 }
 
-async fn verify_email_handler(
-    State(env): State<AppEnv>,
+async fn verify_email_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Json(req): Json<VerifyEmailRequest>,
 ) -> WebAppResult<Json<VerifyEmailResponse>> {
     let resp = verification_app::verify_email(&env, req).await?;
     Ok(Json(resp))
 }
 
-async fn resend_verification_handler(
-    State(env): State<AppEnv>,
+async fn resend_verification_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Json(req): Json<ResendVerificationRequest>,
 ) -> WebAppResult<Json<ResendVerificationResponse>> {
     let resp = verification_app::resend_verification(&env, req).await?;
     Ok(Json(resp))
 }
 
-pub fn create_router() -> Router<AppEnv> {
+pub fn create_router<C: CapabilityProvider>() -> Router<AppEnv<C>> {
     Router::new()
-        .route("/login", post(login_handler))
-        .route("/refresh", post(refresh_handler))
-        .route("/logout", post(logout_handler))
-        .route("/signup", post(signup_handler))
-        .route("/verify-email", post(verify_email_handler))
-        .route("/resend-verification", post(resend_verification_handler))
+        .route("/login", post(login_handler::<C>))
+        .route("/refresh", post(refresh_handler::<C>))
+        .route("/logout", post(logout_handler::<C>))
+        .route("/signup", post(signup_handler::<C>))
+        .route("/verify-email", post(verify_email_handler::<C>))
+        .route(
+            "/resend-verification",
+            post(resend_verification_handler::<C>),
+        )
 }

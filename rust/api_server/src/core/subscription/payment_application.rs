@@ -896,7 +896,7 @@ mod tests {
         infra::billing::disabled::DisabledPaymentProvider,
     };
     use api_types::subscription::{
-        Subscription, SubscriptionHistoryEntry, SubscriptionStatus, TierChangeReason, TierLimits,
+        Subscription, SubscriptionHistoryEntry, SubscriptionStatus, TierChangeReason,
     };
     use std::collections::HashMap as StdHashMap;
 
@@ -956,9 +956,6 @@ mod tests {
             id: &str,
         ) -> CoreResult<Option<Subscription>> {
             Ok(self.subscription_by_provider_id.get(id).cloned())
-        }
-        async fn get_tier_limits(&self, _: SubscriptionTier) -> CoreResult<TierLimits> {
-            Ok(SubscriptionTier::Free.limits())
         }
         async fn set_provider_ids(&self, _: Uuid, _: Option<&str>, _: &str) -> CoreResult<()> {
             Ok(())

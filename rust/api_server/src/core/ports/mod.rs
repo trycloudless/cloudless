@@ -14,7 +14,6 @@ use api_types::security_event::{
 };
 use api_types::subscription::{
     Subscription, SubscriptionHistoryEntry, SubscriptionStatus, SubscriptionTier, TierChangeReason,
-    TierLimits,
 };
 use api_types::{
     backup_config::{
@@ -211,13 +210,18 @@ pub trait RemoteStorageRepo {
 
 #[async_trait]
 pub trait BackupConfigRepo {
-    /// Creates a backup config. `Conflict` (`RETIRED_DEVICE_MESSAGE`) if the device
-    /// was replaced by another computer.
+    /// Creates a backup config, unless the user already has `max_backup_configs`
+    /// configs on active devices (`None` = no limit). `Conflict`
+    /// (`RETIRED_DEVICE_MESSAGE`) if the device was replaced by another computer.
+    ///
+    /// The count and the insert run in one transaction under a per-user advisory
+    /// lock, so concurrent creates can never end up over the limit.
     async fn create(
         &self,
         user_id: Uuid,
         config: CreateBackupConfigRequest,
-    ) -> CoreResult<CreateBackupConfigResponse>;
+        max_backup_configs: Option<u32>,
+    ) -> CoreResult<CreateBackupConfigOutcome>;
     async fn get_by_id(&self, user_id: Uuid, id: Uuid) -> CoreResult<BackupConfig>;
     async fn list_config_with_storage(
         &self,
@@ -260,10 +264,15 @@ pub trait BackupConfigRepo {
         encrypted_exclusion_config: Vec<u8>,
         exclusion_config_nonce: Vec<u8>,
     ) -> CoreResult<UpdateExclusionConfigResponse>;
+}
 
-    /// Count the user's backup configs on **active** devices (folders of a replaced
-    /// computer don't count towards the plan's folder limit).
-    async fn count_for_user(&self, user_id: Uuid) -> CoreResult<u32>;
+/// Result of [`BackupConfigRepo::create`].
+#[derive(Debug)]
+pub enum CreateBackupConfigOutcome {
+    /// The config was created.
+    Created(CreateBackupConfigResponse),
+    /// The user already has `max_backup_configs` configs; nothing was written.
+    LimitReached,
 }
 
 #[async_trait]
@@ -290,13 +299,18 @@ pub trait RemoteFileVersionRepo {
         request: CreateFileVersionRequest,
     ) -> CoreResult<CreateFileVersionResponse>;
 
+    /// One page of files with their versions. `retention_cutoff` hides versions
+    /// created before it, except each file's newest version, which is always
+    /// listed (so every file stays restorable); `None` = no filter.
     async fn list_backed_up_files(
         &self,
         user_id: Uuid,
         request: ListBackedUpFilesRequest,
+        retention_cutoff: Option<DateTime<Utc>>,
     ) -> CoreResult<ListBackedUpFilesResponse>;
 
-    /// `retention_cutoff` — oldest visible version timestamp; `None` = no filter.
+    /// All versions of a config's files. `retention_cutoff` hides versions
+    /// created before it, except each file's newest version; `None` = no filter.
     async fn list_all_versions(
         &self,
         user_id: Uuid,
@@ -332,11 +346,18 @@ pub trait RemoteFileVersionRepo {
 
 #[async_trait]
 pub trait LocalDeviceRepo {
+    /// Registers a new device for `user_id`, unless that would exceed
+    /// `max_devices` active devices (`None` = no limit).
+    ///
+    /// The count and the insert happen in one transaction that holds the same
+    /// per-user advisory lock as [`LocalDeviceRepo::replace`], so concurrent
+    /// registrations can never end up over the limit.
     async fn create(
         &self,
         user_id: Uuid,
         local_device: CreateLocalDeviceRequest,
-    ) -> CoreResult<CreateLocalDeviceResponse>;
+        max_devices: Option<u32>,
+    ) -> CoreResult<CreateDeviceOutcome>;
 
     async fn get_by_physical_id(
         &self,
@@ -353,10 +374,6 @@ pub trait LocalDeviceRepo {
     /// Lists every device of the user, retired ones included (so folders of a replaced
     /// computer can still be labelled), with each device's latest completed backup.
     async fn list_all(&self, user_id: Uuid) -> CoreResult<ListAllDevicesResponse>;
-
-    /// Count the user's **active** devices (retired devices don't count towards the
-    /// plan's device limit).
-    async fn count_for_user(&self, user_id: Uuid) -> CoreResult<u32>;
 
     /// Replaces `request.replaced_device_id` with a device for this machine, in one
     /// transaction (serialised per user): retires the old device, pauses its folders,
@@ -391,6 +408,15 @@ pub trait LocalDeviceRepo {
         platform: &str,
         display_name: Option<&str>,
     ) -> CoreResult<Option<GetLocalDeviceByPhysicalIdResponse>>;
+}
+
+/// Result of [`LocalDeviceRepo::create`].
+#[derive(Debug)]
+pub enum CreateDeviceOutcome {
+    /// The device was registered.
+    Created(CreateLocalDeviceResponse),
+    /// The user already has `max_devices` active devices; nothing was written.
+    LimitReached,
 }
 
 /// Result of [`LocalDeviceRepo::replace`]. Business refusals that need a
@@ -849,9 +875,6 @@ pub trait SubscriptionRepo {
     /// Get the full subscription history for a user, ordered by most recent first.
     async fn get_history(&self, user_id: Uuid) -> CoreResult<Vec<SubscriptionHistoryEntry>>;
 
-    /// Get the configurable limits for a subscription tier from the database.
-    async fn get_tier_limits(&self, tier: SubscriptionTier) -> CoreResult<TierLimits>;
-
     /// Return webhook events stuck in `pending` state for longer than `min_age_secs`.
     async fn list_pending_webhook_events(
         &self,
@@ -899,5 +922,6 @@ pub struct PendingWebhookEvent {
     pub payload: serde_json::Value,
 }
 
+pub mod capabilities;
 pub mod payment_provider;
 pub mod payment_webhook;

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT bj.id\n            FROM backup_jobs bj\n            JOIN backup_config bc ON bc.id = bj.backup_config_id AND bc.user_id = bj.user_id\n            WHERE bj.user_id = $1 AND bc.local_device_id = $2 AND bj.status = 'running'\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "cacac81f9899ca76254a8fd03df2907468787c4d51adc5ef0ad4b13fbde4f53c"
+}

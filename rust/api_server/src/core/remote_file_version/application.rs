@@ -1,19 +1,19 @@
 use crate::core::{
     CoreResult,
-    ports::RemoteFileVersionRepo,
+    capabilities::env::CapabilityEnv,
+    ports::{RemoteFileVersionRepo, capabilities::CapabilityProvider},
     remote_file_version::env::RemoteFileVersionEnv,
-    subscription::{
-        application as sub_app,
-        env::{PaymentEnv, SubscriptionEnv},
+};
+use api_types::{
+    capabilities::Capabilities,
+    remote_file_version::{
+        CreateFileVersionRequest, CreateFileVersionResponse, ListAllVersionsRequest,
+        ListAllVersionsResponse, ListBackedUpFilesRequest, ListBackedUpFilesResponse,
+        ListBinVersionsRequest, ListBinVersionsResponse, MoveAllVersionsToBinRequest,
+        MoveVersionToBinRequest, RestoreVersionFromBinRequest, UpdateFileVersionStatusRequest,
     },
 };
-use api_types::remote_file_version::{
-    CreateFileVersionRequest, CreateFileVersionResponse, ListAllVersionsRequest,
-    ListAllVersionsResponse, ListBackedUpFilesRequest, ListBackedUpFilesResponse,
-    ListBinVersionsRequest, ListBinVersionsResponse, MoveAllVersionsToBinRequest,
-    MoveVersionToBinRequest, RestoreVersionFromBinRequest, UpdateFileVersionStatusRequest,
-};
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
 
 pub async fn create_remote_file_version<E: RemoteFileVersionEnv>(
@@ -26,27 +26,39 @@ pub async fn create_remote_file_version<E: RemoteFileVersionEnv>(
         .await
 }
 
-pub async fn list_backed_up_files<E: RemoteFileVersionEnv>(
+/// The oldest version creation time the account may see, from its
+/// `history_days` capability (`None` = full history). Shared by every
+/// version-listing use case so they all apply the same cutoff.
+fn history_cutoff(caps: &Capabilities, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    caps.history_days
+        .map(|days| now - Duration::days(i64::from(days)))
+}
+
+/// A page of backed-up files with their versions, limited to the account's
+/// version history (each file's newest version is always included).
+pub async fn list_backed_up_files<E: RemoteFileVersionEnv + CapabilityEnv>(
     env: E,
     user_id: Uuid,
     request: ListBackedUpFilesRequest,
 ) -> CoreResult<ListBackedUpFilesResponse> {
+    let ent = env.capabilities().resolve(user_id).await?;
+    let cutoff = history_cutoff(&ent.capabilities, Utc::now());
     env.remote_file_version_repo()
-        .list_backed_up_files(user_id, request)
+        .list_backed_up_files(user_id, request, cutoff)
         .await
 }
 
-pub async fn list_all_versions<E: RemoteFileVersionEnv + SubscriptionEnv + PaymentEnv>(
+/// All versions of a config's files, limited to the account's version history
+/// (each file's newest version is always included).
+pub async fn list_all_versions<E: RemoteFileVersionEnv + CapabilityEnv>(
     env: E,
     user_id: Uuid,
     request: ListAllVersionsRequest,
 ) -> CoreResult<ListAllVersionsResponse> {
-    let limits = sub_app::get_subscription(&env, user_id).await?.limits;
-    let retention_cutoff = limits
-        .metadata_retention_days
-        .map(|days| Utc::now() - chrono::Duration::days(days as i64));
+    let ent = env.capabilities().resolve(user_id).await?;
+    let cutoff = history_cutoff(&ent.capabilities, Utc::now());
     env.remote_file_version_repo()
-        .list_all_versions(user_id, request, retention_cutoff)
+        .list_all_versions(user_id, request, cutoff)
         .await
 }
 
@@ -106,25 +118,17 @@ pub async fn list_bin_versions<E: RemoteFileVersionEnv>(
 
 #[cfg(test)]
 mod tests {
+    //! Version listing and creation against a mock repo. History limits come
+    //! from `FixedCapabilities`.
+
     use super::*;
-    use crate::core::ports::{
-        CreateCheckoutSessionRecord, RecordWebhookEventParams, RemoteFileVersionRepo,
-        SubscriptionProviderFields, SubscriptionRepo,
-    };
-    use crate::core::subscription::env::SubscriptionEnv;
-    use api_types::{
-        remote_file_version::{
-            CreateFileVersionResponse, ListAllVersionsResponse, ListBackedUpFilesResponse,
-            ListBinVersionsResponse, MoveAllVersionsToBinRequest, UpdateFileVersionStatusRequest,
-        },
-        subscription::{
-            Subscription, SubscriptionHistoryEntry, SubscriptionStatus, SubscriptionTier,
-            TierLimits,
-        },
+    use crate::core::ports::RemoteFileVersionRepo;
+    use crate::infra::capabilities::FixedCapabilities;
+    use api_types::remote_file_version::{
+        CreateFileVersionResponse, ListAllVersionsResponse, ListBackedUpFilesResponse,
+        ListBinVersionsResponse, MoveAllVersionsToBinRequest, UpdateFileVersionStatusRequest,
     };
     use async_trait::async_trait;
-    use chrono::DateTime;
-    use chrono::Utc;
     use std::sync::{Arc, Mutex};
 
     // ---------------------------------------------------------------------------
@@ -204,8 +208,15 @@ mod tests {
             &self,
             _user_id: Uuid,
             _request: ListBackedUpFilesRequest,
+            retention_cutoff: Option<DateTime<Utc>>,
         ) -> CoreResult<ListBackedUpFilesResponse> {
-            unimplemented!()
+            *self.captured_cutoff.lock().unwrap() = Some(retention_cutoff);
+            Ok(ListBackedUpFilesResponse {
+                files: vec![],
+                has_more: false,
+                next_cursor: None,
+                total_files: None,
+            })
         }
 
         async fn list_all_versions(
@@ -247,162 +258,13 @@ mod tests {
         }
     }
 
-    struct MockSubscriptionRepo {
-        tier_limits: TierLimits,
-    }
-
-    #[async_trait]
-    impl SubscriptionRepo for MockSubscriptionRepo {
-        async fn get_by_user_id(&self, _user_id: Uuid) -> CoreResult<Option<Subscription>> {
-            Ok(None)
-        }
-
-        async fn get_tier_limits(&self, _tier: SubscriptionTier) -> CoreResult<TierLimits> {
-            Ok(self.tier_limits.clone())
-        }
-
-        async fn get_by_provider_subscription_id(
-            &self,
-            _id: &str,
-        ) -> CoreResult<Option<Subscription>> {
-            unimplemented!()
-        }
-
-        async fn create(
-            &self,
-            _user_id: Uuid,
-            _tier: SubscriptionTier,
-            _status: SubscriptionStatus,
-        ) -> CoreResult<Subscription> {
-            unimplemented!()
-        }
-
-        async fn update_tier_and_status(
-            &self,
-            _id: Uuid,
-            _tier: SubscriptionTier,
-            _status: SubscriptionStatus,
-            _period_start: Option<chrono::DateTime<Utc>>,
-            _period_end: Option<chrono::DateTime<Utc>>,
-            _cancel_at_period_end: bool,
-        ) -> CoreResult<Subscription> {
-            unimplemented!()
-        }
-
-        async fn set_provider_ids(
-            &self,
-            _subscription_id: Uuid,
-            _provider_subscription_id: Option<&str>,
-            _provider_customer_id: &str,
-        ) -> CoreResult<()> {
-            unimplemented!()
-        }
-
-        async fn update_provider_fields(
-            &self,
-            _subscription_id: Uuid,
-            _provider_status: &str,
-            _provider_product_id: Option<&str>,
-            _next_billing_date: Option<chrono::DateTime<Utc>>,
-            _expires_at: Option<chrono::DateTime<Utc>>,
-            _last_webhook_at: Option<chrono::DateTime<Utc>>,
-        ) -> CoreResult<()> {
-            unimplemented!()
-        }
-
-        async fn get_provider_fields(
-            &self,
-            _subscription_id: Uuid,
-        ) -> CoreResult<Option<SubscriptionProviderFields>> {
-            unimplemented!()
-        }
-
-        async fn record_webhook_event(
-            &self,
-            _params: RecordWebhookEventParams<'_>,
-        ) -> CoreResult<bool> {
-            unimplemented!()
-        }
-
-        async fn mark_event_processed(
-            &self,
-            _webhook_id: &str,
-            _error: Option<&str>,
-        ) -> CoreResult<()> {
-            unimplemented!()
-        }
-
-        async fn create_checkout_session_record(
-            &self,
-            _record: CreateCheckoutSessionRecord,
-        ) -> CoreResult<()> {
-            unimplemented!()
-        }
-
-        async fn complete_checkout_session(
-            &self,
-            _provider_checkout_session_id: &str,
-        ) -> CoreResult<()> {
-            unimplemented!()
-        }
-
-        async fn complete_checkout_session_by_id(&self, _checkout_id: Uuid) -> CoreResult<()> {
-            unimplemented!()
-        }
-
-        async fn fail_checkout_session_by_id(&self, _checkout_id: Uuid) -> CoreResult<()> {
-            unimplemented!()
-        }
-
-        async fn get_checkout_session_status(
-            &self,
-            _checkout_id: Uuid,
-            _user_id: Uuid,
-        ) -> CoreResult<Option<String>> {
-            unimplemented!()
-        }
-
-        async fn record_history(
-            &self,
-            _subscription_id: Uuid,
-            _user_id: Uuid,
-            _previous_tier: Option<SubscriptionTier>,
-            _new_tier: SubscriptionTier,
-            _previous_status: Option<SubscriptionStatus>,
-            _new_status: SubscriptionStatus,
-            _reason: api_types::subscription::TierChangeReason,
-            _webhook_id: Option<&str>,
-            _metadata: Option<serde_json::Value>,
-        ) -> CoreResult<()> {
-            unimplemented!()
-        }
-
-        async fn get_history(&self, _user_id: Uuid) -> CoreResult<Vec<SubscriptionHistoryEntry>> {
-            unimplemented!()
-        }
-
-        async fn list_pending_webhook_events(
-            &self,
-            _min_age_secs: i64,
-        ) -> CoreResult<Vec<crate::core::ports::PendingWebhookEvent>> {
-            unimplemented!()
-        }
-
-        async fn apply_subscription_change_atomic(
-            &self,
-            _params: crate::core::ports::SubscriptionChangeParams<'_>,
-        ) -> CoreResult<()> {
-            unimplemented!()
-        }
-    }
-
     // ---------------------------------------------------------------------------
     // Mock env
     // ---------------------------------------------------------------------------
 
     struct MockVersionEnv {
         version_repo: MockRemoteFileVersionRepo,
-        subscription_repo: MockSubscriptionRepo,
+        capabilities: FixedCapabilities,
     }
 
     impl RemoteFileVersionEnv for MockVersionEnv {
@@ -412,56 +274,32 @@ mod tests {
         }
     }
 
-    impl SubscriptionEnv for MockVersionEnv {
-        type Repo = MockSubscriptionRepo;
-        fn subscription_repo(&self) -> &Self::Repo {
-            &self.subscription_repo
+    impl CapabilityEnv for MockVersionEnv {
+        type Capabilities = FixedCapabilities;
+        fn capabilities(&self) -> &Self::Capabilities {
+            &self.capabilities
         }
     }
 
-    // PaymentEnv: tests exercise subscription-limit logic via the DB path,
-    // so billing_enabled() must be true (the default). DisabledPaymentProvider
-    // satisfies the trait bounds and is never actually called here.
-    impl crate::core::subscription::env::PaymentEnv for MockVersionEnv {
-        type Provider = crate::infra::billing::disabled::DisabledPaymentProvider;
-        type Verifier = crate::infra::billing::disabled::DisabledPaymentProvider;
-
-        fn payment_provider(&self) -> &Self::Provider {
-            unimplemented!("not used in remote_file_version tests")
-        }
-        fn payment_webhook_verifier(&self) -> &Self::Verifier {
-            unimplemented!("not used in remote_file_version tests")
-        }
-        fn product_id_for_tier(
-            &self,
-            _: api_types::subscription::SubscriptionTier,
-        ) -> Option<String> {
-            None
-        }
-        fn payment_environment(&self) -> &str {
-            ""
-        }
-        fn return_url_base(&self) -> &str {
-            ""
-        }
-        fn cancel_url_base(&self) -> &str {
-            ""
+    /// Seven days of version history.
+    fn seven_days() -> Capabilities {
+        Capabilities {
+            history_days: Some(7),
+            ..Capabilities::unlimited()
         }
     }
 
-    fn make_env(limits: TierLimits) -> (MockRemoteFileVersionRepo, MockVersionEnv) {
-        make_env_with_repo(MockRemoteFileVersionRepo::new(), limits)
+    fn make_env(caps: Capabilities) -> (MockRemoteFileVersionRepo, MockVersionEnv) {
+        make_env_with_repo(MockRemoteFileVersionRepo::new(), caps)
     }
 
     fn make_env_with_repo(
         repo: MockRemoteFileVersionRepo,
-        limits: TierLimits,
+        caps: Capabilities,
     ) -> (MockRemoteFileVersionRepo, MockVersionEnv) {
         let env = MockVersionEnv {
             version_repo: repo.clone(),
-            subscription_repo: MockSubscriptionRepo {
-                tier_limits: limits,
-            },
+            capabilities: FixedCapabilities::new(caps),
         };
         (repo, env)
     }
@@ -493,46 +331,67 @@ mod tests {
     // ---------------------------------------------------------------------------
 
     #[tokio::test]
-    async fn test_list_all_versions_free_tier_passes_cutoff_timestamp() {
-        // Free tier has metadata_retention_days = Some(7) → cutoff = now - 7 days.
-        let (repo, env) = make_env(SubscriptionTier::Free.limits());
+    async fn test_list_all_versions_with_history_limit_passes_cutoff() {
+        // history_days = 7 → the repo gets a cutoff of about now - 7 days.
+        let (repo, env) = make_env(seven_days());
+        let before = Utc::now();
         let result = list_all_versions(env, Uuid::now_v7(), dummy_list_request()).await;
         assert!(result.is_ok());
-        // Captured value is Some(Some(timestamp)) — presence of a cutoff confirms filter is active.
-        assert!(
-            repo.captured_is_some_some(),
-            "Expected a cutoff timestamp for free tier"
-        );
+        let cutoff = repo.captured().expect("called").expect("cutoff");
+        assert!(((cutoff - (before - Duration::days(7))).num_seconds()).abs() < 5);
     }
 
     #[tokio::test]
-    async fn test_list_all_versions_paid_tier_passes_none() {
-        // Pro tier has metadata_retention_days = None (unlimited) → no filter.
-        let (repo, env) = make_env(SubscriptionTier::Pro.limits());
+    async fn test_list_all_versions_unlimited_passes_none() {
+        // Full history → no filter at all.
+        let (repo, env) = make_env(Capabilities::unlimited());
         let result = list_all_versions(env, Uuid::now_v7(), dummy_list_request()).await;
         assert!(result.is_ok());
-        assert!(
-            repo.captured_is_some_none(),
-            "Expected None cutoff for pro tier"
-        );
+        assert!(repo.captured_is_some_none(), "expected no cutoff");
     }
 
+    /// R5: the file browser (`list_backed_up_files`) must apply the same history
+    /// cutoff as `list_all_versions`, otherwise old versions leak through it.
     #[tokio::test]
-    async fn test_list_all_versions_starter_tier_passes_none() {
-        let (repo, env) = make_env(SubscriptionTier::Starter.limits());
-        let result = list_all_versions(env, Uuid::now_v7(), dummy_list_request()).await;
+    async fn test_list_backed_up_files_applies_history_cutoff() {
+        let (repo, env) = make_env(seven_days());
+        let request = ListBackedUpFilesRequest {
+            backup_config_id: Uuid::now_v7(),
+            cursor: None,
+            limit: 50,
+        };
+        let result = list_backed_up_files(env, Uuid::now_v7(), request).await;
         assert!(result.is_ok());
-        assert!(
-            repo.captured_is_some_none(),
-            "Expected None cutoff for starter tier"
+        assert!(repo.captured_is_some_some(), "expected a cutoff");
+
+        let (repo, env) = make_env(Capabilities::unlimited());
+        let request = ListBackedUpFilesRequest {
+            backup_config_id: Uuid::now_v7(),
+            cursor: None,
+            limit: 50,
+        };
+        list_backed_up_files(env, Uuid::now_v7(), request)
+            .await
+            .expect("ok");
+        assert!(repo.captured_is_some_none(), "expected no cutoff");
+    }
+
+    /// The cutoff is exactly `history_days` before `now`, and absent without a limit.
+    #[test]
+    fn history_cutoff_follows_capability() {
+        let now = Utc::now();
+        assert_eq!(
+            history_cutoff(&seven_days(), now),
+            Some(now - Duration::days(7))
         );
+        assert_eq!(history_cutoff(&Capabilities::unlimited(), now), None);
     }
 
     #[tokio::test]
     async fn test_create_remote_file_version_delegates_to_repo() {
         // The application layer must forward base_version/idempotency_key
         // untouched and hand back exactly what the repo produced.
-        let (repo, env) = make_env(SubscriptionTier::Pro.limits());
+        let (repo, env) = make_env(Capabilities::unlimited());
         let user_id = Uuid::now_v7();
         let request = dummy_create_request();
         let expected_key = request.idempotency_key;
@@ -560,7 +419,7 @@ mod tests {
         let repo = MockRemoteFileVersionRepo::new_with_create_behavior(CreateBehavior::Conflict(
             "idempotency key already used with a different request",
         ));
-        let (_, env) = make_env_with_repo(repo, SubscriptionTier::Pro.limits());
+        let (_, env) = make_env_with_repo(repo, Capabilities::unlimited());
 
         let result = create_remote_file_version(env, Uuid::now_v7(), dummy_create_request()).await;
 
@@ -583,7 +442,7 @@ mod tests {
         let repo = MockRemoteFileVersionRepo::new_with_create_behavior(CreateBehavior::Conflict(
             "stale base_version",
         ));
-        let (_, env) = make_env_with_repo(repo, SubscriptionTier::Pro.limits());
+        let (_, env) = make_env_with_repo(repo, Capabilities::unlimited());
 
         let result = create_remote_file_version(env, Uuid::now_v7(), dummy_create_request()).await;
 

@@ -1,4 +1,5 @@
 pub mod billing;
+pub mod capabilities;
 #[cfg(feature = "billing-dodo")]
 pub mod dodo;
 pub mod psql;

@@ -1,12 +1,14 @@
 use std::error::Error;
 use std::time::SystemTimeError;
 
+use api_types::capabilities::LimitKind;
 use rand::rand_core;
 
 pub mod auth;
 pub mod backup_config;
 pub mod backup_job;
 pub mod blog;
+pub mod capabilities;
 pub mod chunks;
 pub mod dashboard;
 pub mod email_template;
@@ -69,6 +71,17 @@ pub enum CoreError {
         source: Option<Box<dyn Error + Send + Sync>>,
     },
 
+    /// The request would go over one of the account's capabilities. Mapped to
+    /// HTTP 409 with `ApiError::LimitReached`. Not an error in the server's
+    /// own sense: it is an expected refusal and is logged at info level.
+    #[error("Limit reached: {limit:?} (allowed {allowed:?})")]
+    LimitReached {
+        limit: LimitKind,
+        allowed: Option<u32>,
+        message: Option<String>,
+        upgrade_url: Option<String>,
+    },
+
     #[error("Database error: {message}")]
     Database {
         message: String,
@@ -92,6 +105,22 @@ pub enum CoreError {
 }
 
 impl CoreError {
+    /// A refusal for going over `limit`, carrying the server's own wording and
+    /// upgrade page when the deployment has them.
+    pub fn limit_reached(
+        limit: LimitKind,
+        allowed: Option<u32>,
+        message: Option<String>,
+        upgrade_url: Option<String>,
+    ) -> Self {
+        CoreError::LimitReached {
+            limit,
+            allowed,
+            message,
+            upgrade_url,
+        }
+    }
+
     pub fn not_found(message: impl Into<String>) -> Self {
         CoreError::NotFound {
             message: message.into(),

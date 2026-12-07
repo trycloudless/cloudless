@@ -8,7 +8,11 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
-    core::{CoreError, CoreResult, local_device::RETIRED_DEVICE_MESSAGE, ports::BackupConfigRepo},
+    core::{
+        CoreError, CoreResult,
+        local_device::RETIRED_DEVICE_MESSAGE,
+        ports::{BackupConfigRepo, CreateBackupConfigOutcome},
+    },
     infra::psql::{map_ownership_violation, map_sqlx_error},
 };
 
@@ -29,7 +33,8 @@ impl BackupConfigRepo for PgBackupConfigRepo {
         &self,
         user_id: Uuid,
         config: CreateBackupConfigRequest,
-    ) -> CoreResult<CreateBackupConfigResponse> {
+        max_backup_configs: Option<u32>,
+    ) -> CoreResult<CreateBackupConfigOutcome> {
         let id = Uuid::now_v7();
         let cleanup_type_json = serde_json::to_value(&config.cleanup_type).map_err(|e| {
             crate::core::CoreError::internal_with_source("Failed to serialize cleanup_type", e)
@@ -58,6 +63,37 @@ impl BackupConfigRepo for PgBackupConfigRepo {
             return Err(CoreError::conflict(RETIRED_DEVICE_MESSAGE));
         }
 
+        if let Some(max) = max_backup_configs {
+            // One config create per user at a time, so the count can't go stale
+            // before the insert commits. Folders of a replaced computer don't count.
+            let lock_key = format!("backup_config:{user_id}");
+            sqlx::query!(
+                r#"SELECT pg_advisory_xact_lock(hashtextextended($1, 0))"#,
+                lock_key,
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            let count = sqlx::query!(
+                r#"
+                SELECT COUNT(*) AS "count!"
+                FROM backup_config bc
+                JOIN local_devices ld ON ld.id = bc.local_device_id AND ld.user_id = bc.user_id
+                WHERE bc.user_id = $1 AND ld.retired_at IS NULL
+                "#,
+                user_id
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?
+            .count;
+            if count >= i64::from(max) {
+                tx.rollback().await.map_err(map_sqlx_error)?;
+                return Ok(CreateBackupConfigOutcome::LimitReached);
+            }
+        }
+
         let row = sqlx::query!(
             r#"
             INSERT INTO backup_config (id, user_id, storage_id, local_device_id, encrypted_source_dir, source_dir_nonce, source_dir_blind_index, display_name, cleanup_type, encrypted_exclusion_config, exclusion_config_nonce)
@@ -82,7 +118,9 @@ impl BackupConfigRepo for PgBackupConfigRepo {
 
         tx.commit().await.map_err(map_sqlx_error)?;
 
-        Ok(CreateBackupConfigResponse { id: row.id })
+        Ok(CreateBackupConfigOutcome::Created(
+            CreateBackupConfigResponse { id: row.id },
+        ))
     }
 
     async fn get_by_id(&self, user_id: Uuid, id: Uuid) -> CoreResult<BackupConfig> {
@@ -394,21 +432,5 @@ impl BackupConfigRepo for PgBackupConfigRepo {
         .map_err(map_sqlx_error)?;
 
         Ok(UpdateExclusionConfigResponse { id })
-    }
-
-    async fn count_for_user(&self, user_id: Uuid) -> CoreResult<u32> {
-        let row = sqlx::query!(
-            r#"
-            SELECT COUNT(*)::int AS count
-            FROM backup_config bc
-            JOIN local_devices ld ON ld.id = bc.local_device_id AND ld.user_id = bc.user_id
-            WHERE bc.user_id = $1 AND ld.retired_at IS NULL
-            "#,
-            user_id
-        )
-        .fetch_one(&self.pool)
-        .await
-        .map_err(map_sqlx_error)?;
-        Ok(row.count.unwrap_or(0) as u32)
     }
 }

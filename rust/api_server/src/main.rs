@@ -1,8 +1,8 @@
 /// Self-hosted binary entrypoint.
 ///
-/// Runs the API server with billing disabled — all users receive Pro-equivalent
-/// limits at no cost. The private `cloudless_hosting_app` binary mirrors this
-/// file but wires `BillingAdapter::Dodo` (built with the `billing-dodo` feature).
+/// Runs the API server with billing disabled. Account capabilities come from
+/// `LIMITS_MODE` (unlimited by default). The private hosting binary mirrors this
+/// file but wires its own capability provider and payment adapter.
 use api_server::{
     MIGRATOR,
     app_env::{AppEnv, BillingProductIds},
@@ -80,11 +80,17 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(Box::new(adaptor))
     };
 
-    // Self-hosted: billing is disabled by default.
-    // Set BILLING_MODE=enforce to enable tier-limit enforcement without a payment provider
-    // (useful for integration tests and CI). The private cloudless_hosting binary uses
-    // BillingAdapter::Dodo instead.
-    let billing_enforcement_enabled = config.billing_mode == "enforce";
+    // What accounts may do: unlimited by default (self-hosted), or the same fixed
+    // limits for everyone with LIMITS_MODE=fixed + LIMIT_* (tests and CI). An
+    // invalid combination stops the server rather than running without limits.
+    let capabilities = match config.capabilities() {
+        Ok(capabilities) => capabilities,
+        Err(e) => {
+            tracing::error!(error = %e, "Invalid limits configuration");
+            std::process::exit(1);
+        }
+    };
+    tracing::info!(?capabilities, "Account capabilities configured");
     let app_env = AppEnv {
         user_repo: PgUserRepo::new(pg_pool.clone()),
         auth_repo: PgAuthRepo::new(pg_pool.clone()),
@@ -112,7 +118,7 @@ async fn main() -> anyhow::Result<()> {
         jwt_service: JwtService::new(config.jwt_secret, config.jwt_access_ttl_secs),
         email_sending_enabled: config.email_provider != "log",
         billing: BillingAdapter::Disabled(DisabledPaymentProvider),
-        billing_enforcement_enabled,
+        capabilities,
         billing_product_ids: BillingProductIds::default(),
         payment_environment: String::new(),
         return_url_base: String::new(),

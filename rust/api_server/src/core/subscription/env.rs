@@ -32,12 +32,4 @@ pub trait PaymentEnv {
 
     /// Base URL for the billing cancel page.
     fn cancel_url_base(&self) -> &str;
-
-    /// Returns true when billing is active (hosted deployment with a configured provider).
-    ///
-    /// Self-hosted instances return false — entitlements are treated as unlimited.
-    /// Defaults to true so existing impls are unaffected until `AppEnv` overrides.
-    fn billing_enabled(&self) -> bool {
-        true
-    }
 }

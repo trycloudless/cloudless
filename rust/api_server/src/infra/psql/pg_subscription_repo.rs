@@ -1,6 +1,5 @@
 use api_types::subscription::{
     Subscription, SubscriptionHistoryEntry, SubscriptionStatus, SubscriptionTier, TierChangeReason,
-    TierLimits,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -499,34 +498,6 @@ impl SubscriptionRepo for PgSubscriptionRepo {
                 })
             })
             .collect()
-    }
-
-    async fn get_tier_limits(&self, tier: SubscriptionTier) -> CoreResult<TierLimits> {
-        let row = sqlx::query(
-            r#"
-            SELECT max_devices, max_backup_configs, auto_backup_enabled, metadata_retention_days
-            FROM tier_limits
-            WHERE tier = $1::subscription_tier
-            "#,
-        )
-        .bind(tier.to_string())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx_error)?;
-
-        match row {
-            Some(r) => Ok(TierLimits {
-                max_devices: r.get::<Option<i32>, _>("max_devices").map(|v| v as u32),
-                max_backup_configs: r
-                    .get::<Option<i32>, _>("max_backup_configs")
-                    .map(|v| v as u32),
-                auto_backup_enabled: r.get("auto_backup_enabled"),
-                metadata_retention_days: r
-                    .get::<Option<i32>, _>("metadata_retention_days")
-                    .map(|v| v as u32),
-            }),
-            None => Ok(tier.limits()),
-        }
     }
 
     async fn apply_subscription_change_atomic(

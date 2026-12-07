@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::{
     core::{
         CoreError, CoreResult,
-        ports::{LocalDeviceRepo, ReplaceDeviceOutcome},
+        ports::{CreateDeviceOutcome, LocalDeviceRepo, ReplaceDeviceOutcome},
     },
     infra::psql::map_sqlx_error,
 };
@@ -72,6 +72,12 @@ impl DeviceRow {
     }
 }
 
+/// Key of the per-user advisory lock that serialises device registrations and
+/// replacements. (The `replace_device:` prefix predates registrations using it.)
+fn device_lock_key(user_id: Uuid) -> String {
+    format!("replace_device:{user_id}")
+}
+
 /// Postgres SQLSTATE for unique_violation.
 const UNIQUE_VIOLATION: &str = "23505";
 
@@ -95,7 +101,38 @@ impl LocalDeviceRepo for PgLocalDeviceRepo {
         &self,
         user_id: Uuid,
         local_device: CreateLocalDeviceRequest,
-    ) -> CoreResult<CreateLocalDeviceResponse> {
+        max_devices: Option<u32>,
+    ) -> CoreResult<CreateDeviceOutcome> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+
+        // Same per-user lock as `replace`: registrations and replacements of one
+        // user run one at a time, so the count below can't go stale before the
+        // insert commits.
+        let lock_key = device_lock_key(user_id);
+        sqlx::query!(
+            r#"SELECT pg_advisory_xact_lock(hashtextextended($1, 0))"#,
+            lock_key,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+
+        if let Some(max) = max_devices {
+            // Retired (replaced) devices don't count towards the limit.
+            let active = sqlx::query!(
+                r#"SELECT COUNT(*) AS "count!" FROM local_devices WHERE user_id = $1 AND retired_at IS NULL"#,
+                user_id
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?
+            .count;
+            if active >= i64::from(max) {
+                tx.rollback().await.map_err(map_sqlx_error)?;
+                return Ok(CreateDeviceOutcome::LimitReached);
+            }
+        }
+
         let id = Uuid::now_v7();
         let row = sqlx::query!(
             r#"
@@ -109,17 +146,19 @@ impl LocalDeviceRepo for PgLocalDeviceRepo {
             local_device.display_name,
             local_device.platform
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
 
-        Ok(CreateLocalDeviceResponse {
+        tx.commit().await.map_err(map_sqlx_error)?;
+
+        Ok(CreateDeviceOutcome::Created(CreateLocalDeviceResponse {
             id: row.id,
             physical_device_id: row.physical_device_id,
             display_name: row.display_name,
             platform: row.platform,
             created_at: row.created_at,
-        })
+        }))
     }
 
     async fn get_by_physical_id(
@@ -227,17 +266,6 @@ impl LocalDeviceRepo for PgLocalDeviceRepo {
         Ok(ListAllDevicesResponse { devices })
     }
 
-    async fn count_for_user(&self, user_id: Uuid) -> CoreResult<u32> {
-        let row = sqlx::query!(
-            r#"SELECT COUNT(*)::int AS count FROM local_devices WHERE user_id = $1 AND retired_at IS NULL"#,
-            user_id
-        )
-        .fetch_one(&self.pool)
-        .await
-        .map_err(map_sqlx_error)?;
-        Ok(row.count.unwrap_or(0) as u32)
-    }
-
     async fn find_matching_device(
         &self,
         user_id: Uuid,
@@ -298,7 +326,7 @@ impl LocalDeviceRepo for PgLocalDeviceRepo {
 
         // Serialise all replaces of one user, so two concurrent replaces can't both
         // pass the cooldown check or both claim this machine.
-        let lock_key = format!("replace_device:{user_id}");
+        let lock_key = device_lock_key(user_id);
         sqlx::query!(
             r#"SELECT pg_advisory_xact_lock(hashtextextended($1, 0))"#,
             lock_key,

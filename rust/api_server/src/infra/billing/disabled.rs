@@ -15,8 +15,7 @@ use crate::core::{
 /// No-op billing adapter used in self-hosted deployments where billing is disabled.
 ///
 /// Every method returns a descriptive error — these methods should not be reachable
-/// because the self-hosted binary never mounts billing or checkout routes, and
-/// `get_subscription` short-circuits to Pro limits before calling the provider.
+/// because the self-hosted binary never mounts billing or checkout routes.
 #[derive(Clone)]
 pub struct DisabledPaymentProvider;
 

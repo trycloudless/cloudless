@@ -1,11 +1,8 @@
 use crate::core::{
-    CoreError, CoreResult,
+    CoreResult,
     backup_config::env::BackupConfigEnv,
-    ports::BackupConfigRepo,
-    subscription::{
-        application as sub_app,
-        env::{PaymentEnv, SubscriptionEnv},
-    },
+    capabilities::{application::limit_reached, env::CapabilityEnv},
+    ports::{BackupConfigRepo, CreateBackupConfigOutcome, capabilities::CapabilityProvider},
 };
 use api_types::{
     backup_config::{
@@ -15,25 +12,32 @@ use api_types::{
         ToggleBackupConfigResponse, UpdateCleanupTypeRequest, UpdateCleanupTypeResponse,
         UpdateExclusionConfigRequest, UpdateExclusionConfigResponse,
     },
-    subscription::TierUsage,
+    capabilities::LimitKind,
 };
 use uuid::Uuid;
 
-pub async fn create<E: BackupConfigEnv + SubscriptionEnv + PaymentEnv>(
+/// Creates a backup config (a folder to back up), honouring the account's
+/// `max_backup_configs` capability. The repo checks the limit and inserts
+/// atomically; over the limit the caller gets `LimitReached { MaxBackupConfigs }`
+/// (HTTP 409). Folders of a replaced computer don't count.
+pub async fn create<E: BackupConfigEnv + CapabilityEnv>(
     env: E,
     user_id: Uuid,
     payload: CreateBackupConfigRequest,
 ) -> CoreResult<CreateBackupConfigResponse> {
-    let limits = sub_app::get_subscription(&env, user_id).await?.limits;
-    let count = env.backup_config_repo().count_for_user(user_id).await?;
-    // 409 with a message (not a bare 403) so every client can show the reason
-    // (DEV-1, decision D4). Folders of a replaced computer don't count.
-    if !TierUsage::new(limits, 0, count).can_add_config() {
-        return Err(CoreError::conflict(
-            "backup config limit reached for your current plan",
-        ));
+    let ent = env.capabilities().resolve(user_id).await?;
+    match env
+        .backup_config_repo()
+        .create(user_id, payload, ent.capabilities.max_backup_configs)
+        .await?
+    {
+        CreateBackupConfigOutcome::Created(created) => Ok(created),
+        CreateBackupConfigOutcome::LimitReached => Err(limit_reached(
+            env.capabilities(),
+            &ent,
+            LimitKind::MaxBackupConfigs,
+        )),
     }
-    env.backup_config_repo().create(user_id, payload).await
 }
 
 pub async fn get_by_id<E: BackupConfigEnv>(
@@ -112,21 +116,16 @@ pub async fn update_exclusion_config<E: BackupConfigEnv>(
 
 #[cfg(test)]
 mod tests {
+    //! Folder creation against a mock repo; limits come from `FixedCapabilities`.
+
     use super::*;
-    use crate::core::ports::{
-        BackupConfigRepo, CreateCheckoutSessionRecord, RecordWebhookEventParams,
-        SubscriptionProviderFields, SubscriptionRepo,
-    };
-    use crate::core::subscription::env::SubscriptionEnv;
+    use crate::core::CoreError;
+    use crate::infra::capabilities::FixedCapabilities;
     use api_types::{
         backup_config::{BackupConfig, BackupConfigWithRemoteStorage, CleanupType},
-        subscription::{
-            Subscription, SubscriptionHistoryEntry, SubscriptionStatus, SubscriptionTier,
-            TierLimits,
-        },
+        capabilities::Capabilities,
     };
     use async_trait::async_trait;
-    use chrono::Utc;
 
     // ---------------------------------------------------------------------------
     // Mock repos
@@ -143,13 +142,20 @@ mod tests {
             &self,
             _user_id: Uuid,
             _config: CreateBackupConfigRequest,
-        ) -> CoreResult<CreateBackupConfigResponse> {
+            max_backup_configs: Option<u32>,
+        ) -> CoreResult<CreateBackupConfigOutcome> {
             if self.fail_ownership {
                 return Err(CoreError::forbidden(
                     "one or more referenced resources do not belong to this account",
                 ));
             }
-            Ok(CreateBackupConfigResponse { id: Uuid::now_v7() })
+            // Mirrors the real count-then-insert against `config_count`.
+            if max_backup_configs.is_some_and(|max| self.config_count >= max) {
+                return Ok(CreateBackupConfigOutcome::LimitReached);
+            }
+            Ok(CreateBackupConfigOutcome::Created(
+                CreateBackupConfigResponse { id: Uuid::now_v7() },
+            ))
         }
 
         async fn get_by_id(&self, _user_id: Uuid, _id: Uuid) -> CoreResult<BackupConfig> {
@@ -207,159 +213,6 @@ mod tests {
         ) -> CoreResult<UpdateExclusionConfigResponse> {
             unimplemented!()
         }
-
-        async fn count_for_user(&self, _user_id: Uuid) -> CoreResult<u32> {
-            Ok(self.config_count)
-        }
-    }
-
-    struct MockSubscriptionRepo {
-        tier_limits: TierLimits,
-    }
-
-    #[async_trait]
-    impl SubscriptionRepo for MockSubscriptionRepo {
-        async fn get_by_user_id(&self, _user_id: Uuid) -> CoreResult<Option<Subscription>> {
-            Ok(None)
-        }
-
-        async fn get_tier_limits(&self, _tier: SubscriptionTier) -> CoreResult<TierLimits> {
-            Ok(self.tier_limits.clone())
-        }
-
-        async fn get_by_provider_subscription_id(
-            &self,
-            _id: &str,
-        ) -> CoreResult<Option<Subscription>> {
-            unimplemented!()
-        }
-
-        async fn create(
-            &self,
-            _user_id: Uuid,
-            _tier: SubscriptionTier,
-            _status: SubscriptionStatus,
-        ) -> CoreResult<Subscription> {
-            unimplemented!()
-        }
-
-        async fn update_tier_and_status(
-            &self,
-            _id: Uuid,
-            _tier: SubscriptionTier,
-            _status: SubscriptionStatus,
-            _period_start: Option<chrono::DateTime<Utc>>,
-            _period_end: Option<chrono::DateTime<Utc>>,
-            _cancel_at_period_end: bool,
-        ) -> CoreResult<Subscription> {
-            unimplemented!()
-        }
-
-        async fn set_provider_ids(
-            &self,
-            _subscription_id: Uuid,
-            _provider_subscription_id: Option<&str>,
-            _provider_customer_id: &str,
-        ) -> CoreResult<()> {
-            unimplemented!()
-        }
-
-        async fn update_provider_fields(
-            &self,
-            _subscription_id: Uuid,
-            _provider_status: &str,
-            _provider_product_id: Option<&str>,
-            _next_billing_date: Option<chrono::DateTime<Utc>>,
-            _expires_at: Option<chrono::DateTime<Utc>>,
-            _last_webhook_at: Option<chrono::DateTime<Utc>>,
-        ) -> CoreResult<()> {
-            unimplemented!()
-        }
-
-        async fn get_provider_fields(
-            &self,
-            _subscription_id: Uuid,
-        ) -> CoreResult<Option<SubscriptionProviderFields>> {
-            unimplemented!()
-        }
-
-        async fn record_webhook_event(
-            &self,
-            _params: RecordWebhookEventParams<'_>,
-        ) -> CoreResult<bool> {
-            unimplemented!()
-        }
-
-        async fn mark_event_processed(
-            &self,
-            _webhook_id: &str,
-            _error: Option<&str>,
-        ) -> CoreResult<()> {
-            unimplemented!()
-        }
-
-        async fn create_checkout_session_record(
-            &self,
-            _record: CreateCheckoutSessionRecord,
-        ) -> CoreResult<()> {
-            unimplemented!()
-        }
-
-        async fn complete_checkout_session(
-            &self,
-            _provider_checkout_session_id: &str,
-        ) -> CoreResult<()> {
-            unimplemented!()
-        }
-
-        async fn complete_checkout_session_by_id(&self, _checkout_id: Uuid) -> CoreResult<()> {
-            unimplemented!()
-        }
-
-        async fn fail_checkout_session_by_id(&self, _checkout_id: Uuid) -> CoreResult<()> {
-            unimplemented!()
-        }
-
-        async fn get_checkout_session_status(
-            &self,
-            _checkout_id: Uuid,
-            _user_id: Uuid,
-        ) -> CoreResult<Option<String>> {
-            unimplemented!()
-        }
-
-        async fn record_history(
-            &self,
-            _subscription_id: Uuid,
-            _user_id: Uuid,
-            _previous_tier: Option<SubscriptionTier>,
-            _new_tier: SubscriptionTier,
-            _previous_status: Option<SubscriptionStatus>,
-            _new_status: SubscriptionStatus,
-            _reason: api_types::subscription::TierChangeReason,
-            _webhook_id: Option<&str>,
-            _metadata: Option<serde_json::Value>,
-        ) -> CoreResult<()> {
-            unimplemented!()
-        }
-
-        async fn get_history(&self, _user_id: Uuid) -> CoreResult<Vec<SubscriptionHistoryEntry>> {
-            unimplemented!()
-        }
-
-        async fn list_pending_webhook_events(
-            &self,
-            _min_age_secs: i64,
-        ) -> CoreResult<Vec<crate::core::ports::PendingWebhookEvent>> {
-            unimplemented!()
-        }
-
-        async fn apply_subscription_change_atomic(
-            &self,
-            _params: crate::core::ports::SubscriptionChangeParams<'_>,
-        ) -> CoreResult<()> {
-            unimplemented!()
-        }
     }
 
     // ---------------------------------------------------------------------------
@@ -368,7 +221,7 @@ mod tests {
 
     struct MockConfigEnv {
         config_repo: MockBackupConfigRepo,
-        subscription_repo: MockSubscriptionRepo,
+        capabilities: FixedCapabilities,
     }
 
     impl BackupConfigEnv for MockConfigEnv {
@@ -378,73 +231,35 @@ mod tests {
         }
     }
 
-    impl SubscriptionEnv for MockConfigEnv {
-        type Repo = MockSubscriptionRepo;
-        fn subscription_repo(&self) -> &Self::Repo {
-            &self.subscription_repo
+    impl CapabilityEnv for MockConfigEnv {
+        type Capabilities = FixedCapabilities;
+        fn capabilities(&self) -> &Self::Capabilities {
+            &self.capabilities
         }
     }
 
-    // PaymentEnv: tests exercise subscription-limit logic via the DB path,
-    // so billing_enabled() must be true (the default). DisabledPaymentProvider
-    // satisfies the trait bounds and is never actually called here.
-    impl crate::core::subscription::env::PaymentEnv for MockConfigEnv {
-        type Provider = crate::infra::billing::disabled::DisabledPaymentProvider;
-        type Verifier = crate::infra::billing::disabled::DisabledPaymentProvider;
-
-        fn payment_provider(&self) -> &Self::Provider {
-            unimplemented!("not used in backup_config tests")
-        }
-        fn payment_webhook_verifier(&self) -> &Self::Verifier {
-            unimplemented!("not used in backup_config tests")
-        }
-        fn product_id_for_tier(
-            &self,
-            _: api_types::subscription::SubscriptionTier,
-        ) -> Option<String> {
-            None
-        }
-        fn payment_environment(&self) -> &str {
-            ""
-        }
-        fn return_url_base(&self) -> &str {
-            ""
-        }
-        fn cancel_url_base(&self) -> &str {
-            ""
+    /// One folder allowed.
+    fn one_folder() -> Capabilities {
+        Capabilities {
+            max_backup_configs: Some(1),
+            ..Capabilities::unlimited()
         }
     }
 
-    fn free_limits() -> TierLimits {
-        SubscriptionTier::Free.limits()
-    }
-
-    fn unlimited_limits() -> TierLimits {
-        SubscriptionTier::Pro.limits()
-    }
-
-    fn make_env(config_count: u32, limits: TierLimits) -> MockConfigEnv {
+    fn make_env(config_count: u32, caps: Capabilities) -> MockConfigEnv {
         MockConfigEnv {
             config_repo: MockBackupConfigRepo {
                 config_count,
                 fail_ownership: false,
             },
-            subscription_repo: MockSubscriptionRepo {
-                tier_limits: limits,
-            },
+            capabilities: FixedCapabilities::new(caps),
         }
     }
 
-    fn make_env_with_ownership_violation(config_count: u32, limits: TierLimits) -> MockConfigEnv {
-        MockConfigEnv {
-            config_repo: MockBackupConfigRepo {
-                config_count,
-                fail_ownership: true,
-            },
-            subscription_repo: MockSubscriptionRepo {
-                tier_limits: limits,
-            },
-        }
+    fn make_env_with_ownership_violation(config_count: u32, caps: Capabilities) -> MockConfigEnv {
+        let mut env = make_env(config_count, caps);
+        env.config_repo.fail_ownership = true;
+        env
     }
 
     fn dummy_create_request() -> CreateBackupConfigRequest {
@@ -467,33 +282,33 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_config_under_limit() {
-        // Free tier allows 1 config; 0 currently registered → should succeed.
-        let env = make_env(0, free_limits());
+        // One folder allowed, none yet → created.
+        let env = make_env(0, one_folder());
         let result = create(env, Uuid::now_v7(), dummy_create_request()).await;
         assert!(result.is_ok());
     }
 
     #[tokio::test]
-    async fn test_create_config_at_limit_is_rejected() {
-        // Free tier allows 1 config; 1 already registered → should be rejected.
-        // It is a 409 Conflict carrying the reason (DEV-1, D4), not a bare 403, so
-        // every client can tell the user *why* the folder can't be added.
-        let env = make_env(1, free_limits());
+    async fn test_create_config_at_limit_is_limit_reached() {
+        // One folder allowed, one already → LimitReached(MaxBackupConfigs, 1), a
+        // 409 the app shows with the server's message (never a plan name).
+        let env = make_env(1, one_folder());
         let err = create(env, Uuid::now_v7(), dummy_create_request())
             .await
             .unwrap_err();
         match err {
-            CoreError::Conflict { message, .. } => {
-                assert!(message.contains("backup config limit"), "got: {message}")
+            CoreError::LimitReached { limit, allowed, .. } => {
+                assert_eq!(limit, LimitKind::MaxBackupConfigs);
+                assert_eq!(allowed, Some(1));
             }
-            other => panic!("expected Conflict, got {other:?}"),
+            other => panic!("expected LimitReached, got {other:?}"),
         }
     }
 
     #[tokio::test]
-    async fn test_create_config_pro_tier_no_limit() {
-        // Pro tier has no config limit; many configs registered → should succeed.
-        let env = make_env(100, unlimited_limits());
+    async fn test_create_config_unlimited() {
+        // No folder limit; many configs already → still created.
+        let env = make_env(100, Capabilities::unlimited());
         let result = create(env, Uuid::now_v7(), dummy_create_request()).await;
         assert!(result.is_ok());
     }
@@ -503,7 +318,7 @@ mod tests {
         // The repo maps a `*_owned_by_user` FK violation (storage_id or local_device_id
         // belonging to another user) to CoreError::Forbidden. The application layer must
         // propagate that error unchanged, not mask it as a generic/internal failure.
-        let env = make_env_with_ownership_violation(0, free_limits());
+        let env = make_env_with_ownership_violation(0, one_folder());
         let err = create(env, Uuid::now_v7(), dummy_create_request())
             .await
             .unwrap_err();

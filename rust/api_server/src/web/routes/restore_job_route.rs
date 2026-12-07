@@ -1,3 +1,4 @@
+use crate::core::ports::capabilities::CapabilityProvider;
 use crate::{
     app_env::AppEnv,
     core::restore_job::application,
@@ -17,22 +18,22 @@ use axum::{
     routing::{get, post},
 };
 
-pub fn create_router() -> Router<AppEnv> {
+pub fn create_router<C: CapabilityProvider>() -> Router<AppEnv<C>> {
     Router::new()
-        .route("/create", post(create_job))
-        .route("/file/create", post(create_job_file))
-        .route("/file/complete", post(complete_job_file))
-        .route("/complete", post(complete_job))
-        .route("/list", post(list_jobs))
-        .route("/detail", post(get_job_detail))
-        .route("/latest", get(get_latest_job))
-        .route("/resumable", post(get_resumable_job))
-        .route("/abandon_stale", post(abandon_stale_jobs))
-        .route("/resume", post(resume_job))
+        .route("/create", post(create_job::<C>))
+        .route("/file/create", post(create_job_file::<C>))
+        .route("/file/complete", post(complete_job_file::<C>))
+        .route("/complete", post(complete_job::<C>))
+        .route("/list", post(list_jobs::<C>))
+        .route("/detail", post(get_job_detail::<C>))
+        .route("/latest", get(get_latest_job::<C>))
+        .route("/resumable", post(get_resumable_job::<C>))
+        .route("/abandon_stale", post(abandon_stale_jobs::<C>))
+        .route("/resume", post(resume_job::<C>))
 }
 
-async fn create_job(
-    State(env): State<AppEnv>,
+async fn create_job<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<CreateRestoreJobRequest>,
 ) -> WebAppResult<Json<CreateRestoreJobResponse>> {
@@ -40,8 +41,8 @@ async fn create_job(
     Ok(Json(response))
 }
 
-async fn create_job_file(
-    State(env): State<AppEnv>,
+async fn create_job_file<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<CreateRestoreJobFileRequest>,
 ) -> WebAppResult<Json<CreateRestoreJobFileResponse>> {
@@ -49,8 +50,8 @@ async fn create_job_file(
     Ok(Json(response))
 }
 
-async fn complete_job_file(
-    State(env): State<AppEnv>,
+async fn complete_job_file<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<CompleteRestoreJobFileRequest>,
 ) -> WebAppResult<Json<()>> {
@@ -58,8 +59,8 @@ async fn complete_job_file(
     Ok(Json(()))
 }
 
-async fn complete_job(
-    State(env): State<AppEnv>,
+async fn complete_job<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<CompleteRestoreJobRequest>,
 ) -> WebAppResult<Json<()>> {
@@ -67,8 +68,8 @@ async fn complete_job(
     Ok(Json(()))
 }
 
-async fn list_jobs(
-    State(env): State<AppEnv>,
+async fn list_jobs<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<ListRestoreJobsRequest>,
 ) -> WebAppResult<Json<ListRestoreJobsResponse>> {
@@ -76,8 +77,8 @@ async fn list_jobs(
     Ok(Json(response))
 }
 
-async fn get_job_detail(
-    State(env): State<AppEnv>,
+async fn get_job_detail<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<GetRestoreJobDetailRequest>,
 ) -> WebAppResult<Json<GetRestoreJobDetailResponse>> {
@@ -85,16 +86,16 @@ async fn get_job_detail(
     Ok(Json(response))
 }
 
-async fn get_latest_job(
-    State(env): State<AppEnv>,
+async fn get_latest_job<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
 ) -> WebAppResult<Json<GetLatestRestoreJobResponse>> {
     let response = application::get_latest_job(env, ctx.user_id).await?;
     Ok(Json(response))
 }
 
-async fn get_resumable_job(
-    State(env): State<AppEnv>,
+async fn get_resumable_job<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<GetResumableRestoreJobRequest>,
 ) -> WebAppResult<Json<GetResumableRestoreJobResponse>> {
@@ -102,8 +103,8 @@ async fn get_resumable_job(
     Ok(Json(response))
 }
 
-async fn abandon_stale_jobs(
-    State(env): State<AppEnv>,
+async fn abandon_stale_jobs<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<AbandonStaleRestoreJobsRequest>,
 ) -> WebAppResult<Json<AbandonStaleRestoreJobsResponse>> {
@@ -111,8 +112,8 @@ async fn abandon_stale_jobs(
     Ok(Json(response))
 }
 
-async fn resume_job(
-    State(env): State<AppEnv>,
+async fn resume_job<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<ResumeRestoreJobRequest>,
 ) -> WebAppResult<Json<ResumeRestoreJobResponse>> {

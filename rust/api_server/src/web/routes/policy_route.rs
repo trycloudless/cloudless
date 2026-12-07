@@ -1,3 +1,4 @@
+use crate::core::ports::capabilities::CapabilityProvider;
 use crate::{
     app_env::AppEnv,
     core::policy::application,
@@ -12,48 +13,51 @@ use axum::{
 use uuid::Uuid;
 
 /// Public routes — no authentication required.
-pub fn public_router() -> Router<AppEnv> {
-    Router::new().route("/public/{slug}", get(get_public_policy_handler))
+pub fn public_router<C: CapabilityProvider>() -> Router<AppEnv<C>> {
+    Router::new().route("/public/{slug}", get(get_public_policy_handler::<C>))
 }
 
 /// Routes that require authentication but not admin role.
-pub fn authenticated_router() -> Router<AppEnv> {
+pub fn authenticated_router<C: CapabilityProvider>() -> Router<AppEnv<C>> {
     Router::new()
-        .route("/pending", get(get_pending_policies_handler))
-        .route("/checkout-policy", get(get_checkout_policy_handler))
-        .route("/accept", post(accept_policy_handler))
-        .route("/skip", post(skip_policy_handler))
-        .route("/version/{id}", get(get_version_handler))
+        .route("/pending", get(get_pending_policies_handler::<C>))
+        .route("/checkout-policy", get(get_checkout_policy_handler::<C>))
+        .route("/accept", post(accept_policy_handler::<C>))
+        .route("/skip", post(skip_policy_handler::<C>))
+        .route("/version/{id}", get(get_version_handler::<C>))
 }
 
 /// Routes that require admin role (behind jwt_auth middleware).
-pub fn admin_router() -> Router<AppEnv> {
+pub fn admin_router<C: CapabilityProvider>() -> Router<AppEnv<C>> {
     Router::new()
-        .route("/", get(list_policies_handler).post(create_policy_handler))
-        .route("/{id}", put(update_policy_handler))
-        .route("/{id}/versions", get(list_versions_handler))
-        .route("/version", post(create_version_handler))
-        .route("/version/{id}", put(update_version_handler))
-        .route("/version/{id}/publish", post(publish_version_handler))
+        .route(
+            "/",
+            get(list_policies_handler::<C>).post(create_policy_handler::<C>),
+        )
+        .route("/{id}", put(update_policy_handler::<C>))
+        .route("/{id}/versions", get(list_versions_handler::<C>))
+        .route("/version", post(create_version_handler::<C>))
+        .route("/version/{id}", put(update_version_handler::<C>))
+        .route("/version/{id}/publish", post(publish_version_handler::<C>))
 }
 
-async fn list_policies_handler(
-    State(env): State<AppEnv>,
+async fn list_policies_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
 ) -> WebAppResult<Json<ListPoliciesResponse>> {
     let response = application::list_policies(&env).await?;
     Ok(Json(response))
 }
 
-async fn create_policy_handler(
-    State(env): State<AppEnv>,
+async fn create_policy_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Json(req): Json<CreatePolicyRequest>,
 ) -> WebAppResult<Json<CreatePolicyResponse>> {
     let response = application::create_policy(&env, req).await?;
     Ok(Json(response))
 }
 
-async fn update_policy_handler(
-    State(env): State<AppEnv>,
+async fn update_policy_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Path(id): Path<Uuid>,
     Json(mut req): Json<UpdatePolicyRequest>,
 ) -> WebAppResult<Json<PolicyResponse>> {
@@ -62,24 +66,24 @@ async fn update_policy_handler(
     Ok(Json(response))
 }
 
-async fn list_versions_handler(
-    State(env): State<AppEnv>,
+async fn list_versions_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Path(id): Path<Uuid>,
 ) -> WebAppResult<Json<ListPolicyVersionsResponse>> {
     let response = application::list_versions(&env, id).await?;
     Ok(Json(response))
 }
 
-async fn create_version_handler(
-    State(env): State<AppEnv>,
+async fn create_version_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Json(req): Json<CreatePolicyVersionRequest>,
 ) -> WebAppResult<Json<CreatePolicyVersionResponse>> {
     let response = application::create_version(&env, req).await?;
     Ok(Json(response))
 }
 
-async fn update_version_handler(
-    State(env): State<AppEnv>,
+async fn update_version_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Path(id): Path<Uuid>,
     Json(mut req): Json<UpdatePolicyVersionRequest>,
 ) -> WebAppResult<Json<PolicyVersionResponse>> {
@@ -88,8 +92,8 @@ async fn update_version_handler(
     Ok(Json(response))
 }
 
-async fn publish_version_handler(
-    State(env): State<AppEnv>,
+async fn publish_version_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Path(id): Path<Uuid>,
 ) -> WebAppResult<Json<PolicyVersionResponse>> {
     let req = PublishPolicyVersionRequest { id };
@@ -97,32 +101,32 @@ async fn publish_version_handler(
     Ok(Json(response))
 }
 
-async fn get_version_handler(
-    State(env): State<AppEnv>,
+async fn get_version_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Path(id): Path<Uuid>,
 ) -> WebAppResult<Json<PolicyVersionResponse>> {
     let response = application::get_version(&env, id).await?;
     Ok(Json(response))
 }
 
-async fn get_pending_policies_handler(
-    State(env): State<AppEnv>,
+async fn get_pending_policies_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
 ) -> WebAppResult<Json<GetPendingPoliciesResponse>> {
     let response = application::get_pending_policies(&env, ctx.user_id).await?;
     Ok(Json(response))
 }
 
-async fn get_checkout_policy_handler(
-    State(env): State<AppEnv>,
+async fn get_checkout_policy_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
 ) -> WebAppResult<Json<GetCheckoutPolicyResponse>> {
     let response = application::get_checkout_policy(&env, ctx.user_id).await?;
     Ok(Json(response))
 }
 
-async fn accept_policy_handler(
-    State(env): State<AppEnv>,
+async fn accept_policy_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
     Json(req): Json<AcceptPolicyRequest>,
 ) -> WebAppResult<Json<AcceptPolicyResponse>> {
@@ -130,8 +134,8 @@ async fn accept_policy_handler(
     Ok(Json(response))
 }
 
-async fn skip_policy_handler(
-    State(env): State<AppEnv>,
+async fn skip_policy_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
     Json(req): Json<SkipPolicyRequest>,
 ) -> WebAppResult<Json<SkipPolicyResponse>> {
@@ -139,8 +143,8 @@ async fn skip_policy_handler(
     Ok(Json(response))
 }
 
-async fn get_public_policy_handler(
-    State(env): State<AppEnv>,
+async fn get_public_policy_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Path(slug): Path<String>,
 ) -> WebAppResult<Json<PublicPolicyResponse>> {
     let snake = slug.replace('-', "_");

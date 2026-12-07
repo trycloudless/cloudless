@@ -1,4 +1,5 @@
 use crate::app_env::AppEnv;
+use crate::core::ports::capabilities::CapabilityProvider;
 use crate::web::routes::middlewares::jwt_auth;
 use axum::http::{
     Method,
@@ -8,6 +9,7 @@ use axum::middleware::from_fn_with_state;
 use axum::{Router, routing::get};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
+pub mod account_route;
 pub mod auth_route;
 pub mod backup_config_route;
 pub mod backup_job_route;
@@ -61,8 +63,11 @@ pub struct RouterOptions {
     pub extra_cors_origins: Vec<String>,
 }
 
-pub fn create_router(env: AppEnv, opts: RouterOptions) -> Router {
-    let mut api_routes = Router::<AppEnv>::new()
+/// Builds the full HTTP router for `env`. Generic over the capability
+/// provider so a hosted deployment can plug in its own.
+pub fn create_router<C: CapabilityProvider>(env: AppEnv<C>, opts: RouterOptions) -> Router {
+    let mut api_routes = Router::<AppEnv<C>>::new()
+        .nest("/account", account_route::create_router())
         .nest("/file_version", file_version_route::create_router())
         .nest("/hash", hash_route::create_router())
         .nest("/user", user_route::create_router())
@@ -95,9 +100,9 @@ pub fn create_router(env: AppEnv, opts: RouterOptions) -> Router {
 
     let api_routes = api_routes
         .with_state(env.clone())
-        .layer(from_fn_with_state(env.clone(), jwt_auth));
+        .layer(from_fn_with_state(env.clone(), jwt_auth::<C>));
 
-    let mut root = Router::<AppEnv>::new()
+    let mut root = Router::<AppEnv<C>>::new()
         .route("/health", get(health_check))
         .nest("/auth", auth_route::create_router())
         .nest("/blog", blog_route::public_router())
