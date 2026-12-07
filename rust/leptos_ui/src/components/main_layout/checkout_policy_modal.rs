@@ -245,11 +245,12 @@ mod tests {
     /// (the checkout page owns prices, D9.7).
     #[test]
     fn heading_names_the_plan_without_a_price() {
+        // `starter` is sold as Plus and `lifetime` as Plus Lifetime (PRICE-1).
+        assert_eq!(upgrade_heading(SubscriptionTier::Starter), "Upgrade to Plus");
         assert_eq!(
-            upgrade_heading(SubscriptionTier::Starter),
-            "Upgrade to Starter"
+            upgrade_heading(SubscriptionTier::Lifetime),
+            "Upgrade to Plus Lifetime"
         );
-        assert_eq!(upgrade_heading(SubscriptionTier::Pro), "Upgrade to Pro");
         let heading = upgrade_heading(SubscriptionTier::Starter);
         assert!(!heading.contains('$') && !heading.contains('€'));
     }

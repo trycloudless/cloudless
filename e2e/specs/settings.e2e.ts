@@ -263,10 +263,11 @@ describe("Settings", () => {
         async () => {
           const b = await $("body").getText();
           return (
+            // Plan names shown to users: "Plus" also matches "Plus Lifetime";
+            // "Pro" is no longer sold but existing Pro accounts still show it.
             b.includes("Free") ||
-            b.includes("Starter") ||
-            b.includes("Pro") ||
-            b.includes("Lifetime")
+            b.includes("Plus") ||
+            b.includes("Pro")
           );
         },
         { timeout: 10000, timeoutMsg: "Subscription tier did not load" }

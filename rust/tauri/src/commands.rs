@@ -2721,7 +2721,7 @@ pub async fn enable_auto_backup(
     let sub = state.env.subscription_api().get_subscription().await?;
     if !sub.limits.auto_backup_enabled {
         return Err(TauriError::from(
-            "Scheduled backups require a paid subscription. Upgrade to Starter or higher.",
+            "Scheduled backups are available on Plus and Plus Lifetime.",
         ));
     }
 

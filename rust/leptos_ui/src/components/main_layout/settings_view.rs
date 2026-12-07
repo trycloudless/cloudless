@@ -449,6 +449,31 @@ fn is_error_banner(msg: &str) -> bool {
         || msg.starts_with("Payment timed out")
 }
 
+/// Banner when `open_checkout` fails. A Conflict is the server explaining why
+/// checkout can't start (for example "Plus isn't on sale yet."), so it is shown
+/// on its own as an info banner; anything else is a real failure.
+fn checkout_failed_banner(e: &TauriClientError) -> String {
+    match e {
+        TauriClientError::Conflict { message } => message.clone(),
+        other => format!("Failed to open checkout: {}", other.user_message()),
+    }
+}
+
+/// The plan offered from a limit reached in the app, if any. Only Free has
+/// limits a paid plan lifts (Plus: scheduled backups, unlimited backup
+/// configurations); Plus, Plus Lifetime and Pro have nothing to upgrade to
+/// here, so no upgrade is offered. An unknown plan offers nothing either
+/// (UX-PAY-02).
+fn upgrade_offer(current: Option<SubscriptionTier>) -> Option<SubscriptionTier> {
+    match current {
+        Some(SubscriptionTier::Free) => Some(SubscriptionTier::Starter),
+        _ => None,
+    }
+}
+
+/// Note under the scheduled-backups switch when the plan doesn't include them.
+const SCHEDULED_BACKUPS_PLAN_NOTE: &str = "Available on Plus and Plus Lifetime. ";
+
 // ── Auto-Backup Section ────────────────────────────────────────────
 
 /// Loads whether the plan includes auto-backup. On failure the plan is
@@ -663,7 +688,7 @@ fn AutoBackupSection() -> impl IntoView {
                                 })}
                                 {(gate == PlanGate::UpgradeRequired).then(|| view! {
                                     <p class="text-xs text-text-secondary mt-0.5">
-                                        "Available on Starter and above. "
+                                        {SCHEDULED_BACKUPS_PLAN_NOTE}
                                         <button
                                             class="text-primary-light hover:underline bg-transparent border-0 p-0 cursor-pointer text-xs"
                                             disabled=move || checkout_polling.get()
@@ -798,7 +823,7 @@ fn AutoBackupSection() -> impl IntoView {
                                         });
                                     }
                                     Err(e) => {
-                                        set_checkout_banner.set(Some(format!("Failed to open checkout: {}", e.user_message())));
+                                        set_checkout_banner.set(Some(checkout_failed_banner(&e)));
                                     }
                                 }
                             });
@@ -874,10 +899,8 @@ fn BackupConfigsSection() -> impl IntoView {
     });
     // An unknown plan never blocks adding a config; the server still enforces limits.
     let can_add_config = Signal::derive(move || config_gate.get() != PlanGate::UpgradeRequired);
-    let upgrade_tier = Signal::derive(move || match current_tier.get() {
-        Some(SubscriptionTier::Free) | None => SubscriptionTier::Starter,
-        Some(_) => SubscriptionTier::Pro,
-    });
+    // What "Upgrade" offers when the config limit is reached; None = nothing.
+    let upgrade_tier = Signal::derive(move || upgrade_offer(current_tier.get()));
     let (checkout_polling, set_checkout_polling) = signal(false);
     let (checkout_banner, set_checkout_banner) = signal(Option::<String>::None);
     let (show_checkout_modal, set_show_checkout_modal) = signal(false);
@@ -1412,7 +1435,7 @@ fn BackupConfigsSection() -> impl IntoView {
                             "+ Add Config"
                         </button>
                     }.into_any()
-                } else {
+                } else if upgrade_tier.get().is_some() {
                     view! {
                         <span class="text-xs text-text-secondary">
                             "Plan limit reached — "
@@ -1424,6 +1447,11 @@ fn BackupConfigsSection() -> impl IntoView {
                                 "Upgrade"
                             </button>
                         </span>
+                    }.into_any()
+                } else {
+                    // A paid plan at its limit: nothing to upgrade to from here.
+                    view! {
+                        <span class="text-xs text-text-secondary">"Plan limit reached"</span>
                     }.into_any()
                 }}
             </div>
@@ -2486,8 +2514,8 @@ fn BackupConfigsSection() -> impl IntoView {
                 if !show_checkout_modal.get() {
                     return None;
                 }
-                let tier = upgrade_tier.get();
-                // The Upgrade button only appears once the plan is known.
+                // The Upgrade button only appears when there is a plan to offer.
+                let tier = upgrade_tier.get()?;
                 let starting_tier = current_tier.get()?;
                 Some(view! {
                     <CheckoutPolicyModal
@@ -2511,7 +2539,7 @@ fn BackupConfigsSection() -> impl IntoView {
                                             });
                                         }
                                         Err(e) => {
-                                            set_checkout_banner.set(Some(format!("Failed to open checkout: {}", e.user_message())));
+                                            set_checkout_banner.set(Some(checkout_failed_banner(&e)));
                                         }
                                     }
                                 });
@@ -5397,5 +5425,55 @@ mod settings_tabs_tests {
         );
         assert_eq!(settings_tab_id("system"), "settings-tab-system");
         assert_ne!(settings_tab_id("system"), SETTINGS_TABPANEL_ID);
+    }
+}
+
+#[cfg(test)]
+mod plan_offer_tests {
+    use super::*;
+
+    /// Only Free is offered an upgrade (to Plus). Pro is never offered, and a
+    /// Plus, Plus Lifetime or Pro account (or an unknown plan) is offered nothing.
+    #[test]
+    fn only_free_is_offered_plus() {
+        assert_eq!(
+            upgrade_offer(Some(SubscriptionTier::Free)),
+            Some(SubscriptionTier::Starter)
+        );
+        assert_eq!(upgrade_offer(Some(SubscriptionTier::Starter)), None);
+        assert_eq!(upgrade_offer(Some(SubscriptionTier::Lifetime)), None);
+        assert_eq!(upgrade_offer(Some(SubscriptionTier::Pro)), None);
+        assert_eq!(upgrade_offer(None), None);
+    }
+
+    /// "Plus isn't on sale yet." from the server is shown as it is, as an info
+    /// banner, not as "Failed to open checkout: ..." in red.
+    #[test]
+    fn not_on_sale_conflict_is_shown_plainly() {
+        let banner = checkout_failed_banner(&TauriClientError::Conflict {
+            message: "Plus isn't on sale yet.".to_string(),
+        });
+        assert_eq!(banner, "Plus isn't on sale yet.");
+        assert!(!is_error_banner(&banner));
+    }
+
+    /// Other failures keep the "Failed to open checkout" prefix and the error
+    /// styling, and never show raw internal text.
+    #[test]
+    fn other_checkout_failures_stay_errors() {
+        let banner = checkout_failed_banner(&TauriClientError::Internal {
+            message: "reqwest error: connection reset".to_string(),
+        });
+        assert!(banner.starts_with("Failed to open checkout: "));
+        assert!(!banner.contains("reqwest"));
+        assert!(is_error_banner(&banner));
+    }
+
+    /// The scheduled-backups note names the current paid plans, never Starter or Pro.
+    #[test]
+    fn scheduled_backups_note_names_current_plans() {
+        assert!(SCHEDULED_BACKUPS_PLAN_NOTE.contains("Plus"));
+        assert!(!SCHEDULED_BACKUPS_PLAN_NOTE.contains("Starter"));
+        assert!(!SCHEDULED_BACKUPS_PLAN_NOTE.contains("Pro"));
     }
 }
