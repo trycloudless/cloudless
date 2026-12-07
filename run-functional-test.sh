@@ -279,7 +279,12 @@ start_api_server() {
     FRONTEND_BASE_URL="$E2E_API_BASE_URL" \
     EMAIL_PROVIDER="log" \
     SES_ENABLED="false" \
-    BILLING_MODE="enforce" \
+    LIMITS_MODE="fixed" \
+    LIMIT_MAX_DEVICES=1 \
+    LIMIT_MAX_BACKUP_CONFIGS=1 \
+    LIMIT_SCHEDULED_BACKUPS=false \
+    LIMIT_HISTORY_DAYS=7 \
+    LIMIT_REPLACE_COOLDOWN_DAYS=30 \
     RUST_LOG="api_server=debug,tower_http=info" \
     cargo run -p api_server --manifest-path "$RUST_DIR/Cargo.toml" \
         > "$LOG_DIR/api-server.log" 2>&1 &

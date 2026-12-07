@@ -82,7 +82,14 @@ jobs:
       PORT: "9099"
       HOST: "0.0.0.0"
       API_BASE_URL: "http://localhost:9099"
-      BILLING_MODE: "enforce"
+      # Fixed limits (one computer, one folder, no scheduled backups, 7 days of
+      # history, 30-day replace cooldown) so the limit tests run against a real server.
+      LIMITS_MODE: "fixed"
+      LIMIT_MAX_DEVICES: "1"
+      LIMIT_MAX_BACKUP_CONFIGS: "1"
+      LIMIT_SCHEDULED_BACKUPS: "false"
+      LIMIT_HISTORY_DAYS: "7"
+      LIMIT_REPLACE_COOLDOWN_DAYS: "30"
       TEST_S3_ACCESS_KEY: ${{ secrets.TEST_S3_ACCESS_KEY }}
       TEST_S3_SECRET: ${{ secrets.TEST_S3_SECRET }}
       TEST_S3_REGION: ${{ vars.TEST_S3_REGION }}
@@ -224,28 +231,32 @@ jobs:
           TOKEN_EXPIRY_API_BASE_URL: "http://localhost:9098"
         run: RUST_LOG=error cargo test -p cloudless_core --test e2e_backup_restore -- --ignored e2e_token_expiry --nocapture
 
-      # A third API server with billing disabled. The concurrent-jobs test creates
-      # two backup configs for one free user, which the main (enforce) server
-      # rejects by design (see e2e_tier_gate_enforcement).
-      - name: Start billing-disabled API server
-        id: billing_disabled_server
+      # A third API server without limits. The concurrent-jobs test creates
+      # two backup configs for one user, which the main (fixed-limit) server
+      # rejects by design (see e2e_capability_limits_enforcement). The job-level
+      # LIMIT_* values are unset because the server refuses LIMIT_* outside
+      # LIMITS_MODE=fixed.
+      - name: Start unlimited API server
+        id: unlimited_server
         if: ${{ !cancelled() && steps.migrate.outcome == 'success' && steps.build.outcome == 'success' }}
         working-directory: rust
         run: |
-          PORT=9097 API_BASE_URL=http://localhost:9097 BILLING_MODE=disabled \
+          env -u LIMIT_MAX_DEVICES -u LIMIT_MAX_BACKUP_CONFIGS -u LIMIT_SCHEDULED_BACKUPS \
+            -u LIMIT_HISTORY_DAYS -u LIMIT_REPLACE_COOLDOWN_DAYS \
+            PORT=9097 API_BASE_URL=http://localhost:9097 LIMITS_MODE=unlimited \
             cargo run -p api_server &
           for i in $(seq 1 30); do
             if curl -sf http://localhost:9097/health > /dev/null 2>&1; then
-              echo "Billing-disabled API server is ready (took ${i}s)"
+              echo "Unlimited API server is ready (took ${i}s)"
               exit 0
             fi
             sleep 1
           done
-          echo "Billing-disabled API server failed to start within 30s"
+          echo "Unlimited API server failed to start within 30s"
           exit 1
 
       - name: Run concurrent-jobs integration test
-        if: ${{ !cancelled() && steps.billing_disabled_server.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.unlimited_server.outcome == 'success' }}
         working-directory: rust
         env:
           CONCURRENT_API_BASE_URL: "http://localhost:9097"

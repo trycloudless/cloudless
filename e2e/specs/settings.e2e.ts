@@ -85,6 +85,17 @@ describe("Settings", () => {
       );
     });
 
+    it("should explain that scheduled backups are not included, without a plan name", async () => {
+      // LIMIT_SCHEDULED_BACKUPS=false on the e2e server: the switch is replaced
+      // by the generic limit note, and no upgrade button since the server sends
+      // no upgrade URL.
+      const note = await $('[data-testid="auto-backup-limit-note"]');
+      await note.waitForExist({ timeout: 10000, timeoutMsg: "Auto-backup limit note not found" });
+      const text = await note.getText();
+      expect(text.toLowerCase()).not.toContain("free");
+      expect(await $('[data-testid="limit-upgrade"]').isExisting()).toBe(false);
+    });
+
     it("should display backup config section", async () => {
       await browser.waitUntil(
         async () =>
@@ -258,19 +269,16 @@ describe("Settings", () => {
       );
     });
 
-    it("should show the subscription tier", async () => {
-      await browser.waitUntil(
-        async () => {
-          const b = await $("body").getText();
-          return (
-            b.includes("Free") ||
-            b.includes("Starter") ||
-            b.includes("Pro") ||
-            b.includes("Lifetime")
-          );
-        },
-        { timeout: 10000, timeoutMsg: "Subscription tier did not load" }
-      );
+    it("should not show a plan row when the server sends no plan", async () => {
+      // The e2e server runs with LIMITS_MODE=fixed and no plan display, so the
+      // app must not invent a plan name, price or upgrade button.
+      await browser.pause(1000);
+      const b = await $("body").getText();
+      for (const word of ["Free", "Starter", "Lifetime", "Pro plan"]) {
+        expect(b.includes(word)).toBe(false);
+      }
+      expect(await $('[data-testid="plan-upgrade"]').isExisting()).toBe(false);
+      expect(await $('[data-testid="plan-manage"]').isExisting()).toBe(false);
     });
   });
 

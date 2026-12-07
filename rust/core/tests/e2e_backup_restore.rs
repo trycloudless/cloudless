@@ -2077,22 +2077,23 @@ async fn test_backup_resumption() {
     println!("Backup resumption test PASSED ✓");
 }
 
-// ─── Tier Gate Integration Test ──────────────────────────────────────────────
+// ─── Capability Limits Integration Test ─────────────────────────────────────
 
-/// Verifies that the server enforces subscription tier limits end-to-end.
+/// Verifies that the server enforces the configured capability limits end to end.
 ///
-/// All new users are free-tier (max 1 device, max 1 backup config). This test
+/// The main test server runs with `LIMITS_MODE=fixed`, `LIMIT_MAX_DEVICES=1` and
+/// `LIMIT_MAX_BACKUP_CONFIGS=1` (see `unit-integration-tests.yml`). This test
 /// checks that:
-/// - Registering a second device returns a `Conflict` error (HTTP 409) carrying the
-///   "device limit reached" message (it was a message-less 403 before DEV-1).
+/// - Registering a second device returns `LimitReached` (HTTP 409, code
+///   `limit_reached`) for `max_devices`, with a plan-free message.
 /// - Re-registering the same device by physical_id succeeds (bypasses the limit).
-/// - Creating a second backup config returns `Conflict` (HTTP 409) with the
-///   "backup config limit reached" message.
+/// - Creating a second backup config returns `LimitReached` for `max_backup_configs`.
 ///
 /// Requires a running API server at `API_BASE_URL` (defaults to localhost:9099).
 /// Does NOT require S3 credentials.
 #[tokio::test]
-async fn e2e_tier_gate_enforcement() {
+async fn e2e_capability_limits_enforcement() {
+    use api_types::capabilities::LimitKind;
     use cloudless_core::model::app_error::AppError;
 
     tracing_subscriber::fmt()
@@ -2166,10 +2167,14 @@ async fn e2e_tier_gate_enforcement() {
         },
     )
     .await
-    .expect_err("Second device registration should be rejected at free tier");
+    .expect_err("Second device registration should be rejected at the device limit");
     assert!(
-        matches!(&device_2_err, AppError::Conflict { message, .. } if message.contains("device limit reached")),
-        "Expected Conflict (409) with the device-limit message, got: {device_2_err:?}"
+        matches!(
+            &device_2_err,
+            AppError::LimitReached { limit: LimitKind::MaxDevices, message, .. }
+                if message.contains("computer") && !message.to_lowercase().contains("free")
+        ),
+        "Expected LimitReached(max_devices) with a plan-free message, got: {device_2_err:?}"
     );
     println!("  Second device correctly rejected: {device_2_err}");
 
@@ -2241,30 +2246,188 @@ async fn e2e_tier_gate_enforcement() {
     .expect("Failed to encrypt backup config request");
     let config_2_err = config_app::create_backup_config(&env, config_request_2)
         .await
-        .expect_err("Second backup config should be rejected at free tier");
+        .expect_err("Second backup config should be rejected at the folder limit");
     assert!(
-        matches!(&config_2_err, AppError::Conflict { message, .. } if message.contains("backup config limit reached")),
-        "Expected Conflict (409) with the config-limit message, got: {config_2_err:?}"
+        matches!(
+            &config_2_err,
+            AppError::LimitReached {
+                limit: LimitKind::MaxBackupConfigs,
+                ..
+            }
+        ),
+        "Expected LimitReached(max_backup_configs), got: {config_2_err:?}"
     );
     println!("  Second backup config correctly rejected: {config_2_err}");
 
     println!("Tier gate enforcement test PASSED ✓");
 }
 
+// ─── Capability limits under concurrency ──────────────────────────────────────
+
+/// The device and folder limits must hold when requests race.
+///
+/// The server checks the count and inserts inside one transaction behind a
+/// per-user advisory lock (`replace_device:{user}` / `backup_config:{user}`).
+/// Without that lock, several parallel requests could all see "0 used" and all
+/// insert, leaving the account above its limit. This fires several requests at
+/// once against the fixed-limit test server (`LIMIT_MAX_DEVICES=1`,
+/// `LIMIT_MAX_BACKUP_CONFIGS=1`) and checks that exactly one wins and every
+/// other one gets `LimitReached` for the right limit (never a 500).
+///
+/// Requires a running API server at `API_BASE_URL` with those limits.
+/// Does NOT require S3 credentials.
+#[tokio::test]
+async fn e2e_capability_limits_hold_under_concurrency() {
+    use api_types::capabilities::LimitKind;
+    use cloudless_core::model::app_error::AppError;
+
+    const PARALLEL: usize = 6;
+    let test_password = "limits-race-test-password!";
+    let unique_email = format!("limits-race-{}@cloudless.test", Uuid::now_v7());
+
+    let index_dir = TempDir::new().expect("Failed to create temp index dir");
+    let local_index = SqliteLocalIndex::open(&index_dir.path().join(".cloudless_index.db"))
+        .await
+        .expect("SQLite index creation failed");
+    let env = AppEnv::new(api_base_url(), local_index);
+
+    user_app::create_user(
+        &env,
+        UserCreateRequest {
+            name: "Limits Race Test".to_string(),
+            email: unique_email.clone(),
+            password: test_password.to_string(),
+        },
+    )
+    .await
+    .expect("User creation failed");
+    user_app::login(
+        &env,
+        LoginRequest {
+            email: unique_email,
+            password: test_password.to_string(),
+        },
+    )
+    .await
+    .expect("Login failed");
+    let dek = Dek::generate().expect("DEK generation failed");
+    user_app::update_dek(&env, dek.clone(), test_password, DekKeyType::Password)
+        .await
+        .expect("DEK storage failed");
+    let derived_keys = DerivedKeys::derive(&dek).expect("DerivedKeys derivation failed");
+
+    // ── Race 1: PARALLEL different computers register at the same moment ─────
+    let device_results = futures::future::join_all((0..PARALLEL).map(|i| {
+        config_app::get_or_create_local_device(
+            &env,
+            GetOrCreateLocalDeviceRequest {
+                physical_device_id: format!("race-device-{i}-{}", Uuid::now_v7()),
+                display_name: Some(format!("Race device {i}")),
+                platform: "test".to_string(),
+            },
+        )
+    }))
+    .await;
+
+    let created: Vec<_> = device_results
+        .iter()
+        .filter_map(|r| r.as_ref().ok())
+        .collect();
+    assert_eq!(
+        created.len(),
+        1,
+        "exactly one parallel registration may win, got: {device_results:?}"
+    );
+    for r in device_results.iter().filter(|r| r.is_err()) {
+        assert!(
+            matches!(
+                r,
+                Err(AppError::LimitReached {
+                    limit: LimitKind::MaxDevices,
+                    ..
+                })
+            ),
+            "losers must get LimitReached(max_devices), got: {r:?}"
+        );
+    }
+    let device_id = created[0].id;
+
+    // ── Race 2: PARALLEL folders created on that computer at the same moment ─
+    let encryptor = AesGcmEncryptor::new(&dek).expect("Failed to create encryptor");
+    let storage = config_app::register_remote_storage(
+        &env,
+        CreateRemoteStorageRequest {
+            name: "Limits Race Storage".to_string(),
+            storage_type: RemoteStorageType::Aws,
+            config: encryptor
+                .encrypt(b"dummy-storage-config")
+                .expect("Failed to encrypt dummy config")
+                .into(),
+        },
+    )
+    .await
+    .expect("Storage registration failed");
+
+    let source_dirs: Vec<TempDir> = (0..PARALLEL)
+        .map(|_| TempDir::new().expect("Failed to create temp source dir"))
+        .collect();
+    let requests: Vec<_> = source_dirs
+        .iter()
+        .enumerate()
+        .map(|(i, dir)| {
+            encrypt_create_config_request(
+                &dir.path().to_string_lossy(),
+                storage.id,
+                format!("Race config {i}"),
+                device_id,
+                Default::default(),
+                &BackupExclusionConfig::default(),
+                &derived_keys,
+            )
+            .expect("Failed to encrypt backup config request")
+        })
+        .collect();
+    let config_results = futures::future::join_all(
+        requests
+            .into_iter()
+            .map(|req| config_app::create_backup_config(&env, req)),
+    )
+    .await;
+
+    let config_wins = config_results.iter().filter(|r| r.is_ok()).count();
+    assert_eq!(
+        config_wins, 1,
+        "exactly one parallel folder may win, got: {config_results:?}"
+    );
+    for r in config_results.iter().filter(|r| r.is_err()) {
+        assert!(
+            matches!(
+                r,
+                Err(AppError::LimitReached {
+                    limit: LimitKind::MaxBackupConfigs,
+                    ..
+                })
+            ),
+            "losers must get LimitReached(max_backup_configs), got: {r:?}"
+        );
+    }
+}
+
 // ─── Replacement computer (DEV-1) ─────────────────────────────────────────────
 
-/// A free user moves to a new computer: the new one replaces the old one, restores
+/// A user at the one-computer limit moves to a new computer: the new one replaces the old one, restores
 /// its files and backs up on its own, while the old one becomes read-only history.
 ///
-/// Free tier allows one device and one folder, so before DEV-1 the new computer
-/// could neither register nor back up anything. This walks the whole flow against a
+/// The test server allows one device and one folder (`LIMITS_MODE=fixed`), so
+/// without replacement the new computer could neither register nor back up anything. This walks the whole flow against a
 /// real API server, with two `AppEnv`s (two "machines", each with its own local
 /// index) logged in as the same user. Local filesystem storage, so no S3 needed.
 ///
 /// Checks, in order:
 /// 1. Old registers, backs up a folder.
-/// 2. New is refused by `get_or_create` with a 409 that names the device limit.
-/// 3. New replaces Old; replaying the same request returns the same answer.
+/// 2. New is refused by `get_or_create` with `LimitReached(max_devices)`.
+/// 3. New replaces Old; replaying the same request returns the same answer; a
+///    second replace inside the cooldown is refused with `LimitReached(replace_cooldown)`.
 /// 4. `list_all` shows Old retired, replaced by New.
 /// 5. New restores Old's folder byte-for-byte (restore across devices = read only).
 /// 6. Old is refused every write with 409: a backup run (job create), a new folder,
@@ -2272,9 +2435,10 @@ async fn e2e_tier_gate_enforcement() {
 /// 7. New creates its own folder (Old's no longer counts towards the 1-folder limit).
 /// 8. Old's versions are all still there, and GC collects nothing.
 #[tokio::test]
-async fn e2e_replace_device_free_tier_restore() {
+async fn e2e_replace_device_with_limits_restore() {
     use api_types::{
         backup_config::ToggleBackupConfigRequest,
+        capabilities::LimitKind,
         error::ApiError,
         local_device::ReplaceLocalDeviceRequest,
         remote_file_version::{CreateFileVersionRequest, FileVersionStatus},
@@ -2291,7 +2455,7 @@ async fn e2e_replace_device_free_tier_restore() {
     // 409 came from the retired-device guard, not some other conflict.
     const RETIRED: &str = "This computer was replaced by another computer";
 
-    // ── Two machines, one free user ──────────────────────────────────────────
+    // ── Two machines, one user at the device limit ──────────────────────────────────────────
     let old_index_dir = TempDir::new().expect("old index dir");
     let new_index_dir = TempDir::new().expect("new index dir");
     let env_old = AppEnv::new(
@@ -2381,7 +2545,7 @@ async fn e2e_replace_device_free_tier_restore() {
     )
     .await;
 
-    // ── 2. New can't register: free plan is full ─────────────────────────────
+    // ── 2. New can't register: the device limit is reached ───────────────────
     let new_physical_id = format!("replace-new-{}", Uuid::now_v7());
     let refused = config_app::get_or_create_local_device(
         &env_new,
@@ -2392,10 +2556,16 @@ async fn e2e_replace_device_free_tier_restore() {
         },
     )
     .await
-    .expect_err("a second device must be refused on the free plan");
+    .expect_err("a second device must be refused at the device limit");
     assert!(
-        matches!(&refused, AppError::Conflict { message, .. } if message.contains("device limit reached")),
-        "Expected 409 with the device-limit message, got: {refused:?}"
+        matches!(
+            &refused,
+            AppError::LimitReached {
+                limit: LimitKind::MaxDevices,
+                ..
+            }
+        ),
+        "Expected LimitReached(max_devices), got: {refused:?}"
     );
 
     // ── 3. New replaces Old (and a retry replays the same answer) ────────────
@@ -2407,7 +2577,7 @@ async fn e2e_replace_device_free_tier_restore() {
     };
     let replaced = config_app::replace_local_device(&env_new, replace_request.clone())
         .await
-        .expect("replace should succeed on the free plan");
+        .expect("replace should succeed at the device limit");
     assert_eq!(replaced.replaced_device_id, old_device.id);
     assert_ne!(
         replaced.device.id, old_device.id,
@@ -2424,6 +2594,28 @@ async fn e2e_replace_device_free_tier_restore() {
     assert_eq!(replay.replaced_device_id, old_device.id);
     assert_eq!(replay.replaced_at, replaced.replaced_at);
     assert!(!replay.device.was_created, "a replay creates nothing");
+
+    // A different replace right after is inside the cooldown
+    // (`LIMIT_REPLACE_COOLDOWN_DAYS=30` on the test server): refused, nothing changes.
+    let too_soon = config_app::replace_local_device(
+        &env_new,
+        ReplaceLocalDeviceRequest {
+            replaced_device_id: new_device_id,
+            physical_device_id: format!("replace-third-{}", Uuid::now_v7()),
+            display_name: Some("Third Computer".to_string()),
+            platform: "test".to_string(),
+        },
+    )
+    .await
+    .expect_err("a second replace inside the cooldown must be refused");
+    assert!(
+        matches!(
+            &too_soon,
+            AppError::LimitReached { limit: LimitKind::ReplaceCooldown, message, .. }
+                if !message.to_lowercase().contains("free")
+        ),
+        "Expected LimitReached(replace_cooldown), got: {too_soon:?}"
+    );
 
     // ── 4. list_all: Old is retired, replaced by New ─────────────────────────
     let devices = config_app::list_all_devices(&env_new)
@@ -3865,13 +4057,13 @@ fn assert_restore_completed(
     );
 }
 
-/// Default API server for the concurrent-jobs test (billing disabled).
+/// Default API server for the concurrent-jobs test (`LIMITS_MODE=unlimited`).
 const CONCURRENT_DEFAULT_API: &str = "http://localhost:9097";
 
 /// The `e2e_concurrent*` tests need their own server, started with
-/// `BILLING_MODE=disabled`, because they create two backup configs (or two devices)
-/// for a free user.
-/// The main server keeps billing enforced for `e2e_tier_gate_enforcement`.
+/// `LIMITS_MODE=unlimited`, because they create two backup configs (or two devices)
+/// for one user.
+/// The main server keeps the fixed limits for `e2e_capability_limits_enforcement`.
 /// Read from `CONCURRENT_API_BASE_URL`, default `localhost:9097`.
 fn concurrent_api_base_url() -> url::Url {
     let base = std::env::var("CONCURRENT_API_BASE_URL")
@@ -3896,16 +4088,16 @@ fn concurrent_api_base_url() -> url::Url {
 /// Phase 3 repeats the race with fresh chunks, so a race that loses only some of
 /// the time gets a second chance to show up.
 ///
-/// Needs two backup configs for one fresh user, which the free tier does not allow
-/// when billing is enforced. So it runs against its own server with billing off:
+/// Needs two backup configs for one fresh user, which the fixed test limits do not allow
+/// So it runs against its own server with `LIMITS_MODE=unlimited`:
 ///
 /// ```text
-/// BILLING_MODE=disabled PORT=9097 cargo run -p api_server
+/// LIMITS_MODE=unlimited PORT=9097 cargo run -p api_server
 /// CONCURRENT_API_BASE_URL=http://localhost:9097 \
 ///   cargo test -p cloudless_core --test e2e_backup_restore -- --ignored e2e_concurrent
 /// ```
 #[tokio::test]
-#[ignore = "needs an API server with BILLING_MODE=disabled; see doc comment"]
+#[ignore = "needs an API server with LIMITS_MODE=unlimited; see doc comment"]
 async fn e2e_concurrent_backup_jobs_share_storage_then_restore_both() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -4093,13 +4285,13 @@ async fn e2e_concurrent_backup_jobs_share_storage_then_restore_both() {
 /// | 3 | B cleans up | B's job failed |
 /// | 4 | A asks to clean up another user's device | 404 NotFound; that user's running job untouched |
 ///
-/// Needs two devices for one fresh user, which the free tier does not allow when
-/// billing is enforced, so it runs against the billing-disabled server like
+/// Needs two devices for one fresh user, which the fixed test limits do not allow when
+/// set, so it runs against the `LIMITS_MODE=unlimited` server like
 /// `e2e_concurrent_backup_jobs_share_storage_then_restore_both` (same `e2e_concurrent`
 /// filter, see that test's doc comment). No S3 needed: storage is a local folder,
 /// and no file is uploaded.
 #[tokio::test]
-#[ignore = "needs an API server with BILLING_MODE=disabled; see doc comment"]
+#[ignore = "needs an API server with LIMITS_MODE=unlimited; see doc comment"]
 async fn e2e_concurrent_devices_stale_backup_cleanup_is_per_device() {
     use api_types::{
         backup_job::{
@@ -4327,8 +4519,8 @@ async fn e2e_concurrent_devices_stale_backup_cleanup_is_per_device() {
 /// Backup job writes check ownership: each write is refused for another user's job
 /// (or config, or job file) and still works for the owner.
 ///
-/// Two users, each with one device and one backup config (the free tier allows
-/// that, so this runs against the default `BILLING_MODE=enforce` server). The owner
+/// Two users, each with one device and one backup config (the fixed test limits allow
+/// that, so this runs against the default `LIMITS_MODE=fixed` server). The owner
 /// starts a job and adds one file to it; the other user then tries every backup job
 /// write on those ids.
 ///
@@ -4555,8 +4747,8 @@ async fn e2e_backup_job_writes_check_ownership() {
 /// point at the caller's own file version. The owner's restores keep working,
 /// including a single file at an older version.
 ///
-/// Two users, one device and one backup config each (free tier, so this runs
-/// against the default `BILLING_MODE=enforce` server). The owner backs up a folder
+/// Two users, one device and one backup config each (within the fixed test limits, so this runs
+/// against the default `LIMITS_MODE=fixed` server). The owner backs up a folder
 /// twice, so `a.txt` has versions 1 and 2. The other user has no backups.
 ///
 /// | Step | Who | What | Expected |
@@ -4568,7 +4760,7 @@ async fn e2e_backup_job_writes_check_ownership() {
 ///
 /// Restoring another device's backups is covered by
 /// `e2e_concurrent_devices_restore_other_device_backup` (two active devices) and
-/// `e2e_replace_device_free_tier_restore` (a replaced, retired computer).
+/// `e2e_replace_device_with_limits_restore` (a replaced, retired computer).
 /// No S3 needed: storage is a local folder.
 #[tokio::test]
 async fn e2e_restore_job_writes_check_ownership() {
@@ -4762,11 +4954,11 @@ async fn e2e_restore_job_writes_check_ownership() {
 /// job writes check that the backup config and file versions are the caller's
 /// (they are: same user, different device). Byte-for-byte check of every file.
 ///
-/// Needs two devices for one fresh user, so it runs against the billing-disabled
+/// Needs two devices for one fresh user, so it runs against the `LIMITS_MODE=unlimited`
 /// server like the other `e2e_concurrent` tests (see
 /// `e2e_concurrent_backup_jobs_share_storage_then_restore_both`). No S3 needed.
 #[tokio::test]
-#[ignore = "needs an API server with BILLING_MODE=disabled; see doc comment"]
+#[ignore = "needs an API server with LIMITS_MODE=unlimited; see doc comment"]
 async fn e2e_concurrent_devices_restore_other_device_backup() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
