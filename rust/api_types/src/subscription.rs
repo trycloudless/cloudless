@@ -22,14 +22,18 @@ pub enum SubscriptionTier {
 }
 
 impl SubscriptionTier {
-    /// Plan name shown to users ("Starter"), shared by the plan card and the
-    /// checkout dialog so the two never disagree.
+    /// Plan name shown to users, shared by the plan card, the checkout dialog,
+    /// the admin pages and server messages so they never disagree.
+    ///
+    /// The internal tier names predate the current plans: `starter` is sold as
+    /// "Plus" (annual) and `lifetime` as "Plus Lifetime". `pro` is no longer
+    /// offered but existing `pro` accounts still show as "Pro".
     pub fn display_name(self) -> &'static str {
         match self {
             SubscriptionTier::Free => "Free",
-            SubscriptionTier::Starter => "Starter",
+            SubscriptionTier::Starter => "Plus",
             SubscriptionTier::Pro => "Pro",
-            SubscriptionTier::Lifetime => "Lifetime",
+            SubscriptionTier::Lifetime => "Plus Lifetime",
         }
     }
 }
@@ -216,21 +220,27 @@ fn default_billing_enabled() -> bool {
 
 impl SubscriptionTier {
     /// Returns the resource limits for this tier.
+    ///
+    /// Fallback only: the server reads the `tier_limits` table, and uses these
+    /// values when a tier has no row. Keep them identical to the latest
+    /// `tier_limits` migration (`20261207000000_plus_plan_limits.sql`).
     pub fn limits(&self) -> TierLimits {
         match self {
             Self::Free => TierLimits {
                 max_devices: Some(1),
                 max_backup_configs: Some(1),
                 auto_backup_enabled: false,
-                metadata_retention_days: Some(7),
+                metadata_retention_days: Some(30),
             },
-            Self::Starter => TierLimits {
+            // Plus (annual) and Plus Lifetime: 3 computers, everything else unlimited.
+            Self::Starter | Self::Lifetime => TierLimits {
                 max_devices: Some(3),
-                max_backup_configs: Some(3),
+                max_backup_configs: None,
                 auto_backup_enabled: true,
                 metadata_retention_days: None,
             },
-            Self::Pro | Self::Lifetime => TierLimits {
+            // No longer sold; existing accounts keep their unlimited limits.
+            Self::Pro => TierLimits {
                 max_devices: None,
                 max_backup_configs: None,
                 auto_backup_enabled: true,
@@ -482,42 +492,52 @@ mod tests {
     #[test]
     fn tier_display_names() {
         assert_eq!(SubscriptionTier::Free.display_name(), "Free");
-        assert_eq!(SubscriptionTier::Starter.display_name(), "Starter");
+        assert_eq!(SubscriptionTier::Starter.display_name(), "Plus");
+        // Not sold any more, but existing `pro` accounts must still show a name.
         assert_eq!(SubscriptionTier::Pro.display_name(), "Pro");
-        assert_eq!(SubscriptionTier::Lifetime.display_name(), "Lifetime");
+        assert_eq!(SubscriptionTier::Lifetime.display_name(), "Plus Lifetime");
     }
 
+    /// Free: 1 computer, 1 backup configuration, no schedule, 30 days of
+    /// version history (was 7 before PRICE-1).
     #[test]
     fn test_free_tier_limits() {
         let limits = SubscriptionTier::Free.limits();
         assert_eq!(limits.max_devices, Some(1));
         assert_eq!(limits.max_backup_configs, Some(1));
         assert!(!limits.auto_backup_enabled);
-        assert_eq!(limits.metadata_retention_days, Some(7));
+        assert_eq!(limits.metadata_retention_days, Some(30));
     }
 
+    /// Plus (`starter`): 3 computers, unlimited configurations and history,
+    /// scheduled backups.
     #[test]
     fn test_starter_tier_limits() {
         let limits = SubscriptionTier::Starter.limits();
         assert_eq!(limits.max_devices, Some(3));
-        assert_eq!(limits.max_backup_configs, Some(3));
+        assert_eq!(limits.max_backup_configs, None);
         assert!(limits.auto_backup_enabled);
         assert_eq!(limits.metadata_retention_days, None);
     }
 
+    /// Pro is no longer sold; existing `pro` accounts keep unlimited limits.
     #[test]
     fn test_pro_tier_limits() {
         let limits = SubscriptionTier::Pro.limits();
         assert_eq!(limits.max_devices, None);
+        assert_eq!(limits.max_backup_configs, None);
         assert!(limits.auto_backup_enabled);
+        assert_eq!(limits.metadata_retention_days, None);
     }
 
+    /// Plus Lifetime has exactly the Plus limits (3 computers, was unlimited).
     #[test]
     fn test_lifetime_tier_limits() {
         assert_eq!(
             SubscriptionTier::Lifetime.limits(),
-            SubscriptionTier::Pro.limits()
+            SubscriptionTier::Starter.limits()
         );
+        assert_eq!(SubscriptionTier::Lifetime.limits().max_devices, Some(3));
     }
 
     #[test]
@@ -783,13 +803,27 @@ mod tests {
         assert!(usage.can_add_config());
     }
 
+    /// Plus at 3 computers: no 4th computer, but configurations are unlimited.
     #[test]
     fn test_tier_usage_at_limit() {
         let usage = TierUsage::new(SubscriptionTier::Starter.limits(), 3, 3);
         assert!(!usage.devices_over_limit);
         assert!(!usage.configs_over_limit);
         assert!(!usage.can_add_device());
-        assert!(!usage.can_add_config());
+        assert!(usage.can_add_config());
+    }
+
+    /// A Plus Lifetime account that registered more than 3 computers while
+    /// Lifetime was unlimited is reported over the device limit and cannot add
+    /// another, but nothing else about it changes (its existing computers keep
+    /// backing up; see the server's `get_or_create`).
+    #[test]
+    fn test_tier_usage_lifetime_over_new_device_limit() {
+        let usage = TierUsage::new(SubscriptionTier::Lifetime.limits(), 5, 12);
+        assert!(usage.devices_over_limit);
+        assert!(!usage.configs_over_limit);
+        assert!(!usage.can_add_device());
+        assert!(usage.can_add_config());
     }
 
     #[test]
