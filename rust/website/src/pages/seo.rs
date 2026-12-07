@@ -32,7 +32,6 @@ pub async fn sitemap_handler(RequestEnv(env): RequestEnv) -> Response {
 
     let static_pages = format!(
         r#"  <url><loc>{base}/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url>
-  <url><loc>{base}/pricing</loc><changefreq>monthly</changefreq><priority>0.8</priority></url>
   <url><loc>{base}/download</loc><changefreq>weekly</changefreq><priority>0.9</priority></url>
   <url><loc>{base}/blog</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>{base}/legal/privacy-policy</loc><changefreq>monthly</changefreq><priority>0.3</priority></url>

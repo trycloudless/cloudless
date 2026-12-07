@@ -32,7 +32,6 @@ pub fn Nav(#[prop(optional)] auth: AuthState) -> impl IntoView {
                 // Desktop nav
                 <div class="hidden md:flex items-center gap-8">
                     <a href="/" class="text-text-secondary hover:text-text-primary transition-colors">"Home"</a>
-                    <a href="/pricing" class="text-text-secondary hover:text-text-primary transition-colors">"Pricing"</a>
                     <a href="/download" class="text-text-secondary hover:text-text-primary transition-colors">"Download"</a>
                     <a href="/blog" class="text-text-secondary hover:text-text-primary transition-colors">"Blog"</a>
                     {if is_admin {
@@ -83,7 +82,6 @@ pub fn Nav(#[prop(optional)] auth: AuthState) -> impl IntoView {
             <div id="mobile-menu" class="hidden md:hidden border-t border-border">
                 <div class="px-6 py-4 flex flex-col gap-4">
                     <a href="/" class="text-text-secondary hover:text-text-primary transition-colors">"Home"</a>
-                    <a href="/pricing" class="text-text-secondary hover:text-text-primary transition-colors">"Pricing"</a>
                     <a href="/download" class="text-text-secondary hover:text-text-primary transition-colors">"Download"</a>
                     <a href="/blog" class="text-text-secondary hover:text-text-primary transition-colors">"Blog"</a>
                     {if is_admin {

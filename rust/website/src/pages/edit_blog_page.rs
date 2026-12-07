@@ -131,7 +131,7 @@ fn EditBlogPage(
                     </label>
                     <label class="flex items-center gap-2 text-sm text-text-secondary cursor-pointer">
                         <input type="checkbox" name="is_page" value="true" class="rounded border-border" checked=is_page />
-                        "Is Page (home/pricing)"
+                        "Is Page (e.g. home)"
                     </label>
                 </div>
 
