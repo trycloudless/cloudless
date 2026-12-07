@@ -2,8 +2,6 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::subscription::{SubscriptionStatus, SubscriptionTier};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum UserRole {
@@ -68,8 +66,6 @@ pub struct AdminUserInfo {
     pub email: String,
     pub created_at: DateTime<Utc>,
     pub email_verified: bool,
-    pub plan: SubscriptionTier,
-    pub plan_status: SubscriptionStatus,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]

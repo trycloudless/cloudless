@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::subscription::SubscriptionResponse;
+use crate::capabilities::CapabilitiesResponse;
 use crate::user::UserRole;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -49,8 +49,8 @@ pub struct LoginResponse {
     pub email: String,
     #[serde(default)]
     pub role: UserRole,
-    /// Subscription info for the authenticated user.
-    pub subscription: SubscriptionResponse,
+    /// What the account may do, plus optional server-chosen plan display data.
+    pub capabilities: CapabilitiesResponse,
     /// True when the user has never completed encryption setup (no DEK stored).
     /// The client should route directly to the encryption setup wizard instead of UnlockEncryption.
     pub encryption_setup_required: bool,

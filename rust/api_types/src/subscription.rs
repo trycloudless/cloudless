@@ -21,19 +21,6 @@ pub enum SubscriptionTier {
     Lifetime,
 }
 
-impl SubscriptionTier {
-    /// Plan name shown to users ("Starter"), shared by the plan card and the
-    /// checkout dialog so the two never disagree.
-    pub fn display_name(self) -> &'static str {
-        match self {
-            SubscriptionTier::Free => "Free",
-            SubscriptionTier::Starter => "Starter",
-            SubscriptionTier::Pro => "Pro",
-            SubscriptionTier::Lifetime => "Lifetime",
-        }
-    }
-}
-
 impl std::fmt::Display for SubscriptionTier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -174,71 +161,11 @@ pub struct Subscription {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Resource limits derived from a subscription tier.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TierLimits {
-    /// Maximum number of registered devices. `None` means unlimited.
-    pub max_devices: Option<u32>,
-    /// Maximum number of backup configurations. `None` means unlimited.
-    pub max_backup_configs: Option<u32>,
-    /// Whether automatic scheduled backups are allowed.
-    pub auto_backup_enabled: bool,
-    /// Metadata retention in days. `None` means unlimited.
-    pub metadata_retention_days: Option<u32>,
-}
-
-/// Subscription record bundled with the computed effective tier and limits.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SubscriptionResponse {
-    pub subscription: Subscription,
-    /// The effective tier after applying period-aware cancellation logic.
-    /// Use this for UI display and billing action decisions — not `subscription.tier`.
-    pub effective_tier: SubscriptionTier,
-    pub limits: TierLimits,
-    /// Whether the billing system is active on this deployment.
-    ///
-    /// `false` on self-hosted instances (`BILLING_MODE=disabled`): the server
-    /// returns Pro-equivalent limits and the client must hide all upgrade/portal UI.
-    /// Defaults to `true` when deserializing old API responses that lack this field.
-    #[serde(default = "default_billing_enabled")]
-    pub billing_enabled: bool,
-}
-
-/// Serde default: treat missing `billing_enabled` as `true` so old API responses
-/// don't accidentally hide billing UI for paying customers.
-fn default_billing_enabled() -> bool {
-    true
-}
-
 // ---------------------------------------------------------------------------
 // Tier logic
 // ---------------------------------------------------------------------------
 
 impl SubscriptionTier {
-    /// Returns the resource limits for this tier.
-    pub fn limits(&self) -> TierLimits {
-        match self {
-            Self::Free => TierLimits {
-                max_devices: Some(1),
-                max_backup_configs: Some(1),
-                auto_backup_enabled: false,
-                metadata_retention_days: Some(7),
-            },
-            Self::Starter => TierLimits {
-                max_devices: Some(3),
-                max_backup_configs: Some(3),
-                auto_backup_enabled: true,
-                metadata_retention_days: None,
-            },
-            Self::Pro | Self::Lifetime => TierLimits {
-                max_devices: None,
-                max_backup_configs: None,
-                auto_backup_enabled: true,
-                metadata_retention_days: None,
-            },
-        }
-    }
-
     /// Whether the tier is a paid tier.
     pub fn is_paid(&self) -> bool {
         !matches!(self, Self::Free)
@@ -305,25 +232,6 @@ impl Subscription {
         }
         SubscriptionTier::effective_tier(&self.tier, &self.status)
     }
-
-    /// Returns the resource limits for this subscription's effective tier.
-    pub fn effective_limits(&self) -> TierLimits {
-        self.effective_tier().limits()
-    }
-
-    /// Builds a `SubscriptionResponse` using the effective tier's limits.
-    ///
-    /// Always sets `billing_enabled: true`; callers that need `false`
-    /// (self-hosted early return) use struct update syntax to override.
-    pub fn to_response(&self) -> SubscriptionResponse {
-        let effective_tier = self.effective_tier();
-        SubscriptionResponse {
-            subscription: self.clone(),
-            effective_tier,
-            limits: effective_tier.limits(),
-            billing_enabled: true,
-        }
-    }
 }
 
 impl Subscription {
@@ -341,14 +249,6 @@ impl Subscription {
             created_at: now,
             updated_at: now,
         }
-    }
-}
-
-impl Default for SubscriptionResponse {
-    /// Returns a free-tier active subscription response with hardcoded limits.
-    /// Prefer fetching limits from the database via the application layer.
-    fn default() -> Self {
-        Subscription::default_free().to_response()
     }
 }
 
@@ -376,56 +276,6 @@ pub struct SubscriptionHistoryEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubscriptionHistoryResponse {
     pub entries: Vec<SubscriptionHistoryEntry>,
-}
-
-// ---------------------------------------------------------------------------
-// Usage tracking (for over-limit detection on downgrade)
-// ---------------------------------------------------------------------------
-
-/// Current resource usage alongside the tier limits.
-///
-/// Used by the feature gate middleware to determine whether a user is at
-/// or over their plan's limits after a downgrade.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TierUsage {
-    pub limits: TierLimits,
-    pub current_devices: u32,
-    pub current_configs: u32,
-    /// Whether the user currently exceeds the device limit (e.g. after downgrade).
-    pub devices_over_limit: bool,
-    /// Whether the user currently exceeds the backup config limit.
-    pub configs_over_limit: bool,
-}
-
-impl TierUsage {
-    /// Builds a `TierUsage` from the current resource counts and plan limits.
-    pub fn new(limits: TierLimits, current_devices: u32, current_configs: u32) -> Self {
-        let devices_over_limit = limits.max_devices.is_some_and(|max| current_devices > max);
-        let configs_over_limit = limits
-            .max_backup_configs
-            .is_some_and(|max| current_configs > max);
-        Self {
-            limits,
-            current_devices,
-            current_configs,
-            devices_over_limit,
-            configs_over_limit,
-        }
-    }
-
-    /// Whether the user can add another device.
-    pub fn can_add_device(&self) -> bool {
-        self.limits
-            .max_devices
-            .is_none_or(|max| self.current_devices < max)
-    }
-
-    /// Whether the user can add another backup configuration.
-    pub fn can_add_config(&self) -> bool {
-        self.limits
-            .max_backup_configs
-            .is_none_or(|max| self.current_configs < max)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -476,49 +326,6 @@ pub struct CheckoutStatusResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Plan names shown in the UI; the checkout dialog and the plan card both
-    /// use these.
-    #[test]
-    fn tier_display_names() {
-        assert_eq!(SubscriptionTier::Free.display_name(), "Free");
-        assert_eq!(SubscriptionTier::Starter.display_name(), "Starter");
-        assert_eq!(SubscriptionTier::Pro.display_name(), "Pro");
-        assert_eq!(SubscriptionTier::Lifetime.display_name(), "Lifetime");
-    }
-
-    #[test]
-    fn test_free_tier_limits() {
-        let limits = SubscriptionTier::Free.limits();
-        assert_eq!(limits.max_devices, Some(1));
-        assert_eq!(limits.max_backup_configs, Some(1));
-        assert!(!limits.auto_backup_enabled);
-        assert_eq!(limits.metadata_retention_days, Some(7));
-    }
-
-    #[test]
-    fn test_starter_tier_limits() {
-        let limits = SubscriptionTier::Starter.limits();
-        assert_eq!(limits.max_devices, Some(3));
-        assert_eq!(limits.max_backup_configs, Some(3));
-        assert!(limits.auto_backup_enabled);
-        assert_eq!(limits.metadata_retention_days, None);
-    }
-
-    #[test]
-    fn test_pro_tier_limits() {
-        let limits = SubscriptionTier::Pro.limits();
-        assert_eq!(limits.max_devices, None);
-        assert!(limits.auto_backup_enabled);
-    }
-
-    #[test]
-    fn test_lifetime_tier_limits() {
-        assert_eq!(
-            SubscriptionTier::Lifetime.limits(),
-            SubscriptionTier::Pro.limits()
-        );
-    }
 
     #[test]
     fn test_effective_tier_active_paid() {
@@ -770,44 +577,6 @@ mod tests {
     #[test]
     fn test_tier_change_reason_from_str_invalid() {
         assert!("invalid".parse::<TierChangeReason>().is_err());
-    }
-
-    // --- TierUsage ---
-
-    #[test]
-    fn test_tier_usage_under_limit() {
-        let usage = TierUsage::new(SubscriptionTier::Starter.limits(), 1, 2);
-        assert!(!usage.devices_over_limit);
-        assert!(!usage.configs_over_limit);
-        assert!(usage.can_add_device());
-        assert!(usage.can_add_config());
-    }
-
-    #[test]
-    fn test_tier_usage_at_limit() {
-        let usage = TierUsage::new(SubscriptionTier::Starter.limits(), 3, 3);
-        assert!(!usage.devices_over_limit);
-        assert!(!usage.configs_over_limit);
-        assert!(!usage.can_add_device());
-        assert!(!usage.can_add_config());
-    }
-
-    #[test]
-    fn test_tier_usage_over_limit_after_downgrade() {
-        let usage = TierUsage::new(SubscriptionTier::Free.limits(), 3, 5);
-        assert!(usage.devices_over_limit);
-        assert!(usage.configs_over_limit);
-        assert!(!usage.can_add_device());
-        assert!(!usage.can_add_config());
-    }
-
-    #[test]
-    fn test_tier_usage_unlimited() {
-        let usage = TierUsage::new(SubscriptionTier::Pro.limits(), 100, 50);
-        assert!(!usage.devices_over_limit);
-        assert!(!usage.configs_over_limit);
-        assert!(usage.can_add_device());
-        assert!(usage.can_add_config());
     }
 
     // ── Subscription::effective_tier() — period-aware cancellation ───

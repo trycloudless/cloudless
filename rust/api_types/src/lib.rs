@@ -3,6 +3,7 @@ pub mod backup;
 pub mod backup_config;
 pub mod backup_job;
 pub mod blog;
+pub mod capabilities;
 pub mod chunk;
 pub mod common;
 pub mod dashboard;
