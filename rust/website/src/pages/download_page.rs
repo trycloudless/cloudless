@@ -371,7 +371,7 @@ fn DownloadPage(metadata: Option<DownloadMetadata>, detected_os: String) -> impl
                 <div class="glass bg-surface border border-primary-ring rounded-2xl px-5 py-4">
                     <div class="flex flex-col sm:flex-row items-center justify-center gap-1 text-center">
                         <p class="text-sm text-text-secondary">
-                            "Try CloudLess. Share feedback. Get 3 months of Pro free."
+                            "Try CloudLess. Share feedback. Get 3 months of Plus free."
                         </p>
                         <a
                             href=BETA_FORM_URL

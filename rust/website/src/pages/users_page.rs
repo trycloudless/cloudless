@@ -19,24 +19,15 @@ pub struct PageQuery {
     pub page: Option<u32>,
 }
 
+/// Admin badge for a user's plan, labelled with the name users see
+/// (`SubscriptionTier::display_name`: Plus, Plus Lifetime, ...).
 fn plan_badge(tier: SubscriptionTier) -> impl IntoView {
-    let (label, class) = match tier {
-        SubscriptionTier::Free => (
-            "Free",
-            "bg-surface border border-border text-text-secondary",
-        ),
-        SubscriptionTier::Starter => (
-            "Starter",
-            "bg-primary-tint text-primary border border-primary-glow",
-        ),
-        SubscriptionTier::Pro => (
-            "Pro",
-            "bg-accent-tint text-accent-light border border-accent-light",
-        ),
-        SubscriptionTier::Lifetime => (
-            "Lifetime",
-            "bg-warning-tint text-warning border border-warning",
-        ),
+    let label = tier.display_name();
+    let class = match tier {
+        SubscriptionTier::Free => "bg-surface border border-border text-text-secondary",
+        SubscriptionTier::Starter => "bg-primary-tint text-primary border border-primary-glow",
+        SubscriptionTier::Pro => "bg-accent-tint text-accent-light border border-accent-light",
+        SubscriptionTier::Lifetime => "bg-warning-tint text-warning border border-warning",
     };
     view! {
         <span class={format!("inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium {}", class)}>
