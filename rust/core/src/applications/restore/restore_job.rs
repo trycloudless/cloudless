@@ -231,7 +231,9 @@ pub(crate) fn restore_failure_is_resumable(error: &AppError) -> bool {
         | AppError::PermissionDenied { .. }
         | AppError::Internal { .. }
         | AppError::Conflict { .. }
-        | AppError::AuthTokenExpired { .. } => true,
+        | AppError::AuthTokenExpired { .. }
+        // Clears once the account's limits change.
+        | AppError::LimitReached { .. } => true,
     }
 }
 

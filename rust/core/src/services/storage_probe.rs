@@ -55,6 +55,7 @@ fn user_message(action: ProbeAction, error: &AppError) -> String {
         AppError::Validation { .. }
         | AppError::Internal { .. }
         | AppError::Conflict { .. }
+        | AppError::LimitReached { .. }
         | AppError::Integrity { .. } => {
             format!("The storage service did not let us {verb} the test file.")
         }

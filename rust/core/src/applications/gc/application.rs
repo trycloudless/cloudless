@@ -321,7 +321,8 @@ fn prepend_error_context(error: AppError, context: &str) -> AppError {
             message: join(message),
             source,
         },
-        other @ AppError::AuthTokenExpired { .. } => other,
+        // The limit sentence is shown as-is next to an upgrade link; no prefix.
+        other @ (AppError::AuthTokenExpired { .. } | AppError::LimitReached { .. }) => other,
     }
 }
 
