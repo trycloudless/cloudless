@@ -13,7 +13,7 @@
 -- and its backups; the limit is only checked when a new computer is added.
 --
 -- Self-hosted servers with BILLING_MODE=disabled never read this table (every
--- user gets unlimited limits). See docs/self-hosting.md to change these rows.
+-- user gets unlimited limits). See "Plan limits" in README.md to change these rows.
 --
 -- Keep in sync with SubscriptionTier::limits() in rust/api_types/src/subscription.rs.
 

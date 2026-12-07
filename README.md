@@ -210,6 +210,21 @@ CloudLess stores backup chunks in object storage. Configure one of:
 - **OneDrive**: users authenticate via OAuth from the desktop app (see below)
 - **SFTP**: specify connection details in the desktop app
 
+### Plan limits
+
+With `BILLING_MODE=disabled` (the default above) plan limits are not used: every user can add any number of computers and backup configurations, with scheduled backups and unlimited version history.
+
+With `BILLING_MODE=enforce` the limits come from the `tier_limits` table. Migrations set them to the hosted plans (for example `lifetime` is limited to 3 computers). To remove the limits for a tier, update its row; `NULL` means unlimited:
+
+```sql
+UPDATE tier_limits
+SET max_devices = NULL, max_backup_configs = NULL,
+    auto_backup_enabled = TRUE, metadata_retention_days = NULL
+WHERE tier = 'lifetime';
+```
+
+A later migration may set these rows again, so check them after upgrading.
+
 ### Environment variable reference
 
 See [`deploy/self-hosted/.env.example`](deploy/self-hosted/.env.example) for the complete environment variable reference.
