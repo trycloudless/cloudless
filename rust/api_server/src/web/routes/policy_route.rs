@@ -21,7 +21,6 @@ pub fn public_router<C: CapabilityProvider>() -> Router<AppEnv<C>> {
 pub fn authenticated_router<C: CapabilityProvider>() -> Router<AppEnv<C>> {
     Router::new()
         .route("/pending", get(get_pending_policies_handler::<C>))
-        .route("/checkout-policy", get(get_checkout_policy_handler::<C>))
         .route("/accept", post(accept_policy_handler::<C>))
         .route("/skip", post(skip_policy_handler::<C>))
         .route("/version/{id}", get(get_version_handler::<C>))
@@ -114,14 +113,6 @@ async fn get_pending_policies_handler<C: CapabilityProvider>(
     Extension(ctx): Extension<AuthContext>,
 ) -> WebAppResult<Json<GetPendingPoliciesResponse>> {
     let response = application::get_pending_policies(&env, ctx.user_id).await?;
-    Ok(Json(response))
-}
-
-async fn get_checkout_policy_handler<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
-    Extension(ctx): Extension<AuthContext>,
-) -> WebAppResult<Json<GetCheckoutPolicyResponse>> {
-    let response = application::get_checkout_policy(&env, ctx.user_id).await?;
     Ok(Json(response))
 }
 

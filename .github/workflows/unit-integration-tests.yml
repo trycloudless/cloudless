@@ -26,13 +26,9 @@ jobs:
         with:
           workspaces: rust
 
-      - name: Check api_server (self-hosted, no payment provider)
+      - name: Check api_server
         working-directory: rust
         run: cargo check -p api_server
-
-      - name: Check api_server (hosted, billing-dodo)
-        working-directory: rust
-        run: cargo check -p api_server --features billing-dodo
 
   unit-tests:
     name: Unit Tests
@@ -54,9 +50,9 @@ jobs:
         working-directory: rust
         run: cargo test -p cloudless_core --lib
 
-      - name: Run api_server unit tests (including billing-dodo adapter)
+      - name: Run api_server unit tests
         working-directory: rust
-        run: cargo test -p api_server --lib --features billing-dodo
+        run: cargo test -p api_server --lib
 
   integration-tests:
     name: Integration Tests (E2E)

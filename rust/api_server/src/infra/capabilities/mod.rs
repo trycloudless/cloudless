@@ -3,7 +3,7 @@
 //! - [`UnlimitedCapabilities`]: the self-hosted default; nothing is capped.
 //! - [`FixedCapabilities`]: the same capabilities for every user, set from
 //!   `LIMITS_MODE=fixed` and `LIMIT_*` env vars; used by tests and CI to
-//!   exercise limit enforcement without any billing code.
+//!   exercise limit enforcement against a real server.
 //! - [`ConfiguredCapabilities`]: what `main.rs` picks between at startup.
 
 use api_types::capabilities::Capabilities;

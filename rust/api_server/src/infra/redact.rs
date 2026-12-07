@@ -1,6 +1,6 @@
 //! Redaction of email addresses from text that comes from outside providers.
 //!
-//! Provider error text (SES rejection messages, Resend and Dodo error bodies, serde
+//! Provider error text (SES rejection messages, Resend error bodies, serde
 //! errors quoting a payload value) can contain email addresses. That text ends up in
 //! `CoreError`, whose Display chain `web_app_error.rs` logs and whose Debug form other
 //! log lines print. Redacting where the error is built covers every later log line.
@@ -154,8 +154,8 @@ impl fmt::Debug for RedactedError {
 
 impl Error for RedactedError {}
 
-/// Test support: a one-shot local HTTP server, so provider clients (SES, Resend,
-/// Dodo) can be pointed at it and fail with a chosen response. No real provider
+/// Test support: a one-shot local HTTP server, so provider clients (SES, Resend)
+/// can be pointed at it and fail with a chosen response. No real provider
 /// is ever called.
 #[cfg(test)]
 pub(crate) mod test_http {

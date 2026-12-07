@@ -78,13 +78,6 @@ pub async fn skip_policy<E: PolicyEnv>(
     env.policy_repo().skip_policy(user_id, req).await
 }
 
-pub async fn get_checkout_policy<E: PolicyEnv>(
-    env: &E,
-    user_id: Uuid,
-) -> CoreResult<GetCheckoutPolicyResponse> {
-    env.policy_repo().get_checkout_policy(user_id).await
-}
-
 pub async fn get_public_policy<E: PolicyEnv>(
     env: &E,
     policy_type: api_types::policy::PolicyType,
@@ -116,9 +109,6 @@ mod tests {
         accept: bool,
         skip: bool,
         get_latest_published: bool,
-        get_checkout_policy: bool,
-        /// When true the mock returns `policy: None` (simulates already-accepted).
-        get_checkout_policy_returns_accepted: bool,
     }
 
     struct MockPolicyRepo {
@@ -326,29 +316,6 @@ mod tests {
                 content: "# Terms of Service\nContent here.".into(),
                 published_at: Utc::now(),
             }))
-        }
-
-        async fn get_checkout_policy(
-            &self,
-            _user_id: Uuid,
-        ) -> CoreResult<GetCheckoutPolicyResponse> {
-            if self.failures.get_checkout_policy {
-                return Err(mock_error());
-            }
-            if self.failures.get_checkout_policy_returns_accepted {
-                return Ok(GetCheckoutPolicyResponse { policy: None });
-            }
-            Ok(GetCheckoutPolicyResponse {
-                policy: Some(PendingPolicyResponse {
-                    policy_version_id: Uuid::now_v7(),
-                    policy_type: PolicyType::RefundAndCancellation,
-                    policy_title: "Refund and Cancellation".into(),
-                    version: 1,
-                    content: "# Refund Policy\nContent here.".into(),
-                    max_skips: 0,
-                    times_skipped: 0,
-                }),
-            })
         }
     }
 
@@ -691,43 +658,5 @@ mod tests {
         };
         let result = skip_policy(&env, Uuid::now_v7(), req).await;
         assert!(result.is_err());
-    }
-
-    // ── Tests: get_checkout_policy ─────────────────────────────────
-
-    #[tokio::test]
-    async fn test_get_checkout_policy_success() {
-        let env = MockPolicyEnv::new();
-        let result = get_checkout_policy(&env, Uuid::now_v7()).await;
-        assert!(result.is_ok());
-        let resp = result.unwrap();
-        let policy = resp.policy.expect("pending policy should be present");
-        assert_eq!(policy.policy_type, PolicyType::RefundAndCancellation);
-        assert_eq!(policy.max_skips, 0);
-        assert_eq!(policy.times_skipped, 0);
-    }
-
-    #[tokio::test]
-    async fn test_get_checkout_policy_failure() {
-        let env = MockPolicyEnv::with_failures(MockFailures {
-            get_checkout_policy: true,
-            ..Default::default()
-        });
-        let result = get_checkout_policy(&env, Uuid::now_v7()).await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_get_checkout_policy_already_accepted() {
-        let env = MockPolicyEnv::with_failures(MockFailures {
-            get_checkout_policy_returns_accepted: true,
-            ..Default::default()
-        });
-        let result = get_checkout_policy(&env, Uuid::now_v7()).await;
-        assert!(result.is_ok());
-        assert!(
-            result.unwrap().policy.is_none(),
-            "should be None when already accepted"
-        );
     }
 }

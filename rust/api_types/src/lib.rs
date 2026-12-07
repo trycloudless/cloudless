@@ -25,5 +25,4 @@ pub mod restore_file_info;
 pub mod restore_job;
 pub mod scheduler;
 pub mod security_event;
-pub mod subscription;
 pub mod user;

@@ -34,7 +34,7 @@ fn LoginPage(error: Option<String>, action: String) -> impl IntoView {
                 <LoginFormView
                     action=action
                     title="Sign in to CloudLess"
-                    subtitle="Manage your account, billing, and backups."
+                    subtitle="Manage your account and backups."
                     error=MaybeProp::derive({
                         let error = error.clone();
                         move || error.clone()

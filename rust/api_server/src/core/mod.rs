@@ -25,7 +25,6 @@ pub mod remote_file_version;
 pub mod remote_storage;
 pub mod restore_job;
 pub mod security_event;
-pub mod subscription;
 pub mod user;
 
 /// Core error type with business-specific variants.

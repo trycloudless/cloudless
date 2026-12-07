@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use api_types::subscription::SubscriptionTier;
-
 use crate::{
     core::{
         auth::{env::AuthEnv, jwt_service::JwtService},
@@ -24,11 +22,9 @@ use crate::{
         remote_storage::env::RemoteStorageEnv,
         restore_job::env::RestoreJobEnv,
         security_event::env::SecurityEventEnv,
-        subscription::env::{PaymentEnv, SubscriptionEnv},
         user::env::UserEnv,
     },
     infra::{
-        billing::{BillingAdapter, disabled::DisabledPaymentProvider},
         capabilities::UnlimitedCapabilities,
         psql::{
             pg_auth_repo::PgAuthRepo, pg_backup_config_repo::PgBackupConfigRepo,
@@ -40,23 +36,12 @@ use crate::{
             pg_refresh_token_repo::PgRefreshTokenRepo,
             pg_remote_file_version::PgRemoteFileVersionRepo,
             pg_remote_storage_repo::PgRemoteStorageRepo, pg_restore_job_repo::PgRestoreJobRepo,
-            pg_security_event_repo::PgSecurityEventRepo, pg_subscription_repo::PgSubscriptionRepo,
-            pg_user_repo::PgUserRepo, pg_verification_code_repo::PgVerificationCodeRepo,
+            pg_security_event_repo::PgSecurityEventRepo, pg_user_repo::PgUserRepo,
+            pg_verification_code_repo::PgVerificationCodeRepo,
         },
         ses::EmailAdapter,
     },
 };
-
-/// Product IDs for each paid subscription tier.
-///
-/// Grouped into a struct so `AppEnv` carries one field instead of three.
-/// Values are `None` when the corresponding env var is not set.
-#[derive(Clone, Debug, Default)]
-pub struct BillingProductIds {
-    pub starter: Option<String>,
-    pub pro: Option<String>,
-    pub lifetime: Option<String>,
-}
 
 /// Concrete server environment wiring the Postgres repositories and adapters
 /// to the core's Env traits.
@@ -85,7 +70,6 @@ pub struct AppEnv<C: CapabilityProvider = UnlimitedCapabilities> {
     pub password_reset_token_repo: PgPasswordResetTokenRepo,
     pub policy_repo: PgPolicyRepo,
     pub restore_job_repo: PgRestoreJobRepo,
-    pub subscription_repo: PgSubscriptionRepo,
     pub verification_code_repo: PgVerificationCodeRepo,
     pub email_adapter: EmailAdapter,
     pub frontend_base_url: String,
@@ -93,51 +77,9 @@ pub struct AppEnv<C: CapabilityProvider = UnlimitedCapabilities> {
     /// True when a real email provider (ses/resend) is active; false in "log" dev mode.
     /// Controls whether signup triggers email verification or auto-verifies the user.
     pub email_sending_enabled: bool,
-    /// Active billing adapter — `BillingAdapter::Dodo` for hosted (requires the
-    /// `billing-dodo` feature), `Disabled` for self-hosted.
-    pub billing: BillingAdapter,
-    /// Product IDs for each paid tier (read from env vars, `None` when unset).
-    pub billing_product_ids: BillingProductIds,
-    /// Environment label used as webhook metadata (e.g. "test_mode", "live_mode").
-    pub payment_environment: String,
-    /// Base URL for the billing return page (e.g. "https://trycloudless.io/billing/return").
-    pub return_url_base: String,
-    /// Base URL for the billing cancel page.
-    pub cancel_url_base: String,
     /// Resolves what each account may do (device and backup-config caps,
     /// scheduling, history window, replace cooldown).
     pub capabilities: C,
-}
-
-impl AppEnv {
-    /// Creates an `AppEnv` with billing disabled — for self-hosted deployments.
-    ///
-    /// All billing-related operations return errors when this constructor is used.
-    /// The `billing` and URL fields are set to sensible defaults.
-    pub fn with_disabled_billing(
-        billing_product_ids: BillingProductIds,
-        payment_environment: String,
-        return_url_base: String,
-        cancel_url_base: String,
-    ) -> BillingFields {
-        BillingFields {
-            billing: BillingAdapter::Disabled(DisabledPaymentProvider),
-            billing_product_ids,
-            payment_environment,
-            return_url_base,
-            cancel_url_base,
-        }
-    }
-}
-
-/// Helper returned by `AppEnv::with_disabled_billing` so callers can spread the
-/// fields into the struct literal without repeating them.
-pub struct BillingFields {
-    pub billing: BillingAdapter,
-    pub billing_product_ids: BillingProductIds,
-    pub payment_environment: String,
-    pub return_url_base: String,
-    pub cancel_url_base: String,
 }
 
 impl<C: CapabilityProvider> UserEnv for AppEnv<C> {
@@ -337,48 +279,6 @@ impl<C: CapabilityProvider> EmailVerificationEnv for AppEnv<C> {
 
     fn email_adapter(&self) -> &Self::EmailAdapter {
         &self.email_adapter
-    }
-}
-
-impl<C: CapabilityProvider> SubscriptionEnv for AppEnv<C> {
-    type Repo = PgSubscriptionRepo;
-
-    fn subscription_repo(&self) -> &Self::Repo {
-        &self.subscription_repo
-    }
-}
-
-impl<C: CapabilityProvider> PaymentEnv for AppEnv<C> {
-    type Provider = BillingAdapter;
-    type Verifier = BillingAdapter;
-
-    fn payment_provider(&self) -> &Self::Provider {
-        &self.billing
-    }
-
-    fn payment_webhook_verifier(&self) -> &Self::Verifier {
-        &self.billing
-    }
-
-    fn product_id_for_tier(&self, tier: SubscriptionTier) -> Option<String> {
-        match tier {
-            SubscriptionTier::Starter => self.billing_product_ids.starter.clone(),
-            SubscriptionTier::Pro => self.billing_product_ids.pro.clone(),
-            SubscriptionTier::Lifetime => self.billing_product_ids.lifetime.clone(),
-            SubscriptionTier::Free => None,
-        }
-    }
-
-    fn payment_environment(&self) -> &str {
-        &self.payment_environment
-    }
-
-    fn return_url_base(&self) -> &str {
-        &self.return_url_base
-    }
-
-    fn cancel_url_base(&self) -> &str {
-        &self.cancel_url_base
     }
 }
 

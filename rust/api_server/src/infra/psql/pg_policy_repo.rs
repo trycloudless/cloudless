@@ -423,55 +423,6 @@ impl PolicyRepo for PgPolicyRepo {
         })
     }
 
-    async fn get_checkout_policy(&self, user_id: Uuid) -> CoreResult<GetCheckoutPolicyResponse> {
-        let row = sqlx::query!(
-            r#"
-            SELECT
-                pv.id as policy_version_id,
-                p.policy_type,
-                p.title as policy_title,
-                pv.version,
-                pv.content,
-                p.max_skips,
-                0::int as "times_skipped!"
-            FROM policies p
-            INNER JOIN LATERAL (
-                SELECT id, version, content
-                FROM policy_versions
-                WHERE policy_id = p.id AND status = 'published'
-                ORDER BY version DESC
-                LIMIT 1
-            ) pv ON true
-            LEFT JOIN user_policy_acceptances upa
-                ON upa.policy_version_id = pv.id AND upa.user_id = $1
-            WHERE p.policy_type = 'refund_and_cancellation'
-              AND upa.id IS NULL
-            "#,
-            user_id,
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx_error)?;
-
-        let policy = match row {
-            None => None,
-            Some(r) => Some(PendingPolicyResponse {
-                policy_version_id: r.policy_version_id,
-                policy_type: r
-                    .policy_type
-                    .parse()
-                    .map_err(|e: String| CoreError::internal(e))?,
-                policy_title: r.policy_title,
-                version: r.version,
-                content: r.content,
-                max_skips: r.max_skips,
-                times_skipped: r.times_skipped,
-            }),
-        };
-
-        Ok(GetCheckoutPolicyResponse { policy })
-    }
-
     async fn get_latest_published(
         &self,
         policy_type: PolicyType,

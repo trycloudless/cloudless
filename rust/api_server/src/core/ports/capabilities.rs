@@ -1,7 +1,7 @@
 //! Port for resolving what an account may do.
 //!
 //! The public server ships plan-free adapters (`infra::capabilities`); a hosted
-//! deployment supplies its own [`CapabilityProvider`] that reads its billing
+//! deployment supplies its own [`CapabilityProvider`] backed by its own account
 //! data. Core code only ever sees [`Capabilities`] and never a plan or tier.
 
 use api_types::capabilities::{Capabilities, LimitKind, PlanDisplay};
@@ -36,7 +36,7 @@ impl Entitlements {
 /// Resolves a user's [`Entitlements`].
 ///
 /// Implementations must fail closed: if the entitlements can't be worked out
-/// (e.g. the billing store is unreachable), return an error rather than
+/// (e.g. its account store is unreachable), return an error rather than
 /// guessing. Callers refuse the gated action when this errors.
 #[async_trait]
 pub trait CapabilityProvider: Clone + Send + Sync + 'static {
