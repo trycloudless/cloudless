@@ -494,7 +494,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_all_versions_free_tier_passes_cutoff_timestamp() {
-        // Free tier has metadata_retention_days = Some(7) → cutoff = now - 7 days.
+        // Free tier has metadata_retention_days = Some(30) → cutoff = now - 30 days.
         let (repo, env) = make_env(SubscriptionTier::Free.limits());
         let result = list_all_versions(env, Uuid::now_v7(), dummy_list_request()).await;
         assert!(result.is_ok());
