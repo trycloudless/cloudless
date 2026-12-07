@@ -159,6 +159,16 @@ jobs:
           FRONTEND_BASE_URL: ${{ env.E2E_API_BASE_URL }}
           EMAIL_PROVIDER: log
           SES_ENABLED: "false"
+          # Fixed limits, the same as run-functional-test.sh. settings.e2e.ts
+          # expects the scheduled-backups limit note, so scheduled backups are
+          # off. No folder cap (LIMIT_MAX_BACKUP_CONFIGS unset): the add-folder
+          # spec opens the wizard for a user who already has one folder. Folder
+          # caps are covered by the integration tests.
+          LIMITS_MODE: fixed
+          LIMIT_MAX_DEVICES: "1"
+          LIMIT_SCHEDULED_BACKUPS: "false"
+          LIMIT_HISTORY_DAYS: "7"
+          LIMIT_REPLACE_COOLDOWN_DAYS: "30"
 
       - name: Wait for API server
         run: |
