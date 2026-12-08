@@ -4,7 +4,6 @@ use api_types::remote_storage::{
     ListRemoteStoragesResponse, RemoteStorageStatus, RemoteStorageSummary,
 };
 use api_types::restore_job::{OverwriteBehavior, RestoreDestination};
-use leptos::portal::Portal;
 use leptos::prelude::*;
 use serde::Serialize;
 use shared_ui::dialog::Modal;
@@ -218,7 +217,6 @@ pub fn RestoreModal(
     };
 
     view! {
-        <Portal>
         <Modal
             on_close=Callback::new(move |()| on_close.run(false))
             title="Restore Files"
@@ -580,7 +578,6 @@ pub fn RestoreModal(
                     }
                 }}
         </Modal>
-        </Portal>
     }
     .into_any()
 }

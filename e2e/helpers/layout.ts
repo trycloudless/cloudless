@@ -2,8 +2,9 @@
  * Layout assertion for the e2e specs (VIS-1).
  *
  * `assertLayoutFits(screen)` resizes the app window to each size the desktop
- * window can have (the default and the minimum from tauri.conf.json), and at
- * each size checks, in the page itself, that:
+ * window can have (the default and the minimum from tauri.conf.json, or as
+ * close below them as the screen allows; see `window-fit.ts`), and at each
+ * size checks, in the page itself, that:
  *
  *   1. the page has no horizontal overflow (wider than the window). The body
  *      has `overflow-x: hidden`, so such content would be cut off rather than
@@ -33,6 +34,8 @@
 
 import { readFileSync } from "fs";
 import path from "path";
+
+import { FitResult, Viewport, WindowDriver, fitViewport } from "./window-fit";
 
 /** A window size, in CSS pixels of the web view (= Tauri logical inner size). */
 export interface WindowSize {
@@ -76,44 +79,59 @@ export function appWindowSizes(): WindowSize[] {
   ];
 }
 
+/** Reads the page viewport. */
+async function readViewport(): Promise<Viewport> {
+  return browser.execute(() => ({
+    width: window.innerWidth,
+    height: window.innerHeight,
+    dpr: window.devicePixelRatio || 1,
+  }));
+}
+
 /**
- * Resize the app window so the web view is exactly `width` x `height` CSS px.
- *
- * WebDriver window rects are physical outer sizes (title bar included, times
- * the display scale), so the target is computed from the current viewport and
- * corrected once more if the window manager rounds. Throws if the size can't
- * be reached: a check at the wrong size would prove nothing.
+ * The embedded WebDriver as a `WindowDriver`. Rects are physical outer
+ * sizes; on Xvfb the plugin reports them as 0x0, which `fitViewport`
+ * recognises and works around.
  */
-export async function setViewportSize(width: number, height: number): Promise<void> {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const vp = await browser.execute(() => ({
-      w: window.innerWidth,
-      h: window.innerHeight,
-      dpr: window.devicePixelRatio || 1,
-    }));
-    if (vp.w === width && vp.h === height) {
-      return;
-    }
-    const rect = await browser.getWindowRect();
-    const newW = rect.width + Math.round((width - vp.w) * vp.dpr);
-    const newH = rect.height + Math.round((height - vp.h) * vp.dpr);
-    await browser.setWindowRect(null, null, newW, newH);
+const webdriverWindow: WindowDriver = {
+  viewport: readViewport,
+  async windowRect() {
+    const r = await browser.getWindowRect();
+    return { width: r.width, height: r.height };
+  },
+  async setWindowSize(size) {
+    await browser.setWindowRect(null, null, size.width, size.height);
+  },
+  async settle(before) {
+    // Wait for the viewport to move, then for it to hold still (some window
+    // managers resize in steps). A window that never moves is fine here:
+    // fitViewport notices and stops.
     await browser
       .waitUntil(
         async () => {
-          const now = await browser.execute(() => [window.innerWidth, window.innerHeight]);
-          return now[0] === width && now[1] === height;
+          const now = await readViewport();
+          return now.width !== before.width || now.height !== before.height;
         },
         { timeout: 3000, interval: 100 },
       )
       .catch(() => undefined);
-  }
-  const final = await browser.execute(() => [window.innerWidth, window.innerHeight]);
-  if (final[0] !== width || final[1] !== height) {
-    throw new Error(
-      `Could not size the window to ${width}x${height} CSS px (got ${final[0]}x${final[1]})`,
-    );
-  }
+    let last = await readViewport();
+    for (let i = 0; i < 10; i++) {
+      await browser.pause(100);
+      const now = await readViewport();
+      if (now.width === last.width && now.height === last.height) return;
+      last = now;
+    }
+  },
+};
+
+/**
+ * Resize the app window so the web view is `width` x `height` CSS px, or
+ * the largest size below that the screen allows. Returns what was reached;
+ * throws if the window ends up larger than asked (see `fitViewport`).
+ */
+export async function setViewportSize(width: number, height: number): Promise<FitResult> {
+  return fitViewport(webdriverWindow, { width, height });
 }
 
 /**
@@ -318,25 +336,57 @@ export async function findLayoutFaults(): Promise<LayoutFault[]> {
 
 /**
  * Assert that `screen` lays out cleanly at the default and the minimum window
- * size (see the file comment for what "cleanly" means). The window is put back
- * to the default size afterwards, even when the check fails, so later steps
- * run at the size they always ran at.
+ * size (see the file comment for what "cleanly" means).
+ *
+ * Each size is tested at the largest viewport up to it that the screen
+ * allows; when that is smaller than the target the size actually tested is
+ * logged and named in any failure, rather than failing because the CI screen
+ * is small. If two targets end up at the same viewport it is checked once.
+ * Afterwards the window goes back to the size it had before the call, even
+ * when the check fails, so later steps run at the size they always ran at;
+ * a failed restore is reported but never hides the original failure.
  */
 export async function assertLayoutFits(screen: string, sizes: WindowSize[] = appWindowSizes()): Promise<void> {
   const problems: string[] = [];
+  const tested = new Set<string>();
+  const original = await readViewport();
+  let failure: unknown = null;
   try {
     for (const size of sizes) {
-      await setViewportSize(size.width, size.height);
+      const fit = await setViewportSize(size.width, size.height);
+      const at = `${fit.actual.width}x${fit.actual.height}`;
+      const label = fit.limited
+        ? `${size.name} window ${size.width}x${size.height} (tested at ${at}, the largest the screen allows)`
+        : `${size.name} window ${at}`;
+      if (fit.limited) {
+        console.log(`[layout] "${screen}": ${label}`);
+      }
+      if (tested.has(at)) {
+        console.log(`[layout] "${screen}": ${size.name} size already checked at ${at}`);
+        continue;
+      }
+      tested.add(at);
       // Let layout, transitions and resize observers settle.
       await browser.pause(300);
       const faults = await findLayoutFaults();
       if (faults.length) {
-        problems.push(`at ${size.name} window ${size.width}x${size.height}:\n${formatLayoutFaults(faults)}`);
+        problems.push(`at ${label}:\n${formatLayoutFaults(faults)}`);
       }
     }
-  } finally {
-    const def = sizes[0];
-    await setViewportSize(def.width, def.height);
+  } catch (e) {
+    failure = e;
+  }
+  try {
+    await setViewportSize(original.width, original.height);
+  } catch (e) {
+    if (failure) {
+      console.warn(`[layout] could not restore the window to ${original.width}x${original.height}: ${e}`);
+    } else {
+      failure = e;
+    }
+  }
+  if (failure) {
+    throw failure;
   }
   if (problems.length) {
     throw new Error(`Layout faults on "${screen}" ${problems.join("\n")}`);

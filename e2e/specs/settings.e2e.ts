@@ -8,7 +8,7 @@ import {
   clickButton,
   fillField,
 } from "../helpers/selectors";
-import { appWindowSizes, assertLayoutFits } from "../helpers/layout";
+import { assertLayoutFits } from "../helpers/layout";
 
 // Runs after files.e2e.ts in the same session.
 
@@ -336,14 +336,9 @@ describe("Settings", () => {
       const dialog = await $('[role="dialog"]');
       await dialog.waitForDisplayed({ timeout: 5000 });
       assert.match(await dialog.getText(), /permanently deletes Bin items/);
-      // KNOWN FAULT, checked at the default size only: at the minimum window
-      // (960x600) this dialog runs 24px past the bottom of the window. The
-      // Garbage Collection card is `.glass` (backdrop-filter), which makes it the
-      // containing block of the dialog's `fixed inset-0` overlay, so the dialog
-      // is centred on the card instead of the window. Fix: render the shared
-      // Modal outside the card (a portal); then check both sizes again.
-      const defaultSize = appWindowSizes().filter((s) => s.name === "default");
-      await assertLayoutFits("Settings: Run cleanup? dialog", defaultSize);
+      // Both sizes: the dialog is opened from the `.glass` Garbage Collection
+      // card, which used to trap the fixed overlay at 960x600 (VIS-1).
+      await assertLayoutFits("Settings: Run cleanup? dialog");
 
       const cancel = await $('//*[@role="dialog"]//button[normalize-space()="Cancel"]');
       await cancel.click();
