@@ -434,9 +434,12 @@ The public server knows nothing about plans or prices. What an account may do is
 `Capabilities` value (`api_types::capabilities`): `max_devices`, `max_backup_configs`,
 `scheduled_backups`, `min_schedule_interval_secs`, `history_days` and
 `replace_cooldown_days`, where `None` means "no limit". It comes from a
-`CapabilityProvider` port; `AppEnv<C: CapabilityProvider>` is generic over it and
-defaults to the unlimited provider. A hosted build plugs in its own provider; the
-public binary picks one from `LIMITS_MODE`:
+`CapabilityProvider` port. `AppEnv` holds it as a plain field,
+`capabilities: Arc<dyn CapabilityProvider>`. It is a trait object rather than a type
+parameter because the provider is chosen at start-up and a private (hosted) binary
+supplies its own implementation; a generic `AppEnv<C>` would force `C` into every
+router, handler and middleware signature. The public binary picks one from
+`LIMITS_MODE` (`AppServerConfig::capabilities()`):
 
 - `unlimited` (default): no limits for anyone. Self-hosted.
 - `fixed`: the same limits for every account from `LIMIT_MAX_DEVICES`,
@@ -473,15 +476,21 @@ when the server sent a URL.
 The public `api_server` crate is also a library. A downstream binary (for example a
 hosted build) can add its own routes and limits without patching this repo:
 
-- `AppEnv<C: CapabilityProvider>`: the server environment. All fields are pub; build
-  it with a struct literal (as `main.rs` does) and set `capabilities` to your provider.
-- `core::ports::capabilities::CapabilityProvider`: `resolve(user_id)` returns the
-  account's `Entitlements` (capabilities plus optional plan display data);
-  `limit_message(kind, &capabilities)` lets the provider word refusals. Built-in adapters live in `infra::capabilities`.
-- `web::create_router_with_extra_routes(env, RouterOptions, extra: Router)`: the full
+- `AppEnv` (not generic): the server environment. All fields are pub; build it with
+  a struct literal (as `main.rs` does) and set
+  `capabilities: Arc::new(YourProvider { .. })` (type `Arc<dyn CapabilityProvider>`).
+  `AppEnv` is `Clone`; the provider is shared through the `Arc`, so it does not
+  need to be `Clone` itself.
+- `core::ports::capabilities::CapabilityProvider` (`#[async_trait]`, supertraits
+  `Send + Sync + 'static`, object safe): `resolve(user_id)` returns the account's
+  `Entitlements` (capabilities plus optional plan display data);
+  `limit_message(kind, &capabilities)` lets the provider word refusals. Built-in
+  adapters (`UnlimitedCapabilities`, `FixedCapabilities`) live in `infra::capabilities`.
+- `web::create_router(env: AppEnv, RouterOptions) -> Router` and
+  `web::create_router_with_extra_routes(env: AppEnv, RouterOptions, extra: Router) -> Router`: the full
   public router plus `extra`, merged before the CORS and trace layers so extra routes
   get the same CORS and tracing. `web::create_router` is the same with no extras.
-- `web::require_auth(router, env)`: wraps any router in the JWT middleware
+- `web::require_auth<S>(router: Router<S>, env: AppEnv) -> Router<S>`: wraps any router in the JWT middleware
   (`middlewares::jwt_auth`); handlers then read `Extension<AuthContext>`.
 - `core::CoreError` (implements `IntoResponse`) and `web::WebAppResult<T>`: the
   error type and handler result, so extra routes answer with the same error shape.
