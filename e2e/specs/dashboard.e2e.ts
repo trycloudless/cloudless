@@ -5,6 +5,7 @@ import {
   hasText,
   navigateTo,
 } from "../helpers/selectors";
+import { assertLayoutFits } from "../helpers/layout";
 
 // Runs after signup-wizard.e2e.ts in the same session — app is on dashboard.
 
@@ -31,5 +32,9 @@ describe("Dashboard", () => {
 
   it("should show the local device widget", async () => {
     expect(await hasText("This Device")).toBe(true);
+  });
+
+  it("lays out within its cards at the default and minimum window size (VIS-1)", async () => {
+    await assertLayoutFits("Dashboard");
   });
 });

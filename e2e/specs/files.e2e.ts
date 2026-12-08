@@ -8,6 +8,7 @@ import {
   navigateTo,
   clickButton,
 } from "../helpers/selectors";
+import { assertLayoutFits } from "../helpers/layout";
 
 // Runs after backup.e2e.ts — a backup has completed, files should be browsable.
 
@@ -95,6 +96,10 @@ describe("Files", () => {
     );
   });
 
+  it("lays out the file list with an expanded row at the default and minimum window size (VIS-1)", async () => {
+    await assertLayoutFits("Files: list with an expanded version row");
+  });
+
   it("should show Restore button on version row", async () => {
     // Restore button is hidden until hover — check existence
     const restoreBtn = await $('[data-testid="version-restore-button"]');
@@ -178,6 +183,8 @@ describe("Files — bulk selection", () => {
       async () => (await hasText("Restore Files")) || (await hasText("file")),
       { timeout: 10000, timeoutMsg: "Restore modal did not open" }
     );
+    // VIS-1: the restore dialog (with the selection) fits the window and its content fits it.
+    await assertLayoutFits("Files: restore dialog for selected files");
 
     // Close without confirming so selection persists for further tests.
     const backdrop = await $(".fixed.inset-0");
@@ -188,6 +195,7 @@ describe("Files — bulk selection", () => {
   });
 
   it("should retain selection after closing the restore modal without confirming", async () => {
+    await assertLayoutFits("Files: bulk action bar");
     // Selection should still be non-empty (bar visible) after cancelling.
     const bar = await $(Selectors.bulkActionBar);
     expect(await bar.isDisplayed()).toBe(true);
@@ -328,6 +336,7 @@ describe("Files — bulk selection", () => {
     const note = await $('[data-testid="bin-retention-note"]');
     await note.waitForDisplayed({ timeout: 5000 });
     assert.match(await note.getText(), /permanently deleted after \d+ days?/);
+    await assertLayoutFits("Files: Bin view");
   });
 });
 

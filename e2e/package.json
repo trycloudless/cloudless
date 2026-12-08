@@ -3,6 +3,7 @@
   "private": true,
   "scripts": {
     "test": "wdio run wdio.conf.ts",
+    "test:unit": "node --test --require ts-node/register helpers/*.test.ts",
     "e2e:up": "docker compose -f docker-compose.e2e.yml up -d --build --wait",
     "e2e:down": "docker compose -f docker-compose.e2e.yml down -v",
     "e2e:run": "npm run e2e:up && npm test; npm run e2e:down"

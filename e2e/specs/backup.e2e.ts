@@ -7,6 +7,7 @@ import {
   clickButton,
 } from "../helpers/selectors";
 import { TEST_FILE_COUNT } from "../helpers/setup-wizard";
+import { assertLayoutFits } from "../helpers/layout";
 
 // Runs after dashboard.e2e.ts. Test files exist in /tmp/cloudless-e2e-backup/.
 
@@ -70,6 +71,10 @@ describe("Backup", () => {
       expect(await runBtn.isExisting()).toBe(true);
     });
 
+    it("lays out the backup page at the default and minimum window size (VIS-1)", async () => {
+      await assertLayoutFits("Backup: folders");
+    });
+
     it("should show Reports tab with the completed backup job", async () => {
       await clickButton("Reports");
       await browser.pause(2000);
@@ -97,6 +102,7 @@ describe("Backup", () => {
 
       const rows = await $$('[data-testid="backup-report-row"]');
       expect(rows.length).toBeGreaterThan(0);
+      await assertLayoutFits("Backup: reports");
     });
 
     it("should display job status as display-friendly label, not a raw backend token", async () => {
@@ -153,6 +159,7 @@ describe("Backup", () => {
       // The "System files" toggle must be present so users can opt in.
       const hasToggle = bodyText.includes("System files");
       expect(hasToggle).toBe(true);
+      await assertLayoutFits("Backup: job detail");
     });
 
     it("should show correct column headers in the backup job file table", async () => {
