@@ -214,6 +214,9 @@ There are no snapshots or DAGs.
   - Display format: `CLRK-XXXX-XXXX-...` (Base32 with 2-byte checksum)
 - **Biometric**: OS keychain stores raw key -> `decrypt DEK`
   - Backed by Face ID / Touch ID / fingerprint
+  - One enrolment per (app identifier, server, user); the owner is bound in as AES-GCM
+    associated data and the key is checked against the account's records before caching
+    (`rust/tauri/src/biometric.rs`)
 
 ### File Path Encryption
 - Encrypted with `metadata_key` (AES-256-GCM, random nonce per encryption)

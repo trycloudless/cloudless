@@ -14,7 +14,9 @@ use uuid::Uuid;
 use crate::{
     applications::{
         active_jobs::ActiveJobs,
-        backup::{backup_job::start_backup, env::BackupEnv},
+        backup::{
+            backup_config::is_backup_config_readable, backup_job::start_backup, env::BackupEnv,
+        },
     },
     domain::{dek::Dek, derived_keys::DerivedKeys},
     ports::api::{
@@ -23,7 +25,10 @@ use crate::{
 };
 use api_types::{
     backup::{BACKUP_CANCELLED_MESSAGE, BackupResult},
-    backup_config::ListBackupConfigWithRemoteStorageRequest,
+    backup_config::{
+        BackupConfigWithRemoteStorage, ListBackupConfigWithRemoteStorageRequest,
+        UNREADABLE_BACKUP_CONFIG_MESSAGE,
+    },
     backup_job::GetResumableBackupJobRequest,
 };
 
@@ -164,7 +169,17 @@ pub async fn run_backup_cycle<E: BackupEnv + Send + Sync + 'static>(
         }
     };
 
-    let active_configs: Vec<_> = configs.into_iter().filter(|c| c.is_active).collect();
+    let (active_configs, unreadable) = select_runnable_configs(configs, dek, derived_keys);
+
+    // Folders that can't be read with this key are reported, never backed up.
+    for config_id in unreadable {
+        let _ = event_tx
+            .send(SchedulerEvent::BackupSkipped {
+                config_id,
+                reason: UNREADABLE_BACKUP_CONFIG_MESSAGE.to_string(),
+            })
+            .await;
+    }
 
     if active_configs.is_empty() {
         info!("Scheduler: no active backup configs found, skipping cycle");
@@ -274,9 +289,63 @@ pub async fn run_backup_cycle<E: BackupEnv + Send + Sync + 'static>(
     info!("Scheduler: backup cycle finished");
 }
 
+/// Splits a cycle's configs into the ones to back up and the ids of active ones
+/// that cannot be read with this key.
+///
+/// Inactive configs are dropped. An active config is only run when its settings
+/// and storage decrypt; otherwise it is returned in the second list so the caller
+/// can report it. It is never started, so no job, upload or cleanup runs for it.
+fn select_runnable_configs(
+    configs: Vec<BackupConfigWithRemoteStorage>,
+    dek: &Dek,
+    derived_keys: &DerivedKeys,
+) -> (Vec<BackupConfigWithRemoteStorage>, Vec<Uuid>) {
+    let mut runnable = Vec::new();
+    let mut unreadable = Vec::new();
+    for config in configs.into_iter().filter(|c| c.is_active) {
+        if is_backup_config_readable(&config, dek, derived_keys) {
+            runnable.push(config);
+        } else {
+            warn!(config_id = %config.config_id, "Scheduler: skipping unreadable backup config");
+            unreadable.push(config.config_id);
+        }
+    }
+    (runnable, unreadable)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder encrypted with another key is never selected to run: it comes back
+    /// in the unreadable list (so it is reported) while the readable folder runs.
+    /// Inactive folders are neither run nor reported.
+    #[test]
+    fn unreadable_configs_are_reported_not_run() {
+        use crate::applications::backup::backup_config::test_support::server_record;
+        use zeroize::Zeroizing;
+
+        let mine = Dek {
+            key: Zeroizing::new([1u8; 32]),
+        };
+        let other = Dek {
+            key: Zeroizing::new([2u8; 32]),
+        };
+        let my_keys = DerivedKeys::derive(&mine).unwrap();
+        let other_keys = DerivedKeys::derive(&other).unwrap();
+
+        let good = server_record("Docs", &my_keys, &mine);
+        let bad = server_record("Photos", &other_keys, &other);
+        let mut inactive_bad = server_record("Old", &other_keys, &other);
+        inactive_bad.is_active = false;
+        let (good_id, bad_id) = (good.config_id, bad.config_id);
+
+        let (runnable, unreadable) =
+            select_runnable_configs(vec![bad, good, inactive_bad], &mine, &my_keys);
+        assert_eq!(runnable.len(), 1);
+        assert_eq!(runnable[0].config_id, good_id);
+        assert_eq!(unreadable, vec![bad_id]);
+    }
 
     #[test]
     fn scheduler_config_defaults() {

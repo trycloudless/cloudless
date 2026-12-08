@@ -5,7 +5,7 @@
 use api_types::backup_config::{
     BackupConfig, BackupConfigWithRemoteStorage, BackupExclusionConfig, CleanupType,
     CreateBackupConfigRequest, DecryptedBackupConfig, DecryptedBackupConfigWithRemoteStorage,
-    UpdateExclusionConfigRequest,
+    UNREADABLE_BACKUP_CONFIG_MESSAGE, UnreadableBackupConfig, UpdateExclusionConfigRequest,
 };
 use api_types::backup_job::{
     BackupJobFileSummary, CreateBackupJobFileRequest, DecryptedBackupJobDetail,
@@ -19,12 +19,16 @@ use uuid::Uuid;
 
 use crate::{
     domain::{
+        dek::Dek,
         derived_keys::DerivedKeys,
         metadata_crypto::{
             EncryptedMetadata, decrypt_bytes, decrypt_file_path, encrypt_bytes, encrypt_file_path,
         },
     },
-    model::base::AppResult,
+    model::{
+        app_error::AppError,
+        base::{AppResult, EncryptedData},
+    },
 };
 
 // ── Encrypt (before server write) ──────────────────────────────────
@@ -160,6 +164,87 @@ pub fn decrypt_backup_config_with_storage(
         cleanup_type: config.cleanup_type,
         exclusion_config,
     })
+}
+
+// ── Readable / unreadable split ─────────────────────────────────────
+
+/// The account's backup folders, split by whether the unlocked key can read them.
+#[derive(Debug, Default)]
+pub struct PartitionedBackupConfigs {
+    /// Folders whose settings and storage decrypted with the unlocked key.
+    pub readable: Vec<DecryptedBackupConfigWithRemoteStorage>,
+    /// Folders that did not. Listed so the user sees them and can turn them off,
+    /// but they carry nothing a backup, cleanup or index rebuild could use.
+    pub unreadable: Vec<UnreadableBackupConfig>,
+}
+
+/// Decrypts every folder it can and sets the others aside as unreadable, so
+/// every readable folder is returned and unlocking does not depend on the rest.
+///
+/// A folder counts as readable only when its source directory, its exclusions AND
+/// its storage's settings all decrypt; a folder whose storage can't be read is
+/// unreadable too.
+pub fn partition_backup_configs(
+    list: Vec<BackupConfigWithRemoteStorage>,
+    dek: &Dek,
+    derived_keys: &DerivedKeys,
+) -> PartitionedBackupConfigs {
+    let mut out = PartitionedBackupConfigs::default();
+    for config in list {
+        let unreadable = UnreadableBackupConfig::from(&config);
+        let storage_readable = storage_config_readable(&config, dek);
+        match decrypt_backup_config_with_storage(config, &derived_keys.metadata_key) {
+            Ok(decrypted) if storage_readable => out.readable.push(decrypted),
+            Ok(_) => {
+                tracing::warn!(
+                    config_id = %unreadable.config_id,
+                    "Backup folder's storage settings can't be decrypted with the unlocked key; listing it as unreadable"
+                );
+                out.unreadable.push(unreadable);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    config_id = %unreadable.config_id,
+                    error = %e,
+                    "Backup folder can't be decrypted with the unlocked key; listing it as unreadable"
+                );
+                out.unreadable.push(unreadable);
+            }
+        }
+    }
+    out
+}
+
+/// Turns a decryption failure on a folder's settings or storage into the error
+/// shown for unreadable folders.
+///
+/// Used by backup and index rebuild before they touch anything, so a folder that
+/// can't be read stops with a message that says so (and the original error kept
+/// as the source for logs) instead of a generic decryption error.
+pub fn unreadable_config_error(source: AppError) -> AppError {
+    AppError::Validation {
+        message: UNREADABLE_BACKUP_CONFIG_MESSAGE.to_string(),
+        source: Some(Box::new(source)),
+    }
+}
+
+/// True when this folder can be backed up with the unlocked key: same rule as
+/// [`partition_backup_configs`]. The scheduler uses it to skip unreadable folders
+/// without starting a backup for them.
+pub fn is_backup_config_readable(
+    config: &BackupConfigWithRemoteStorage,
+    dek: &Dek,
+    derived_keys: &DerivedKeys,
+) -> bool {
+    storage_config_readable(config, dek)
+        && decrypt_backup_config_with_storage(config.clone(), &derived_keys.metadata_key).is_ok()
+}
+
+/// True when the folder's storage settings decrypt with the DEK.
+fn storage_config_readable(config: &BackupConfigWithRemoteStorage, dek: &Dek) -> bool {
+    EncryptedData::try_from(config.config.clone())
+        .map(|blob| dek.can_decrypt(&blob))
+        .unwrap_or(false)
 }
 
 // ── Backup job file encrypt/decrypt ─────────────────────────────────
@@ -299,8 +384,57 @@ pub fn decrypt_restore_job_detail(
     })
 }
 
+/// Test helpers shared by the backup, scheduler and key check tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use api_types::backup_config::BackupExclusionConfig;
+
+    /// A server record for a folder, encrypted the way the app encrypts it: source
+    /// directory and exclusions with `keys`, storage settings with `storage_dek`.
+    pub(crate) fn server_record(
+        name: &str,
+        keys: &DerivedKeys,
+        storage_dek: &Dek,
+    ) -> BackupConfigWithRemoteStorage {
+        use crate::adapters::aes_gcm_encryptor::AesGcmEncryptor;
+        use crate::ports::Encryptor;
+
+        let request = encrypt_create_config_request(
+            "/Users/test/Documents",
+            Uuid::now_v7(),
+            name.to_string(),
+            Uuid::now_v7(),
+            Default::default(),
+            &BackupExclusionConfig::default(),
+            keys,
+        )
+        .unwrap();
+        let storage_blob = AesGcmEncryptor::new(storage_dek)
+            .unwrap()
+            .encrypt(b"{}")
+            .unwrap();
+        BackupConfigWithRemoteStorage {
+            storage_id: request.storage_id,
+            encrypted_source_dir: request.encrypted_source_dir,
+            source_dir_nonce: request.source_dir_nonce,
+            config_id: Uuid::now_v7(),
+            display_name: name.to_string(),
+            storage_type: api_types::remote_storage::RemoteStorageType::LocalFilesystem,
+            config: storage_blob.into(),
+            local_device_id: Some(request.local_device_id),
+            physical_device_id: Some("machine-1".to_string()),
+            is_active: true,
+            cleanup_type: Default::default(),
+            encrypted_exclusion_config: request.encrypted_exclusion_config,
+            exclusion_config_nonce: request.exclusion_config_nonce,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_support::server_record;
     use super::*;
     use api_types::backup_config::{
         BackupExclusionEntry, BackupExclusionPreset, BackupExclusionRule, BackupExclusionRuleKind,
@@ -357,6 +491,81 @@ mod tests {
         assert_eq!(request.source_dir_blind_index.len(), 32);
         assert!(request.encrypted_exclusion_config.is_some());
         assert!(request.exclusion_config_nonce.is_some());
+    }
+
+    /// Readable folders are decrypted and returned; a folder encrypted with
+    /// another key is listed as unreadable with only its plain fields (name,
+    /// ids, on/off).
+    #[test]
+    fn partition_keeps_readable_and_lists_unreadable() {
+        let mine = Dek {
+            key: Zeroizing::new([42u8; 32]),
+        };
+        let other = Dek {
+            key: Zeroizing::new([7u8; 32]),
+        };
+        let my_keys = DerivedKeys::derive(&mine).unwrap();
+        let other_keys = DerivedKeys::derive(&other).unwrap();
+
+        let good = server_record("Documents", &my_keys, &mine);
+        let bad = server_record("Photos", &other_keys, &other);
+        let bad_id = bad.config_id;
+
+        let split = partition_backup_configs(vec![bad, good], &mine, &my_keys);
+        assert_eq!(split.readable.len(), 1);
+        assert_eq!(split.readable[0].display_name, "Documents");
+        assert_eq!(split.readable[0].source_directory, "/Users/test/Documents");
+        assert_eq!(split.unreadable.len(), 1);
+        assert_eq!(split.unreadable[0].config_id, bad_id);
+        assert_eq!(split.unreadable[0].display_name, "Photos");
+        assert!(split.unreadable[0].is_active);
+    }
+
+    /// A folder whose own settings decrypt but whose storage settings were
+    /// encrypted with another key is unreadable too.
+    #[test]
+    fn partition_treats_unreadable_storage_as_unreadable() {
+        let mine = Dek {
+            key: Zeroizing::new([42u8; 32]),
+        };
+        let other = Dek {
+            key: Zeroizing::new([7u8; 32]),
+        };
+        let my_keys = DerivedKeys::derive(&mine).unwrap();
+        let record = server_record("Mixed", &my_keys, &other);
+
+        assert!(!is_backup_config_readable(&record, &mine, &my_keys));
+        let split = partition_backup_configs(vec![record], &mine, &my_keys);
+        assert!(split.readable.is_empty());
+        assert_eq!(split.unreadable.len(), 1);
+    }
+
+    /// The readability check agrees with the partition for a normal folder.
+    #[test]
+    fn unreadable_error_carries_the_user_message() {
+        // The message is what the user sees when a backup or rebuild refuses.
+        let err = unreadable_config_error(AppError::Internal {
+            message: "aead".into(),
+            source: None,
+        });
+        assert!(err.to_string().contains(UNREADABLE_BACKUP_CONFIG_MESSAGE));
+        assert!(matches!(
+            err,
+            AppError::Validation {
+                source: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn readable_record_is_readable() {
+        let mine = Dek {
+            key: Zeroizing::new([42u8; 32]),
+        };
+        let my_keys = DerivedKeys::derive(&mine).unwrap();
+        let record = server_record("Docs", &my_keys, &mine);
+        assert!(is_backup_config_readable(&record, &mine, &my_keys));
     }
 
     #[test]

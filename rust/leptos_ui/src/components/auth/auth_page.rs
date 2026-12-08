@@ -12,6 +12,8 @@ pub fn AuthPage() -> impl IntoView {
         leptos::logging::error!("AuthPage rendered without AuthModeSignal context");
         return ().into_any();
     };
+    // Read at component level: contexts aren't available inside event handlers.
+    let session_controls = SessionControls::from_context();
 
     view! {
         <div class="flex items-center justify-center min-h-[100dvh] p-4 md:p-8">
@@ -51,10 +53,12 @@ pub fn AuthPage() -> impl IntoView {
                                 "Back to Sign In"
                             </button>
                         }.into_any(),
+                        // Signs out first, so the next sign-in starts from a
+                        // clean session (tokens, keys, biometric state).
                         AuthMode::UnlockEncryption => view! {
                             <button
                                 class="text-text-secondary text-xs hover:text-text-primary transition-colors"
-                                on:click=move |_| set_auth_mode.set(AuthMode::Login)
+                                on:click=move |_| session_controls.sign_out()
                             >
                                 "Sign in with a different account"
                             </button>

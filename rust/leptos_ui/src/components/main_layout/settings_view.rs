@@ -4,6 +4,7 @@ use crate::components::common::{
     write_local_storage,
 };
 use crate::components::device_card::{DeviceCard, ReplaceComputerDialog, device_name};
+use crate::components::main_layout::unreadable_folders::UnreadableFolders;
 use crate::components::recovery_key_flow::RecoveryKeyFlow;
 use crate::components::storage::connection_probe::ConnectionProbeResult;
 use crate::components::storage::s3_reconnect_form::S3ReconnectForm;
@@ -16,8 +17,9 @@ use api_types::backup_config::{
     BackupExclusionRuleKind, CleanupType, CreateBackupConfigResponse, CreateBackupConfigUiRequest,
     DecryptedBackupConfigWithRemoteStorage, PreviewBackupExclusionsRequest,
     PreviewBackupExclusionsResponse, RenameBackupConfigRequest, RenameBackupConfigResponse,
-    ToggleBackupConfigRequest, ToggleBackupConfigResponse, UpdateCleanupTypeRequest,
-    UpdateCleanupTypeResponse, UpdateExclusionConfigResponse, validate_cleanup_days,
+    ToggleBackupConfigRequest, ToggleBackupConfigResponse, UnreadableBackupConfig,
+    UpdateCleanupTypeRequest, UpdateCleanupTypeResponse, UpdateExclusionConfigResponse,
+    validate_cleanup_days,
 };
 use api_types::capabilities::{Capabilities, CapabilitiesResponse, LimitKind};
 use api_types::dashboard::GetDashboardStatsResponse;
@@ -751,11 +753,47 @@ fn format_next_backup(timestamp: &str) -> String {
 
 // ── Backup Configs Section (Job Cards) ──────────────────────────────
 
+/// Reloads the unreadable folders list. A failure is logged and leaves the list
+/// as it was; the readable list and its errors are handled separately.
+async fn refresh_unreadable(set_unreadable: WriteSignal<Vec<UnreadableBackupConfig>>) {
+    match tauri_invoke_no_args::<Vec<UnreadableBackupConfig>>("list_unreadable_backup_configs")
+        .await
+    {
+        Ok(list) => {
+            let _ = set_unreadable.try_set(list);
+        }
+        Err(e) => leptos::logging::warn!("Settings: failed to load unreadable folders: {}", e),
+    }
+}
+
+/// Turns an unreadable folder off (by id only; nothing needs decrypting), then
+/// reloads the unreadable list. Failures are shown as a toast.
+fn turn_off_unreadable(config_id: Uuid, set_unreadable: WriteSignal<Vec<UnreadableBackupConfig>>) {
+    spawn_local(async move {
+        let req = ToggleBackupConfigRequest {
+            id: config_id,
+            is_active: false,
+        };
+        match tauri_invoke::<_, ToggleBackupConfigResponse>("toggle_backup_config", "request", req)
+            .await
+        {
+            Ok(_) => refresh_unreadable(set_unreadable).await,
+            Err(e) => show_error_toast(format!(
+                "Couldn't turn off this folder. {}",
+                e.user_message()
+            )),
+        }
+    });
+}
+
 #[component]
 fn BackupConfigsSection() -> impl IntoView {
     let (session, set_session) = use_context::<SessionSignal>().unwrap();
 
     let (configs, set_configs) = signal(Vec::<DecryptedBackupConfigWithRemoteStorage>::new());
+    // Folders that can't be read with this account's key: never backed up, shown
+    // separately so the user can turn them off.
+    let (unreadable, set_unreadable) = signal(Vec::<UnreadableBackupConfig>::new());
     let (storages, set_storages) = signal(Vec::<RemoteStorageSummary>::new());
     let (loading, set_loading) = signal(true);
     // None = capabilities not loaded (still loading, or the load failed). Never
@@ -767,7 +805,8 @@ fn BackupConfigsSection() -> impl IntoView {
         let caps = capabilities.get();
         plan_gate(config_limit_allowed(
             caps.as_ref().map(|c| &c.capabilities),
-            configs.get().len(),
+            // The server counts unreadable folders too.
+            configs.get().len() + unreadable.get().len(),
         ))
     });
     // An unknown plan never blocks adding a config; the server still enforces limits.
@@ -891,6 +930,7 @@ fn BackupConfigsSection() -> impl IntoView {
                     failure = Some(format!("Couldn't load your backups. {}", e.user_message()));
                 }
             }
+            refresh_unreadable(set_unreadable).await;
             match tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await {
                 Ok(resp) => {
                     let _ = set_storages.try_set(resp.list);
@@ -1256,6 +1296,11 @@ fn BackupConfigsSection() -> impl IntoView {
             {move || plan_error.get().map(|msg| view! {
                 <LoadError message=msg on_retry=Callback::new(move |_| load_section()) />
             })}
+
+            <UnreadableFolders
+                folders=unreadable.into()
+                on_turn_off=Callback::new(move |id: Uuid| turn_off_unreadable(id, set_unreadable))
+            />
 
             <div class="flex items-center justify-between mb-4">
                 <h3 class="text-lg font-semibold">"Backup Configs"</h3>

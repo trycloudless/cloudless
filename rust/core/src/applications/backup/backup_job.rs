@@ -22,7 +22,9 @@ use crate::{
     },
     applications::backup::{
         backup_candidates::find_backup_candidates,
-        backup_config::{decrypt_backup_config, encrypt_create_job_file_request},
+        backup_config::{
+            decrypt_backup_config, encrypt_create_job_file_request, unreadable_config_error,
+        },
         backup_file::backup_file,
         cleanup::run_local_cleanup,
         env::BackupEnv,
@@ -123,7 +125,10 @@ async fn run_backup<E: BackupEnv + Send + Sync + 'static>(
     let request = GetBackupConfigRequest { id: config_id };
     let config_response = env.backup_config_api().get_by_id(request).await?;
     let cleanup_type = config_response.config.cleanup_type.clone();
-    let backup_config = decrypt_backup_config(config_response.config, &derived_keys.metadata_key)?;
+    // A folder that can't be read with this key stops here, before any job,
+    // scan, upload or cleanup happens for it.
+    let backup_config = decrypt_backup_config(config_response.config, &derived_keys.metadata_key)
+        .map_err(unreadable_config_error)?;
 
     // Fetch the remote storage configuration
     let storage_request = GetRemoteStorageRequest {
@@ -133,9 +138,14 @@ async fn run_backup<E: BackupEnv + Send + Sync + 'static>(
     let remote_storage = storage_response.storage;
 
     // Decrypt the storage config using DEK
-    let encrypted_data: EncryptedData = remote_storage.config.try_into()?;
+    let encrypted_data: EncryptedData = remote_storage
+        .config
+        .try_into()
+        .map_err(unreadable_config_error)?;
     let encryptor = AesGcmEncryptor::new(dek)?;
-    let decrypted_storage_config = encryptor.decrypt(&encrypted_data)?;
+    let decrypted_storage_config = encryptor
+        .decrypt(&encrypted_data)
+        .map_err(unreadable_config_error)?;
     let storage_config: RemoteStorageConfig = serde_json::from_slice(&decrypted_storage_config)?;
 
     let _ = tx

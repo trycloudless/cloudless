@@ -226,7 +226,8 @@ step 2.4, so do **not** create another one. Open Settings › Security and look 
 ```bash
 # macOS
 ls -la ~/Library/Application\ Support/cloudless ~/Library/Application\ Support/com.cloudless.app 2>&1
-security find-generic-password -s app.cloudless.biometric 2>&1 | head -1
+security find-generic-password -s com.cloudless.app.biometric 2>&1 | head -1
+security find-generic-password -s app.cloudless.biometric 2>&1 | head -1   # older builds
 # Linux
 ls -la ~/.local/share/cloudless ~/.local/share/com.cloudless.app 2>&1
 ```
@@ -457,12 +458,15 @@ Launch, sign in, try the **old** encryption password, then the **new** one.
 
 CloudLess keeps the login tokens and the unlocked key **in memory only**. Storage
 credentials are encrypted with your key and kept on the server. The only keychain use is
-the optional biometric unlock (`tauri-plugin-biometry`, item "biometric_key" under
-"app.cloudless.biometric", `rust/tauri/src/commands.rs:2384-2388`); there is no Linux
-keychain backend for it.
+the optional biometric unlock (`tauri-plugin-biometry`, one item per signed-in account
+named "biometric_key.<account hash>" under "com.cloudless.app.biometric", see
+`rust/tauri/src/biometric.rs`; older builds used "biometric_key" under
+"app.cloudless.biometric", which is removed on upgrade); there is no Linux keychain
+backend for it.
 
 **7.1 macOS keychain** (after 5.x, biometrics not enabled). Open Keychain Access, search
-"cloudless"; and run `security find-generic-password -s app.cloudless.biometric`.
+"cloudless"; and run `security find-generic-password -s com.cloudless.app.biometric`
+and `security find-generic-password -s app.cloudless.biometric`.
 - Expected: no CloudLess item; the command reports it could not be found.
   **[REAL-MACHINE]** confirm the exact service name the biometry plugin uses if an item
   does appear after enabling biometrics.

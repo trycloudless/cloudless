@@ -4,19 +4,29 @@
 /// from the server, decrypts the metadata locally, and populates the SQLite index.
 use std::collections::HashMap;
 
-use api_types::remote_file_version::{ListAllVersionsRequest, RemoteFileVersion};
+use api_types::{
+    backup_config::GetBackupConfigRequest,
+    remote_file_version::{ListAllVersionsRequest, RemoteFileVersion},
+};
 use tracing::{debug, info};
 use uuid::Uuid;
 
 use crate::{
-    applications::backup::env::BackupEnv,
+    applications::backup::{
+        backup_config::{decrypt_backup_config, unreadable_config_error},
+        env::BackupEnv,
+    },
     domain::{
         derived_keys::DerivedKeys,
         metadata_crypto::{self, EncryptedMetadata},
     },
     model::{base::AppResult, local_index::LocalIndexEntry},
     ports::{
-        api::remote_file_version_api_port::RemoteFileVersionApiPort, local_index::LocalIndexPort,
+        api::{
+            backup_config_api_port::BackupConfigApiPort,
+            remote_file_version_api_port::RemoteFileVersionApiPort,
+        },
+        local_index::LocalIndexPort,
     },
 };
 
@@ -34,6 +44,11 @@ pub struct RecoveryResult {
 ///
 /// For each unique file (identified by `name_blind_index`), the entry with the
 /// highest version number is used to populate the index.
+///
+/// Nothing is cleared until the whole new index is known: the folder's own
+/// settings must decrypt with this key, and so must every file name. If any of
+/// that fails, the existing index is left untouched and an error is returned, so
+/// the index is only ever replaced as a whole.
 pub async fn rebuild_local_index<E: BackupEnv>(
     env: &E,
     config_id: Uuid,
@@ -41,8 +56,13 @@ pub async fn rebuild_local_index<E: BackupEnv>(
 ) -> AppResult<RecoveryResult> {
     info!(config_id = %config_id, "Starting local index recovery from server");
 
-    // Clear existing entries for this config
-    env.local_index().clear_all(config_id).await?;
+    // Refuse before touching the index if the folder can't be read with this key.
+    let config = env
+        .backup_config_api()
+        .get_by_id(GetBackupConfigRequest { id: config_id })
+        .await?
+        .config;
+    decrypt_backup_config(config, &derived_keys.metadata_key).map_err(unreadable_config_error)?;
 
     // Fetch all versions from the server
     let response = env
@@ -55,14 +75,6 @@ pub async fn rebuild_local_index<E: BackupEnv>(
     let total_versions = response.versions.len();
     debug!(total_versions, "Fetched versions from server");
 
-    if total_versions == 0 {
-        info!("No remote versions found, recovery complete with empty index");
-        return Ok(RecoveryResult {
-            files_recovered: 0,
-            total_versions: 0,
-        });
-    }
-
     // Group by blind_index and keep only the latest version per file
     let mut latest_by_file: HashMap<Vec<u8>, &RemoteFileVersion> = HashMap::new();
     for version in &response.versions {
@@ -74,8 +86,8 @@ pub async fn rebuild_local_index<E: BackupEnv>(
         }
     }
 
-    // Decrypt and upsert each file into the local index
-    let mut files_recovered = 0;
+    // Decrypt every entry first; one failure aborts with the old index intact.
+    let mut entries = Vec::with_capacity(latest_by_file.len());
     for version in latest_by_file.values() {
         let encrypted = EncryptedMetadata {
             encrypted_name: version.encrypted_name.clone(),
@@ -83,9 +95,10 @@ pub async fn rebuild_local_index<E: BackupEnv>(
             blind_index: version.name_blind_index.clone(),
         };
 
-        let path = metadata_crypto::decrypt_file_path(&encrypted, &derived_keys.metadata_key)?;
+        let path = metadata_crypto::decrypt_file_path(&encrypted, &derived_keys.metadata_key)
+            .map_err(unreadable_config_error)?;
 
-        let entry = LocalIndexEntry {
+        entries.push(LocalIndexEntry {
             backup_config_id: config_id,
             path,
             size: version.size,
@@ -97,9 +110,14 @@ pub async fn rebuild_local_index<E: BackupEnv>(
             remote_file_id: Some(version.id),
             last_backed_up_version: Some(version.version as i32),
             synced_at: Some(version.created_at),
-        };
+        });
+    }
 
-        env.local_index().upsert_file(&entry).await?;
+    // Only now replace the existing entries for this config.
+    env.local_index().clear_all(config_id).await?;
+    let mut files_recovered = 0;
+    for entry in &entries {
+        env.local_index().upsert_file(entry).await?;
         files_recovered += 1;
     }
 
@@ -173,6 +191,59 @@ mod tests {
     };
     use async_trait::async_trait;
     use chrono::Utc;
+
+    /// A folder record whose source directory is encrypted with `keys`, the way
+    /// the server returns it from `get_by_id`.
+    fn config_api(config_id: Uuid, keys: &DerivedKeys) -> StubBackupConfigApi {
+        let req = crate::applications::backup::backup_config::encrypt_create_config_request(
+            "/Users/test",
+            Uuid::now_v7(),
+            "Test".into(),
+            Uuid::now_v7(),
+            Default::default(),
+            &Default::default(),
+            keys,
+        )
+        .unwrap();
+        StubBackupConfigApi {
+            config: api_types::backup_config::BackupConfig {
+                id: config_id,
+                user_id: Uuid::now_v7(),
+                storage_id: req.storage_id,
+                local_device_id: req.local_device_id,
+                encrypted_source_dir: req.encrypted_source_dir,
+                source_dir_nonce: req.source_dir_nonce,
+                source_dir_blind_index: req.source_dir_blind_index,
+                created_at: None,
+                cleanup_type: Default::default(),
+                encrypted_exclusion_config: req.encrypted_exclusion_config,
+                exclusion_config_nonce: req.exclusion_config_nonce,
+            },
+        }
+    }
+
+    /// An index entry already on disk before a rebuild, for checking it survives.
+    fn existing_entry(config_id: Uuid, keys: &DerivedKeys) -> LocalIndexEntry {
+        let enc = metadata_crypto::encrypt_file_path(
+            "/old/file.txt",
+            &keys.metadata_key,
+            &keys.index_key,
+        )
+        .unwrap();
+        LocalIndexEntry {
+            backup_config_id: config_id,
+            path: "/old/file.txt".into(),
+            size: 1,
+            mtime: Utc::now(),
+            content_hash: None,
+            encrypted_name: enc.encrypted_name,
+            encrypted_name_nonce: enc.nonce,
+            blind_index: enc.blind_index,
+            remote_file_id: Some(Uuid::now_v7()),
+            last_backed_up_version: Some(1),
+            synced_at: Some(Utc::now()),
+        }
+    }
 
     fn test_derived_keys() -> DerivedKeys {
         let dek = Dek::generate().unwrap();
@@ -282,7 +353,10 @@ mod tests {
         }
     }
 
-    struct StubBackupConfigApi;
+    /// Returns one fixed folder record from `get_by_id`; everything else is unused.
+    struct StubBackupConfigApi {
+        config: api_types::backup_config::BackupConfig,
+    }
     #[async_trait]
     impl BackupConfigApiPort for StubBackupConfigApi {
         async fn create(
@@ -298,7 +372,9 @@ mod tests {
             unimplemented!()
         }
         async fn get_by_id(&self, _: GetBackupConfigRequest) -> ApiResult<GetBackupConfigResponse> {
-            unimplemented!()
+            Ok(GetBackupConfigResponse {
+                config: self.config.clone(),
+            })
         }
         async fn list_all(&self) -> ApiResult<ListAllBackupConfigsResponse> {
             unimplemented!()
@@ -469,6 +545,7 @@ mod tests {
     // --- Mock environment ---
 
     struct MockRecoveryEnv {
+        backup_config_api: StubBackupConfigApi,
         file_version_api: MockRemoteFileVersionApi,
         local_index: SqliteLocalIndex,
     }
@@ -490,7 +567,7 @@ mod tests {
             unimplemented!()
         }
         fn backup_config_api(&self) -> &Self::BackupConfigApi {
-            unimplemented!()
+            &self.backup_config_api
         }
         fn local_index(&self) -> &Self::LocalIndex {
             &self.local_index
@@ -518,6 +595,7 @@ mod tests {
         let keys = test_derived_keys();
         let config_id = Uuid::now_v7();
         let env = MockRecoveryEnv {
+            backup_config_api: config_api(config_id, &keys),
             file_version_api: MockRemoteFileVersionApi { versions: vec![] },
             local_index: SqliteLocalIndex::open_in_memory().await.unwrap(),
         };
@@ -536,6 +614,7 @@ mod tests {
         let keys = test_derived_keys();
         let config_id = Uuid::now_v7();
         let env = MockRecoveryEnv {
+            backup_config_api: config_api(config_id, &keys),
             file_version_api: MockRemoteFileVersionApi {
                 versions: vec![
                     make_remote_version("/docs/report.pdf", 1, &keys),
@@ -572,6 +651,7 @@ mod tests {
         v2.name_blind_index = v1.name_blind_index.clone();
 
         let env = MockRecoveryEnv {
+            backup_config_api: config_api(config_id, &keys),
             file_version_api: MockRemoteFileVersionApi {
                 versions: vec![v1, v2],
             },
@@ -589,5 +669,61 @@ mod tests {
             .unwrap()
             .expect("Expected entry for report.pdf");
         assert_eq!(entry.last_backed_up_version, Some(2));
+    }
+
+    /// A folder whose settings were encrypted with another key: the rebuild
+    /// refuses with the unreadable message and the existing index is kept.
+    #[tokio::test]
+    async fn rebuild_refuses_unreadable_folder_and_keeps_index() {
+        let keys = test_derived_keys();
+        let other_keys = test_derived_keys();
+        let config_id = Uuid::now_v7();
+        let env = MockRecoveryEnv {
+            backup_config_api: config_api(config_id, &other_keys),
+            file_version_api: MockRemoteFileVersionApi {
+                versions: vec![make_remote_version("/docs/a.txt", 1, &keys)],
+            },
+            local_index: SqliteLocalIndex::open_in_memory().await.unwrap(),
+        };
+        env.local_index
+            .upsert_file(&existing_entry(config_id, &keys))
+            .await
+            .unwrap();
+
+        let err = rebuild_local_index(&env, config_id, &keys)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("can't be read"));
+        let all = env.local_index.list_all(config_id).await.unwrap();
+        assert_eq!(all.len(), 1, "existing index must not be cleared");
+        assert_eq!(all[0].path, "/old/file.txt");
+    }
+
+    /// A file name that doesn't decrypt stops the rebuild before anything is
+    /// cleared; the existing index is kept.
+    #[tokio::test]
+    async fn rebuild_with_unreadable_entry_keeps_index() {
+        let keys = test_derived_keys();
+        let other_keys = test_derived_keys();
+        let config_id = Uuid::now_v7();
+        let env = MockRecoveryEnv {
+            backup_config_api: config_api(config_id, &keys),
+            file_version_api: MockRemoteFileVersionApi {
+                versions: vec![
+                    make_remote_version("/docs/a.txt", 1, &keys),
+                    make_remote_version("/docs/b.txt", 1, &other_keys),
+                ],
+            },
+            local_index: SqliteLocalIndex::open_in_memory().await.unwrap(),
+        };
+        env.local_index
+            .upsert_file(&existing_entry(config_id, &keys))
+            .await
+            .unwrap();
+
+        assert!(rebuild_local_index(&env, config_id, &keys).await.is_err());
+        let all = env.local_index.list_all(config_id).await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].path, "/old/file.txt");
     }
 }

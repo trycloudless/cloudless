@@ -12,3 +12,4 @@ pub mod restore_modal;
 pub mod security_summary;
 pub mod settings_view;
 pub mod sidebar;
+pub mod unreadable_folders;

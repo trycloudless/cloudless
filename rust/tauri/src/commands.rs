@@ -1,13 +1,14 @@
 use crate::error::{TauriError, TauriResult};
 use crate::models::*;
+use crate::session_keys::KeySlots;
 use api_types::{
     auth::{LoginRequest, LoginResponse},
     backup_config::{
         BackupExclusionConfig, CreateBackupConfigResponse, CreateBackupConfigUiRequest,
         DecryptedBackupConfigWithRemoteStorage, PreviewBackupExclusionsRequest,
         PreviewBackupExclusionsResponse, RenameBackupConfigRequest, RenameBackupConfigResponse,
-        ToggleBackupConfigRequest, ToggleBackupConfigResponse, UpdateCleanupTypeRequest,
-        UpdateCleanupTypeResponse, UpdateExclusionConfigResponse,
+        ToggleBackupConfigRequest, ToggleBackupConfigResponse, UnreadableBackupConfig,
+        UpdateCleanupTypeRequest, UpdateCleanupTypeResponse, UpdateExclusionConfigResponse,
     },
     backup_job::{
         DecryptedBackupJobDetailResponse, GetBackupJobDetailRequest, GetLatestBackupJobResponse,
@@ -57,8 +58,8 @@ use cloudless_core::{
     adapters::sftp_storage_adaptor::SftpStorageAdaptor,
     applications::active_jobs::{ActiveJobGuard, ActiveJobs},
     applications::backup::backup_config::{
-        decrypt_backup_config_with_storage, decrypt_backup_job_detail, decrypt_restore_job_detail,
-        encrypt_create_config_request,
+        decrypt_backup_job_detail, decrypt_restore_job_detail, encrypt_create_config_request,
+        partition_backup_configs,
     },
     applications::backup::backup_job::start_backup,
     applications::backup::env::BackupEnv,
@@ -152,7 +153,10 @@ pub async fn signup_and_login(
             email: request.email,
             password: request.password,
         };
-        cloudless_core::applications::user::application::login(&*state.env, login_req).await?;
+        end_session(&state).await;
+        let login_resp =
+            cloudless_core::applications::user::application::login(&*state.env, login_req).await?;
+        KeySlots::of(&state).set_account(login_resp.user_id).await;
     }
 
     Ok(SignupAndLoginResponse {
@@ -168,10 +172,12 @@ pub async fn login(
     request: LoginRequest,
 ) -> TauriResult<LoginResponse> {
     tracing::info!("Login attempt for email: {}", request.email);
-    *state.dek_cache.write().await = None;
-    // A recovery key shown to a previous session must never be confirmed by this one.
-    *state.pending_recovery.lock().await = None;
-    Ok(cloudless_core::applications::user::application::login(&*state.env, request).await?)
+    // Every sign-in starts from a clean session (keys, device, scheduler,
+    // recovery key, tokens), whatever the outcome.
+    end_session(&state).await;
+    let resp = cloudless_core::applications::user::application::login(&*state.env, request).await?;
+    KeySlots::of(&state).set_account(resp.user_id).await;
+    Ok(resp)
 }
 
 // ── Email verification commands ───────────────────────────────────
@@ -211,6 +217,7 @@ pub async fn setup_encryption(
     request: SetupEncryptionRequest,
 ) -> TauriResult<()> {
     tracing::info!("Setting up encryption (generating DEK)");
+    let user = KeySlots::of(&state).current_user().await?;
 
     // Core refuses with Conflict if the account already has a password key, so a
     // second setup can never replace the key existing backups are encrypted with.
@@ -221,9 +228,7 @@ pub async fn setup_encryption(
     .await?;
 
     let derived_keys = DerivedKeys::derive(&dek)?;
-    *state.dek_cache.write().await = Some(dek);
-    *state.derived_keys_cache.write().await = Some(derived_keys);
-    Ok(())
+    KeySlots::of(&state).cache(user, dek, derived_keys).await
 }
 
 /// Unlocks the encryption key with the password and caches the derived keys.
@@ -244,6 +249,7 @@ pub async fn unlock_encryption(
     request: UnlockEncryptionRequest,
 ) -> TauriResult<()> {
     tracing::info!("Unlocking encryption (decrypting DEK)");
+    let user = KeySlots::of(&state).current_user().await?;
 
     let dek = cloudless_core::applications::user::application::unlock_dek(
         &*state.env,
@@ -254,10 +260,7 @@ pub async fn unlock_encryption(
 
     // Derive purpose-specific keys from the DEK
     let derived_keys = DerivedKeys::derive(&dek)?;
-    *state.dek_cache.write().await = Some(dek);
-    *state.derived_keys_cache.write().await = Some(derived_keys);
-
-    Ok(())
+    KeySlots::of(&state).cache(user, dek, derived_keys).await
 }
 
 /// Fails the backup jobs this device left 'running' when the app last closed or
@@ -554,7 +557,7 @@ pub async fn create_backup_config(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::not_unlocked())?;
+        .ok_or_else(TauriError::not_unlocked)?;
 
     let source_directory = expand_tilde(&request.source_directory);
     let encrypted_request = encrypt_create_config_request(
@@ -576,17 +579,33 @@ pub async fn create_backup_config(
     )
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub async fn list_backup_configs(
-    state: State<'_, AppState>,
-    physical_device_id: String,
-) -> TauriResult<Vec<DecryptedBackupConfigWithRemoteStorage>> {
+/// The unlocked key and its derived keys, or "locked".
+async fn unlocked_keys(state: &AppState) -> TauriResult<(Dek, DerivedKeys)> {
+    let dek = state
+        .dek_cache
+        .read()
+        .await
+        .clone()
+        .ok_or_else(TauriError::not_unlocked)?;
     let derived_keys = state
         .derived_keys_cache
         .read()
         .await
         .clone()
-        .ok_or(TauriError::not_unlocked())?;
+        .ok_or_else(TauriError::not_unlocked)?;
+    Ok((dek, derived_keys))
+}
+
+/// Backup folders on this computer that can be read with the unlocked key.
+///
+/// Folders that can't be read are listed by [`list_unreadable_backup_configs`];
+/// this list contains every readable folder.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_backup_configs(
+    state: State<'_, AppState>,
+    physical_device_id: String,
+) -> TauriResult<Vec<DecryptedBackupConfigWithRemoteStorage>> {
+    let (dek, derived_keys) = unlocked_keys(&state).await?;
 
     let response = cloudless_core::applications::config::application::list_backup_configs(
         &*state.env,
@@ -594,37 +613,41 @@ pub async fn list_backup_configs(
     )
     .await?;
 
-    let decrypted = response
-        .list
-        .into_iter()
-        .map(|c| decrypt_backup_config_with_storage(c, &derived_keys.metadata_key))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(decrypted)
+    Ok(partition_backup_configs(response.list, &dek, &derived_keys).readable)
 }
 
+/// The account's backup folders (all devices) that can be read with the
+/// unlocked key. Unreadable ones are listed by [`list_unreadable_backup_configs`].
 #[tauri::command]
 pub async fn list_all_backup_configs(
     state: State<'_, AppState>,
 ) -> TauriResult<Vec<DecryptedBackupConfigWithRemoteStorage>> {
-    let derived_keys = state
-        .derived_keys_cache
-        .read()
-        .await
-        .clone()
-        .ok_or(TauriError::not_unlocked())?;
+    let (dek, derived_keys) = unlocked_keys(&state).await?;
 
     let response =
         cloudless_core::applications::config::application::list_all_backup_configs(&*state.env)
             .await?;
 
-    let decrypted = response
-        .list
-        .into_iter()
-        .map(|c| decrypt_backup_config_with_storage(c, &derived_keys.metadata_key))
-        .collect::<Result<Vec<_>, _>>()?;
+    Ok(partition_backup_configs(response.list, &dek, &derived_keys).readable)
+}
 
-    Ok(decrypted)
+/// The account's backup folders (all devices) whose settings or storage can't
+/// be decrypted with the unlocked key.
+///
+/// Only their plain fields are returned (name, ids, storage type, on/off) so the
+/// UI can show them as unreadable and let the user turn them off. They are never
+/// backed up or scheduled (see the scheduler and `run_backup`).
+#[tauri::command]
+pub async fn list_unreadable_backup_configs(
+    state: State<'_, AppState>,
+) -> TauriResult<Vec<UnreadableBackupConfig>> {
+    let (dek, derived_keys) = unlocked_keys(&state).await?;
+
+    let response =
+        cloudless_core::applications::config::application::list_all_backup_configs(&*state.env)
+            .await?;
+
+    Ok(partition_backup_configs(response.list, &dek, &derived_keys).unreadable)
 }
 
 #[tauri::command]
@@ -692,7 +715,7 @@ pub async fn update_backup_exclusions(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::not_unlocked())?;
+        .ok_or_else(TauriError::not_unlocked)?;
 
     let encrypted_request =
         cloudless_core::applications::backup::backup_config::encrypt_update_exclusion_config_request(
@@ -1022,7 +1045,7 @@ pub async fn add_remote_storage(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::not_unlocked())?;
+        .ok_or_else(TauriError::not_unlocked)?;
 
     let s3_creds = S3Credentials {
         access_key: request.s3_access_key,
@@ -1064,7 +1087,7 @@ pub async fn complete_storage_setup(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::not_unlocked())?;
+        .ok_or_else(TauriError::not_unlocked)?;
 
     let s3_creds = S3Credentials {
         access_key: request.s3_access_key,
@@ -1094,7 +1117,7 @@ pub async fn complete_storage_setup(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::not_unlocked())?;
+        .ok_or_else(TauriError::not_unlocked)?;
 
     let source_directory = expand_tilde(&request.source_directory);
     let encrypted_config_request = encrypt_create_config_request(
@@ -1170,7 +1193,7 @@ pub async fn reconnect_s3_storage(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::not_unlocked())?;
+        .ok_or_else(TauriError::not_unlocked)?;
 
     let storage_response = RestoreEnv::remote_storage_api(&*state.env)
         .get_by_id(GetRemoteStorageRequest {
@@ -1239,7 +1262,7 @@ pub async fn add_local_storage(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::not_unlocked())?;
+        .ok_or_else(TauriError::not_unlocked)?;
 
     // Validate the path exists and is a directory
     let path = std::path::Path::new(&request.root_path);
@@ -1422,7 +1445,7 @@ pub async fn add_sftp_storage(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::not_unlocked())?;
+        .ok_or_else(TauriError::not_unlocked)?;
 
     let config = RemoteStorageConfig::Sftp(build_sftp_credentials(
         request.host,
@@ -1522,7 +1545,7 @@ pub async fn add_google_drive_storage(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::not_unlocked())?;
+        .ok_or_else(TauriError::not_unlocked)?;
 
     // 3. Encrypt credentials (same pattern as S3)
     let config = RemoteStorageConfig::GoogleDrive(creds);
@@ -1568,7 +1591,7 @@ pub async fn reauth_google_drive_storage(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::not_unlocked())?;
+        .ok_or_else(TauriError::not_unlocked)?;
 
     let storage_response = RestoreEnv::remote_storage_api(&*state.env)
         .get_by_id(GetRemoteStorageRequest { id: storage_id })
@@ -1712,7 +1735,7 @@ pub async fn add_onedrive_storage(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::not_unlocked())?;
+        .ok_or_else(TauriError::not_unlocked)?;
 
     let config = RemoteStorageConfig::OneDrive(creds);
     let config_json = serde_json::to_vec(&config)?;
@@ -1750,7 +1773,7 @@ pub async fn reauth_onedrive_storage(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::not_unlocked())?;
+        .ok_or_else(TauriError::not_unlocked)?;
 
     let storage_response = RestoreEnv::remote_storage_api(&*state.env)
         .get_by_id(GetRemoteStorageRequest { id: storage_id })
@@ -1970,20 +1993,21 @@ pub async fn start_backup_command(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::not_unlocked())?;
+        .ok_or_else(TauriError::not_unlocked)?;
 
     let derived_keys = state
         .derived_keys_cache
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from(
-            "Derived keys not available. Please unlock encryption first.",
-        ))?;
+        .ok_or_else(|| {
+            TauriError::from("Derived keys not available. Please unlock encryption first.")
+        })?;
 
-    let device_id = state.device_id_cache.read().await.ok_or(TauriError::from(
-        "Device not registered. Please complete setup first.",
-    ))?;
+    let device_id =
+        state.device_id_cache.read().await.ok_or_else(|| {
+            TauriError::from("Device not registered. Please complete setup first.")
+        })?;
 
     let env_clone = (*state.env).clone();
     let cancel = CancellationToken::new();
@@ -2044,7 +2068,7 @@ pub async fn get_backup_job_detail(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::not_unlocked())?;
+        .ok_or_else(TauriError::not_unlocked)?;
     Ok(decrypt_backup_job_detail(
         encrypted_response,
         &derived_keys.metadata_key,
@@ -2155,7 +2179,7 @@ pub async fn start_restore_command(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::not_unlocked())?;
+        .ok_or_else(TauriError::not_unlocked)?;
 
     let file_selections: Vec<RestoreFileSelection> = request
         .file_selections
@@ -2222,9 +2246,11 @@ fn register_single_restore(
 /// The device this app runs as. Restores are recorded against it, so stale-job
 /// cleanup and resume only touch restores that wrote to this machine.
 async fn require_device_id(state: &State<'_, AppState>) -> TauriResult<uuid::Uuid> {
-    state.device_id_cache.read().await.ok_or(TauriError::from(
-        "Device not registered. Please complete setup first.",
-    ))
+    state
+        .device_id_cache
+        .read()
+        .await
+        .ok_or_else(|| TauriError::from("Device not registered. Please complete setup first."))
 }
 
 /// Relays restore events to the UI as "restore-progress" until the restore ends.
@@ -2304,7 +2330,7 @@ pub async fn resume_restore_command(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::not_unlocked())?;
+        .ok_or_else(TauriError::not_unlocked)?;
     let device_id = require_device_id(&state).await?;
     let cancel = CancellationToken::new();
     let guard = register_single_restore(&state.active_restores, job_id, &cancel)?;
@@ -2344,7 +2370,7 @@ pub async fn get_restore_job_detail(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::not_unlocked())?;
+        .ok_or_else(TauriError::not_unlocked)?;
     Ok(decrypt_restore_job_detail(
         encrypted_response,
         &derived_keys.metadata_key,
@@ -2464,7 +2490,7 @@ pub async fn open_restored_file(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::not_unlocked())?;
+        .ok_or_else(TauriError::not_unlocked)?;
     let storage_response = RestoreEnv::remote_storage_api(&*state.env)
         .get_by_id(GetRemoteStorageRequest { id: storage_id })
         .await
@@ -2588,15 +2614,13 @@ pub(crate) async fn start_scheduler_internal(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::from(
-            "Derived keys not available for scheduler.",
-        ))?;
+        .ok_or_else(|| TauriError::from("Derived keys not available for scheduler."))?;
 
     let device_id = state
         .device_id_cache
         .read()
         .await
-        .ok_or(TauriError::from("Device not registered for scheduler."))?;
+        .ok_or_else(|| TauriError::from("Device not registered for scheduler."))?;
 
     let active_backups = state.active_backups.clone();
     let join_handle = tokio::spawn(async move {
@@ -2656,6 +2680,7 @@ async fn stop_scheduler_internal(state: &AppState) {
 pub(crate) struct UnlockedSession<'a> {
     pub dek_cache: &'a RwLock<Option<Dek>>,
     pub derived_keys_cache: &'a RwLock<Option<DerivedKeys>>,
+    pub dek_owner: &'a RwLock<Option<uuid::Uuid>>,
     pub device_id_cache: &'a RwLock<Option<uuid::Uuid>>,
     pub restore_only: &'a std::sync::atomic::AtomicBool,
     pub pending_recovery: &'a tokio::sync::Mutex<Option<PendingRecoveryKey>>,
@@ -2669,6 +2694,7 @@ impl<'a> UnlockedSession<'a> {
         Self {
             dek_cache: &state.dek_cache,
             derived_keys_cache: &state.derived_keys_cache,
+            dek_owner: &state.dek_owner,
             device_id_cache: &state.device_id_cache,
             restore_only: &state.restore_only,
             pending_recovery: &state.pending_recovery,
@@ -2686,6 +2712,7 @@ impl<'a> UnlockedSession<'a> {
         let restores = self.active_restores.cancel_all();
         *self.dek_cache.write().await = None;
         *self.derived_keys_cache.write().await = None;
+        *self.dek_owner.write().await = None;
         *self.device_id_cache.write().await = None;
         // The next unlock decides restore-only afresh (possibly as another user).
         self.restore_only
@@ -2719,10 +2746,21 @@ pub async fn lock_app(state: State<'_, AppState>) -> TauriResult<()> {
 /// the logout route never delays or blocks signing out or clearing the keys.
 #[tauri::command]
 pub async fn sign_out(state: State<'_, AppState>) -> TauriResult<()> {
-    stop_scheduler_internal(&state).await;
-    UnlockedSession::of(&state).forget().await;
-    let tokens = state.env.take_tokens().await;
+    end_session(&state).await;
     tracing::info!("Signed out");
+    Ok(())
+}
+
+/// Ends whatever session this process holds: clears the signed-in account
+/// first (keys are cached only for the signed-in account), stops the scheduler,
+/// forgets keys and running work, clears the tokens and revokes the refresh
+/// token in the background. Used by sign-out and before every sign-in, so each
+/// sign-in starts from a clean session.
+pub(crate) async fn end_session(state: &AppState) {
+    KeySlots::of(state).clear_account().await;
+    stop_scheduler_internal(state).await;
+    UnlockedSession::of(state).forget().await;
+    let tokens = state.env.take_tokens().await;
 
     if let Some(tokens) = tokens {
         let env = state.env.clone();
@@ -2734,7 +2772,6 @@ pub async fn sign_out(state: State<'_, AppState>) -> TauriResult<()> {
             .await;
         });
     }
-    Ok(())
 }
 
 /// The refusal shown when scheduled backups are not in the account's
@@ -2798,7 +2835,7 @@ pub async fn enable_auto_backup(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::not_unlocked())?;
+        .ok_or_else(TauriError::not_unlocked)?;
 
     let settings = AutoBackupSettings {
         enabled: true,
@@ -2876,9 +2913,7 @@ pub async fn begin_recovery_key(
     state: State<'_, AppState>,
     request: api_types::encryption::BeginRecoveryKeyRequest,
 ) -> TauriResult<api_types::encryption::BeginRecoveryKeyResponse> {
-    if state.dek_cache.read().await.is_none() {
-        return Err(TauriError::not_unlocked());
-    }
+    KeySlots::of(&state).owned_dek().await?;
     let secret = cloudless_core::applications::user::application::new_recovery_secret()?;
     let recovery_key = secret.to_display_string();
     *state.pending_recovery.lock().await = Some(PendingRecoveryKey {
@@ -2905,12 +2940,8 @@ pub async fn confirm_recovery_key(
     let mut pending = state.pending_recovery.lock().await;
     let entry = check_pending_recovery(pending.as_ref(), &request.recovery_key)?;
 
-    let dek = state
-        .dek_cache
-        .read()
-        .await
-        .clone()
-        .ok_or(TauriError::not_unlocked())?;
+    // Only the signed-in account's own key may be stored as its recovery key.
+    let (_, dek) = KeySlots::of(&state).owned_dek().await?;
 
     // On any error below, `pending` is left as it was: nothing new was stored and
     // the user can retry. It is cleared only after the store succeeded.
@@ -2987,6 +3018,7 @@ pub async fn unlock_with_recovery_key(
     request: UnlockWithRecoveryKeyRequest,
 ) -> TauriResult<()> {
     tracing::info!("Attempting DEK unlock via recovery key");
+    let user = KeySlots::of(&state).current_user().await?;
 
     let dek = cloudless_core::applications::user::application::unlock_with_recovery_key(
         &*state.env,
@@ -2995,8 +3027,7 @@ pub async fn unlock_with_recovery_key(
     .await?;
 
     let derived_keys = DerivedKeys::derive(&dek)?;
-    *state.dek_cache.write().await = Some(dek);
-    *state.derived_keys_cache.write().await = Some(derived_keys);
+    KeySlots::of(&state).cache(user, dek, derived_keys).await?;
 
     tracing::info!("DEK unlocked via recovery key");
     Ok(())
@@ -3008,12 +3039,8 @@ pub async fn change_password_after_recovery(
     state: State<'_, AppState>,
     request: ChangePasswordAfterRecoveryRequest,
 ) -> TauriResult<()> {
-    let dek = state
-        .dek_cache
-        .read()
-        .await
-        .clone()
-        .ok_or(TauriError::not_unlocked())?;
+    // Only the signed-in account's own key may be stored under its new password.
+    let (_, dek) = KeySlots::of(&state).owned_dek().await?;
 
     cloudless_core::applications::user::application::change_password(
         &*state.env,
@@ -3055,17 +3082,54 @@ pub async fn change_encryption_password(
 
 // ── Biometric unlock commands ─────────────────────────────────────
 //
-// Biometric unlock stores a random 256-bit "Biometric Key" (BK) in the
-// OS keychain (protected by biometrics via tauri-plugin-biometry), and an
-// AES-256-GCM-encrypted DEK blob in the local tauri-plugin-store.
-// On biometric unlock, the BK is retrieved (triggering OS biometric prompt),
-// then used to decrypt the DEK blob — bypassing Argon2id password derivation.
+// An enrolment belongs to one account on one server in this app; see
+// `crate::biometric`. These commands only work out the owner (app identifier,
+// API server, signed-in account) and pass the plugin adapters in.
 
-const BIOMETRIC_STORE_PATH: &str = "biometric.json";
-const BIOMETRIC_DEK_KEY: &str = "biometric_dek";
-const BIOMETRIC_ENABLED_KEY: &str = "biometric_enabled";
-const BIOMETRIC_KEYCHAIN_DOMAIN: &str = "app.cloudless.biometric";
-const BIOMETRIC_KEYCHAIN_NAME: &str = "biometric_key";
+/// Reason shown in the OS biometric prompt.
+const BIOMETRIC_PROMPT_REASON: &str = "Unlock your CloudLess encryption";
+
+/// Shown when biometric unlock gave a key that none of the account's records
+/// accept. The enrolment has been removed.
+const BIOMETRIC_KEY_MISMATCH_MESSAGE: &str = "Biometric unlock couldn't confirm this key belongs to your account, so it has been turned off. Unlock with your encryption password, then turn it on again in Settings.";
+
+/// Shown when the account's records couldn't be fetched to check the key.
+const BIOMETRIC_CHECK_FAILED_MESSAGE: &str = "Biometric unlock couldn't check your key with the server. Try again, or unlock with your encryption password.";
+
+/// The owner of a biometric enrolment for `user` in this app on this server.
+fn biometric_owner(
+    app_handle: &AppHandle,
+    state: &AppState,
+    user: uuid::Uuid,
+) -> crate::biometric::BiometricOwner {
+    crate::biometric::BiometricOwner {
+        app_identifier: app_handle.config().identifier.clone(),
+        server: state.api_server.clone(),
+        user_id: user,
+    }
+}
+
+/// Maps a biometric error to the message the user sees, logging the detail.
+fn biometric_error(e: crate::biometric::BiometricError) -> TauriError {
+    use crate::biometric::BiometricError;
+    match &e {
+        BiometricError::NotEnrolled | BiometricError::Prompt(_) => {
+            tracing::info!(detail = ?e.detail(), "Biometric unlock not completed");
+        }
+        BiometricError::Unusable(_) | BiometricError::Storage(_) => {
+            tracing::warn!(detail = ?e.detail(), "Biometric operation failed");
+        }
+    }
+    TauriError::user_facing(e.to_string())
+}
+
+/// Opens the biometric store, as a user-facing error on failure.
+fn open_biometric_store(
+    app_handle: &AppHandle,
+) -> TauriResult<crate::biometric::PluginStore<tauri::Wry>> {
+    crate::biometric::PluginStore::open(app_handle)
+        .map_err(|e| biometric_error(crate::biometric::BiometricError::Storage(e)))
+}
 
 /// Check whether biometric hardware is available and enrolled on this device.
 #[tauri::command]
@@ -3084,184 +3148,112 @@ pub async fn is_biometric_available(app_handle: AppHandle) -> TauriResult<Biomet
     })
 }
 
-/// Check whether biometric unlock has been enabled (local store flag).
+/// Whether the signed-in account has biometric unlock set up in this app on
+/// this server. False when nobody is signed in. Never shows a prompt. Also
+/// removes an enrolment from before enrolments were tied to an account.
 #[tauri::command]
-#[tracing::instrument(skip(app_handle))]
-pub async fn is_biometric_enabled(app_handle: AppHandle) -> TauriResult<bool> {
-    use tauri_plugin_store::StoreExt;
-
-    let store = match app_handle.store(BIOMETRIC_STORE_PATH) {
-        Ok(s) => s,
-        Err(_) => return Ok(false),
+#[tracing::instrument(skip(state, app_handle))]
+pub async fn is_biometric_enabled(
+    state: State<'_, AppState>,
+    app_handle: AppHandle,
+) -> TauriResult<bool> {
+    let Some(user) = *state.signed_in_user.read().await else {
+        return Ok(false);
     };
-
-    let enabled = store
-        .get(BIOMETRIC_ENABLED_KEY)
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    Ok(enabled)
+    let Ok(store) = crate::biometric::PluginStore::open(&app_handle) else {
+        return Ok(false);
+    };
+    let owner = biometric_owner(&app_handle, &state, user);
+    Ok(crate::biometric::is_enrolled(
+        &crate::biometric::PluginVault(&app_handle),
+        &store,
+        &owner,
+    ))
 }
 
-/// Generate a biometric key, encrypt the cached DEK with it, and store both:
-/// - BK goes into the OS keychain (biometric-protected)
-/// - Encrypted DEK blob goes into the local store
+/// Turns on biometric unlock for the signed-in account, using its unlocked key.
 ///
-/// Requires DEK to be in cache (user must have unlocked with password first).
+/// Uses the key in memory only when it was unlocked for the signed-in account.
+/// Replaces an earlier enrolment of the same account; other accounts'
+/// enrolments are untouched.
 #[tauri::command]
 #[tracing::instrument(skip(state, app_handle))]
 pub async fn enable_biometric_unlock(
     state: State<'_, AppState>,
     app_handle: AppHandle,
 ) -> TauriResult<()> {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    use tauri_plugin_biometry::{BiometryExt, SetDataOptions};
-    use tauri_plugin_store::StoreExt;
-
-    // Require DEK to be unlocked
-    let dek = state
-        .dek_cache
-        .read()
-        .await
-        .clone()
-        .ok_or(TauriError::not_unlocked())?;
-
-    // Generate a random 256-bit biometric key (BK)
-    let mut bk = [0u8; 32];
-    rand::TryRngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut bk)
-        .map_err(|e| TauriError::from(format!("Failed to generate biometric key: {}", e)))?;
-
-    // Encrypt DEK with BK
-    let encrypted_blob = dek.encrypt_dek_with_raw_key(&bk).map_err(|e| {
-        TauriError::from(format!("Failed to encrypt DEK with biometric key: {}", e))
-    })?;
-
-    // Store BK in OS keychain (biometric-protected)
-    // Pass the key by reference so no extra copy of it is made on the stack.
-    #[allow(
-        clippy::needless_borrows_for_generic_args,
-        reason = "key material: keep the borrow, don't copy the array"
-    )]
-    let bk_base64 = STANDARD.encode(&bk);
-    app_handle
-        .biometry()
-        .set_data(SetDataOptions {
-            domain: BIOMETRIC_KEYCHAIN_DOMAIN.to_string(),
-            name: BIOMETRIC_KEYCHAIN_NAME.to_string(),
-            data: bk_base64,
-        })
-        .map_err(|e| {
-            TauriError::from(format!("Failed to store biometric key in keychain: {}", e))
-        })?;
-
-    // Store encrypted DEK blob in local store
-    let blob_json = serde_json::to_string(&encrypted_blob)
-        .map_err(|e| TauriError::from(format!("Failed to serialize encrypted DEK: {}", e)))?;
-
-    let store = app_handle
-        .store(BIOMETRIC_STORE_PATH)
-        .map_err(|e| TauriError::from(format!("Failed to open biometric store: {}", e)))?;
-    store.set(BIOMETRIC_DEK_KEY.to_string(), serde_json::json!(blob_json));
-    store.set(BIOMETRIC_ENABLED_KEY.to_string(), serde_json::json!(true));
-    store
-        .save()
-        .map_err(|e| TauriError::from(format!("Failed to save biometric store: {}", e)))?;
-
-    // Zero the BK from memory
-    zeroize::Zeroize::zeroize(&mut bk);
-
+    let (user, dek) = KeySlots::of(&state).owned_dek().await?;
+    let store = open_biometric_store(&app_handle)?;
+    let owner = biometric_owner(&app_handle, &state, user);
+    crate::biometric::enrol(
+        &crate::biometric::PluginVault(&app_handle),
+        &store,
+        &owner,
+        &dek,
+    )
+    .map_err(biometric_error)?;
     tracing::info!("Biometric unlock enabled");
     Ok(())
 }
 
-/// Unlock DEK using the biometric key from the OS keychain.
-/// Triggers the OS biometric prompt (Face ID / Touch ID / fingerprint / Windows Hello)
-/// to retrieve the BK, then decrypts the locally-stored encrypted DEK blob.
+/// Unlocks with biometrics for the signed-in account.
+///
+/// Refuses before any prompt when nobody is signed in or the account has no
+/// enrolment. After the prompt, the key must decrypt with the owner bound in,
+/// and then pass [`check_key_against_account`]: if the account has encrypted
+/// records and none of them decrypt, the key is not cached and the enrolment is
+/// removed. If the records can't be fetched, the key is not cached and the
+/// enrolment is kept. Otherwise the key is cached for the signed-in account.
+///
+/// [`check_key_against_account`]: cloudless_core::applications::config::key_check::check_key_against_account
 #[tauri::command]
 #[tracing::instrument(skip(state, app_handle))]
 pub async fn biometric_unlock(
     state: State<'_, AppState>,
     app_handle: AppHandle,
 ) -> TauriResult<()> {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    use tauri_plugin_biometry::{BiometryExt, GetDataOptions};
-    use tauri_plugin_store::StoreExt;
+    use cloudless_core::applications::config::key_check::{check_key_against_account, KeyCheck};
 
-    // Retrieve BK from OS keychain (triggers biometric prompt)
-    let data_response = app_handle
-        .biometry()
-        .get_data(GetDataOptions {
-            domain: BIOMETRIC_KEYCHAIN_DOMAIN.to_string(),
-            name: BIOMETRIC_KEYCHAIN_NAME.to_string(),
-            reason: "Unlock your CloudLess encryption".to_string(),
-            cancel_title: None,
-        })
-        .map_err(|e| TauriError::from(format!("Biometric authentication failed: {}", e)))?;
+    let slots = KeySlots::of(&state);
+    let user = slots.current_user().await?;
+    let owner = biometric_owner(&app_handle, &state, user);
+    let vault = crate::biometric::PluginVault(&app_handle);
+    let store = open_biometric_store(&app_handle)?;
 
-    let bk_bytes = STANDARD
-        .decode(&data_response.data)
-        .map_err(|e| TauriError::from(format!("Invalid biometric key encoding: {}", e)))?;
-
-    if bk_bytes.len() != 32 {
-        return Err(TauriError::from("Invalid biometric key length."));
-    }
-    let mut bk = [0u8; 32];
-    bk.copy_from_slice(&bk_bytes);
-
-    // Load encrypted DEK blob from local store
-    let store = app_handle
-        .store(BIOMETRIC_STORE_PATH)
-        .map_err(|e| TauriError::from(format!("Failed to open biometric store: {}", e)))?;
-
-    let blob_json = store
-        .get(BIOMETRIC_DEK_KEY)
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .ok_or(TauriError::from(
-            "No biometric DEK blob found in local store.",
-        ))?;
-
-    let encrypted_blob: cloudless_core::model::base::EncryptedData =
-        serde_json::from_str(&blob_json)
-            .map_err(|e| TauriError::from(format!("Failed to parse encrypted DEK blob: {}", e)))?;
-
-    // Decrypt DEK with BK
-    let dek = cloudless_core::domain::dek::Dek::decrypt_dek_with_raw_key(&bk, &encrypted_blob)
-        .map_err(|e| {
-            TauriError::from(format!("Failed to decrypt DEK with biometric key: {}", e))
-        })?;
-
-    // Zero BK from memory
-    zeroize::Zeroize::zeroize(&mut bk);
-
-    // Cache DEK and derived keys (same as password unlock)
+    let dek = crate::biometric::unlock(&vault, &store, &owner, BIOMETRIC_PROMPT_REASON)
+        .map_err(biometric_error)?;
     let derived_keys = DerivedKeys::derive(&dek)?;
-    *state.dek_cache.write().await = Some(dek);
-    *state.derived_keys_cache.write().await = Some(derived_keys);
 
+    match check_key_against_account(&*state.env, &dek, &derived_keys).await {
+        Ok(KeyCheck::Matches) | Ok(KeyCheck::NoRecords) => {}
+        Ok(KeyCheck::DoesNotMatch) => {
+            crate::biometric::disable(&vault, &store, &owner);
+            tracing::warn!("Biometric key refused: it doesn't decrypt the account's records");
+            return Err(TauriError::user_facing(BIOMETRIC_KEY_MISMATCH_MESSAGE));
+        }
+        Err(e) => {
+            tracing::warn!("Biometric key not checked, refusing: {e}");
+            return Err(TauriError::user_facing(BIOMETRIC_CHECK_FAILED_MESSAGE));
+        }
+    }
+
+    slots.cache(user, dek, derived_keys).await?;
     tracing::info!("DEK unlocked via biometric authentication");
     Ok(())
 }
 
-/// Disable biometric unlock: remove BK from OS keychain and clear local store.
+/// Turns off biometric unlock for the signed-in account: removes its keychain
+/// entry and its record. Other accounts' enrolments are untouched.
 #[tauri::command]
-#[tracing::instrument(skip(app_handle))]
-pub async fn disable_biometric_unlock(app_handle: AppHandle) -> TauriResult<()> {
-    use tauri_plugin_biometry::{BiometryExt, DataOptions};
-    use tauri_plugin_store::StoreExt;
-
-    // Remove BK from OS keychain (best-effort, may already be gone)
-    let _ = app_handle.biometry().remove_data(DataOptions {
-        domain: BIOMETRIC_KEYCHAIN_DOMAIN.to_string(),
-        name: BIOMETRIC_KEYCHAIN_NAME.to_string(),
-    });
-
-    // Clear local store
-    if let Ok(store) = app_handle.store(BIOMETRIC_STORE_PATH) {
-        store.delete(BIOMETRIC_DEK_KEY);
-        store.set(BIOMETRIC_ENABLED_KEY.to_string(), serde_json::json!(false));
-        let _ = store.save();
-    }
-
+#[tracing::instrument(skip(state, app_handle))]
+pub async fn disable_biometric_unlock(
+    state: State<'_, AppState>,
+    app_handle: AppHandle,
+) -> TauriResult<()> {
+    let user = KeySlots::of(&state).current_user().await?;
+    let store = open_biometric_store(&app_handle)?;
+    let owner = biometric_owner(&app_handle, &state, user);
+    crate::biometric::disable(&crate::biometric::PluginVault(&app_handle), &store, &owner);
     tracing::info!("Biometric unlock disabled");
     Ok(())
 }
@@ -3278,7 +3270,7 @@ pub async fn run_garbage_collection(
         .read()
         .await
         .clone()
-        .ok_or(TauriError::not_unlocked())?;
+        .ok_or_else(TauriError::not_unlocked)?;
 
     Ok(cloudless_core::applications::gc::application::run_gc(&*state.env, &dek).await?)
 }
@@ -3885,9 +3877,11 @@ mod tests {
         let _b = active_backups.register(uuid::Uuid::now_v7(), backup_token.clone());
         let _r = active_restores.register(uuid::Uuid::now_v7(), restore_token.clone());
 
+        let dek_owner = RwLock::new(Some(uuid::Uuid::now_v7()));
         UnlockedSession {
             dek_cache: &dek_cache,
             derived_keys_cache: &derived_keys_cache,
+            dek_owner: &dek_owner,
             device_id_cache: &device_id_cache,
             restore_only: &restore_only,
             pending_recovery: &pending_recovery,
@@ -3899,6 +3893,10 @@ mod tests {
 
         assert!(dek_cache.read().await.is_none(), "DEK must be dropped");
         assert!(derived_keys_cache.read().await.is_none());
+        assert!(
+            dek_owner.read().await.is_none(),
+            "key owner cleared with the key"
+        );
         assert!(device_id_cache.read().await.is_none());
         assert!(
             !restore_only.load(std::sync::atomic::Ordering::SeqCst),
