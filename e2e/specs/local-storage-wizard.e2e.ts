@@ -12,6 +12,7 @@ import {
   navigateTo,
   completeRecoveryKeyStep,
 } from "../helpers/selectors";
+import { assertLayoutFits } from "../helpers/layout";
 import { finishFirstBackupStepLater } from "../helpers/setup-wizard";
 import assert from "node:assert/strict";
 
@@ -92,8 +93,11 @@ describe("Local Filesystem Storage Wizard", () => {
     const connected = await $('[data-testid="connected-storage"]');
     await connected.waitForDisplayed({ timeout: 10000, timeoutMsg: "Connected storage view not shown after Back" });
     assert.ok((await connected.getText()).includes("Connected: E2E Local Storage"));
+    // VIS-1: the storage step with Back and the connected-storage view fits its card.
+    await assertLayoutFits("Setup 4/5: storage, already connected");
     await clickButton("Continue");
     await waitForHeading(Headings.configureBackup);
+    await assertLayoutFits("Setup 5/5: backup folder, with Back");
 
     // The source directory field is read-only; set its value programmatically.
     await fillReadonlyField(Selectors.sourceDirectory, LOCAL_BACKUP_DIR);

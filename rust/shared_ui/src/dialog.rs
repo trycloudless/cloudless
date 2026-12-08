@@ -6,7 +6,18 @@
 //! - a close button with an accessible label;
 //! - Escape closes it;
 //! - Tab and Shift+Tab stay inside it (focus trap);
-//! - focus moves into it on open and returns to the element that opened it on close.
+//! - focus moves into it on open and returns to the element that opened it on close;
+//! - it is rendered through a [`Portal`] into `document.body`, so it is always
+//!   positioned against the window.
+//!
+//! Why the portal: a `position: fixed` overlay is placed against the window only
+//! while none of its ancestors has `backdrop-filter`, `filter`, `transform`,
+//! `perspective`, `will-change` of those, or `contain: paint`. Any of those makes the
+//! ancestor the containing block of fixed descendants. The settings cards use
+//! `.glass` (`backdrop-filter: blur`), and the expanded file rows keep a `transform`
+//! from their animation, so a dialog mounted inside them was centred on the card
+//! and could run past the bottom of a small window. Mounting at the body makes the
+//! window the containing block wherever the dialog is opened from.
 //!
 //! The caller decides when the dialog exists: mount `<Modal>` while it should be
 //! open and unmount it to close (usually inside `{move || open.get().then(...)}`).
@@ -14,11 +25,14 @@
 //!
 //! DOM access happens only in Effects, cleanups and event handlers, which never run
 //! during server rendering, so the component is safe to use from SSR crates. The
+//! portal renders nothing on the server; a dialog only appears once the client
+//! mounts it. The
 //! focus trap needs extra `web-sys` types and is compiled only with the `theme`
 //! feature (enabled by the desktop UI); without it Escape still closes the dialog.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use leptos::portal::Portal;
 use leptos::prelude::*;
 
 /// CSS selector for elements that can receive keyboard focus inside a dialog.
@@ -27,6 +41,11 @@ pub const FOCUSABLE_SELECTOR: &str = "a[href], button:not([disabled]), \
      select:not([disabled]), [tabindex]:not([tabindex='-1'])";
 
 const CLOSE_ICON: &str = r#"<svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>"#;
+
+/// Classes of the full-window backdrop. `fixed inset-0` covers the window only
+/// because [`Modal`] mounts it at the body (see the module docs).
+pub const MODAL_BACKDROP_CLASS: &str =
+    "fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4";
 
 /// Counter for unique title ids, so several dialogs never share an id.
 static NEXT_DIALOG_ID: AtomicUsize = AtomicUsize::new(1);
@@ -103,34 +122,55 @@ pub fn Modal(
         }
     };
 
+    // `Portal` wants children it can call more than once, but `children` can be
+    // called only once. The portal builds its content once per mount, so the
+    // children are handed over on that first call; a later call (none is expected)
+    // renders the panel without them rather than panicking.
+    let children = StoredValue::new_local(Some(children));
+    let panel_class = format!(
+        "bg-surface border border-border rounded-2xl shadow-2xl w-full {max_width} max-h-[90vh] overflow-y-auto focus:outline-none"
+    );
+
     view! {
-        <div
-            class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
-            on:click=on_backdrop
-        >
-            <div
-                node_ref=panel_ref
-                role="dialog"
-                aria-modal="true"
-                aria-labelledby=title_id
-                tabindex="-1"
-                class=format!("bg-surface border border-border rounded-2xl shadow-2xl w-full {max_width} max-h-[90vh] overflow-y-auto focus:outline-none")
-            >
-                <div class="flex items-center justify-between p-6 pb-0">
-                    <h3 id=heading_id class="text-lg font-semibold">{title}</h3>
-                    {can_dismiss.then(|| view! {
-                        <button
-                            type="button"
-                            aria-label="Close"
-                            class="w-8 h-8 rounded-lg flex items-center justify-center text-text-secondary hover:bg-bg hover:text-text-primary transition-all"
-                            on:click=move |_| on_close.run(())
-                            inner_html=CLOSE_ICON
-                        ></button>
-                    })}
-                </div>
-                <div class="p-6">{children()}</div>
-            </div>
-        </div>
+        <Portal>
+            {
+                let title_id = title_id.clone();
+                let heading_id = heading_id.clone();
+                let title = title.clone();
+                let panel_class = panel_class.clone();
+                let mut body = None;
+                children.update_value(|c| body = c.take());
+                view! {
+                    <div
+                        class=MODAL_BACKDROP_CLASS
+                        on:click=on_backdrop
+                    >
+                        <div
+                            node_ref=panel_ref
+                            role="dialog"
+                            aria-modal="true"
+                            aria-labelledby=title_id
+                            tabindex="-1"
+                            class=panel_class
+                        >
+                            <div class="flex items-center justify-between p-6 pb-0">
+                                <h3 id=heading_id class="text-lg font-semibold">{title}</h3>
+                                {can_dismiss.then(|| view! {
+                                    <button
+                                        type="button"
+                                        aria-label="Close"
+                                        class="w-8 h-8 rounded-lg flex items-center justify-center text-text-secondary hover:bg-bg hover:text-text-primary transition-all"
+                                        on:click=move |_| on_close.run(())
+                                        inner_html=CLOSE_ICON
+                                    ></button>
+                                })}
+                            </div>
+                            <div class="p-6">{body.map(|render| render())}</div>
+                        </div>
+                    </div>
+                }
+            }
+        </Portal>
     }
 }
 
@@ -328,6 +368,46 @@ mod tests {
             "[tabindex]:not([tabindex='-1'])",
         ] {
             assert!(FOCUSABLE_SELECTOR.contains(part), "missing {part}");
+        }
+    }
+
+    /// Regression (VIS-1): at the 960x600 minimum window the "Run cleanup now?"
+    /// dialog ran past the bottom of the window. It was mounted inside a settings
+    /// card with `.glass` (`backdrop-filter`), which becomes the containing block
+    /// of `position: fixed` descendants, so the overlay was centred on the card
+    /// instead of the window. Modal must render its backdrop through `<Portal>`
+    /// (mounted at `document.body`) so no ancestor can capture it. This reads the
+    /// source because the portal only mounts in a browser; the e2e layout check
+    /// covers the real placement.
+    #[test]
+    fn modal_backdrop_is_rendered_through_a_portal() {
+        let src = include_str!("dialog.rs");
+        let start = src.find("pub fn Modal(").expect("Modal not found");
+        let end = src[start..]
+            .find("pub fn ConfirmDialog(")
+            .map_or(src.len(), |i| start + i);
+        let body = &src[start..end];
+        let portal_open = body
+            .find("<Portal>")
+            .expect("Modal must render through <Portal>");
+        let backdrop = body
+            .find("class=MODAL_BACKDROP_CLASS")
+            .expect("Modal must use MODAL_BACKDROP_CLASS");
+        let portal_close = body.find("</Portal>").expect("<Portal> must be closed");
+        assert!(
+            portal_open < backdrop && backdrop < portal_close,
+            "the backdrop must sit inside <Portal>"
+        );
+    }
+
+    /// The backdrop covers the whole window and stacks above page content.
+    #[test]
+    fn backdrop_class_covers_the_window() {
+        for part in ["fixed", "inset-0", "z-50"] {
+            assert!(
+                MODAL_BACKDROP_CLASS.split_whitespace().any(|c| c == part),
+                "missing {part}"
+            );
         }
     }
 

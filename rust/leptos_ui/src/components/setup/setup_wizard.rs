@@ -29,6 +29,69 @@ fn wizard_steps() -> Vec<(&'static str, SetupStep)> {
     ]
 }
 
+/// Step list: one equal-width column per step, so the list can never be wider
+/// than the card. The previous single flex row (dot + label + connector per
+/// step) was ~650px wide and spilled out of the 432px content box of the
+/// `max-w-lg` card at desktop widths. Must stay in step with [`wizard_steps`].
+const STEP_LIST_CLASS: &str = "grid grid-cols-5 mb-8";
+
+/// Line from this step's dot to the next one. It is absolutely positioned
+/// inside the step's column and starts/ends 1.25rem from each dot's centre
+/// (dot radius 1rem + 0.25rem breathing room), so it never adds width.
+const STEP_CONNECTOR_CLASS: &str =
+    "absolute top-4 left-[calc(50%+1.25rem)] right-[calc(-50%+1.25rem)] h-px bg-border";
+
+/// Where a step sits relative to the current one; drives its colours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepState {
+    Done,
+    Active,
+    Upcoming,
+}
+
+impl StepState {
+    /// State of step `i` when the wizard is on step `current_idx`.
+    fn of(i: usize, current_idx: usize) -> Self {
+        match i.cmp(&current_idx) {
+            std::cmp::Ordering::Less => StepState::Done,
+            std::cmp::Ordering::Equal => StepState::Active,
+            std::cmp::Ordering::Greater => StepState::Upcoming,
+        }
+    }
+}
+
+/// Classes for a step's numbered dot (fixed 2rem, never shrinks).
+fn step_dot_class(state: StepState) -> &'static str {
+    match state {
+        StepState::Active => {
+            "relative w-8 h-8 shrink-0 rounded-full btn-gradient flex items-center justify-center text-sm font-bold"
+        }
+        StepState::Done => {
+            "relative w-8 h-8 shrink-0 rounded-full bg-accent flex items-center justify-center text-sm font-bold"
+        }
+        StepState::Upcoming => {
+            "relative w-8 h-8 shrink-0 rounded-full bg-input border border-border flex items-center justify-center text-sm text-text-secondary"
+        }
+    }
+}
+
+/// Classes for a step's label, shown under its dot from `md` up. Small text
+/// that may wrap inside its column (e.g. "Recovery key") instead of pushing
+/// the list wider. Below `md` the "Step n of 5 — label" line replaces it.
+fn step_label_class(state: StepState) -> &'static str {
+    match state {
+        StepState::Active => {
+            "hidden md:block mt-1 px-0.5 max-w-full text-xs leading-tight text-center break-words font-medium text-text-primary"
+        }
+        StepState::Done => {
+            "hidden md:block mt-1 px-0.5 max-w-full text-xs leading-tight text-center break-words font-medium text-accent"
+        }
+        StepState::Upcoming => {
+            "hidden md:block mt-1 px-0.5 max-w-full text-xs leading-tight text-center break-words text-text-secondary"
+        }
+    }
+}
+
 /// The step the wizard's Back button returns to, if any (UX-SETUP-04).
 ///
 /// Only Storage (back to Device) and Backup (back to Storage) can go back:
@@ -116,37 +179,23 @@ pub fn SetupWizard(step: SetupStep) -> impl IntoView {
                 <div class="md:hidden text-center text-xs font-medium text-text-secondary mb-3" aria-hidden="true">
                     {format!("Step {} of {} — {}", current_idx + 1, total_steps, current_label)}
                 </div>
-                <ol class="flex items-center justify-center gap-2 md:gap-3 mb-8" aria-label="Setup steps">
+                <ol class=STEP_LIST_CLASS aria-label="Setup steps">
                     {steps.into_iter().enumerate().map(|(i, (label, _s))| {
-                        let is_active = i == current_idx;
-                        let is_done = i < current_idx;
+                        let state = StepState::of(i, current_idx);
                         view! {
                             <li
-                                class="flex items-center gap-1 md:gap-2"
-                                aria-current=is_active.then_some("step")
+                                class="relative flex flex-col items-center min-w-0"
+                                aria-current=(state == StepState::Active).then_some("step")
                             >
-                                <div aria-hidden="true" class=move || {
-                                    if is_active {
-                                        "w-8 h-8 rounded-full btn-gradient flex items-center justify-center text-sm font-bold"
-                                    } else if is_done {
-                                        "w-8 h-8 rounded-full bg-accent flex items-center justify-center text-sm font-bold"
-                                    } else {
-                                        "w-8 h-8 rounded-full bg-input border border-border flex items-center justify-center text-sm text-text-secondary"
-                                    }
-                                }>
-                                    {if is_done { "\u{2713}".to_string() } else { (i + 1).to_string() }}
+                                {(i < total_steps - 1).then(|| view! {
+                                    <span class=STEP_CONNECTOR_CLASS aria-hidden="true"></span>
+                                })}
+                                <div aria-hidden="true" class=step_dot_class(state)>
+                                    {if state == StepState::Done { "\u{2713}".to_string() } else { (i + 1).to_string() }}
                                 </div>
-                                <span class=move || {
-                                    let base = if is_active { "text-sm font-medium text-text-primary" }
-                                    else if is_done { "text-sm font-medium text-accent" }
-                                    else { "text-sm text-text-secondary" };
-                                    format!("hidden md:inline {}", base)
-                                }>
+                                <span class=step_label_class(state)>
                                     {label}
                                 </span>
-                                {(i < total_steps - 1).then(|| view! {
-                                    <span class="w-4 md:w-8 h-px bg-border" aria-hidden="true"></span>
-                                })}
                             </li>
                         }
                     }).collect_view()}
@@ -211,6 +260,41 @@ mod tests {
         assert!(!show_back(SetupStep::BackupConfig, true));
         assert!(show_back(SetupStep::RemoteStorage, true));
         assert!(!show_back(SetupStep::Device, false));
+    }
+
+    /// The step list has exactly one grid column per step. If a step is added
+    /// without updating `grid-cols-N`, steps would wrap onto a second row.
+    #[test]
+    fn step_list_has_one_column_per_step() {
+        let cols = format!("grid-cols-{}", wizard_steps().len());
+        assert!(STEP_LIST_CLASS.split_whitespace().any(|c| c == cols));
+        // A flex row sized by its content is what overflowed the card (VIS-1).
+        assert!(!STEP_LIST_CLASS.contains("flex"));
+    }
+
+    /// Labels may wrap inside their column and the connector is taken out of
+    /// the flow, so neither can make the list wider than the card (VIS-1).
+    #[test]
+    fn labels_wrap_and_connector_adds_no_width() {
+        for state in [StepState::Done, StepState::Active, StepState::Upcoming] {
+            let label = step_label_class(state);
+            assert!(!label.contains("whitespace-nowrap"));
+            assert!(label.contains("break-words"));
+            assert!(label.contains("max-w-full"));
+            // Labels stay hidden on narrow screens, where the text line shows instead.
+            assert!(label.starts_with("hidden md:block"));
+            assert!(step_dot_class(state).contains("shrink-0"));
+        }
+        assert!(STEP_CONNECTOR_CLASS.starts_with("absolute "));
+    }
+
+    /// Steps before the current one are done, the current one is active and
+    /// the rest are upcoming.
+    #[test]
+    fn step_state_follows_current_index() {
+        assert_eq!(StepState::of(0, 2), StepState::Done);
+        assert_eq!(StepState::of(2, 2), StepState::Active);
+        assert_eq!(StepState::of(4, 2), StepState::Upcoming);
     }
 
     /// The screen-reader position is 1-based and names the step.

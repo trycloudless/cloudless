@@ -197,10 +197,20 @@ jobs:
         working-directory: e2e
         run: npm ci
 
+      # Fast unit tests for the e2e helpers (window sizing against fake
+      # windows), so a helper bug shows up before the app is driven.
+      - name: Unit tests for E2E helpers
+        working-directory: e2e
+        run: npm run test:unit
+
       - name: Run E2E tests (Linux)
         if: runner.os == 'Linux'
         working-directory: e2e
-        run: xvfb-run -a npm test
+        # A screen larger than the app's default window, so the layout check
+        # (e2e/helpers/layout.ts) can test at the full 1280x800 and 960x600
+        # instead of the largest size that fits; xvfb-run's default screen is
+        # 640x480.
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" npm test
 
       - name: Run E2E tests (macOS)
         if: runner.os == 'macOS'

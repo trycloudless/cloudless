@@ -5,11 +5,15 @@ import { mkdirSync, mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import path from "path";
 
-const WEBDRIVER_PORT = 4445;
+// E2E_WEBDRIVER_PORT lets a second checkout run the suite without clashing
+// with one already using the default port.
+const WEBDRIVER_PORT = Number(process.env.E2E_WEBDRIVER_PORT || 4445);
 const E2E_API_BASE_URL = process.env.E2E_API_BASE_URL || "http://localhost:9099";
 
 // cargo build produces a plain binary (not a .app bundle) for debug builds
-const appPath = path.resolve(__dirname, "../rust/target/debug/cloudless");
+// E2E_APP_PATH runs another build of the app (for example an older one, to
+// show that a check fails on it); the default is the debug build.
+const appPath = process.env.E2E_APP_PATH || path.resolve(__dirname, "../rust/target/debug/cloudless");
 
 // Shared state: each worker gets its own app process and data dir.
 // These are managed in onWorkerStart/onWorkerEnd so each spec group

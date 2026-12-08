@@ -30,7 +30,6 @@ use api_types::remote_storage::{
     ConnectionProbeReport, CreateRemoteStorageResponse, ListRemoteStoragesResponse,
     ReauthRemoteStorageResponse, RemoteStorageStatus, RemoteStorageSummary, RemoteStorageType,
 };
-use leptos::portal::Portal;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use shared_ui::dialog::{ConfirmDialog, Modal};
@@ -3664,11 +3663,9 @@ fn RecoveryKeyModal(
         on_close.run(());
     });
     view! {
-        <Portal>
-            <Modal on_close=close title=title>
-                <RecoveryKeyFlow mode=mode on_done=on_saved on_cancel=on_close />
-            </Modal>
-        </Portal>
+        <Modal on_close=close title=title>
+            <RecoveryKeyFlow mode=mode on_done=on_saved on_cancel=on_close />
+        </Modal>
     }
 }
 
@@ -3777,118 +3774,116 @@ fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
         move || (error.get().is_some() && error_on_new.get()).then_some(CHANGE_PASSWORD_ERROR_ID);
 
     view! {
-        <Portal>
-            <Modal on_close=close title="Change Encryption Password" max_width="max-w-md">
-                <div>
-                    {move || if success.get() {
-                        view! {
-                            <div class="space-y-4 text-center py-4" role="status">
-                                <div class="w-16 h-16 rounded-full bg-success-tint flex items-center justify-center mx-auto">
-                                    <svg class="w-8 h-8 text-success" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                        <path d="M22 11.08V12a10 10 0 11-5.93-9.14"/>
-                                        <polyline points="22 4 12 14.01 9 11.01"/>
-                                    </svg>
+        <Modal on_close=close title="Change Encryption Password" max_width="max-w-md">
+            <div>
+                {move || if success.get() {
+                    view! {
+                        <div class="space-y-4 text-center py-4" role="status">
+                            <div class="w-16 h-16 rounded-full bg-success-tint flex items-center justify-center mx-auto">
+                                <svg class="w-8 h-8 text-success" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M22 11.08V12a10 10 0 11-5.93-9.14"/>
+                                    <polyline points="22 4 12 14.01 9 11.01"/>
+                                </svg>
+                            </div>
+                            <div>
+                                <h4 class="text-lg font-semibold">"Password changed"</h4>
+                                <p class="text-sm text-text-secondary mt-1">"Your encryption password has been updated successfully."</p>
+                            </div>
+                            <button
+                                type="button"
+                                class="w-full btn-gradient text-white py-2.5 rounded-xl font-medium text-sm shadow-lg shadow-primary-tint"
+                                on:click=move |_| on_close.run(())
+                            >
+                                "Done"
+                            </button>
+                        </div>
+                    }.into_any()
+                } else {
+                    view! {
+                        <form on:submit=on_submit class="space-y-4">
+                            <p class="text-sm text-text-secondary">
+                                "Enter your current password and choose a new one. Your recovery key (if exported) will remain valid."
+                            </p>
+
+                            <div>
+                                <label class="block text-sm font-medium text-text-secondary mb-1.5" for="settings-current-password">"Current Password"</label>
+                                <div class="relative">
+                                    <input
+                                        type=move || if show_current.get() { "text" } else { "password" }
+                                        id="settings-current-password"
+                                        class=input_class
+                                        placeholder="Enter current password"
+                                        aria-invalid=current_invalid
+                                        aria-describedby=current_describedby
+                                        prop:value=move || current_password.get()
+                                        on:input=move |ev| set_current_password.set(event_target_value(&ev))
+                                        required
+                                    />
+                                    {password_toggle_btn(show_current, set_show_current)}
                                 </div>
-                                <div>
-                                    <h4 class="text-lg font-semibold">"Password changed"</h4>
-                                    <p class="text-sm text-text-secondary mt-1">"Your encryption password has been updated successfully."</p>
+                            </div>
+
+                            <div>
+                                <label class="block text-sm font-medium text-text-secondary mb-1.5" for="settings-new-password">"New Password"</label>
+                                <div class="relative">
+                                    <input
+                                        type=move || if show_new.get() { "text" } else { "password" }
+                                        id="settings-new-password"
+                                        class=input_class
+                                        placeholder="Enter new password"
+                                        aria-invalid=new_invalid
+                                        aria-describedby=new_describedby
+                                        prop:value=move || new_password.get()
+                                        on:input=move |ev| set_new_password.set(event_target_value(&ev))
+                                        required
+                                    />
+                                    {password_toggle_btn(show_new, set_show_new)}
                                 </div>
+                            </div>
+
+                            <div>
+                                <label class="block text-sm font-medium text-text-secondary mb-1.5" for="settings-confirm-password">"Confirm New Password"</label>
+                                <div class="relative">
+                                    <input
+                                        type=move || if show_new.get() { "text" } else { "password" }
+                                        id="settings-confirm-password"
+                                        class=input_class
+                                        placeholder="Confirm new password"
+                                        aria-invalid=new_invalid
+                                        aria-describedby=new_describedby
+                                        prop:value=move || confirm_password.get()
+                                        on:input=move |ev| set_confirm_password.set(event_target_value(&ev))
+                                        required
+                                    />
+                                </div>
+                            </div>
+
+                            {move || error.get().map(|e| view! {
+                                <ErrorAlert message=e class="mb-0" id=CHANGE_PASSWORD_ERROR_ID />
+                            })}
+
+                            <div class="flex gap-3 pt-2">
                                 <button
                                     type="button"
-                                    class="w-full btn-gradient text-white py-2.5 rounded-xl font-medium text-sm shadow-lg shadow-primary-tint"
-                                    on:click=move |_| on_close.run(())
+                                    class="flex-1 py-2.5 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-bg transition-all disabled:opacity-50"
+                                    disabled=move || loading.get()
+                                    on:click=move |_| close.run(())
                                 >
-                                    "Done"
+                                    "Cancel"
+                                </button>
+                                <button
+                                    type="submit"
+                                    class="flex-1 btn-gradient text-white py-2.5 rounded-xl font-medium text-sm shadow-lg shadow-primary-tint disabled:opacity-50"
+                                    disabled=move || loading.get()
+                                >
+                                    {move || if loading.get() { "Changing..." } else { "Change Password" }}
                                 </button>
                             </div>
-                        }.into_any()
-                    } else {
-                        view! {
-                            <form on:submit=on_submit class="space-y-4">
-                                <p class="text-sm text-text-secondary">
-                                    "Enter your current password and choose a new one. Your recovery key (if exported) will remain valid."
-                                </p>
-
-                                <div>
-                                    <label class="block text-sm font-medium text-text-secondary mb-1.5" for="settings-current-password">"Current Password"</label>
-                                    <div class="relative">
-                                        <input
-                                            type=move || if show_current.get() { "text" } else { "password" }
-                                            id="settings-current-password"
-                                            class=input_class
-                                            placeholder="Enter current password"
-                                            aria-invalid=current_invalid
-                                            aria-describedby=current_describedby
-                                            prop:value=move || current_password.get()
-                                            on:input=move |ev| set_current_password.set(event_target_value(&ev))
-                                            required
-                                        />
-                                        {password_toggle_btn(show_current, set_show_current)}
-                                    </div>
-                                </div>
-
-                                <div>
-                                    <label class="block text-sm font-medium text-text-secondary mb-1.5" for="settings-new-password">"New Password"</label>
-                                    <div class="relative">
-                                        <input
-                                            type=move || if show_new.get() { "text" } else { "password" }
-                                            id="settings-new-password"
-                                            class=input_class
-                                            placeholder="Enter new password"
-                                            aria-invalid=new_invalid
-                                            aria-describedby=new_describedby
-                                            prop:value=move || new_password.get()
-                                            on:input=move |ev| set_new_password.set(event_target_value(&ev))
-                                            required
-                                        />
-                                        {password_toggle_btn(show_new, set_show_new)}
-                                    </div>
-                                </div>
-
-                                <div>
-                                    <label class="block text-sm font-medium text-text-secondary mb-1.5" for="settings-confirm-password">"Confirm New Password"</label>
-                                    <div class="relative">
-                                        <input
-                                            type=move || if show_new.get() { "text" } else { "password" }
-                                            id="settings-confirm-password"
-                                            class=input_class
-                                            placeholder="Confirm new password"
-                                            aria-invalid=new_invalid
-                                            aria-describedby=new_describedby
-                                            prop:value=move || confirm_password.get()
-                                            on:input=move |ev| set_confirm_password.set(event_target_value(&ev))
-                                            required
-                                        />
-                                    </div>
-                                </div>
-
-                                {move || error.get().map(|e| view! {
-                                    <ErrorAlert message=e class="mb-0" id=CHANGE_PASSWORD_ERROR_ID />
-                                })}
-
-                                <div class="flex gap-3 pt-2">
-                                    <button
-                                        type="button"
-                                        class="flex-1 py-2.5 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-bg transition-all disabled:opacity-50"
-                                        disabled=move || loading.get()
-                                        on:click=move |_| close.run(())
-                                    >
-                                        "Cancel"
-                                    </button>
-                                    <button
-                                        type="submit"
-                                        class="flex-1 btn-gradient text-white py-2.5 rounded-xl font-medium text-sm shadow-lg shadow-primary-tint disabled:opacity-50"
-                                        disabled=move || loading.get()
-                                    >
-                                        {move || if loading.get() { "Changing..." } else { "Change Password" }}
-                                    </button>
-                                </div>
-                            </form>
-                        }.into_any()
-                    }}
-                </div>
-            </Modal>
-        </Portal>
+                        </form>
+                    }.into_any()
+                }}
+            </div>
+        </Modal>
     }
 }
 
