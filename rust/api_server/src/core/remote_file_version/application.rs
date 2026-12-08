@@ -1,7 +1,5 @@
 use crate::core::{
-    CoreResult,
-    capabilities::env::CapabilityEnv,
-    ports::{RemoteFileVersionRepo, capabilities::CapabilityProvider},
+    CoreResult, capabilities::env::CapabilityEnv, ports::RemoteFileVersionRepo,
     remote_file_version::env::RemoteFileVersionEnv,
 };
 use api_types::{
@@ -123,6 +121,7 @@ mod tests {
 
     use super::*;
     use crate::core::ports::RemoteFileVersionRepo;
+    use crate::core::ports::capabilities::CapabilityProvider;
     use crate::infra::capabilities::FixedCapabilities;
     use api_types::remote_file_version::{
         CreateFileVersionResponse, ListAllVersionsResponse, ListBackedUpFilesResponse,
@@ -275,8 +274,7 @@ mod tests {
     }
 
     impl CapabilityEnv for MockVersionEnv {
-        type Capabilities = FixedCapabilities;
-        fn capabilities(&self) -> &Self::Capabilities {
+        fn capabilities(&self) -> &dyn CapabilityProvider {
             &self.capabilities
         }
     }

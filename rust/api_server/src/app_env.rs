@@ -25,7 +25,6 @@ use crate::{
         user::env::UserEnv,
     },
     infra::{
-        capabilities::UnlimitedCapabilities,
         psql::{
             pg_auth_repo::PgAuthRepo, pg_backup_config_repo::PgBackupConfigRepo,
             pg_backup_job_repo::PgBackupJobRepo, pg_blog_repo::PgBlogPostRepo,
@@ -46,11 +45,10 @@ use crate::{
 /// Concrete server environment wiring the Postgres repositories and adapters
 /// to the core's Env traits.
 ///
-/// `C` decides what each account may do. The public server runs with
-/// [`UnlimitedCapabilities`] (or `ConfiguredCapabilities` from `LIMITS_MODE`);
-/// a hosted deployment names its own provider explicitly.
+/// Cloning is cheap: the repositories share one connection pool and the
+/// capability provider is behind an `Arc`.
 #[derive(Clone)]
-pub struct AppEnv<C: CapabilityProvider = UnlimitedCapabilities> {
+pub struct AppEnv {
     pub user_repo: PgUserRepo,
     pub auth_repo: PgAuthRepo,
     pub refresh_token_repo: PgRefreshTokenRepo,
@@ -79,17 +77,23 @@ pub struct AppEnv<C: CapabilityProvider = UnlimitedCapabilities> {
     pub email_sending_enabled: bool,
     /// Resolves what each account may do (device and backup-config caps,
     /// scheduling, history window, replace cooldown).
-    pub capabilities: C,
+    ///
+    /// A trait object, not a type parameter: the public binary picks
+    /// `UnlimitedCapabilities` or `FixedCapabilities` from `LIMITS_MODE` at
+    /// start-up (`AppServerConfig::capabilities`), and a private binary
+    /// supplies its own implementation. Keeping the type out of `AppEnv`
+    /// keeps it out of every router, handler and middleware signature.
+    pub capabilities: Arc<dyn CapabilityProvider>,
 }
 
-impl<C: CapabilityProvider> UserEnv for AppEnv<C> {
+impl UserEnv for AppEnv {
     type Repo = PgUserRepo;
     fn user_repo(&self) -> &Self::Repo {
         &self.user_repo
     }
 }
 
-impl<C: CapabilityProvider> AuthEnv for AppEnv<C> {
+impl AuthEnv for AppEnv {
     type AuthRepo = PgAuthRepo;
 
     type RefreshTokenRepo = PgRefreshTokenRepo;
@@ -107,7 +111,7 @@ impl<C: CapabilityProvider> AuthEnv for AppEnv<C> {
     }
 }
 
-impl<C: CapabilityProvider> RemoteStorageEnv for AppEnv<C> {
+impl RemoteStorageEnv for AppEnv {
     type Repo = PgRemoteStorageRepo;
 
     fn remote_storage_repo(&self) -> &Self::Repo {
@@ -115,7 +119,7 @@ impl<C: CapabilityProvider> RemoteStorageEnv for AppEnv<C> {
     }
 }
 
-impl<C: CapabilityProvider> RemoteFileVersionEnv for AppEnv<C> {
+impl RemoteFileVersionEnv for AppEnv {
     type Repo = PgRemoteFileVersionRepo;
 
     fn remote_file_version_repo(&self) -> &Self::Repo {
@@ -123,7 +127,7 @@ impl<C: CapabilityProvider> RemoteFileVersionEnv for AppEnv<C> {
     }
 }
 
-impl<C: CapabilityProvider> BackupConfigEnv for AppEnv<C> {
+impl BackupConfigEnv for AppEnv {
     type Repo = PgBackupConfigRepo;
 
     fn backup_config_repo(&self) -> &Self::Repo {
@@ -131,7 +135,7 @@ impl<C: CapabilityProvider> BackupConfigEnv for AppEnv<C> {
     }
 }
 
-impl<C: CapabilityProvider> LocalDeviceEnv for AppEnv<C> {
+impl LocalDeviceEnv for AppEnv {
     type LocalDeviceRepo = PgLocalDeviceRepo;
 
     fn local_device_repo(&self) -> &Self::LocalDeviceRepo {
@@ -139,7 +143,7 @@ impl<C: CapabilityProvider> LocalDeviceEnv for AppEnv<C> {
     }
 }
 
-impl<C: CapabilityProvider> ChunkEnv for AppEnv<C> {
+impl ChunkEnv for AppEnv {
     type Repo = PgChunkRepo;
 
     fn chunk_repo(&self) -> &Self::Repo {
@@ -147,7 +151,7 @@ impl<C: CapabilityProvider> ChunkEnv for AppEnv<C> {
     }
 }
 
-impl<C: CapabilityProvider> DashboardEnv for AppEnv<C> {
+impl DashboardEnv for AppEnv {
     type Repo = PgDashboardRepo;
 
     fn dashboard_repo(&self) -> &Self::Repo {
@@ -155,7 +159,7 @@ impl<C: CapabilityProvider> DashboardEnv for AppEnv<C> {
     }
 }
 
-impl<C: CapabilityProvider> BackupJobEnv for AppEnv<C> {
+impl BackupJobEnv for AppEnv {
     type Repo = PgBackupJobRepo;
 
     fn backup_job_repo(&self) -> &Self::Repo {
@@ -163,7 +167,7 @@ impl<C: CapabilityProvider> BackupJobEnv for AppEnv<C> {
     }
 }
 
-impl<C: CapabilityProvider> EncryptedDekEnv for AppEnv<C> {
+impl EncryptedDekEnv for AppEnv {
     type Repo = PgEncryptedDekRepo;
 
     fn encrypted_dek_repo(&self) -> &Self::Repo {
@@ -171,7 +175,7 @@ impl<C: CapabilityProvider> EncryptedDekEnv for AppEnv<C> {
     }
 }
 
-impl<C: CapabilityProvider> GcEnv for AppEnv<C> {
+impl GcEnv for AppEnv {
     type GcRepo = PgGcRepo;
 
     fn gc_repo(&self) -> &Self::GcRepo {
@@ -179,7 +183,7 @@ impl<C: CapabilityProvider> GcEnv for AppEnv<C> {
     }
 }
 
-impl<C: CapabilityProvider> SecurityEventEnv for AppEnv<C> {
+impl SecurityEventEnv for AppEnv {
     type Repo = PgSecurityEventRepo;
 
     fn security_event_repo(&self) -> &Self::Repo {
@@ -187,7 +191,7 @@ impl<C: CapabilityProvider> SecurityEventEnv for AppEnv<C> {
     }
 }
 
-impl<C: CapabilityProvider> BlogEnv for AppEnv<C> {
+impl BlogEnv for AppEnv {
     type Repo = PgBlogPostRepo;
 
     fn blog_repo(&self) -> &Self::Repo {
@@ -195,7 +199,7 @@ impl<C: CapabilityProvider> BlogEnv for AppEnv<C> {
     }
 }
 
-impl<C: CapabilityProvider> MediaEnv for AppEnv<C> {
+impl MediaEnv for AppEnv {
     type Storage = Box<dyn cloudless_core::ports::storage::StoragePort>;
 
     fn media_storage(&self) -> &Self::Storage {
@@ -203,7 +207,7 @@ impl<C: CapabilityProvider> MediaEnv for AppEnv<C> {
     }
 }
 
-impl<C: CapabilityProvider> EmailTemplateEnv for AppEnv<C> {
+impl EmailTemplateEnv for AppEnv {
     type Repo = PgEmailTemplateRepo;
 
     fn email_template_repo(&self) -> &Self::Repo {
@@ -211,7 +215,7 @@ impl<C: CapabilityProvider> EmailTemplateEnv for AppEnv<C> {
     }
 }
 
-impl<C: CapabilityProvider> PasswordResetEnv for AppEnv<C> {
+impl PasswordResetEnv for AppEnv {
     type PasswordResetTokenRepo = PgPasswordResetTokenRepo;
     type AuthRepo = PgAuthRepo;
     type UserRepo = PgUserRepo;
@@ -243,7 +247,7 @@ impl<C: CapabilityProvider> PasswordResetEnv for AppEnv<C> {
     }
 }
 
-impl<C: CapabilityProvider> PolicyEnv for AppEnv<C> {
+impl PolicyEnv for AppEnv {
     type Repo = PgPolicyRepo;
 
     fn policy_repo(&self) -> &Self::Repo {
@@ -251,7 +255,7 @@ impl<C: CapabilityProvider> PolicyEnv for AppEnv<C> {
     }
 }
 
-impl<C: CapabilityProvider> RestoreJobEnv for AppEnv<C> {
+impl RestoreJobEnv for AppEnv {
     type Repo = PgRestoreJobRepo;
 
     fn restore_job_repo(&self) -> &Self::Repo {
@@ -259,7 +263,7 @@ impl<C: CapabilityProvider> RestoreJobEnv for AppEnv<C> {
     }
 }
 
-impl<C: CapabilityProvider> EmailVerificationEnv for AppEnv<C> {
+impl EmailVerificationEnv for AppEnv {
     type VerificationCodeRepo = PgVerificationCodeRepo;
     type AuthRepo = PgAuthRepo;
     type UserRepo = PgUserRepo;
@@ -282,10 +286,8 @@ impl<C: CapabilityProvider> EmailVerificationEnv for AppEnv<C> {
     }
 }
 
-impl<C: CapabilityProvider> CapabilityEnv for AppEnv<C> {
-    type Capabilities = C;
-
-    fn capabilities(&self) -> &Self::Capabilities {
-        &self.capabilities
+impl CapabilityEnv for AppEnv {
+    fn capabilities(&self) -> &dyn CapabilityProvider {
+        self.capabilities.as_ref()
     }
 }

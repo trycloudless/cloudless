@@ -1,10 +1,12 @@
 use std::fmt;
+use std::sync::Arc;
 
 use api_types::capabilities::Capabilities;
 use serde::Deserialize;
 
-use crate::infra::capabilities::{
-    ConfiguredCapabilities, FixedCapabilities, UnlimitedCapabilities,
+use crate::{
+    core::ports::capabilities::CapabilityProvider,
+    infra::capabilities::{FixedCapabilities, UnlimitedCapabilities},
 };
 
 /// Printed in place of a secret value in `Debug` output.
@@ -228,19 +230,27 @@ impl AppServerConfig {
         envy::from_env::<Self>()
     }
 
-    /// The capability provider selected by `LIMITS_MODE` and `LIMIT_*`.
+    /// The capabilities the `LIMIT_*` settings describe (unset = no limit).
     ///
-    /// Fails (instead of guessing) on an unknown mode, or when `LIMIT_*` values
-    /// are set without `LIMITS_MODE=fixed`, so a typo can't quietly turn limits off.
-    pub fn capabilities(&self) -> Result<ConfiguredCapabilities, LimitsConfigError> {
-        let fixed = Capabilities {
+    /// Only meaningful with `LIMITS_MODE=fixed`; used to build the fixed
+    /// provider and to log what the server started with.
+    pub fn fixed_limits(&self) -> Capabilities {
+        Capabilities {
             max_devices: self.limit_max_devices,
             max_backup_configs: self.limit_max_backup_configs,
             scheduled_backups: self.limit_scheduled_backups.unwrap_or(true),
             min_schedule_interval_secs: self.limit_min_schedule_interval_secs,
             history_days: self.limit_history_days,
             replace_cooldown_days: self.limit_replace_cooldown_days,
-        };
+        }
+    }
+
+    /// The capability provider selected by `LIMITS_MODE` and `LIMIT_*`, ready
+    /// to put in `AppEnv::capabilities`.
+    ///
+    /// Fails (instead of guessing) on an unknown mode, or when `LIMIT_*` values
+    /// are set without `LIMITS_MODE=fixed`, so a typo can't quietly turn limits off.
+    pub fn capabilities(&self) -> Result<Arc<dyn CapabilityProvider>, LimitsConfigError> {
         let any_limit_set = self.limit_max_devices.is_some()
             || self.limit_max_backup_configs.is_some()
             || self.limit_scheduled_backups.is_some()
@@ -252,8 +262,8 @@ impl AppServerConfig {
             "unlimited" if any_limit_set => Err(LimitsConfigError::LimitsWithoutFixedMode(
                 self.limits_mode.clone(),
             )),
-            "unlimited" => Ok(ConfiguredCapabilities::Unlimited(UnlimitedCapabilities)),
-            "fixed" => Ok(ConfiguredCapabilities::Fixed(FixedCapabilities::new(fixed))),
+            "unlimited" => Ok(Arc::new(UnlimitedCapabilities)),
+            "fixed" => Ok(Arc::new(FixedCapabilities::new(self.fixed_limits()))),
             other => Err(LimitsConfigError::UnknownMode(other.to_string())),
         }
     }
@@ -356,7 +366,6 @@ mod tests {
 
     /// The resolved capabilities of `config`, for comparing with expectations.
     async fn resolved(config: &AppServerConfig) -> Capabilities {
-        use crate::core::ports::capabilities::CapabilityProvider;
         config
             .capabilities()
             .expect("valid limits config")

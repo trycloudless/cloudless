@@ -1,5 +1,4 @@
 use crate::app_env::AppEnv;
-use crate::core::ports::capabilities::CapabilityProvider;
 use crate::web::routes::middlewares::jwt_auth;
 use axum::http::{
     Method,
@@ -52,9 +51,9 @@ pub struct RouterOptions {
     pub extra_cors_origins: Vec<String>,
 }
 
-/// Builds the full HTTP router for `env`. Generic over the capability
-/// provider so another binary can plug in its own.
-pub fn create_router<C: CapabilityProvider>(env: AppEnv<C>, opts: RouterOptions) -> Router {
+/// Builds the full HTTP router for `env`. Whatever capability provider is in
+/// `env.capabilities` (built-in or a private binary's own) is used as is.
+pub fn create_router(env: AppEnv, opts: RouterOptions) -> Router {
     create_router_with_extra_routes(env, opts, Router::new())
 }
 
@@ -67,12 +66,8 @@ pub fn create_router<C: CapabilityProvider>(env: AppEnv<C>, opts: RouterOptions)
 /// overlapping routes at start-up. Protect authenticated routes with
 /// [`require_auth`]. The merged routes get the same CORS and tracing layers
 /// as the built-in ones.
-pub fn create_router_with_extra_routes<C: CapabilityProvider>(
-    env: AppEnv<C>,
-    opts: RouterOptions,
-    extra: Router,
-) -> Router {
-    let api_routes = Router::<AppEnv<C>>::new()
+pub fn create_router_with_extra_routes(env: AppEnv, opts: RouterOptions, extra: Router) -> Router {
+    let api_routes = Router::<AppEnv>::new()
         .nest("/account", account_route::create_router())
         .nest("/file_version", file_version_route::create_router())
         .nest("/hash", hash_route::create_router())
@@ -99,7 +94,7 @@ pub fn create_router_with_extra_routes<C: CapabilityProvider>(
         .with_state(env.clone());
     let api_routes = require_auth(api_routes, env.clone());
 
-    let root = Router::<AppEnv<C>>::new()
+    let root = Router::<AppEnv>::new()
         .route("/health", get(health_check))
         .nest("/auth", auth_route::create_router())
         .nest("/blog", blog_route::public_router())
@@ -146,11 +141,8 @@ pub fn create_router_with_extra_routes<C: CapabilityProvider>(
 ///
 /// Public so an embedding binary can protect its own routes with exactly the
 /// same check the built-in `/api` routes use.
-pub fn require_auth<C: CapabilityProvider, S: Clone + Send + Sync + 'static>(
-    router: Router<S>,
-    env: AppEnv<C>,
-) -> Router<S> {
-    router.layer(from_fn_with_state(env, jwt_auth::<C>))
+pub fn require_auth<S: Clone + Send + Sync + 'static>(router: Router<S>, env: AppEnv) -> Router<S> {
+    router.layer(from_fn_with_state(env, jwt_auth))
 }
 
 pub async fn health_check() -> impl IntoResponse {

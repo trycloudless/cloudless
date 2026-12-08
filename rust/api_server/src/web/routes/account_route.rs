@@ -4,7 +4,6 @@ use axum::{Extension, Json, Router, extract::State, routing::get};
 
 use api_types::capabilities::CapabilitiesResponse;
 
-use crate::core::ports::capabilities::CapabilityProvider;
 use crate::{
     app_env::AppEnv,
     core::capabilities::application,
@@ -12,14 +11,14 @@ use crate::{
 };
 
 /// Routes under `/api/account` (behind `jwt_auth`).
-pub fn create_router<C: CapabilityProvider>() -> Router<AppEnv<C>> {
-    Router::new().route("/capabilities", get(get_capabilities_handler::<C>))
+pub fn create_router() -> Router<AppEnv> {
+    Router::new().route("/capabilities", get(get_capabilities_handler))
 }
 
 /// `GET /api/account/capabilities`: what the signed-in account may do, plus
 /// optional plan display data chosen by the server.
-async fn get_capabilities_handler<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn get_capabilities_handler(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
 ) -> WebAppResult<Json<CapabilitiesResponse>> {
     let resp = application::get_capabilities(&env, ctx.user_id).await?;

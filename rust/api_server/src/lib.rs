@@ -4,9 +4,10 @@
 /// that another binary can depend on this crate and run the same server with
 /// its own pieces, without modifying this code:
 ///
-/// - `app_env::AppEnv<C>`: the server environment; `C` is the
-///   `core::ports::capabilities::CapabilityProvider` that decides what each
-///   account may do (`infra::capabilities` has the built-in ones).
+/// - `app_env::AppEnv`: the server environment. Its `capabilities` field is an
+///   `Arc<dyn core::ports::capabilities::CapabilityProvider>` that decides what
+///   each account may do (`infra::capabilities` has the built-in ones); put
+///   your own implementation there.
 /// - `web::create_router_with_extra_routes`: the full router plus routes of
 ///   your own, served behind the same CORS and tracing layers.
 /// - `web::require_auth` and `web::AuthContext`: the JWT check used by the

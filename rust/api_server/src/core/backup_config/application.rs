@@ -2,7 +2,7 @@ use crate::core::{
     CoreResult,
     backup_config::env::BackupConfigEnv,
     capabilities::{application::limit_reached, env::CapabilityEnv},
-    ports::{BackupConfigRepo, CreateBackupConfigOutcome, capabilities::CapabilityProvider},
+    ports::{BackupConfigRepo, CreateBackupConfigOutcome},
 };
 use api_types::{
     backup_config::{
@@ -120,6 +120,7 @@ mod tests {
 
     use super::*;
     use crate::core::CoreError;
+    use crate::core::ports::capabilities::CapabilityProvider;
     use crate::infra::capabilities::FixedCapabilities;
     use api_types::{
         backup_config::{BackupConfig, BackupConfigWithRemoteStorage, CleanupType},
@@ -232,8 +233,7 @@ mod tests {
     }
 
     impl CapabilityEnv for MockConfigEnv {
-        type Capabilities = FixedCapabilities;
-        fn capabilities(&self) -> &Self::Capabilities {
+        fn capabilities(&self) -> &dyn CapabilityProvider {
             &self.capabilities
         }
     }
