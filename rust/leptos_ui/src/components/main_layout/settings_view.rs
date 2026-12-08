@@ -3,7 +3,9 @@ use crate::components::common::{
     masked_uuid, read_local_storage, tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args,
     write_local_storage,
 };
-use crate::components::device_card::{DeviceCard, ReplaceComputerDialog, device_name};
+use crate::components::device_card::{
+    DeviceCard, ReplaceComputerDialog, device_name, folder_device_name,
+};
 use crate::components::main_layout::unreadable_folders::UnreadableFolders;
 use crate::components::recovery_key_flow::RecoveryKeyFlow;
 use crate::components::storage::connection_probe::ConnectionProbeResult;
@@ -793,6 +795,9 @@ fn BackupConfigsSection() -> impl IntoView {
     // Folders that can't be read with this account's key: never backed up, shown
     // separately so the user can turn them off.
     let (unreadable, set_unreadable) = signal(Vec::<UnreadableBackupConfig>::new());
+    // The account's computers, to name each folder's computer the same way as the
+    // Backup page. Empty when they couldn't be loaded (best effort).
+    let (devices, set_devices) = signal(Vec::<DeviceSummary>::new());
     let (storages, set_storages) = signal(Vec::<RemoteStorageSummary>::new());
     let (loading, set_loading) = signal(true);
     // None = capabilities not loaded (still loading, or the load failed). Never
@@ -930,6 +935,12 @@ fn BackupConfigsSection() -> impl IntoView {
                 }
             }
             refresh_unreadable(set_unreadable).await;
+            match tauri_invoke_no_args::<ListAllDevicesResponse>("list_all_devices").await {
+                Ok(resp) => {
+                    let _ = set_devices.try_set(resp.devices);
+                }
+                Err(e) => leptos::logging::warn!("Settings: couldn't load the computers: {e}"),
+            }
             match tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await {
                 Ok(resp) => {
                     let _ = set_storages.try_set(resp.list);
@@ -1827,6 +1838,7 @@ fn BackupConfigsSection() -> impl IntoView {
 
                 let physical_device_id = session.get().physical_device_id.clone();
                 let mut list = configs.get();
+                let device_list = devices.get();
 
                 if list.is_empty() {
                     return view! { <p class="text-text-secondary text-sm">"No backup configs yet."</p> }.into_any();
@@ -1854,7 +1866,7 @@ fn BackupConfigsSection() -> impl IntoView {
                             let cleanup_type_for_edit = cleanup_type.clone();
                             let cleanup_type_for_save = cleanup_type.clone();
                             let source_dir_for_cleanup = source_dir.clone();
-                            let device_label = c.physical_device_id.clone().unwrap_or_else(|| "Unknown".to_string());
+                            let device_label = folder_device_name(&c, &device_list);
                             let card_opacity = if is_active { "" } else { "opacity-60" };
                             let exclusion_summary_label = c.exclusion_config.summary_label();
                             let c_excl = c.exclusion_config.clone();
@@ -1978,7 +1990,7 @@ fn BackupConfigsSection() -> impl IntoView {
                                             <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-text-secondary">
                                                 <span>{format!("Storage: {}", storage_type)}</span>
                                                 <span class="text-border">"·"</span>
-                                                <span>{format!("Device: {}", &device_label[..device_label.len().min(12)])}</span>
+                                                <span>{format!("Device: {device_label}")}</span>
                                                 <span class="text-border">"·"</span>
                                                 <span>"Encryption: AES-256-GCM"</span>
                                             </div>
