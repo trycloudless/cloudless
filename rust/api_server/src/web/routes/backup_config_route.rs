@@ -1,4 +1,3 @@
-use crate::core::ports::capabilities::CapabilityProvider;
 use crate::{
     app_env::AppEnv,
     core::backup_config::application,
@@ -17,26 +16,20 @@ use axum::{
     extract::State,
     routing::{get, post},
 };
-pub fn create_router<C: CapabilityProvider>() -> Router<AppEnv<C>> {
+pub fn create_router() -> Router<AppEnv> {
     Router::new()
-        .route("/create", post(create_backup_config::<C>))
-        .route("/get", post(get_backup_config::<C>))
-        .route(
-            "/list_config_with_storage",
-            post(list_config_with_storage::<C>),
-        )
-        .route("/list_all", get(list_all_backup_configs::<C>))
-        .route("/toggle-active", post(toggle_active::<C>))
-        .route("/rename", post(rename_backup_config::<C>))
-        .route("/update-cleanup-type", post(update_cleanup_type::<C>))
-        .route(
-            "/update-exclusions",
-            post(update_exclusion_config_handler::<C>),
-        )
+        .route("/create", post(create_backup_config))
+        .route("/get", post(get_backup_config))
+        .route("/list_config_with_storage", post(list_config_with_storage))
+        .route("/list_all", get(list_all_backup_configs))
+        .route("/toggle-active", post(toggle_active))
+        .route("/rename", post(rename_backup_config))
+        .route("/update-cleanup-type", post(update_cleanup_type))
+        .route("/update-exclusions", post(update_exclusion_config_handler))
 }
 
-async fn create_backup_config<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn create_backup_config(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<CreateBackupConfigRequest>,
 ) -> WebAppResult<Json<CreateBackupConfigResponse>> {
@@ -44,8 +37,8 @@ async fn create_backup_config<C: CapabilityProvider>(
     Ok(Json(response))
 }
 
-async fn get_backup_config<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn get_backup_config(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<GetBackupConfigRequest>,
 ) -> WebAppResult<Json<GetBackupConfigResponse>> {
@@ -53,8 +46,8 @@ async fn get_backup_config<C: CapabilityProvider>(
     Ok(Json(response))
 }
 
-async fn list_config_with_storage<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn list_config_with_storage(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<ListBackupConfigWithRemoteStorageRequest>,
 ) -> WebAppResult<Json<ListBackupConfigWithRemoteStorageResponse>> {
@@ -63,16 +56,16 @@ async fn list_config_with_storage<C: CapabilityProvider>(
     Ok(Json(response))
 }
 
-async fn list_all_backup_configs<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn list_all_backup_configs(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
 ) -> WebAppResult<Json<ListAllBackupConfigsResponse>> {
     let response = application::list_all(env, ctx.user_id).await?;
     Ok(Json(response))
 }
 
-async fn toggle_active<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn toggle_active(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<ToggleBackupConfigRequest>,
 ) -> WebAppResult<Json<ToggleBackupConfigResponse>> {
@@ -80,8 +73,8 @@ async fn toggle_active<C: CapabilityProvider>(
     Ok(Json(response))
 }
 
-async fn rename_backup_config<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn rename_backup_config(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<RenameBackupConfigRequest>,
 ) -> WebAppResult<Json<RenameBackupConfigResponse>> {
@@ -89,8 +82,8 @@ async fn rename_backup_config<C: CapabilityProvider>(
     Ok(Json(response))
 }
 
-async fn update_cleanup_type<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn update_cleanup_type(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<UpdateCleanupTypeRequest>,
 ) -> WebAppResult<Json<UpdateCleanupTypeResponse>> {
@@ -98,8 +91,8 @@ async fn update_cleanup_type<C: CapabilityProvider>(
     Ok(Json(response))
 }
 
-async fn update_exclusion_config_handler<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn update_exclusion_config_handler(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<UpdateExclusionConfigRequest>,
 ) -> WebAppResult<Json<UpdateExclusionConfigResponse>> {

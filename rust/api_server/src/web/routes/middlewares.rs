@@ -1,4 +1,3 @@
-use crate::core::ports::capabilities::CapabilityProvider;
 use crate::{app_env::AppEnv, core::CoreError, web::routes::AuthContext};
 use axum::{
     extract::{Request, State},
@@ -6,8 +5,8 @@ use axum::{
     response::Response,
 };
 
-pub async fn jwt_auth<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+pub async fn jwt_auth(
+    State(env): State<AppEnv>,
     mut req: Request,
     next: Next,
 ) -> Result<Response, CoreError> {

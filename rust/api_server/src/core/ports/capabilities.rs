@@ -38,8 +38,14 @@ impl Entitlements {
 /// Implementations must fail closed: if the entitlements can't be worked out
 /// (e.g. its account store is unreachable), return an error rather than
 /// guessing. Callers refuse the gated action when this errors.
+///
+/// The server holds the provider as `Arc<dyn CapabilityProvider>` (see
+/// `AppEnv::capabilities`), so the trait must stay object safe: no `Clone`
+/// supertrait, no generic methods. A private binary supplies its own
+/// implementation without the type showing up in any router, handler or
+/// middleware signature.
 #[async_trait]
-pub trait CapabilityProvider: Clone + Send + Sync + 'static {
+pub trait CapabilityProvider: Send + Sync + 'static {
     /// The entitlements for `user_id` right now.
     async fn resolve(&self, user_id: Uuid) -> CoreResult<Entitlements>;
 

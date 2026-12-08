@@ -1,4 +1,3 @@
-use crate::core::ports::capabilities::CapabilityProvider;
 use crate::{
     app_env::AppEnv,
     core::chunks::application,
@@ -10,15 +9,15 @@ use api_types::{
 };
 use axum::{Extension, Json, Router, extract::State, routing::post};
 
-pub fn create_router<C: CapabilityProvider>() -> Router<AppEnv<C>> {
+pub fn create_router() -> Router<AppEnv> {
     Router::new()
-        .route("/create", post(create_chunk::<C>))
-        .route("/version-chunks", post(get_version_chunks::<C>))
-        .route("/update-storage-meta", post(update_storage_meta::<C>))
+        .route("/create", post(create_chunk))
+        .route("/version-chunks", post(get_version_chunks))
+        .route("/update-storage-meta", post(update_storage_meta))
 }
 
-async fn create_chunk<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn create_chunk(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<CreateChunkRequest>,
 ) -> WebAppResult<Json<CreateChunkResponse>> {
@@ -28,8 +27,8 @@ async fn create_chunk<C: CapabilityProvider>(
 
 /// Returns the ordered list of chunks for a given file version.
 /// Used by the client during restore to know which chunks to download.
-async fn get_version_chunks<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn get_version_chunks(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<GetFileVersionChunksRequest>,
 ) -> WebAppResult<Json<GetFileVersionChunksResponse>> {
@@ -37,8 +36,8 @@ async fn get_version_chunks<C: CapabilityProvider>(
     Ok(Json(response))
 }
 
-async fn update_storage_meta<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn update_storage_meta(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<UpdateChunkStorageMetaRequest>,
 ) -> WebAppResult<()> {

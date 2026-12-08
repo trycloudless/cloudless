@@ -1,4 +1,3 @@
-use crate::core::ports::capabilities::CapabilityProvider;
 use crate::{
     app_env::AppEnv,
     core::gc::application,
@@ -11,27 +10,24 @@ use api_types::gc::{
 };
 use axum::{Extension, Json, Router, extract::State, routing::post};
 
-pub fn create_router<C: CapabilityProvider>() -> Router<AppEnv<C>> {
+pub fn create_router() -> Router<AppEnv> {
     Router::new()
-        .route("/collect", post(collect_handler::<C>))
+        .route("/collect", post(collect_handler))
         .route(
             "/confirm_chunk_deletions",
-            post(confirm_chunk_deletions_handler::<C>),
+            post(confirm_chunk_deletions_handler),
         )
-        .route("/list_runs", post(list_runs_handler::<C>))
-        .route("/run_detail", post(run_detail_handler::<C>))
-        .route(
-            "/retention_settings",
-            post(get_retention_settings_handler::<C>),
-        )
+        .route("/list_runs", post(list_runs_handler))
+        .route("/run_detail", post(run_detail_handler))
+        .route("/retention_settings", post(get_retention_settings_handler))
         .route(
             "/update_retention_settings",
-            post(update_retention_settings_handler::<C>),
+            post(update_retention_settings_handler),
         )
 }
 
-async fn collect_handler<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn collect_handler(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(_request): Json<GcCollectRequest>,
 ) -> WebAppResult<Json<GcCollectResponse>> {
@@ -39,8 +35,8 @@ async fn collect_handler<C: CapabilityProvider>(
     Ok(Json(response))
 }
 
-async fn confirm_chunk_deletions_handler<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn confirm_chunk_deletions_handler(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(request): Json<ConfirmChunkDeletionsRequest>,
 ) -> WebAppResult<Json<ConfirmChunkDeletionsResponse>> {
@@ -48,8 +44,8 @@ async fn confirm_chunk_deletions_handler<C: CapabilityProvider>(
     Ok(Json(response))
 }
 
-async fn list_runs_handler<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn list_runs_handler(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(request): Json<ListGcRunsRequest>,
 ) -> WebAppResult<Json<ListGcRunsResponse>> {
@@ -57,8 +53,8 @@ async fn list_runs_handler<C: CapabilityProvider>(
     Ok(Json(response))
 }
 
-async fn run_detail_handler<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn run_detail_handler(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(request): Json<GetGcRunDetailRequest>,
 ) -> WebAppResult<Json<GcRunDetailResponse>> {
@@ -66,16 +62,16 @@ async fn run_detail_handler<C: CapabilityProvider>(
     Ok(Json(response))
 }
 
-async fn get_retention_settings_handler<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn get_retention_settings_handler(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
 ) -> WebAppResult<Json<GetRetentionSettingsResponse>> {
     let response = application::get_retention_settings(env, ctx.user_id).await?;
     Ok(Json(response))
 }
 
-async fn update_retention_settings_handler<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn update_retention_settings_handler(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(request): Json<UpdateRetentionSettingsRequest>,
 ) -> WebAppResult<Json<()>> {

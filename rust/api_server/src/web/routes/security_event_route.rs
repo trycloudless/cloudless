@@ -1,4 +1,3 @@
-use crate::core::ports::capabilities::CapabilityProvider;
 use crate::{
     app_env::AppEnv,
     core::security_event::application,
@@ -13,14 +12,14 @@ use axum::{
     routing::{get, post},
 };
 
-pub fn create_router<C: CapabilityProvider>() -> Router<AppEnv<C>> {
+pub fn create_router() -> Router<AppEnv> {
     Router::new()
-        .route("/store", post(store_security_event::<C>))
-        .route("/list", get(list_security_events::<C>))
+        .route("/store", post(store_security_event))
+        .route("/list", get(list_security_events))
 }
 
-async fn store_security_event<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn store_security_event(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<StoreSecurityEventRequest>,
 ) -> WebAppResult<Json<StoreSecurityEventResponse>> {
@@ -28,8 +27,8 @@ async fn store_security_event<C: CapabilityProvider>(
     Ok(Json(response))
 }
 
-async fn list_security_events<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn list_security_events(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
 ) -> WebAppResult<Json<ListSecurityEventsResponse>> {
     let response = application::list(env, ctx.user_id).await?;

@@ -4,7 +4,9 @@
 //! - [`FixedCapabilities`]: the same capabilities for every user, set from
 //!   `LIMITS_MODE=fixed` and `LIMIT_*` env vars; used by tests and CI to
 //!   exercise limit enforcement against a real server.
-//! - [`ConfiguredCapabilities`]: what `main.rs` picks between at startup.
+//!
+//! `AppServerConfig::capabilities` picks one of them from `LIMITS_MODE` and
+//! hands it to `AppEnv` as an `Arc<dyn CapabilityProvider>`.
 
 use api_types::capabilities::Capabilities;
 use async_trait::async_trait;
@@ -48,31 +50,6 @@ impl CapabilityProvider for FixedCapabilities {
     }
 }
 
-/// The provider the public binary runs with, chosen by `LIMITS_MODE`.
-#[derive(Debug, Clone, Copy)]
-pub enum ConfiguredCapabilities {
-    Unlimited(UnlimitedCapabilities),
-    Fixed(FixedCapabilities),
-}
-
-impl Default for ConfiguredCapabilities {
-    /// Unlimited, matching `LIMITS_MODE`'s default.
-    fn default() -> Self {
-        Self::Unlimited(UnlimitedCapabilities)
-    }
-}
-
-#[async_trait]
-impl CapabilityProvider for ConfiguredCapabilities {
-    /// Delegates to the chosen provider.
-    async fn resolve(&self, user_id: Uuid) -> CoreResult<Entitlements> {
-        match self {
-            Self::Unlimited(p) => p.resolve(user_id).await,
-            Self::Fixed(p) => p.resolve(user_id).await,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,32 +81,5 @@ mod tests {
             .await
             .expect("ok");
         assert_eq!(ent.capabilities, caps);
-    }
-
-    /// The configured enum delegates to whichever provider it holds, and
-    /// defaults to unlimited.
-    #[tokio::test]
-    async fn configured_delegates() {
-        let caps = Capabilities {
-            max_devices: Some(4),
-            ..Capabilities::unlimited()
-        };
-        let fixed = ConfiguredCapabilities::Fixed(FixedCapabilities::new(caps));
-        assert_eq!(
-            fixed
-                .resolve(Uuid::now_v7())
-                .await
-                .expect("ok")
-                .capabilities,
-            caps
-        );
-        assert_eq!(
-            ConfiguredCapabilities::default()
-                .resolve(Uuid::now_v7())
-                .await
-                .expect("ok")
-                .capabilities,
-            Capabilities::unlimited()
-        );
     }
 }

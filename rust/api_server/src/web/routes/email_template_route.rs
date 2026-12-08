@@ -1,4 +1,3 @@
-use crate::core::ports::capabilities::CapabilityProvider;
 use crate::{
     app_env::AppEnv,
     core::email_template::application,
@@ -11,34 +10,30 @@ use axum::{
     routing::get,
 };
 
-pub fn protected_router<C: CapabilityProvider>() -> Router<AppEnv<C>> {
+pub fn protected_router() -> Router<AppEnv> {
     Router::new()
-        .route("/", get(list_handler::<C>).post(create_handler::<C>))
+        .route("/", get(list_handler).post(create_handler))
         .route(
             "/{id}",
-            get(get_handler::<C>)
-                .put(update_handler::<C>)
-                .delete(delete_handler::<C>),
+            get(get_handler).put(update_handler).delete(delete_handler),
         )
 }
 
-async fn list_handler<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
-) -> WebAppResult<Json<EmailTemplateListResponse>> {
+async fn list_handler(State(env): State<AppEnv>) -> WebAppResult<Json<EmailTemplateListResponse>> {
     let templates = application::list_all(&env).await?;
     Ok(Json(EmailTemplateListResponse { templates }))
 }
 
-async fn get_handler<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn get_handler(
+    State(env): State<AppEnv>,
     Path(id): Path<uuid::Uuid>,
 ) -> WebAppResult<Json<EmailTemplateResponse>> {
     let template = application::get_by_id(&env, id).await?;
     Ok(Json(template))
 }
 
-async fn create_handler<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn create_handler(
+    State(env): State<AppEnv>,
     Extension(_ctx): Extension<AuthContext>,
     Json(req): Json<CreateEmailTemplateRequest>,
 ) -> WebAppResult<Json<EmailTemplateResponse>> {
@@ -46,8 +41,8 @@ async fn create_handler<C: CapabilityProvider>(
     Ok(Json(template))
 }
 
-async fn update_handler<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn update_handler(
+    State(env): State<AppEnv>,
     Extension(_ctx): Extension<AuthContext>,
     Path(id): Path<uuid::Uuid>,
     Json(mut req): Json<UpdateEmailTemplateRequest>,
@@ -57,8 +52,8 @@ async fn update_handler<C: CapabilityProvider>(
     Ok(Json(template))
 }
 
-async fn delete_handler<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn delete_handler(
+    State(env): State<AppEnv>,
     Extension(_ctx): Extension<AuthContext>,
     Path(id): Path<uuid::Uuid>,
 ) -> WebAppResult<Json<DeleteEmailTemplateResponse>> {

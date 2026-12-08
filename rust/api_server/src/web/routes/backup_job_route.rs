@@ -1,4 +1,3 @@
-use crate::core::ports::capabilities::CapabilityProvider;
 use crate::{
     app_env::AppEnv,
     core::backup_job::application,
@@ -18,26 +17,23 @@ use axum::{
     routing::{get, post},
 };
 
-pub fn create_router<C: CapabilityProvider>() -> Router<AppEnv<C>> {
+pub fn create_router() -> Router<AppEnv> {
     Router::new()
-        .route("/create", post(create_job::<C>))
-        .route("/file/create", post(create_job_file::<C>))
-        .route("/file/complete", post(complete_job_file::<C>))
-        .route("/complete", post(complete_job::<C>))
-        .route("/cleanup/log", post(log_cleanup_files::<C>))
-        .route("/list", post(list_jobs::<C>))
-        .route("/detail", post(get_job_detail::<C>))
-        .route("/latest", get(get_latest_job::<C>))
-        .route("/resumable", post(get_resumable_job::<C>))
-        .route("/abandon_stale", post(abandon_stale_jobs::<C>))
-        .route(
-            "/abandon_stale_for_device",
-            post(abandon_stale_device_jobs::<C>),
-        )
+        .route("/create", post(create_job))
+        .route("/file/create", post(create_job_file))
+        .route("/file/complete", post(complete_job_file))
+        .route("/complete", post(complete_job))
+        .route("/cleanup/log", post(log_cleanup_files))
+        .route("/list", post(list_jobs))
+        .route("/detail", post(get_job_detail))
+        .route("/latest", get(get_latest_job))
+        .route("/resumable", post(get_resumable_job))
+        .route("/abandon_stale", post(abandon_stale_jobs))
+        .route("/abandon_stale_for_device", post(abandon_stale_device_jobs))
 }
 
-async fn create_job<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn create_job(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<CreateBackupJobRequest>,
 ) -> WebAppResult<Json<CreateBackupJobResponse>> {
@@ -45,8 +41,8 @@ async fn create_job<C: CapabilityProvider>(
     Ok(Json(response))
 }
 
-async fn create_job_file<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn create_job_file(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<CreateBackupJobFileRequest>,
 ) -> WebAppResult<Json<CreateBackupJobFileResponse>> {
@@ -54,8 +50,8 @@ async fn create_job_file<C: CapabilityProvider>(
     Ok(Json(response))
 }
 
-async fn complete_job_file<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn complete_job_file(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<CompleteBackupJobFileRequest>,
 ) -> WebAppResult<Json<()>> {
@@ -63,8 +59,8 @@ async fn complete_job_file<C: CapabilityProvider>(
     Ok(Json(()))
 }
 
-async fn complete_job<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn complete_job(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<CompleteBackupJobRequest>,
 ) -> WebAppResult<Json<()>> {
@@ -72,8 +68,8 @@ async fn complete_job<C: CapabilityProvider>(
     Ok(Json(()))
 }
 
-async fn list_jobs<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn list_jobs(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<ListBackupJobsRequest>,
 ) -> WebAppResult<Json<ListBackupJobsResponse>> {
@@ -81,8 +77,8 @@ async fn list_jobs<C: CapabilityProvider>(
     Ok(Json(response))
 }
 
-async fn get_job_detail<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn get_job_detail(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<GetBackupJobDetailRequest>,
 ) -> WebAppResult<Json<GetBackupJobDetailResponse>> {
@@ -90,16 +86,16 @@ async fn get_job_detail<C: CapabilityProvider>(
     Ok(Json(response))
 }
 
-async fn get_latest_job<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn get_latest_job(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
 ) -> WebAppResult<Json<GetLatestBackupJobResponse>> {
     let response = application::get_latest_job(env, ctx.user_id).await?;
     Ok(Json(response))
 }
 
-async fn get_resumable_job<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn get_resumable_job(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<GetResumableBackupJobRequest>,
 ) -> WebAppResult<Json<GetResumableBackupJobResponse>> {
@@ -107,8 +103,8 @@ async fn get_resumable_job<C: CapabilityProvider>(
     Ok(Json(response))
 }
 
-async fn log_cleanup_files<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn log_cleanup_files(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<LogCleanupFilesRequest>,
 ) -> WebAppResult<Json<()>> {
@@ -118,8 +114,8 @@ async fn log_cleanup_files<C: CapabilityProvider>(
 
 /// Legacy, user-wide cleanup called without a body by apps from before the
 /// device-scoped endpoint. It can fail a backup live on another device.
-async fn abandon_stale_jobs<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn abandon_stale_jobs(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
 ) -> WebAppResult<Json<AbandonStaleJobsResponse>> {
     let response = application::abandon_stale_jobs(env, ctx.user_id).await?;
@@ -128,8 +124,8 @@ async fn abandon_stale_jobs<C: CapabilityProvider>(
 
 /// Fails only the given device's leftover 'running' backup jobs (404 if the device
 /// isn't the caller's). Called by the app once its current device is known.
-async fn abandon_stale_device_jobs<C: CapabilityProvider>(
-    State(env): State<AppEnv<C>>,
+async fn abandon_stale_device_jobs(
+    State(env): State<AppEnv>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<AbandonStaleBackupJobsRequest>,
 ) -> WebAppResult<Json<AbandonStaleJobsResponse>> {

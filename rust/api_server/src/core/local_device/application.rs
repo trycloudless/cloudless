@@ -167,8 +167,8 @@ pub async fn replace_device<E: LocalDeviceEnv + CapabilityEnv>(
 /// Builds the `LimitReached { ReplaceCooldown }` refusal for a replace inside the
 /// cooldown window. Uses the provider's wording when it has one, otherwise a
 /// plain sentence naming the first day the next replacement is allowed.
-fn cooldown_error<P: CapabilityProvider>(
-    provider: &P,
+fn cooldown_error(
+    provider: &dyn CapabilityProvider,
     ent: &Entitlements,
     cooldown_days: u32,
     last_replaced_at: DateTime<Utc>,
@@ -361,8 +361,7 @@ mod tests {
     }
 
     impl CapabilityEnv for MockDeviceEnv {
-        type Capabilities = FixedCapabilities;
-        fn capabilities(&self) -> &Self::Capabilities {
+        fn capabilities(&self) -> &dyn CapabilityProvider {
             &self.capabilities
         }
     }

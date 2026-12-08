@@ -2,8 +2,9 @@
 ///
 /// Runs the API server. Account capabilities come from `LIMITS_MODE`
 /// (unlimited by default). Another binary can reuse the same pieces from the
-/// library (`AppEnv<C>` with its own `CapabilityProvider`, and
-/// `web::create_router_with_extra_routes` for routes of its own).
+/// library (`AppEnv` with its own `Arc<dyn CapabilityProvider>` in
+/// `capabilities`, and `web::create_router_with_extra_routes` for routes of
+/// its own).
 use api_server::{
     MIGRATOR,
     app_env::AppEnv,
@@ -90,7 +91,13 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(1);
         }
     };
-    tracing::info!(?capabilities, "Account capabilities configured");
+    let limits_mode = config.limits_mode.trim();
+    if limits_mode == "fixed" {
+        let limits = config.fixed_limits();
+        tracing::info!(limits_mode, ?limits, "Account capabilities configured");
+    } else {
+        tracing::info!(limits_mode, "Account capabilities configured");
+    }
     let app_env = AppEnv {
         user_repo: PgUserRepo::new(pg_pool.clone()),
         auth_repo: PgAuthRepo::new(pg_pool.clone()),
