@@ -12,6 +12,7 @@ import {
   uniqueEmail,
 } from "../helpers/selectors";
 import { finishFirstBackupStepLater } from "../helpers/setup-wizard";
+import { assertLayoutFits } from "../helpers/layout";
 
 const TEST_PASSWORD = "SecurePassword123!";
 const TEST_ENCRYPTION_PASSWORD = "Encrypt1234!";
@@ -29,6 +30,9 @@ describe("Signup Wizard (full flow)", () => {
     const signUpBtn = await $(Selectors.signUpToggle);
     await signUpBtn.waitForClickable();
     await signUpBtn.click();
+    // VIS-1: every screen of signup and setup is laid out inside its card at
+    // the default and the minimum window size (checked before typing).
+    await assertLayoutFits("Create account");
 
     const email = uniqueEmail();
     await fillField(Selectors.nameInput, "E2E Test User");
@@ -40,6 +44,7 @@ describe("Signup Wizard (full flow)", () => {
     // With email sending disabled the server auto-verifies email on signup. PolicyAcceptance
     // either auto-advances when empty or asks for seeded policy acceptance first.
     await acceptPendingPoliciesIfShown(60000);
+    await assertLayoutFits("Setup 1/5: encryption password");
 
     await fillField(Selectors.encryptionPassword, TEST_ENCRYPTION_PASSWORD);
     await fillField(Selectors.encryptionConfirm, TEST_ENCRYPTION_PASSWORD);
@@ -47,6 +52,8 @@ describe("Signup Wizard (full flow)", () => {
 
     // ── Step 2: Recovery key ────────────────────────────────────────
     // Shown once, both acknowledgements ticked, typed back; stored only after that.
+    await waitForHeading(Headings.saveRecoveryKey);
+    await assertLayoutFits("Setup 2/5: recovery key");
     const recoveryKey = await completeRecoveryKeyStep();
     expect(recoveryKey.startsWith("CLRK-")).toBe(true);
 
@@ -64,14 +71,17 @@ describe("Signup Wizard (full flow)", () => {
       },
       { timeout: 10000, timeoutMsg: "Device name was not auto-filled within 10s" }
     );
+    await assertLayoutFits("Setup 3/5: device");
 
     await submitForm();
 
     // ── Step 4: Configure Storage — Local Filesystem ────────────────
     await waitForHeading(Headings.configureStorage);
+    await assertLayoutFits("Setup 4/5: storage (default provider)");
 
     // Select "External Folder" provider (default is Amazon S3)
     await clickButton("External Folder");
+    await assertLayoutFits("Setup 4/5: storage (External Folder)");
 
     // Fill in the local storage form
     await fillField("#local-storage-name", "E2E Test Storage");
@@ -81,6 +91,7 @@ describe("Signup Wizard (full flow)", () => {
 
     // ── Step 5: Configure Backup ────────────────────────────────────
     await waitForHeading(Headings.configureBackup);
+    await assertLayoutFits("Setup 5/5: backup folder");
 
     // The source directory field is read-only; set its value programmatically.
     await fillReadonlyField(Selectors.sourceDirectory, LOCAL_BACKUP_DIR);
@@ -91,11 +102,13 @@ describe("Signup Wizard (full flow)", () => {
     const choice = await $('[data-testid="first-backup-choice"]');
     await choice.waitForDisplayed({ timeout: 60000 });
     assert.ok((await choice.getText()).includes("Start first backup now"), "First-backup choice is missing Start now");
+    await assertLayoutFits("Setup 5/5: first backup choice");
     await finishFirstBackupStepLater();
 
     // ── Wizard complete — should land on the dashboard ──────────────
     // Client-side Argon2 (encryption setup) can take 30-60s in debug builds.
     // The wizard steps after encryption add another ~30s of API calls.
     await waitForHeading(Headings.dashboard, 120000);
+    await assertLayoutFits("Dashboard after setup");
   });
 });

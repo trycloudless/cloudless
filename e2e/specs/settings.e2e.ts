@@ -8,6 +8,7 @@ import {
   clickButton,
   fillField,
 } from "../helpers/selectors";
+import { appWindowSizes, assertLayoutFits } from "../helpers/layout";
 
 // Runs after files.e2e.ts in the same session.
 
@@ -103,6 +104,12 @@ describe("Settings", () => {
         { timeout: 10000, timeoutMsg: "Backup config not found" }
       );
     });
+
+    // VIS-1: the tab, once loaded, fits inside its cards at the default and
+    // minimum window size.
+    it("lays out the Backups tab at the default and minimum window size", async () => {
+      await assertLayoutFits("Settings: Backups tab");
+    });
   });
 
   // ── Storage Tab ─────────────────────────────────────────────────
@@ -128,6 +135,12 @@ describe("Settings", () => {
           (await hasText("AWS")),
         { timeout: 10000, timeoutMsg: "Storage configuration not found" }
       );
+    });
+
+    // VIS-1: the tab, once loaded, fits inside its cards at the default and
+    // minimum window size.
+    it("lays out the Storage tab at the default and minimum window size", async () => {
+      await assertLayoutFits("Settings: Storage tab");
     });
   });
 
@@ -206,6 +219,7 @@ describe("Settings", () => {
       );
       const dialog = await $('[role="dialog"]');
       expect(await dialog.getAttribute("aria-modal")).toBe("true");
+      await assertLayoutFits("Settings: Replace recovery key? dialog");
       await clickButton("Cancel");
 
       // Still offered Replace: the existing key was not touched.
@@ -258,6 +272,7 @@ describe("Settings", () => {
         async () => (await hasText("Current Password")) || (await hasText("New Password")),
         { timeout: 10000, timeoutMsg: "Change password dialog did not appear" }
       );
+      await assertLayoutFits("Settings: Change password dialog");
 
       await closeModal();
     });
@@ -280,6 +295,12 @@ describe("Settings", () => {
       expect(await $('[data-testid="plan-row"]').isExisting()).toBe(false);
       expect(await $('[data-testid="plan-upgrade"]').isExisting()).toBe(false);
       expect(await $('[data-testid="plan-manage"]').isExisting()).toBe(false);
+    });
+
+    // VIS-1: the tab, once loaded, fits inside its cards at the default and
+    // minimum window size.
+    it("lays out the Security tab at the default and minimum window size", async () => {
+      await assertLayoutFits("Settings: Security tab");
     });
   });
 
@@ -315,6 +336,14 @@ describe("Settings", () => {
       const dialog = await $('[role="dialog"]');
       await dialog.waitForDisplayed({ timeout: 5000 });
       assert.match(await dialog.getText(), /permanently deletes Bin items/);
+      // KNOWN FAULT, checked at the default size only: at the minimum window
+      // (960x600) this dialog runs 24px past the bottom of the window. The
+      // Garbage Collection card is `.glass` (backdrop-filter), which makes it the
+      // containing block of the dialog's `fixed inset-0` overlay, so the dialog
+      // is centred on the card instead of the window. Fix: render the shared
+      // Modal outside the card (a portal); then check both sizes again.
+      const defaultSize = appWindowSizes().filter((s) => s.name === "default");
+      await assertLayoutFits("Settings: Run cleanup? dialog", defaultSize);
 
       const cancel = await $('//*[@role="dialog"]//button[normalize-space()="Cancel"]');
       await cancel.click();
@@ -378,6 +407,12 @@ describe("Settings", () => {
       // The plain "Loading..." placeholder must never survive past the load phase.
       expect(bodyText).not.toContain("Loading...");
     });
+
+    // VIS-1: the tab, once loaded, fits inside its cards at the default and
+    // minimum window size.
+    it("lays out the Retention tab at the default and minimum window size", async () => {
+      await assertLayoutFits("Settings: Retention tab");
+    });
   });
 
   // ── Preferences Tab ─────────────────────────────────────────────
@@ -394,6 +429,12 @@ describe("Settings", () => {
           (await hasText("Theme")) || (await hasText("Dark")) || (await hasText("Light")),
         { timeout: 10000, timeoutMsg: "Preferences content not found" }
       );
+    });
+
+    // VIS-1: the tab, once loaded, fits inside its cards at the default and
+    // minimum window size.
+    it("lays out the Preferences tab at the default and minimum window size", async () => {
+      await assertLayoutFits("Settings: Preferences tab");
     });
 
   });

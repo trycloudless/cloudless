@@ -7,6 +7,7 @@ import {
   navigateTo,
   clickButton,
 } from "../helpers/selectors";
+import { assertLayoutFits } from "../helpers/layout";
 
 // Runs after files.e2e.ts — files have been backed up and are browsable.
 
@@ -77,6 +78,8 @@ describe("Restore", () => {
         (await hasText("Downloads folder")) ||
         (await hasText("Custom path"));
       expect(hasDestOpts).toBe(true);
+      // VIS-1: the restore dialog fits the window and nothing spills out of it.
+      await assertLayoutFits("Files: restore dialog for one version");
     });
 
     it("should default to Keep both when the restore modal opens", async () => {

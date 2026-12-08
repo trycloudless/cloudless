@@ -12,6 +12,7 @@ import {
   focusAndActivate,
   isFocused,
 } from "../helpers/selectors";
+import { assertLayoutFits } from "../helpers/layout";
 
 // UX-A11Y-01: dialogs are built on shared_ui `Modal`, so every one of them must
 // behave the same for keyboard and screen-reader users:
@@ -43,6 +44,8 @@ describe("Accessible dialogs", () => {
       timeout: 5000,
       timeoutMsg: "Focus did not move into the dialog when it opened",
     });
+    // VIS-1: the confirmation dialog fits the window and its buttons fit in it.
+    await assertLayoutFits("Settings: Disable this backup? dialog");
   });
 
   it("keeps focus inside the dialog on Tab and Shift+Tab", async () => {

@@ -200,7 +200,10 @@ jobs:
       - name: Run E2E tests (Linux)
         if: runner.os == 'Linux'
         working-directory: e2e
-        run: xvfb-run -a npm test
+        # A screen larger than the app's default window, so the layout check
+        # (e2e/helpers/layout.ts) can size the window to 1280x800 and 960x600;
+        # xvfb-run's default screen is 640x480.
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" npm test
 
       - name: Run E2E tests (macOS)
         if: runner.os == 'macOS'

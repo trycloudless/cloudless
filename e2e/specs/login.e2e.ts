@@ -9,6 +9,7 @@ import {
   completeRecoveryKeyStep,
   uniqueEmail,
 } from "../helpers/selectors";
+import { assertLayoutFits } from "../helpers/layout";
 
 const ENCRYPTION_PASSWORD = "EncryptionPass123!";
 
@@ -94,6 +95,9 @@ describe("Login Flow", () => {
     // Name field should NOT exist on login form
     const nameInput = await $(Selectors.nameInput);
     expect(await nameInput.isExisting()).toBe(false);
+
+    // VIS-1: the login card fits at the default and minimum window size.
+    await assertLayoutFits("Login");
   });
 
   it("should show error for invalid credentials", async () => {
@@ -110,6 +114,8 @@ describe("Login Flow", () => {
     });
 
     expect(await errorEl.isDisplayed()).toBe(true);
+    // The error message must wrap inside the card, not push it wider.
+    await assertLayoutFits("Login with error");
   });
 
   it("should successfully login with valid credentials", async () => {
@@ -131,6 +137,7 @@ describe("Login Flow", () => {
     // After successful login, the app transitions to UnlockEncryption.
     const newHeading = await waitForHeadingChange(Headings.login);
     expect(newHeading).toBe(Headings.unlockEncryption);
+    await assertLayoutFits("Unlock encryption");
   });
 
   it("should toggle from login to signup", async () => {
@@ -148,5 +155,6 @@ describe("Login Flow", () => {
     // Verify name field IS present on signup form
     const nameInput = await $(Selectors.nameInput);
     expect(await nameInput.isDisplayed()).toBe(true);
+    await assertLayoutFits("Create account");
   });
 });

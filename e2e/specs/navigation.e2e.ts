@@ -3,6 +3,7 @@ import {
   waitForHeading,
   navigateTo,
 } from "../helpers/selectors";
+import { assertLayoutFits } from "../helpers/layout";
 import { TEST_ENCRYPTION_PASSWORD } from "../helpers/setup-wizard";
 import assert from "node:assert/strict";
 
@@ -37,6 +38,10 @@ describe("Navigation", () => {
     await waitForHeading(Headings.settings);
   });
 
+  it("lays out Settings at the default and minimum window size (VIS-1)", async () => {
+    await assertLayoutFits("Settings");
+  });
+
   it("should navigate back to Dashboard", async () => {
     await navigateTo("Dashboard");
     await waitForHeading(Headings.dashboard);
@@ -67,6 +72,8 @@ describe("Navigation", () => {
     }
 
     await waitForHeading(Headings.unlockEncryption);
+    // VIS-1: the unlock card fits (checked before the password is typed).
+    await assertLayoutFits("Unlock encryption");
   });
 
   it("should unlock with encryption password and return to main app", async () => {
@@ -114,6 +121,7 @@ describe("Navigation", () => {
     // Sign out asks first (D8): confirm in the dialog.
     const confirm = await $('//*[@role="dialog"]//button[normalize-space()="Sign out"]');
     await confirm.waitForClickable({ timeout: 5000 });
+    await assertLayoutFits("Sign out? dialog");
     await confirm.click();
 
     await waitForHeading(Headings.login, 10000);

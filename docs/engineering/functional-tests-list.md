@@ -1,6 +1,6 @@
 # Functional Test Cases
 
-> Last updated: 2026-12-07 (BOUND-1 stage 2: payment code left the public repo: subscription, checkout, webhook and checkout-policy tests removed with their code; the schedule picker and scheduler start honour `min_schedule_interval_secs` (api_types `schedule_interval_*`, leptos_ui `schedule_options_follow_min_interval`, Tauri `schedule_interval_refusal_*` and `settings_within_capabilities_raises_short_interval`); Settings e2e checks no plan row; BOUND-1: plans replaced by capabilities: `GET /api/account/capabilities`, `LIMITS_MODE=unlimited|fixed` with `LIMIT_*`, refusals are 409 `limit_reached` naming the limit, allowed value, a plan-free message and an optional upgrade URL (`e2e_capability_limits_enforcement`, `e2e_replace_device_with_limits_restore`, new `e2e_capability_limits_hold_under_concurrency`, capabilities api_types/config/provider/error unit tests, limit-reached Tauri and UI tests); the version history cutoff now also applies to the backed-up files list; subscription tier tests, checkout modal and checkout policy UI removed; Settings e2e checks no plan row and the generic scheduled-backups note; SEC-1: sign-out revokes the session on the server, only that session, safe to repeat, best effort from the app (`e2e_logout_revokes_only_this_session`, auth `logout` and `revoke_session` tests); SEC-1: first-time encryption setup and a first recovery key are saved create-only, so two concurrent setups keep one key (`e2e_encryption_key_create_only`, `e2e_concurrent_setup_encryption_keeps_one_key`, create-only unit tests); SEC-1: server config Debug output redacts secrets (config Debug tests); FIX-1: restore job writes check the ids they reference: a restore job only for the caller's own backup config, a restore job file only for the caller's own file version, otherwise NotFound; the owner can still restore an older version of a single file, and another of the user's devices can restore a device's backups (`e2e_restore_job_writes_check_ownership`, `e2e_concurrent_devices_restore_other_device_backup`); FIX-1: backup job writes check ownership: creating a job, adding or completing a job file, completing a job and logging cleanup files are NotFound for another user's job or config and still work for the owner, including retried completions (`e2e_backup_job_writes_check_ownership`, `require_affected` now shared in `infra/psql/mod.rs`); FIX-1: closing backup jobs an earlier app run left 'running' is per device: only the resolved device's own jobs, only for a device the user owns, once per device per app process (`e2e_concurrent_devices_stale_backup_cleanup_is_per_device`, stale-job cleanup unit tests, `require_owned_device`, api_types request tests); Settings e2e reads the Original data and Storage used values from their own rows instead of matching page text; Scheduler start after device resolution: auto-backup no longer starts in `unlock_encryption` but after the device step (`Proceed`), registering this device, replacing a computer or mobile resolution, never while the step is pending or on a restore-only computer (scheduler start-gate tests); Email log opt-in: `EMAIL_PROVIDER=log` never logs recipient addresses and logs bodies only with `EMAIL_LOG_BODY` on, recipient redacted (log email adapter tests); SMALL-1: S3 reconnect with new keys tested before saving (`rekey_s3_credentials`, `reconnect_remote_storage`, redacted request Debug, reconnect form); SMALL-1: a resumed "Keep both" restore recognises a file already written before the drop by its size and per-chunk SHA-256 and records it as skipped instead of writing a `name (n)` duplicate (`already_restored` tests, Keep-both resume tests, network-drop Phase 6); SMALL-1: GC closes the run even when a storage can't be fetched, decrypted or opened, then reports that storage as an error; local-folder delete of an already-missing object succeeds only while the storage folder and the object's folder are present; DEV-1 run 2: desktop device step ("New computer?" / "Replace a computer", replace dialog, replaced-computer screen), restore-only mode, device cards and replaced-folder labels in Files and Settings, `DeviceStep` and restore-only Tauri tests; DEV-1 run 1: replacing a computer: `e2e_replace_device_with_limits_restore`, device and folder limits now 409 Conflict with a message instead of 403, `decide_device_step` table, replace HTTP adapter error mapping, replace application and api_types tests; DEP-1: SFTP backup pipeline now also restores and compares every file; SFTP adaptor tests for OpenSSH host-key fingerprints and private key formats; UX-2 GC fix: a GC run with nothing to collect, or whose storage deletes all fail, is still confirmed and ends completed; a failed confirm is an error; restore-resume integration test counts skipped files; run 5: compact dates in job tables, update banner in the page flow, add-folder buttons open the Backups wizard, no unwrap/expect in leptos_ui, CloudLess spelling lint, plain job report errors with technical details, Name required only after touch, restore file count hidden until known; run 4: friendly error text with user-facing Tauri errors, Bin confirmation with Undo and retention note, cleanup confirmation and retention warning, wizard Back/Continue reusing the connected storage and Sign out, one OAuth wait at a time with timeout and cancel, labelled inputs and search fields, `aria-current` navigation, Settings tabs, switch and progress bar roles, visible focus rings, plan name in the checkout modal, skipped files reported apart from restored and one restore at a time, factual security summary; run 3: accessible dialogs on shared `Modal` with a11y-modals e2e, disable/bin/discard/sign-out confirmations, Lock and Sign out clear the session, cancel backup and restore, resumable restore failures, Keep both by default, first-backup choice after setup, storage probe steps, forgot-password errors, plan check errors, UX lints and token contrast; run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
+> Last updated: 2026-12-08 (VIS-1: the setup wizard stepper fits its card; new e2e layout check `e2e/helpers/layout.ts` (`assertLayoutFits`) runs at the default and minimum window size on the setup wizard, login, unlock, main views, settings tabs and dialogs; new leptos_ui `step_list_has_one_column_per_step`, `labels_wrap_and_connector_adds_no_width`, `step_state_follows_current_index`). Previously 2026-12-07 (BOUND-1 stage 2: payment code left the public repo: subscription, checkout, webhook and checkout-policy tests removed with their code; the schedule picker and scheduler start honour `min_schedule_interval_secs` (api_types `schedule_interval_*`, leptos_ui `schedule_options_follow_min_interval`, Tauri `schedule_interval_refusal_*` and `settings_within_capabilities_raises_short_interval`); Settings e2e checks no plan row; BOUND-1: plans replaced by capabilities: `GET /api/account/capabilities`, `LIMITS_MODE=unlimited|fixed` with `LIMIT_*`, refusals are 409 `limit_reached` naming the limit, allowed value, a plan-free message and an optional upgrade URL (`e2e_capability_limits_enforcement`, `e2e_replace_device_with_limits_restore`, new `e2e_capability_limits_hold_under_concurrency`, capabilities api_types/config/provider/error unit tests, limit-reached Tauri and UI tests); the version history cutoff now also applies to the backed-up files list; subscription tier tests, checkout modal and checkout policy UI removed; Settings e2e checks no plan row and the generic scheduled-backups note; SEC-1: sign-out revokes the session on the server, only that session, safe to repeat, best effort from the app (`e2e_logout_revokes_only_this_session`, auth `logout` and `revoke_session` tests); SEC-1: first-time encryption setup and a first recovery key are saved create-only, so two concurrent setups keep one key (`e2e_encryption_key_create_only`, `e2e_concurrent_setup_encryption_keeps_one_key`, create-only unit tests); SEC-1: server config Debug output redacts secrets (config Debug tests); FIX-1: restore job writes check the ids they reference: a restore job only for the caller's own backup config, a restore job file only for the caller's own file version, otherwise NotFound; the owner can still restore an older version of a single file, and another of the user's devices can restore a device's backups (`e2e_restore_job_writes_check_ownership`, `e2e_concurrent_devices_restore_other_device_backup`); FIX-1: backup job writes check ownership: creating a job, adding or completing a job file, completing a job and logging cleanup files are NotFound for another user's job or config and still work for the owner, including retried completions (`e2e_backup_job_writes_check_ownership`, `require_affected` now shared in `infra/psql/mod.rs`); FIX-1: closing backup jobs an earlier app run left 'running' is per device: only the resolved device's own jobs, only for a device the user owns, once per device per app process (`e2e_concurrent_devices_stale_backup_cleanup_is_per_device`, stale-job cleanup unit tests, `require_owned_device`, api_types request tests); Settings e2e reads the Original data and Storage used values from their own rows instead of matching page text; Scheduler start after device resolution: auto-backup no longer starts in `unlock_encryption` but after the device step (`Proceed`), registering this device, replacing a computer or mobile resolution, never while the step is pending or on a restore-only computer (scheduler start-gate tests); Email log opt-in: `EMAIL_PROVIDER=log` never logs recipient addresses and logs bodies only with `EMAIL_LOG_BODY` on, recipient redacted (log email adapter tests); SMALL-1: S3 reconnect with new keys tested before saving (`rekey_s3_credentials`, `reconnect_remote_storage`, redacted request Debug, reconnect form); SMALL-1: a resumed "Keep both" restore recognises a file already written before the drop by its size and per-chunk SHA-256 and records it as skipped instead of writing a `name (n)` duplicate (`already_restored` tests, Keep-both resume tests, network-drop Phase 6); SMALL-1: GC closes the run even when a storage can't be fetched, decrypted or opened, then reports that storage as an error; local-folder delete of an already-missing object succeeds only while the storage folder and the object's folder are present; DEV-1 run 2: desktop device step ("New computer?" / "Replace a computer", replace dialog, replaced-computer screen), restore-only mode, device cards and replaced-folder labels in Files and Settings, `DeviceStep` and restore-only Tauri tests; DEV-1 run 1: replacing a computer: `e2e_replace_device_with_limits_restore`, device and folder limits now 409 Conflict with a message instead of 403, `decide_device_step` table, replace HTTP adapter error mapping, replace application and api_types tests; DEP-1: SFTP backup pipeline now also restores and compares every file; SFTP adaptor tests for OpenSSH host-key fingerprints and private key formats; UX-2 GC fix: a GC run with nothing to collect, or whose storage deletes all fail, is still confirmed and ends completed; a failed confirm is an error; restore-resume integration test counts skipped files; run 5: compact dates in job tables, update banner in the page flow, add-folder buttons open the Backups wizard, no unwrap/expect in leptos_ui, CloudLess spelling lint, plain job report errors with technical details, Name required only after touch, restore file count hidden until known; run 4: friendly error text with user-facing Tauri errors, Bin confirmation with Undo and retention note, cleanup confirmation and retention warning, wizard Back/Continue reusing the connected storage and Sign out, one OAuth wait at a time with timeout and cancel, labelled inputs and search fields, `aria-current` navigation, Settings tabs, switch and progress bar roles, visible focus rings, plan name in the checkout modal, skipped files reported apart from restored and one restore at a time, factual security summary; run 3: accessible dialogs on shared `Modal` with a11y-modals e2e, disable/bin/discard/sign-out confirmations, Lock and Sign out clear the session, cancel backup and restore, resumable restore failures, Keep both by default, first-backup choice after setup, storage probe steps, forgot-password errors, plan check errors, UX lints and token contrast; run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
 > All test suites listed by layer and file. Update this file whenever tests are added or removed.
 
 ---
@@ -75,16 +75,20 @@ This section maps supported product features to the tests that currently protect
 | Email template admin | Not covered | API and website admin pages exist; no automated tests listed |
 | Media upload for blog images | Not covered | API and website upload handler exist; no automated tests listed |
 | Markdown sanitization | Covered | `rust/website/src/markdown.rs` |
+| Desktop layout fits its cards and dialogs (no content outside a card or dialog, no horizontal page overflow) at the default 1280x800 and minimum 960x600 window | Covered (screens the e2e suite visits) | `assertLayoutFits` in `e2e/helpers/layout.ts`, called from the login, signup-wizard, local-storage-wizard, dashboard, backup, files, restore, settings, a11y-modals and navigation specs; leptos_ui setup stepper class tests |
 
 ---
 
 ## E2E Tests: WebDriver/Mocha (`e2e/specs/`)
+
+**Layout check (`e2e/helpers/layout.ts`, VIS-1).** `assertLayoutFits(screen)` resizes the app window to the default and the minimum size from `rust/tauri/tauri.conf.json` (1280x800 and 960x600 CSS pixels) and fails, listing each fault with its element and size, when: the page scrolls horizontally; a dialog leaves the window; a card or dialog that clips its content has content wider than itself; or a visible element or text sticks out of its card or dialog. A card is an element marked `data-layout-container`, a dialog, or a rounded box with a border or background of at least 160x80. Content inside scroll or truncate areas and fixed-position elements are skipped. The window is put back to the default size afterwards. Calls are listed per spec below as "Layout:".
 
 ### Login Flow (`login.e2e.ts`)
 - **should display the login form by default**: verifies email, password, submit fields render; name field absent
 - **should show error for invalid credentials**: verifies error message appears on bad login
 - **should successfully login with valid credentials**: signs up, sets the encryption password, completes the recovery key step, logs in, lands on Unlock Encryption screen
 - **should toggle from login to signup**: toggle button switches heading and reveals name field
+- Layout: Login (empty), Login with an error, Unlock Encryption (after login, before typing) and Create account are checked with `assertLayoutFits`
 
 ### Signup Flow (`signup.e2e.ts`)
 - **should display the signup form when toggled**: all signup fields render after toggle
@@ -94,6 +98,7 @@ This section maps supported product features to the tests that currently protect
 
 ### Signup Wizard (`signup-wizard.e2e.ts`)
 - **should complete the entire signup wizard end to end**: 6-step flow: account creation → encryption setup → recovery key (shown, both acknowledgements ticked, confirmed by retyping, stored only after confirmation) → device registration → storage configuration → backup setup → first-backup choice ("Start first backup now" is offered; the spec picks "Later"); lands on Dashboard
+- Layout (inside the wizard test): Create account, each setup step (1/5 encryption password, 2/5 recovery key, 3/5 device, 4/5 storage with the default provider and with External Folder, 5/5 backup folder, 5/5 first-backup choice) and the Dashboard after setup are checked with `assertLayoutFits`; this catches the setup stepper spilling out of its card
 
 ### Local Filesystem Storage Wizard (`local-storage-wizard.e2e.ts`)
 - **should complete the full signup wizard with local storage**: same 6-step flow (including the recovery key step) using Local Filesystem storage instead of S3
@@ -101,12 +106,14 @@ This section maps supported product features to the tests that currently protect
 - **should start and complete a backup to local storage**: triggers the quick backup button and waits for Running/Completed/uploaded state
 - **should show local filesystem storage type in Settings**: navigates to Settings > Storage and verifies E2E Local Storage / Local Filesystem appears
 - **Back and Continue reuse the connected storage** (inside the full wizard test): on Configure Backup, Back returns to Storage showing "Connected: E2E Local Storage"; Continue returns to Configure Backup; Settings > Storage later lists exactly one "E2E Local Storage"
+- Layout (inside the full wizard test): the storage step showing the connected storage and the backup folder step with Back are checked with `assertLayoutFits`
 
 ### Dashboard (`dashboard.e2e.ts`)
 - **should display the dashboard subtitle**: subtitle text "Your backup status at a glance" present
 - **should show dashboard stat cards**: Files Protected, Storage Used, Active Configs cards present
 - **should show the quick actions section**: Quick Actions and Start Backup present
 - **should show the local device widget**: "This Device" widget present
+- **lays out within its cards at the default and minimum window size (VIS-1)**: `assertLayoutFits` on the Dashboard
 
 ### Backup (`backup.e2e.ts`)
 
@@ -127,6 +134,7 @@ This section maps supported product features to the tests that currently protect
 - **should show status filter pills above the file table**: All, Completed, Failed pills present
 - **should show correct default KPIs in job detail (not raw dedup jargon)**: Total files, Files completed, Uploaded visible; "Dedup ratio" absent
 - **should show progress label with file count caption during active backup**: "of N files" caption present when backup running
+- **lays out the backup page at the default and minimum window size (VIS-1)**: `assertLayoutFits` on the backup folders, Reports and a backup job detail
 
 #### Restore Reports (within backup.e2e.ts)
 - **should hide system files by default in restore job detail**: .DS_Store / Thumbs.db absent; System files toggle present
@@ -141,8 +149,10 @@ This section maps supported product features to the tests that currently protect
 - **should show backed up test files**: "test-file-1" present in file list after re-navigation
 - **should expand a file row to show version details**: clicking file row reveals version (v1 / Verified)
 - **should show Restore button on version row**: Restore button exists on version row
+- **lays out the file list with an expanded row at the default and minimum window size (VIS-1)**: `assertLayoutFits` on the file list with an expanded version row
 - **asks before moving a single version to the Bin, and Cancel keeps it**: the version Bin button opens a confirmation naming the version and the retention days; Cancel closes it and the version is still listed
 - **states the Bin retention in the Bin view**: the Bin view says how many days items are kept before permanent deletion
+  (also checks the Bin view layout with `assertLayoutFits`)
 
 #### Files: Bulk Selection
 - **should show bulk action bar after checking a file**: bar appears with "1 selected" after checkbox click
@@ -153,6 +163,7 @@ This section maps supported product features to the tests that currently protect
 - **should select all loaded files when the header checkbox is clicked**: all visible checkboxes become checked
 - **should not show system artifacts (.DS_Store, Thumbs.db) in the file list**: artifact filenames absent from body
 - **should move selected files to bin when Move to Bin is clicked**: Move to Bin opens a confirmation dialog; after confirming, the bulk action bar disappears
+- Layout: the Restore Files dialog for selected files and the bulk action bar are checked with `assertLayoutFits`
 
 #### Files: Search
 - **should filter file list by search query**: typing in "Search files..." input narrows list to matching file; non-matching files absent
@@ -165,6 +176,7 @@ This section maps supported product features to the tests that currently protect
 - **should expand a file to show version details**: version (v1 / Verified) shown
 - **should click Restore on a file version and open the modal**: Restore Files modal opens
 - **should show destination options in the restore modal**: Original location / Downloads folder / Custom path options present
+  (also checks the Restore Files dialog for one version with `assertLayoutFits`)
 - **should default to Keep both when the restore modal opens**: the "Keep both" conflict option is selected by default (restores never overwrite unless chosen)
 - **should proceed to review and confirm restore**: navigates to Confirm Restore; modal closes on success
 
@@ -177,10 +189,12 @@ This section maps supported product features to the tests that currently protect
 - **should display auto-backup settings**: "automatic" / "Auto" text present
 - **should explain that scheduled backups are not included, without a plan name**: with `LIMIT_SCHEDULED_BACKUPS=false` the switch row shows the generic limit note (`auto-backup-limit-note`), no plan name and no Upgrade button
 - **should display backup config section**: "Default Backup" / "cloudless-e2e-backup" present
+- **lays out the Backups tab at the default and minimum window size**: `assertLayoutFits` on Settings > Backups
 
 #### Storage Tab
 - **should display the current device**: "This Device" or "device" text present
 - **should display the storage we configured**: E2E Test Storage / Local Filesystem / AWS present
+- **lays out the Storage tab at the default and minimum window size**: `assertLayoutFits` on Settings > Storage
 
 #### Security Tab
 - **should display encryption info section**: "AES-256-GCM" / "Encryption" text present
@@ -191,6 +205,7 @@ This section maps supported product features to the tests that currently protect
 - **should ask before replacing the recovery key, and cancel keeps it**: Replace opens an `aria-modal` confirmation; Cancel closes it and Replace is still offered
 - **should show a new key but store nothing until it is retyped**: new `CLRK-` key shown with Download; Continue disabled until both acknowledgements are ticked; a wrong retyped key is rejected inline; Escape closes the dialog and the old key is kept
 - **should open and close change password dialog**: dialog shows Current/New Password fields; closes cleanly
+- Layout: the Replace recovery key? dialog (before Cancel) and the Change password dialog (before any typing) are checked with `assertLayoutFits`
 
 #### Retention Tab
 - **should display retention settings**: "Retention" / "days" text present
@@ -198,13 +213,17 @@ This section maps supported product features to the tests that currently protect
 - **should run garbage collection**: GC completes showing deleted/freed/completed/No expired
 - **should not show plain 'Loading...' text in GC History after load**: "Loading..." absent after async load; Completed/Failed/empty-state present
 - **should ask before running cleanup, and Cancel runs nothing**: Run Garbage Collection opens a confirmation that says Bin items older than N days are deleted permanently; Cancel closes it and no new GC run appears
+  (also checks the Run cleanup? dialog with `assertLayoutFits`, at the default size only: at 960x600 the dialog is centred on the `.glass` Garbage Collection card instead of the window and runs past the window bottom; known fault, see the comment in the spec)
+- **lays out the Retention tab at the default and minimum window size**: `assertLayoutFits` on Settings > Retention
 
 #### Security Tab (continued)
 - **should display the Account section**: "Account" heading present in Security tab
 - **should not show a plan row when the server sends no plan**: no plan name, no Upgrade or Manage plan button (the e2e server sends no plan display)
+- **lays out the Security tab at the default and minimum window size**: `assertLayoutFits` on Settings > Security
 
 #### Preferences Tab
 - **should display theme options**: "Theme" / "Dark" / "Light" text present
+- **lays out the Preferences tab at the default and minimum window size**: `assertLayoutFits` on Settings > Preferences
 
 ### Backup Config Management (`backup-config-management.e2e.ts`)
 - **should rename a backup config**: clicks config name, enters new name, saves, verifies new name appears
@@ -218,16 +237,19 @@ Runs after Backup Config Management in the same session; uses the "Disable this 
 - **opens with role=dialog, a name, and focus inside**: opening by keyboard gives exactly one `role="dialog"` named by its title, with focus inside
 - **keeps focus inside the dialog on Tab and Shift+Tab**: focus never leaves the dialog
 - **closes on Escape, changes nothing, and returns focus to the opener**: Escape cancels, the config stays enabled and focus goes back to the Disable button
+- Layout: the "Disable this backup?" dialog is checked with `assertLayoutFits`
 
 ### Navigation (`navigation.e2e.ts`)
 - **should navigate to Files**: Files heading appears after sidebar click
 - **should navigate to Backup**: Backup heading appears
 - **should navigate to Settings**: Settings heading appears
 - **should navigate back to Dashboard**: Dashboard heading appears
+- **lays out Settings at the default and minimum window size (VIS-1)**: `assertLayoutFits` on Settings
 - **should mark the current view in the sidebar with aria-current**: for Files, Backup, Settings and Dashboard, exactly one item in `nav[aria-label="Main"]` has `aria-current="page"` and it is the open view
 - **should lock the app and show unlock encryption screen**: Lock button triggers Unlock Encryption heading
 - **should unlock with encryption password and return to main app**: enters password, waits for sidebar to appear (previously SKIPPED; fixed by fetching hostname before `get_or_create_device`)
 - **should sign out and return to login page**: clicks Sign Out, waits for login heading
+- Layout: Unlock Encryption after Lock (before typing) and the Sign out? dialog (before confirming) are checked with `assertLayoutFits`
 
 ---
 
@@ -930,6 +952,7 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **change_password_after_recovery_uses_shared_rule**: the post-recovery password form uses the 12-character rule
 - **action_follows_status_and_never_guesses**: Settings offers Create or Replace from the recovery key status, and nothing while the check is pending or failed
 - **back_only_from_storage_and_backup / back_hidden_after_folder_saved / step_position_text_is_one_based**: Back is offered only on Storage and Backup; the stepper reads "Step X of Y"
+- **step_list_has_one_column_per_step / labels_wrap_and_connector_adds_no_width / step_state_follows_current_index** (VIS-1): the stepper is a grid with one column per step, so it never grows wider than its card; labels wrap instead of forcing width, connectors are absolutely positioned and add no width; each step is done, active or upcoming from the current index
 - **missing_step_prompt_offers_a_button** (`setup/backup_config.rs`): a missing earlier step is offered as a button, not text
 - **no_recovery_key_warning_wording** (`auth/unlock_form.rs`): users without a recovery key are told a forgotten password means losing access to backups
 
