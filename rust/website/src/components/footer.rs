@@ -25,7 +25,6 @@ pub fn Footer() -> impl IntoView {
                         <h4 class="text-sm font-semibold text-text-primary mb-3 uppercase tracking-wider">"Product"</h4>
                         <ul class="space-y-2 text-sm">
                             <li><a href="/" class="text-text-secondary hover:text-text-primary transition-colors">"Home"</a></li>
-                            <li><a href="/pricing" class="text-text-secondary hover:text-text-primary transition-colors">"Pricing"</a></li>
                             <li><a href="/download" class="text-text-secondary hover:text-text-primary transition-colors">"Download"</a></li>
                             <li><a href="/blog" class="text-text-secondary hover:text-text-primary transition-colors">"Blog"</a></li>
                         </ul>

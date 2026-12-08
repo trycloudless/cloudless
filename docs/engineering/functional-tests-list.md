@@ -1,6 +1,6 @@
 # Functional Test Cases
 
-> Last updated: 2026-12-06 (SEC-1: sign-out revokes the session on the server, only that session, safe to repeat, best effort from the app (`e2e_logout_revokes_only_this_session`, auth `logout` and `revoke_session` tests); SEC-1: first-time encryption setup and a first recovery key are saved create-only, so two concurrent setups keep one key (`e2e_encryption_key_create_only`, `e2e_concurrent_setup_encryption_keeps_one_key`, create-only unit tests); SEC-1: server config Debug output redacts secrets (config Debug tests); FIX-1: restore job writes check the ids they reference: a restore job only for the caller's own backup config, a restore job file only for the caller's own file version, otherwise NotFound; the owner can still restore an older version of a single file, and another of the user's devices can restore a device's backups (`e2e_restore_job_writes_check_ownership`, `e2e_concurrent_devices_restore_other_device_backup`); FIX-1: backup job writes check ownership: creating a job, adding or completing a job file, completing a job and logging cleanup files are NotFound for another user's job or config and still work for the owner, including retried completions (`e2e_backup_job_writes_check_ownership`, `require_affected` now shared in `infra/psql/mod.rs`); FIX-1: closing backup jobs an earlier app run left 'running' is per device: only the resolved device's own jobs, only for a device the user owns, once per device per app process (`e2e_concurrent_devices_stale_backup_cleanup_is_per_device`, stale-job cleanup unit tests, `require_owned_device`, api_types request tests); Settings e2e reads the Original data and Storage used values from their own rows instead of matching page text; Scheduler start after device resolution: auto-backup no longer starts in `unlock_encryption` but after the device step (`Proceed`), registering this device, replacing a computer or mobile resolution, never while the step is pending or on a restore-only computer (scheduler start-gate tests); Email log opt-in: `EMAIL_PROVIDER=log` never logs recipient addresses and logs bodies only with `EMAIL_LOG_BODY` on, recipient redacted (log email adapter tests); SMALL-1: S3 reconnect with new keys tested before saving (`rekey_s3_credentials`, `reconnect_remote_storage`, redacted request Debug, reconnect form); SMALL-1: a resumed "Keep both" restore recognises a file already written before the drop by its size and per-chunk SHA-256 and records it as skipped instead of writing a `name (n)` duplicate (`already_restored` tests, Keep-both resume tests, network-drop Phase 6); SMALL-1: GC closes the run even when a storage can't be fetched, decrypted or opened, then reports that storage as an error; local-folder delete of an already-missing object succeeds only while the storage folder and the object's folder are present; DEV-1 run 2: desktop device step ("New computer?" / "Replace a computer", replace dialog, replaced-computer screen), restore-only mode, device cards and replaced-folder labels in Files and Settings, `DeviceStep` and restore-only Tauri tests; DEV-1 run 1: replacing a computer: `e2e_replace_device_free_tier_restore`, device and folder limits now 409 Conflict with a message instead of 403, `decide_device_step` table, replace HTTP adapter error mapping, replace application and api_types tests; DEP-1: SFTP backup pipeline now also restores and compares every file; SFTP adaptor tests for OpenSSH host-key fingerprints and private key formats; UX-2 GC fix: a GC run with nothing to collect, or whose storage deletes all fail, is still confirmed and ends completed; a failed confirm is an error; restore-resume integration test counts skipped files; run 5: compact dates in job tables, update banner in the page flow, add-folder buttons open the Backups wizard, no unwrap/expect in leptos_ui, CloudLess spelling lint, plain job report errors with technical details, Name required only after touch, restore file count hidden until known; run 4: friendly error text with user-facing Tauri errors, Bin confirmation with Undo and retention note, cleanup confirmation and retention warning, wizard Back/Continue reusing the connected storage and Sign out, one OAuth wait at a time with timeout and cancel, labelled inputs and search fields, `aria-current` navigation, Settings tabs, switch and progress bar roles, visible focus rings, plan name in the checkout modal, skipped files reported apart from restored and one restore at a time, factual security summary; run 3: accessible dialogs on shared `Modal` with a11y-modals e2e, disable/bin/discard/sign-out confirmations, Lock and Sign out clear the session, cancel backup and restore, resumable restore failures, Keep both by default, first-backup choice after setup, storage probe steps, forgot-password errors, plan check errors, UX lints and token contrast; run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
+> Last updated: 2026-12-07 (BOUND-1 stage 2: payment code left the public repo: subscription, checkout, webhook and checkout-policy tests removed with their code; the schedule picker and scheduler start honour `min_schedule_interval_secs` (api_types `schedule_interval_*`, leptos_ui `schedule_options_follow_min_interval`, Tauri `schedule_interval_refusal_*` and `settings_within_capabilities_raises_short_interval`); Settings e2e checks no plan row; BOUND-1: plans replaced by capabilities: `GET /api/account/capabilities`, `LIMITS_MODE=unlimited|fixed` with `LIMIT_*`, refusals are 409 `limit_reached` naming the limit, allowed value, a plan-free message and an optional upgrade URL (`e2e_capability_limits_enforcement`, `e2e_replace_device_with_limits_restore`, new `e2e_capability_limits_hold_under_concurrency`, capabilities api_types/config/provider/error unit tests, limit-reached Tauri and UI tests); the version history cutoff now also applies to the backed-up files list; subscription tier tests, checkout modal and checkout policy UI removed; Settings e2e checks no plan row and the generic scheduled-backups note; SEC-1: sign-out revokes the session on the server, only that session, safe to repeat, best effort from the app (`e2e_logout_revokes_only_this_session`, auth `logout` and `revoke_session` tests); SEC-1: first-time encryption setup and a first recovery key are saved create-only, so two concurrent setups keep one key (`e2e_encryption_key_create_only`, `e2e_concurrent_setup_encryption_keeps_one_key`, create-only unit tests); SEC-1: server config Debug output redacts secrets (config Debug tests); FIX-1: restore job writes check the ids they reference: a restore job only for the caller's own backup config, a restore job file only for the caller's own file version, otherwise NotFound; the owner can still restore an older version of a single file, and another of the user's devices can restore a device's backups (`e2e_restore_job_writes_check_ownership`, `e2e_concurrent_devices_restore_other_device_backup`); FIX-1: backup job writes check ownership: creating a job, adding or completing a job file, completing a job and logging cleanup files are NotFound for another user's job or config and still work for the owner, including retried completions (`e2e_backup_job_writes_check_ownership`, `require_affected` now shared in `infra/psql/mod.rs`); FIX-1: closing backup jobs an earlier app run left 'running' is per device: only the resolved device's own jobs, only for a device the user owns, once per device per app process (`e2e_concurrent_devices_stale_backup_cleanup_is_per_device`, stale-job cleanup unit tests, `require_owned_device`, api_types request tests); Settings e2e reads the Original data and Storage used values from their own rows instead of matching page text; Scheduler start after device resolution: auto-backup no longer starts in `unlock_encryption` but after the device step (`Proceed`), registering this device, replacing a computer or mobile resolution, never while the step is pending or on a restore-only computer (scheduler start-gate tests); Email log opt-in: `EMAIL_PROVIDER=log` never logs recipient addresses and logs bodies only with `EMAIL_LOG_BODY` on, recipient redacted (log email adapter tests); SMALL-1: S3 reconnect with new keys tested before saving (`rekey_s3_credentials`, `reconnect_remote_storage`, redacted request Debug, reconnect form); SMALL-1: a resumed "Keep both" restore recognises a file already written before the drop by its size and per-chunk SHA-256 and records it as skipped instead of writing a `name (n)` duplicate (`already_restored` tests, Keep-both resume tests, network-drop Phase 6); SMALL-1: GC closes the run even when a storage can't be fetched, decrypted or opened, then reports that storage as an error; local-folder delete of an already-missing object succeeds only while the storage folder and the object's folder are present; DEV-1 run 2: desktop device step ("New computer?" / "Replace a computer", replace dialog, replaced-computer screen), restore-only mode, device cards and replaced-folder labels in Files and Settings, `DeviceStep` and restore-only Tauri tests; DEV-1 run 1: replacing a computer: `e2e_replace_device_with_limits_restore`, device and folder limits now 409 Conflict with a message instead of 403, `decide_device_step` table, replace HTTP adapter error mapping, replace application and api_types tests; DEP-1: SFTP backup pipeline now also restores and compares every file; SFTP adaptor tests for OpenSSH host-key fingerprints and private key formats; UX-2 GC fix: a GC run with nothing to collect, or whose storage deletes all fail, is still confirmed and ends completed; a failed confirm is an error; restore-resume integration test counts skipped files; run 5: compact dates in job tables, update banner in the page flow, add-folder buttons open the Backups wizard, no unwrap/expect in leptos_ui, CloudLess spelling lint, plain job report errors with technical details, Name required only after touch, restore file count hidden until known; run 4: friendly error text with user-facing Tauri errors, Bin confirmation with Undo and retention note, cleanup confirmation and retention warning, wizard Back/Continue reusing the connected storage and Sign out, one OAuth wait at a time with timeout and cancel, labelled inputs and search fields, `aria-current` navigation, Settings tabs, switch and progress bar roles, visible focus rings, plan name in the checkout modal, skipped files reported apart from restored and one restore at a time, factual security summary; run 3: accessible dialogs on shared `Modal` with a11y-modals e2e, disable/bin/discard/sign-out confirmations, Lock and Sign out clear the session, cancel backup and restore, resumable restore failures, Keep both by default, first-backup choice after setup, storage probe steps, forgot-password errors, plan check errors, UX lints and token contrast; run 2: policy gate and checkout modal fail loudly, load errors with Retry instead of empty states, honest dashboard protection status, backup outcome panel, cleanup days 1-3650 with confirmation, latest restorable version, incomplete versions cannot be restored; run 1: recovery key in the setup wizard, Settings Create/Replace, encryption setup guard, 12-character password rule, Tauri command argument lint, auto-backup decision tests)
 > All test suites listed by layer and file. Update this file whenever tests are added or removed.
 
 ---
@@ -13,12 +13,12 @@ This section maps supported product features to the tests that currently protect
 |---|---:|---|
 | Account signup and login | Covered | `login.e2e.ts`, `signup.e2e.ts`, `signup-wizard.e2e.ts`, `rust/core/src/applications/user/application.rs` |
 | Email verification flow | Partial | Tauri commands and API application exist; signup E2E relies on test auto-verification |
-| Policy consent and policy skipping | Covered | `rust/api_server/src/core/policy/application.rs` (create, update, list, version CRUD, pending, accept, skip, checkout gate), `rust/api_server/src/infra/psql/pg_policy_repo.rs`; no UI E2E |
+| Policy consent and policy skipping | Covered | `rust/api_server/src/core/policy/application.rs` (create, update, list, version CRUD, pending, accept, skip), `rust/api_server/src/infra/psql/pg_policy_repo.rs`; no UI E2E |
 | Encryption password setup and unlock | Covered | `signup.e2e.ts`, `signup-wizard.e2e.ts`, `navigation.e2e.ts`, user application tests |
 | Recovery key creation and recovery unlock | Covered (create/confirm); recovery unlock still Partial | Wizard E2E creates and confirms the key by retyping (stored only after confirmation); Settings E2E covers Replace confirmation, mismatch rejection and cancel; core `store_recovery_key`/`confirm_recovery_secret` and Tauri pending-key tests; recovery unlock covered by core tests only |
 | Encryption password change | Partial | Settings E2E opens dialog; user application tests cover password rotation behavior |
-| Device registration and device limits | Covered | signup wizard E2E, local storage wizard E2E, `e2e_tier_gate_enforcement`, local device unit tests |
-| Replacing a computer (retire old device, restore on the new one) | Covered (core, server and Tauri); desktop UI by unit tests only, no WebDriver E2E | `e2e_replace_device_free_tier_restore`, `decide_device_step` unit tests, replace application and HTTP adapter unit tests, Tauri `session_device_for_each_device_step` / `restore_only_refuses_backups_with_the_replaced_message`, leptos_ui device card, device step, backup card action and session tests |
+| Device registration and device limits | Covered | signup wizard E2E, local storage wizard E2E, `e2e_capability_limits_enforcement`, `e2e_capability_limits_hold_under_concurrency`, local device unit tests |
+| Replacing a computer (retire old device, restore on the new one) | Covered (core, server and Tauri); desktop UI by unit tests only, no WebDriver E2E | `e2e_replace_device_with_limits_restore`, `decide_device_step` unit tests, replace application and HTTP adapter unit tests, Tauri `session_device_for_each_device_step` / `restore_only_refuses_backups_with_the_replaced_message`, leptos_ui device card, device step, backup card action and session tests |
 | Mobile device resolution and confirmation | Not covered | Tauri commands exist; no automated tests listed |
 | Remote storage registration | Covered | signup wizard E2E, config application tests |
 | AWS S3 storage | Covered | full Rust backup and restore integration flow uses S3 when configured; S3 connection is exposed through Tauri |
@@ -34,7 +34,7 @@ This section maps supported product features to the tests that currently protect
 | Incremental backup and deduplication | Covered | `e2e_full_backup_and_restore_flow`, `test_backup_resumption`, file backup unit tests |
 | Backup resumption and resumable job lookup | Partial | `test_backup_resumption` verifies changed-file behavior; resumable job APIs exist |
 | Backup job writes refused for another user's job or config | Covered | `e2e_backup_job_writes_check_ownership`, `require_affected` unit tests |
-| Restore job writes refused for another user's backup config or file version | Covered | `e2e_restore_job_writes_check_ownership`, `e2e_concurrent_devices_restore_other_device_backup`, `e2e_replace_device_free_tier_restore` |
+| Restore job writes refused for another user's backup config or file version | Covered | `e2e_restore_job_writes_check_ownership`, `e2e_concurrent_devices_restore_other_device_backup`, `e2e_replace_device_with_limits_restore` |
 | Closing backup jobs left running by an earlier app run (per device) | Covered (core and server); the Tauri call sites are not covered by an automated test | `e2e_concurrent_devices_stale_backup_cleanup_is_per_device`, stale-job cleanup unit tests, `require_owned_device` unit tests |
 | Backup reports and job details | Covered | `backup.e2e.ts`, backup job API application functions |
 | Display-friendly backup status labels | Covered | `backup.e2e.ts`, `rust/api_types/src/backup_job.rs` |
@@ -59,10 +59,9 @@ This section maps supported product features to the tests that currently protect
 | Backup scheduler events | Partial | Scheduler unit tests cover defaults and event serialization; Tauri start-gate tests cover when auto-backup may start after unlock (device resolved, not restore-only). No functional test drives auto-start at unlock |
 | Retention settings | Covered | `settings.e2e.ts`, GC application functions |
 | Garbage collection | Covered | `settings.e2e.ts`, Rust integration GC phase, `e2e_gc_with_nothing_to_collect_marks_run_completed`, GC application unit tests (including storage fetch, decrypt and setup failures; unit tests only, because orphans can't be made to expire inside an integration run), cleanup unit tests |
-| Subscription tier display | Covered | `settings.e2e.ts`, subscription API type tests |
-| Subscription tier limits | Covered | `e2e_tier_gate_enforcement`, API local device and backup config unit tests, subscription type tests |
-| Checkout, billing portal, and webhooks | Partial | DoDo webhook unit tests and payment application tests; checkout policy gate covered by `get_checkout_policy` unit tests; no Stripe/Dodo checkout or portal E2E |
-| Subscription reconciliation | Covered | payment application reconciliation unit tests |
+| Capabilities display (no plan row unless the server sends one; generic limit notes) | Covered | `settings.e2e.ts` (also checks no plan row is shown), capabilities api_types tests, leptos_ui `plan_gate_tests` and limit-reached error tests, Tauri `plan_page_url` tests |
+| Schedule picker honours the minimum schedule interval | Covered (unit) | api_types `schedule_interval_*` tests, leptos_ui `schedule_options_follow_min_interval`, Tauri `schedule_interval_refusal_*` and `settings_within_capabilities_raises_short_interval` |
+| Capability limits (devices, folders, replace cooldown, history cutoff) | Covered | `e2e_capability_limits_enforcement`, `e2e_capability_limits_hold_under_concurrency`, `e2e_replace_device_with_limits_restore`, API local device, backup config and remote file version unit tests, config and capability provider unit tests |
 | Theme preferences | Partial | Settings E2E validates UI presence |
 | Lock, unlock, and sign out navigation | Covered | `navigation.e2e.ts` |
 | Sign out revokes the session on the server | Covered (core and server); the background call from the Tauri `sign_out` command is not covered by an automated test | `e2e_logout_revokes_only_this_session`, server `logout` unit tests, core `revoke_session` and `logout_error` unit tests |
@@ -70,7 +69,7 @@ This section maps supported product features to the tests that currently protect
 | Folder picker and open file/path commands | Not covered | Tauri commands exist; no automated tests listed |
 | Biometric unlock | Not covered | Tauri commands exist; no automated tests listed |
 | Desktop update check and install | Not covered | Tauri commands exist; no automated tests listed |
-| Public website home, pricing, download, and auth pages | Partial | Website pages exist; no automated website route E2E listed in this document |
+| Public website home, download, and auth pages | Partial | Website pages exist; no automated website route E2E listed in this document |
 | Blog publishing and blog rendering | Partial | Website blog pages and blog API exist; markdown renderer has unit tests |
 | Legal policy pages and admin policy management | Partial | Policy API tests exist; no public website E2E listed |
 | Email template admin | Not covered | API and website admin pages exist; no automated tests listed |
@@ -176,6 +175,7 @@ This section maps supported product features to the tests that currently protect
 
 #### Backups Tab
 - **should display auto-backup settings**: "automatic" / "Auto" text present
+- **should explain that scheduled backups are not included, without a plan name**: with `LIMIT_SCHEDULED_BACKUPS=false` the switch row shows the generic limit note (`auto-backup-limit-note`), no plan name and no Upgrade button
 - **should display backup config section**: "Default Backup" / "cloudless-e2e-backup" present
 
 #### Storage Tab
@@ -201,7 +201,7 @@ This section maps supported product features to the tests that currently protect
 
 #### Security Tab (continued)
 - **should display the Account section**: "Account" heading present in Security tab
-- **should show the subscription tier**: "Free" / "Starter" / "Pro" / "Lifetime" label loads asynchronously from server
+- **should not show a plan row when the server sends no plan**: no plan name, no Upgrade or Manage plan button (the e2e server sends no plan display)
 
 #### Preferences Tab
 - **should display theme options**: "Theme" / "Dark" / "Light" text present
@@ -295,23 +295,23 @@ A restore that loses the network now ends `Interrupted` (resumable) instead of f
 - **count_occurrences_counts_whole_matches**: the proxy's refresh counter matches whole request lines only
 
 ### Concurrent Jobs (`e2e_backup_restore.rs`)
-- **e2e_concurrent_backup_jobs_share_storage_then_restore_both** (`#[ignore]`; needs two backup configs for one free user, which `BILLING_MODE=enforce` forbids, so CI starts a third API server with `BILLING_MODE=disabled` on port 9097 and runs it with `--ignored`, URL from `CONCURRENT_API_BASE_URL`): one device, two backup configs (two folders) on one local-filesystem storage. Both folders hold the same 6 two-chunk files (same bytes, same relative path), so the two jobs upload identical chunks to the same storage at the same moment. Each folder also has its own `notes.txt` (same path, different content) and 3 files only it has
+- **e2e_concurrent_backup_jobs_share_storage_then_restore_both** (`#[ignore]`; needs two backup configs for one user, which the main server's `LIMITS_MODE=fixed` limits forbid, so CI starts a third API server with `LIMITS_MODE=unlimited` on port 9097 and runs it with `--ignored`, URL from `CONCURRENT_API_BASE_URL`): one device, two backup configs (two folders) on one local-filesystem storage. Both folders hold the same 6 two-chunk files (same bytes, same relative path), so the two jobs upload identical chunks to the same storage at the same moment. Each folder also has its own `notes.txt` (same path, different content) and 3 files only it has
   - both configs back up at the same time: no failures, `Completed` for each; each config lists exactly its own files, all at version 1 (configs are never merged)
   - both configs restore at the same time, each to its own folder: no failures, byte-identical files including the shared ones and each `notes.txt`, no `.cloudless.tmp`
   - the shared files change in both folders and both back up at the same time again, then both restore: only the changed files are backed up, and every file restores to its new content
   - Regression check: without the per-chunk lock this failed every run, because restoring a shared file gave "Encryption failed"
 
-- **e2e_concurrent_devices_stale_backup_cleanup_is_per_device** (`#[ignore]`; two backup configs for one user, so it runs on the `BILLING_MODE=disabled` server with the other `e2e_concurrent` tests): one user, devices A and B, one config and one 'running' backup job each
+- **e2e_concurrent_devices_stale_backup_cleanup_is_per_device** (`#[ignore]`; two backup configs for one user, so it runs on the `LIMITS_MODE=unlimited` server with the other `e2e_concurrent` tests): one user, devices A and B, one config and one 'running' backup job each
   - A's cleanup fails exactly A's job, with the "interrupted when the app closed" message; B's job stays running and is still B's resumable job
   - A second cleanup of A in the same process sends nothing
   - B's cleanup then fails B's job
   - Asking about another user's device is NotFound, and that user's running job is untouched
   - Regression check: with the endpoint on the old user-wide query, A's cleanup closed 2 jobs (A's and B's) and the test failed
 
-- **e2e_concurrent_devices_restore_other_device_backup** (`#[ignore]`; two active devices for one user, so it runs on the `BILLING_MODE=disabled` server with the other `e2e_concurrent` tests): device A backs up 5 test files to local storage, then device B, still active, restores A's folder; integrity scan finds 0 missing chunks and every file matches byte for byte
+- **e2e_concurrent_devices_restore_other_device_backup** (`#[ignore]`; two active devices for one user, so it runs on the `LIMITS_MODE=unlimited` server with the other `e2e_concurrent` tests): device A backs up 5 test files to local storage, then device B, still active, restores A's folder; integrity scan finds 0 missing chunks and every file matches byte for byte
 
 ### Backup Job Ownership (`e2e_backup_restore.rs`)
-- **e2e_backup_job_writes_check_ownership**: two users with one device and one backup config each (runs on the default `BILLING_MODE=enforce` server). The owner starts a job and adds a file; the other user then tries every backup job write on those ids
+- **e2e_backup_job_writes_check_ownership**: two users with one device and one backup config each (runs on the default `LIMITS_MODE=fixed` server). The owner starts a job and adds a file; the other user then tries every backup job write on those ids
   - creating a job on the owner's config, adding a file to the owner's job, completing the owner's job file, completing the owner's job and logging cleanup files are each 404 NotFound
   - nothing changed: the other user has no job, the owner's job is still running with one file, still 'uploading' with 0 bytes uploaded
   - the owner's own writes succeed, and repeating a file or job completion succeeds too (clients retry completions)
@@ -334,13 +334,13 @@ A restore that loses the network now ends `Interrupted` (resumable) instead of f
 - **e2e_concurrent_setup_encryption_keeps_one_key**: two computers run first-time `setup_encryption` at the same moment; one succeeds, the other gets Conflict, and the winner's password unlocks the stored key
 
 ### Restore Job Ownership (`e2e_backup_restore.rs`)
-- **e2e_restore_job_writes_check_ownership**: two users with one device and one backup config each (runs on the default `BILLING_MODE=enforce` server). The owner backs up `a.txt` twice, so it has versions 1 and 2
+- **e2e_restore_job_writes_check_ownership**: two users with one device and one backup config each (runs on the default `LIMITS_MODE=fixed` server). The owner backs up `a.txt` twice, so it has versions 1 and 2
   - the other user creating a restore job on the owner's config is 404 NotFound, and the other user still has no restore job
   - the other user adding the owner's file version to its own restore job is 404 NotFound, and that job still has no file
   - the owner creates a restore job and adds version 1 (an older version)
   - the owner restores only `a.txt` at version 1: the restore completes with one file holding version 1's bytes
   - Regression check: against a server built from the previous commit, both refusals were accepted and the test failed
-  - Restoring a replaced (retired) computer's backups stays covered by `e2e_replace_device_free_tier_restore`; resuming an interrupted restore by `e2e_network_drop_backup_rerun_and_restore_resume`
+  - Restoring a replaced (retired) computer's backups stays covered by `e2e_replace_device_with_limits_restore`; resuming an interrupted restore by `e2e_network_drop_backup_rerun_and_restore_resume`
 
 ### SFTP Storage (`e2e_backup_restore.rs`, `sftp_storage_adaptor.rs`)
 CI starts an `atmoz/sftp` container on 127.0.0.1:2223 (ed25519 client key) and sets `CLOUDLESS_SFTP_TEST_*`; without that env the tests skip.
@@ -351,19 +351,22 @@ CI starts an `atmoz/sftp` container on 127.0.0.1:2223 (ed25519 client key) and s
   - **host_key_fingerprint_matches_openssh**: the fingerprint we store equals one of the `ssh-keygen -lf` fingerprints in `CLOUDLESS_SFTP_TEST_HOST_KEY_FINGERPRINTS` (skipped when unset, as in CI)
   - **private_key_formats_authenticate**: every private key in `CLOUDLESS_SFTP_TEST_KEY_DIR` authenticates (files ending `_enc` use `CLOUDLESS_SFTP_TEST_KEY_DIR_PASSPHRASE`); checked locally with ed25519, encrypted ed25519, ECDSA P-256/P-384, and RSA in OpenSSH, PEM (PKCS#1) and PKCS#8 formats (skipped when unset, as in CI)
 
-### Subscription Tier Enforcement (`e2e_backup_restore.rs`)
-- **e2e_tier_gate_enforcement**: validates server-side Free tier limits end to end:
+### Capability Limits (`e2e_backup_restore.rs`, server with `LIMITS_MODE=fixed`, `LIMIT_MAX_DEVICES=1`, `LIMIT_MAX_BACKUP_CONFIGS=1`)
+- **e2e_capability_limits_enforcement**: validates the configured limits end to end:
   - registering the first device succeeds
-  - registering a second distinct device returns Conflict / HTTP 409 with the "device limit reached" message (was a message-less 403 before DEV-1)
+  - registering a second distinct device returns `LimitReached` (HTTP 409, code `limit_reached`) for `max_devices`, with a message that names computers and no plan
   - re-registering the same physical device succeeds and bypasses the limit
   - creating the first backup config succeeds
-  - creating a second backup config returns Conflict / HTTP 409 with the "backup config limit reached" message
+  - creating a second backup config returns `LimitReached` for `max_backup_configs`
+- **e2e_capability_limits_hold_under_concurrency**: the limits hold when requests race (count and insert run in one transaction behind a per-user advisory lock):
+  - 6 different computers register for one user at the same moment: exactly one is created, every other one gets `LimitReached(max_devices)`, none a 500
+  - 6 folders are created on that computer at the same moment: exactly one is created, every other one gets `LimitReached(max_backup_configs)`
 
 ### Replacing a Computer (`e2e_backup_restore.rs`)
-- **e2e_replace_device_free_tier_restore**: no S3 needed (local filesystem storage); one free user on two machines (two `AppEnv`s, each with its own local index):
+- **e2e_replace_device_with_limits_restore**: no S3 needed (local filesystem storage); one user limited to one computer and one folder, on two machines (two `AppEnv`s, each with its own local index):
   - Old registers and backs up 5 files
-  - New's `get_or_create` is refused with Conflict / 409 naming the device limit
-  - New replaces Old; replaying the same replace returns the same device and `replaced_at` with `was_created = false`
+  - New's `get_or_create` is refused with `LimitReached(max_devices)`
+  - New replaces Old; replaying the same replace returns the same device and `replaced_at` with `was_created = false`; a further replace inside the 30-day cooldown is refused with `LimitReached(replace_cooldown)` and a plan-free message
   - `list_all` still lists Old, retired, `replaced_by_device_id` = New, with a `last_backup_at`
   - New restores Old's folder: 0 missing chunks, every file byte-for-byte
   - Old is refused every write with Conflict / 409 and the "This computer was replaced" message: a backup run (job create), a new folder, re-enabling its paused folder, a direct file-version create
@@ -767,48 +770,25 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **create_is_per_user_and_key_type**: create succeeds for another key type or another user
 - **store_still_replaces**: the older store keeps replacing an existing key
 
-#### DoDo Webhook (`rust/api_server/src/infra/dodo/webhook.rs`)
-Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features billing-dodo`.
-- **test_valid_signature**: correctly signed payload accepted
-- **test_wrong_signature_rejected**: tampered payload rejected
-- **test_stale_timestamp_rejected**: old timestamp rejected (replay protection)
-- **test_multiple_signatures_one_valid**: accepts payload with one valid signature among multiple
-
-#### Subscription Payment Application (`rust/api_server/src/core/subscription/payment_application.rs`)
-- **test_extract_product_id_uses_top_level_when_present**: checkout product_id is read from the top-level payload when present
-- **test_extract_product_id_falls_back_to_cart**: checkout product_id falls back to cart items when top-level value is absent
-- **test_extract_product_id_first_cart_item_only**: first cart item is used for product mapping
-- **test_extract_product_id_none_when_both_absent / cart_empty**: missing product IDs are handled without false matches
-- **test_status_mapping_known_values / unknown_returns_none**: provider subscription statuses map only when supported
-- **test_tier_from_product_id_matches_configured_products / unknown_returns_none**: configured product IDs map to CloudLess tiers
-- **test_subscription_active_known_product_triggers_entitlement_change**: active provider subscription applies the expected tier
-- **test_subscription_active_unknown_product_returns_err**: unknown active product fails explicitly
-- **test_payment_succeeded_lifetime_via_product_id / product_cart**: lifetime purchase is applied from direct or cart product ID
-- **test_payment_succeeded_recurring_is_skipped**: recurring payment success does not duplicate subscription updates
-- **test_payment_succeeded_unrecognized_product_skipped / no_product_skipped**: unknown or absent product IDs are ignored
-- **test_payment_failed_marks_checkout_failed**: failed payment updates checkout state
-- **test_reconciliation_cancelled_with_future_period_end_sets_cancel_at_period_end_true**: canceled subscription with future period end is retained until period end
-- **test_reconciliation_cancelled_without_future_period_end_sets_cancel_at_period_end_false**: canceled subscription without future period end is treated as ended
-
 #### Backup Config API Application (`rust/api_server/src/core/backup_config/application.rs`)
-- **test_create_config_under_limit**: user can create a config below tier limit
-- **test_create_config_at_limit_is_rejected**: tier config limit is enforced with a Conflict (409) carrying a message
-- **test_create_config_pro_tier_no_limit**: Pro tier can create additional configs
+- **test_create_config_under_limit**: user can create a config below the `max_backup_configs` capability
+- **test_create_config_at_limit_is_limit_reached**: at the limit the repo refuses and the call returns `LimitReached(max_backup_configs)` with the allowed value
+- **test_create_config_unlimited**: no limit is passed to the repo when the capability is unlimited
 
 #### Local Device API Application (`rust/api_server/src/core/local_device/application.rs`)
-- **test_create_device_under_limit**: user can create a device below tier limit
-- **test_create_device_at_limit_is_rejected**: tier device limit is enforced
-- **test_create_device_pro_tier_no_limit**: Pro tier can register additional devices
+- **test_create_device_under_limit**: user can create a device below the `max_devices` capability
+- **test_create_device_at_limit_is_limit_reached**: at the limit the call returns `LimitReached(max_devices)`
+- **test_create_device_unlimited_passes_no_limit**: unlimited capabilities pass no limit to the repo
 - **test_get_or_create_existing_device_bypasses_limit**: idempotent device lookup does not consume another device slot
 - **test_get_or_create_new_device_under_limit**: get-or-create can create a new device below limit
-- **test_get_or_create_new_device_at_limit_is_rejected**: get-or-create rejects new devices at tier limit
-- **test_get_or_create_pro_tier_no_limit**: Pro tier get-or-create allows additional devices
-- (the at-limit tests above now expect Conflict / 409 with the "device limit reached" message)
+- **test_get_or_create_new_device_at_limit_is_limit_reached**: get-or-create refuses a new device at the limit with `LimitReached(max_devices)`
+- **test_get_or_create_unlimited**: unlimited capabilities allow additional devices
 - **test_get_or_create_returns_retired_device_unchanged**: a retired machine gets its device back with the retirement fields, so the app can switch to restore-only
-- **test_replace_succeeds_on_free_plan_at_device_limit**: replacing works even when the plan is full
-- **test_replace_on_capped_plan_passes_30_day_cooldown_window**: on a capped plan the repo gets a 30-day cooldown window
-- **test_replace_on_unlimited_plan_has_no_cooldown**: unlimited plans have no cooldown
-- **test_replace_inside_cooldown_is_conflict_with_next_date**: a replace inside the cooldown is a Conflict naming the date it is allowed again
+- **test_replace_succeeds_at_device_limit**: replacing works even when the device limit is reached
+- **test_replace_passes_cooldown_window_from_capability**: the repo gets the `replace_cooldown_days` window
+- **test_replace_unlimited_has_no_cooldown**: no cooldown when the capability is unset
+- **test_replace_cooldown_is_independent_of_device_limit**: the cooldown applies even without a device limit
+- **test_replace_inside_cooldown_is_limit_reached_with_next_date**: a replace inside the cooldown is `LimitReached(replace_cooldown)` naming the date it is allowed again
 - **test_replace_device_of_another_user_is_not_found**: another user's device is NotFound
 - **test_replace_without_physical_device_id_is_rejected_before_repo**: an empty machine id is a validation error and never reaches the repo
 
@@ -837,12 +817,13 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **test_get_pending_policies_success / failure**: get user's pending policy list
 - **test_accept_policy_success / failure**: record user acceptance
 - **test_skip_policy_success / failure**: record skip with budget check
-- **test_get_checkout_policy_success / failure**: fetch Refund & Cancellation policy gate; happy/sad path
-- **test_get_checkout_policy_already_accepted**: returns `policy: None` when user has already accepted the latest version
 
 #### API Server Config (`rust/api_server/src/config.rs`)
 - **test_defaults_are_applied**: default config values correct when env vars absent
 - **test_email_provider_defaults_to_log**: email provider defaults to `log`, no Resend key, and `EMAIL_LOG_BODY` absent (body logging off)
+- **limits_default_to_unlimited**: without `LIMITS_MODE` every account is unlimited
+- **fixed_mode_uses_limit_settings / fixed_mode_without_limits_is_unlimited**: `LIMITS_MODE=fixed` uses the `LIMIT_*` values; unset values mean no limit
+- **unknown_limits_mode_is_rejected / limits_without_fixed_mode_are_rejected**: an unknown mode, or `LIMIT_*` without fixed mode, stops start-up
 
 #### Log Email Adapter (`rust/api_server/src/infra/ses/mod.rs`, `EMAIL_PROVIDER=log`)
 - **body_logging_is_off_by_default**: unset, empty or blank `EMAIL_LOG_BODY` means bodies are not logged
@@ -859,20 +840,31 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **invalid_template_is_an_error**: invalid Tera syntax returns an error instead of sending a broken email
 
 #### Remote File Version API Application (`rust/api_server/src/core/remote_file_version/application.rs`)
-- **test_list_all_versions_free_tier_passes_cutoff_timestamp**: Free tier version list applies the retention cutoff
-- **test_list_all_versions_paid_tier_passes_none**: paid tier version list does not apply the Free tier cutoff
-- **test_list_all_versions_starter_tier_passes_none**: Starter tier version list keeps full version history
+- **test_list_all_versions_with_history_limit_passes_cutoff**: with `history_days` set, the version list gets the cutoff timestamp
+- **test_list_all_versions_unlimited_passes_none**: no `history_days` means no cutoff
+- **test_list_backed_up_files_applies_history_cutoff**: the backed-up files list applies the same cutoff (each file's newest version stays visible)
+- **history_cutoff_follows_capability**: the cutoff is `now - history_days`, or none
+
+#### Capabilities (`rust/api_server/src/core/capabilities/application.rs`, `infra/capabilities/mod.rs`, `web/web_app_error.rs`)
+- **get_capabilities_returns_provider_values**: the endpoint returns exactly what the provider resolved
+- **limit_reached_carries_allowed_and_upgrade_url**: a refusal carries the limit, allowed value, message and the provider's upgrade URL
+- **unlimited_resolves_unlimited / fixed_resolves_configured_values / configured_delegates**: each provider resolves the right capabilities
+- **limit_reached_maps_to_409_with_body**: `LimitReached` is HTTP 409 with code `limit_reached` and the limit fields in the body
 
 ### Tauri
 
 #### Commands (`rust/tauri/src/commands.rs`)
-- **auto_backup_starts_when_subscription_allows_it**: unlock starts auto-backup when the subscription allows it
-- **auto_backup_disabled_when_subscription_forbids_it**: auto-backup is turned off when the subscription does not allow it
-- **auto_backup_setting_kept_when_check_fails**: a failed subscription check keeps the setting and does not start auto-backup
-- **scheduler_gate_passes_for_unlocked_resolved_active_device**: auto-backup starts (after the subscription check) only once the key is unlocked and the current device is resolved and active
+- **auto_backup_starts_when_capabilities_allow_it**: unlock starts auto-backup when `scheduled_backups` is allowed
+- **auto_backup_disabled_when_capabilities_forbid_it**: auto-backup is turned off when `scheduled_backups` is not allowed
+- **plan_page_url_accepts_only_http_urls_from_the_server / plan_page_url_is_none_without_plan**: the Upgrade / Manage plan buttons open only http(s) URLs the server sent, and nothing without a plan block
+- **scheduled_backups_refusal_is_plan_free_and_carries_server_url**: turning on auto-backup without the capability is `limit_reached` with a plan-free message and the server's upgrade URL
+- **schedule_interval_refusal_enforces_minimum / schedule_interval_refusal_allows_any_interval_without_minimum**: turning on auto-backup with an interval shorter than `min_schedule_interval_secs` is `limit_reached(schedule_interval)`; no minimum allows any interval
+- **settings_within_capabilities_raises_short_interval**: at app start a saved interval below the minimum is raised to the minimum before the scheduler starts
+- **auto_backup_setting_kept_when_check_fails**: a failed capabilities check keeps the setting and does not start auto-backup
+- **scheduler_gate_passes_for_unlocked_resolved_active_device**: auto-backup starts (after the capabilities check) only once the key is unlocked and the current device is resolved and active
 - **scheduler_gate_refuses_while_device_step_pending**: straight after unlock, or while the desktop device step is pending, no device is known and the scheduler does not start (it used to be started from `unlock_encryption`)
 - **scheduler_gate_refuses_restore_only_computer**: a replaced (restore-only) computer never starts the scheduler
-- **scheduler_gate_refuses_when_not_unlocked / scheduler_gate_refuses_when_auto_backup_off**: no key or auto-backup off means no start, and the subscription is not checked
+- **scheduler_gate_refuses_when_not_unlocked / scheduler_gate_refuses_when_auto_backup_off**: no key or auto-backup off means no start, and capabilities are not checked
 - **scheduler_gate_has_exactly_one_passing_combination**: exhaustive check over all inputs
 - **device_steps_map_to_the_scheduler_gate**: only the `Proceed` device step can start auto-backup; `Retired` is restore-only; `RegisterNew`, `ChooseNewOrReplace` and `MustReplace` leave the device unresolved
 - **confirm_without_pending_key_is_validation_error**: confirming with no pending recovery key is a validation error
@@ -887,6 +879,7 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 #### Tauri Errors (`rust/tauri/src/error.rs`)
 - **classic_codes_serialise_unchanged / new_kinds_are_internal_with_a_flag**: existing error codes are unchanged; user-facing and network errors are sent as `internal` with a flag so older UI builds still parse them
 - **app_errors_map_to_network_or_internal / not_unlocked_is_user_facing**: core errors map to the right kind; "not unlocked" is shown as written
+- **limit_reached_serialises_kind_and_optional_url / app_limit_reached_maps_to_tauri_limit_reached**: a limit refusal reaches the UI as code `limit_reached` with the limit, message and upgrade URL (only when sent)
 
 #### OAuth Flow (`rust/tauri/src/oauth_flow.rs`)
 - **accept_loop_times_out / accept_loop_stops_on_cancel / accept_loop_returns_the_connection**: the browser sign-in wait ends on timeout, on Cancel, or when the callback arrives
@@ -914,6 +907,12 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **existing_codes_still_parse**: the other error codes still parse
 - **user_facing_flag_shows_message / network_flag_shows_connection_text / plain_internal_is_generic / unknown_code_is_rejected**: user-facing errors show their message, network errors the connection text, other internal errors a generic text
 - **ui_message_joins_context_and_detail**: errors read "Couldn't X. reason"
+- **limit_reached_parses_with_message_and_url / limit_reached_without_url_offers_no_link**: `limit_reached` shows the server's message and offers an upgrade link only when a URL came with it
+
+#### Plan Gates (`main_layout/settings_view.rs`, `plan_gate_tests`)
+- **unknown_capabilities_never_block**: capabilities that failed to load never block a feature
+- **config_limit_follows_max_backup_configs / unlimited_capabilities_always_allow**: Add folder is blocked only at `max_backup_configs`
+- **limit_note_defaults_name_no_plan**: the default limit notes name no plan or price
 
 #### Storage Errors and OAuth Wait (`storage/error_message.rs`, `storage/oauth_waiting.rs`, `setup/remote_storage_config.rs`)
 - **known_failures_map_to_fixed_text / unknown_internal_error_hides_raw_text**: storage errors are explained in plain words, never raw
@@ -934,11 +933,9 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **missing_step_prompt_offers_a_button** (`setup/backup_config.rs`): a missing earlier step is offered as a button, not text
 - **no_recovery_key_warning_wording** (`auth/unlock_form.rs`): users without a recovery key are told a forgotten password means losing access to backups
 
-#### Policy Gates (`auth/policy_acceptance.rs`, `main_layout/checkout_policy_modal.rs`)
+#### Policy Gates (`auth/policy_acceptance.rs`)
 - **empty_list_proceeds_to_the_right_phase**: with nothing to accept, the login gate continues to the next phase
 - **pending_policies_are_reviewed**: pending policies are shown; a failed load shows the error with Retry and never skips the gate
-- **no_policy_proceeds**: checkout continues when no policy is pending
-- **pending_policy_is_shown**: a pending checkout policy is shown; a failed load shows the error
 
 #### Load Errors (`state.rs`, `auth/unlock_form.rs`, `load_error_lint_tests.rs`)
 - **failed_load_is_not_empty / ready_empty_list_is_empty / loading_is_neither_empty_nor_failed**: `LoadState` keeps "couldn't load" apart from "nothing here"
@@ -1022,10 +1019,6 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **unresolved_after_bound_is_unknown / complete_history_without_job_is_never_backed_up**: still unresolved after the page bound shows Unknown, never a guess
 - **not_set_up_ignores_history_completeness / cancelled_jobs_do_not_resolve_and_only_active_device_configs_count**: edge cases
 
-#### Checkout Modal (`main_layout/checkout_policy_modal.rs`)
-- **modal_titles_are_not_empty**: every checkout modal state has a dialog title
-- **heading_names_the_plan_without_a_price**: the modal says "Upgrade to <plan>" and shows no price
-
 #### UX Lints (`rust/leptos_ui/src/ux_lint_tests.rs`)
 - **fixed_inset_0_only_in_dialog**: overlays are only built by shared `Modal`
 - **no_discarded_invoke_results / no_empty_err_arms / no_dropped_invoke_errors_in_match_or_if_let**: Tauri command errors are never dropped silently
@@ -1097,22 +1090,12 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 - **file_type_group_unknown_returns_all**: unknown group returns all files
 - **file_type_group_uses_last_extension**: double extensions resolved correctly
 
-#### Subscription Tiers (`rust/api_types/src/subscription.rs`)
-- **test_free/starter/pro/lifetime_tier_limits**: each tier has correct storage/config limits
-- **test_effective_tier_active_paid**: active subscription uses paid tier
-- **test_effective_tier_past_due_keeps_tier**: past-due subscription retains tier
-- **test_effective_tier_on_hold_keeps_tier**: on-hold subscription retains tier
-- **test_effective_tier_canceled/expired_falls_to_free**: canceled/expired falls back to Free
-- **test_effective_tier_lifetime_never_downgrades**: Lifetime tier never falls to Free
-- **test_is_paid**: is_paid() correct for each tier
-- **test_tier/status_from_str**: parse from string
-- **test_tier/status_display_roundtrip**: Display and FromStr are inverse
-- **test_serde_tier/status_roundtrip**: JSON serialization round-trip
-- **test_tier_rank_ordering**: tiers ordered Free < Starter < Pro < Lifetime
-- **test_change_reason_upgrade/downgrade/renewal/lifetime_purchase**: change reason correct
-- **test_tier_change_reason_roundtrip / from_str_invalid**: parse + display roundtrip
-- **test_tier_usage_under/at/over_limit / unlimited**: usage limit enforcement
-- **tier_display_names**: each tier has the name shown in the checkout modal
+#### Capabilities and Limit Errors (`rust/api_types/src/capabilities.rs`, `error.rs`)
+- **unlimited_has_no_caps / allows_another_respects_caps**: `None` means no limit; the device and folder checks follow the caps
+- **optional_fields_default_when_missing / response_without_plan_parses / upgrade_url_reads_plan_block**: the wire format tolerates missing optional fields and a missing plan block
+- **limit_kind_wire_names / default_messages_are_plan_free**: snake_case limit names (unknown names parse as `Unknown`); default messages name no plan or price
+- **limit_reached_wire_shape / limit_reached_parses_with_only_limit / limit_reached_display_prefers_server_message**: the `limit_reached` error body round-trips and shows the server's message
+- **schedule_interval_without_minimum_allows_anything / schedule_interval_respects_weekly_minimum / clamped_interval_is_always_allowed**: `allows_schedule_interval_minutes` and `clamp_schedule_interval_minutes` follow `min_schedule_interval_secs`
 
 #### Backup Cleanup Days (`rust/api_types/src/backup_config.rs`)
 - **validate_cleanup_days_accepts_bounds_and_rejects_outside**: 1 and 3650 pass; 0 and 3651 fail
@@ -1178,15 +1161,14 @@ Requires the `billing-dodo` feature: `cargo test -p api_server --lib --features 
 
 The following flows have no automated test coverage. Candidates for a future sprint:
 
-- **Replace a computer in the desktop UI**: the device step, replace dialog, replaced-computer screen and restore-only mode have unit tests only; no WebDriver E2E drives them (a functional test needs a free-plan account at its device limit and a second machine id)
+- **Replace a computer in the desktop UI**: the device step, replace dialog, replaced-computer screen and restore-only mode have unit tests only; no WebDriver E2E drives them (a functional test needs an account at its device limit and a second machine id)
 - **Multi-device dedup**: two devices sharing same S3 bucket, verify shared chunk references across devices
 - **Interrupted-restore banner UI**: the Resume/Discard banner is covered only by its message unit tests; no WebDriver E2E clicks it
 - **Network drop inside one chunk download**: the network-drop E2E uses local storage, so a drop mid-chunk is covered only by the restore-writer unit tests
 - **Google Drive OAuth flow**: requires real OAuth credentials; not testable in CI
 - **Storage reauth**: Google Drive token refresh + identity verification flow
 - **Password reset via email**: requires email delivery; server auto-verifies in test environment
-- **Subscription checkout/portal**: requires Dodo payment sandbox credentials
-- **Policy acceptance UI**: API policy consent and checkout gate (`get_checkout_policy`) are covered by unit tests; the desktop `CheckoutPolicyModal` and signup `PolicyAcceptance` screen are not covered by UI E2E
+- **Policy acceptance UI**: API policy consent is covered by unit tests; the signup `PolicyAcceptance` screen is not covered by UI E2E
 - **Email verification UI**: API commands exist, but test signup uses auto-verification
 - **Biometric unlock**: Tauri commands exist, but no automated biometric availability, enable, unlock, or disable tests are listed
 - **Desktop updater**: update check and install commands are not covered

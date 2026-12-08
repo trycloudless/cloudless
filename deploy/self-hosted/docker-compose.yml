@@ -24,7 +24,7 @@ services:
       DATABASE_URL: postgres://cloudless:${DB_PASSWORD}@postgres:5432/cloudless
       JWT_SECRET: ${JWT_SECRET}
       FRONTEND_BASE_URL: ${FRONTEND_BASE_URL}
-      BILLING_MODE: disabled
+      LIMITS_MODE: unlimited
       EMAIL_PROVIDER: ${EMAIL_PROVIDER:-log}
       EMAIL_LOG_BODY: ${EMAIL_LOG_BODY:-}
       RESEND_API_KEY: ${RESEND_API_KEY:-}

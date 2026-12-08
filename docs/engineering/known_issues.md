@@ -66,6 +66,36 @@ device's 'running' backup jobs, including one the other account's app is running
 
 ---
 
+## Capability Limits: Gaps (BOUND-1)
+
+**Files:** `rust/api_server/src/core/remote_file_version/application.rs`,
+`rust/api_server/src/core/backup_config/application.rs`, `rust/tauri/src/commands.rs`
+**Severity:** Low (only matters on servers with limits; the public default is unlimited)
+
+The account's limits come from `GET /api/account/capabilities` (see
+`docs/architecture.md`, "Capabilities and limits"). Known gaps:
+
+- **History cutoff (`history_days`) is applied to listings only.** Audit of every
+  endpoint that reads file versions:
+  - `list_all_versions`: cutoff applied.
+  - `list_backed_up_files`: cutoff applied (it returned all versions before BOUND-1).
+  - `list_bin_versions`: no cutoff. The Bin shows everything a user moved there.
+  - Restore by explicit version id (restore job files, chunks for a version): not
+    checked against the cutoff. An app that already holds an older version id can
+    still restore it. Follow-up if the cutoff must be a hard boundary.
+  - Dashboard and GC queries are aggregates or internal and are not filtered.
+- **Scheduled backups are enforced in the app only.** The server does not see
+  schedules; a modified client can run backups on a timer. Manual backups are allowed
+  either way, so this only affects automation.
+- **A reactivated computer's folders are not re-checked against `max_backup_configs`.**
+  The folder limit is checked only when a folder is created, counting folders of
+  computers that are not replaced. When a replaced computer is made current again
+  ("Make this my computer again"), its folders count again without a check. With
+  unchanged limits this can't exceed the limit, but if the limit was lowered meanwhile
+  the account ends up above it: nothing is deleted, and new folders are refused until
+  it is back under the limit.
+- **`min_schedule_interval_secs`** is served but not yet used by the app.
+
 ## Not Yet Covered by E2E Integration Tests
 
 The following scenarios are acknowledged gaps in the end-to-end test suite.
@@ -79,9 +109,9 @@ the storage adapter code path. Google Drive uses the same `StoragePort` trait.
 
 Covered by `e2e_concurrent_backup_jobs_share_storage_then_restore_both`. Two configs on
 one device share one storage and hold identical files. They back up at the same time,
-then restore at the same time, twice. It creates two backup configs for one free user,
-which the tier limits forbid, so it runs against its own API server started with
-`BILLING_MODE=disabled` (`CONCURRENT_API_BASE_URL`). CI runs it in
+then restore at the same time, twice. It creates two backup configs for one user,
+which the CI server's fixed limits forbid, so it runs against its own API server started
+with `LIMITS_MODE=unlimited` (`CONCURRENT_API_BASE_URL`). CI runs it in
 `unit-integration-tests.yml`.
 
 **Concurrent uploads of the same chunk made it unrestorable (fixed for one app).**

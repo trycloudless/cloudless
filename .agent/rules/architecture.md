@@ -423,12 +423,71 @@ There are no snapshots or DAGs.
 | `/api/gc/*` | 6 | Garbage collection lifecycle |
 | `/api/security_event/*` | 2 | Audit trail |
 | `/api/dashboard/*` | 1 | Stats |
-| `/api/policy/*` | 9 | Policy management and acceptance |
-| `/api/subscription/*` | 5 | Subscription management, checkout, portal, history |
+| `/api/policy/*` | 8 | Policy management and acceptance |
+| `/api/account/capabilities` | 1 | What the signed-in account may do (see "Capabilities and limits" below) |
 | `/api/blog/*` | 3 | Blog CRUD (admin) |
 | `/api/email_template/*` | 5 | Email template CRUD |
 | `/blog/*` | 2 | Public blog (no auth) |
-| `/webhooks/dodo` | 1 | Payment webhook (HMAC signature-verified, unauthenticated). Hosted only: mounted when `RouterOptions::enable_billing_webhooks` is set; the Dodo adapter is compiled only with the `api_server` `billing-dodo` feature |
+
+### Capabilities and limits
+The public server knows nothing about plans or prices. What an account may do is a
+`Capabilities` value (`api_types::capabilities`): `max_devices`, `max_backup_configs`,
+`scheduled_backups`, `min_schedule_interval_secs`, `history_days` and
+`replace_cooldown_days`, where `None` means "no limit". It comes from a
+`CapabilityProvider` port; `AppEnv<C: CapabilityProvider>` is generic over it and
+defaults to the unlimited provider. A hosted build plugs in its own provider; the
+public binary picks one from `LIMITS_MODE`:
+
+- `unlimited` (default): no limits for anyone. Self-hosted.
+- `fixed`: the same limits for every account from `LIMIT_MAX_DEVICES`,
+  `LIMIT_MAX_BACKUP_CONFIGS`, `LIMIT_SCHEDULED_BACKUPS`,
+  `LIMIT_MIN_SCHEDULE_INTERVAL_SECS`, `LIMIT_HISTORY_DAYS`,
+  `LIMIT_REPLACE_COOLDOWN_DAYS`. Meant for tests and CI. `LIMIT_*` without
+  `LIMITS_MODE=fixed`, or an unknown mode, stops the server at start-up.
+
+`GET /api/account/capabilities` returns `{ capabilities, plan }`. `plan` is optional
+display data from the provider (label, upgrade URL, manage URL); the public providers
+never send it, so the app shows no plan row and no upgrade button.
+
+Enforcement:
+- Device and folder limits are checked and inserted in one transaction behind a
+  per-user advisory lock (`replace_device:{user}`, `backup_config:{user}`), so racing
+  requests cannot go over the limit.
+- `replace_cooldown_days` limits how often a computer can be replaced.
+- `history_days` hides versions older than the cutoff on version-listing endpoints,
+  except each file's newest version, which is always kept visible.
+- `scheduled_backups` is enforced in the app (the scheduler and the auto-backup
+  switch); the server does not see schedules.
+- `min_schedule_interval_secs` is enforced in the app: the schedule picker greys out
+  shorter intervals, turning on auto-backup with a shorter interval is refused with
+  `limit_reached(schedule_interval)`, and at start the scheduler raises a saved
+  interval that is too short to the minimum.
+
+A refused request returns HTTP 409 with code `limit_reached` (`ApiError::LimitReached`:
+which `LimitKind`, the allowed value, a message and an optional upgrade URL). Messages
+never name a plan or price. The app shows the message and an "Upgrade" button only
+when the server sent a URL.
+
+
+### Extension points for a downstream server build
+The public `api_server` crate is also a library. A downstream binary (for example a
+hosted build) can add its own routes and limits without patching this repo:
+
+- `AppEnv<C: CapabilityProvider>`: the server environment. All fields are pub; build
+  it with a struct literal (as `main.rs` does) and set `capabilities` to your provider.
+- `core::ports::capabilities::CapabilityProvider`: `resolve(user_id)` returns the
+  account's `Entitlements` (capabilities plus optional plan display data);
+  `limit_message(kind, &capabilities)` lets the provider word refusals. Built-in adapters live in `infra::capabilities`.
+- `web::create_router_with_extra_routes(env, RouterOptions, extra: Router)`: the full
+  public router plus `extra`, merged before the CORS and trace layers so extra routes
+  get the same CORS and tracing. `web::create_router` is the same with no extras.
+- `web::require_auth(router, env)`: wraps any router in the JWT middleware
+  (`middlewares::jwt_auth`); handlers then read `Extension<AuthContext>`.
+- `core::CoreError` (implements `IntoResponse`) and `web::WebAppResult<T>`: the
+  error type and handler result, so extra routes answer with the same error shape.
+- `MIGRATOR`: the public migrations. Run them before your own.
+
+The public repo holds no plan, price or payment code; those belong downstream.
 
 ---
 

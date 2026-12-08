@@ -19,7 +19,6 @@ pub mod pg_remote_file_version;
 pub mod pg_remote_storage_repo;
 pub mod pg_restore_job_repo;
 pub mod pg_security_event_repo;
-pub mod pg_subscription_repo;
 pub mod pg_user_repo;
 pub mod pg_verification_code_repo;
 pub mod user_role_type;

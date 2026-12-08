@@ -270,6 +270,10 @@ start_api_server() {
     pkill -f "target/debug/api_server" 2>/dev/null || true
     sleep 1
 
+    # Same limits as .github/workflows/functional-tests.yml. No folder cap
+    # (LIMIT_MAX_BACKUP_CONFIGS unset): backup-config-management opens the
+    # add-folder wizard for a user who already has one folder. Folder caps are
+    # covered by the integration tests (e2e_capability_limits_enforcement).
     SQLX_OFFLINE=true \
     DATABASE_URL="$E2E_DATABASE_URL" \
     JWT_SECRET="e2e-test-secret" \
@@ -279,7 +283,11 @@ start_api_server() {
     FRONTEND_BASE_URL="$E2E_API_BASE_URL" \
     EMAIL_PROVIDER="log" \
     SES_ENABLED="false" \
-    BILLING_MODE="enforce" \
+    LIMITS_MODE="fixed" \
+    LIMIT_MAX_DEVICES=1 \
+    LIMIT_SCHEDULED_BACKUPS=false \
+    LIMIT_HISTORY_DAYS=7 \
+    LIMIT_REPLACE_COOLDOWN_DAYS=30 \
     RUST_LOG="api_server=debug,tower_http=info" \
     cargo run -p api_server --manifest-path "$RUST_DIR/Cargo.toml" \
         > "$LOG_DIR/api-server.log" 2>&1 &

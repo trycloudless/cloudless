@@ -1,3 +1,4 @@
+use crate::core::ports::capabilities::CapabilityProvider;
 use crate::{
     app_env::AppEnv,
     core::local_device::application,
@@ -16,18 +17,18 @@ use axum::{
     routing::post,
 };
 
-pub fn create_router() -> Router<AppEnv> {
+pub fn create_router<C: CapabilityProvider>() -> Router<AppEnv<C>> {
     Router::new()
-        .route("/create", post(create_local_device))
-        .route("/get", post(get_local_device))
-        .route("/get-or-create", post(get_or_create_local_device))
-        .route("/list-by-platform", post(list_devices_by_platform))
-        .route("/list-all", post(list_all_devices))
-        .route("/replace", post(replace_local_device))
+        .route("/create", post(create_local_device::<C>))
+        .route("/get", post(get_local_device::<C>))
+        .route("/get-or-create", post(get_or_create_local_device::<C>))
+        .route("/list-by-platform", post(list_devices_by_platform::<C>))
+        .route("/list-all", post(list_all_devices::<C>))
+        .route("/replace", post(replace_local_device::<C>))
 }
 
-async fn create_local_device(
-    State(env): State<AppEnv>,
+async fn create_local_device<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<CreateLocalDeviceRequest>,
 ) -> WebAppResult<Json<CreateLocalDeviceResponse>> {
@@ -35,8 +36,8 @@ async fn create_local_device(
     Ok(Json(user))
 }
 
-async fn get_local_device(
-    State(env): State<AppEnv>,
+async fn get_local_device<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<GetLocalDeviceByPhysicalIdRequest>,
 ) -> WebAppResult<Json<GetLocalDeviceByPhysicalIdResponse>> {
@@ -44,8 +45,8 @@ async fn get_local_device(
     Ok(Json(device))
 }
 
-async fn get_or_create_local_device(
-    State(env): State<AppEnv>,
+async fn get_or_create_local_device<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<GetOrCreateLocalDeviceRequest>,
 ) -> WebAppResult<Json<GetOrCreateLocalDeviceResponse>> {
@@ -53,8 +54,8 @@ async fn get_or_create_local_device(
     Ok(Json(device))
 }
 
-async fn list_devices_by_platform(
-    State(env): State<AppEnv>,
+async fn list_devices_by_platform<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<ListDevicesByPlatformRequest>,
 ) -> WebAppResult<Json<ListDevicesByPlatformResponse>> {
@@ -62,8 +63,8 @@ async fn list_devices_by_platform(
     Ok(Json(response))
 }
 
-async fn list_all_devices(
-    State(env): State<AppEnv>,
+async fn list_all_devices<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
 ) -> WebAppResult<Json<ListAllDevicesResponse>> {
     let response = application::list_all(env, ctx.user_id).await?;
@@ -72,8 +73,8 @@ async fn list_all_devices(
 
 /// `POST /api/local_device/replace`: retire one of the user's computers and register
 /// this machine in its place (DEV-1). The User-Agent is kept on the security event.
-async fn replace_local_device(
-    State(env): State<AppEnv>,
+async fn replace_local_device<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(ctx): Extension<AuthContext>,
     headers: HeaderMap,
     Json(payload): Json<ReplaceLocalDeviceRequest>,

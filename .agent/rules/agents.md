@@ -212,7 +212,7 @@ rust/
 │   │   # Modules: auth, backup_config, backup_job, blog, chunks, dashboard,
 │   │   # email_template, email_verification, encrypted_dek, gc, local_device,
 │   │   # media, password_reset, policy, remote_file_version, remote_storage,
-│   │   # restore_job, security_event, subscription, user
+│   │   # restore_job, security_event, user
 │   ├── infra/psql/     # PostgreSQL repository implementations
 │   └── web/routes/     # HTTP route handlers
 ├── core/               # Client-side core library (cloudless_core)
@@ -221,7 +221,7 @@ rust/
 │   │   │               # backup_config, backup_job, blog, chunk, dashboard,
 │   │   │               # email_template, encrypted_dek, gc, local_device, policy,
 │   │   │               # remote_file_version, remote_storage, restore_job,
-│   │   │               # security_event, subscription, user
+│   │   │               # security_event, user
 │   │   ├── storage.rs  # Storage port trait
 │   │   └── local_index.rs # Local index port trait
 │   ├── adapters/       # Concrete implementations (HTTP clients, S3, encryption, compression)

@@ -1,9 +1,9 @@
 use api_types::policy::{
     AcceptPolicyRequest, AcceptPolicyResponse, CreatePolicyRequest, CreatePolicyResponse,
-    CreatePolicyVersionRequest, CreatePolicyVersionResponse, GetCheckoutPolicyResponse,
-    GetPendingPoliciesResponse, ListPoliciesResponse, ListPolicyVersionsResponse, PolicyResponse,
-    PolicyVersionResponse, PublicPolicyResponse, PublishPolicyVersionRequest, SkipPolicyRequest,
-    SkipPolicyResponse, UpdatePolicyRequest, UpdatePolicyVersionRequest,
+    CreatePolicyVersionRequest, CreatePolicyVersionResponse, GetPendingPoliciesResponse,
+    ListPoliciesResponse, ListPolicyVersionsResponse, PolicyResponse, PolicyVersionResponse,
+    PublicPolicyResponse, PublishPolicyVersionRequest, SkipPolicyRequest, SkipPolicyResponse,
+    UpdatePolicyRequest, UpdatePolicyVersionRequest,
 };
 use async_trait::async_trait;
 use uuid::Uuid;
@@ -104,12 +104,6 @@ impl PolicyApiPort for HttpPolicyApi {
             .api
             .get_url(&format!("api/policy/version/{}/publish", req.id))?;
         let request = self.api.client.post(url);
-        self.api.send_with_auth(request).await
-    }
-
-    async fn get_checkout_policy(&self) -> ApiResult<GetCheckoutPolicyResponse> {
-        let url = self.api.get_url("api/policy/checkout-policy")?;
-        let request = self.api.client.get(url);
         self.api.send_with_auth(request).await
     }
 

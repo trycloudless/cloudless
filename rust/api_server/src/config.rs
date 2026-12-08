@@ -1,6 +1,11 @@
 use std::fmt;
 
+use api_types::capabilities::Capabilities;
 use serde::Deserialize;
+
+use crate::infra::capabilities::{
+    ConfiguredCapabilities, FixedCapabilities, UnlimitedCapabilities,
+};
 
 /// Printed in place of a secret value in `Debug` output.
 pub const REDACTED_SECRET: &str = "<redacted>";
@@ -78,13 +83,50 @@ pub struct AppServerConfig {
     #[serde(default)]
     pub cors_origins: Option<String>,
 
-    /// Billing mode:
-    /// - `"disabled"` (default) — no tier limits; all users get Pro-equivalent limits (self-hosted).
-    /// - `"enforce"`  — tier limits enforced using DB subscription rows; no real payment provider.
-    /// - `"external"` — used by the private hosted binary, which wires a real payment
-    ///   provider (Dodo, behind the `billing-dodo` feature).
-    #[serde(default = "default_billing_mode")]
-    pub billing_mode: String,
+    /// `LIMITS_MODE`: which capabilities every account gets.
+    /// - `"unlimited"` (default): nothing is capped (self-hosted).
+    /// - `"fixed"`: the same limits for everyone, from the `LIMIT_*` settings
+    ///   below. Meant for tests and CI; unset `LIMIT_*` values mean "no limit".
+    ///
+    /// Anything else is a startup error, never a silent fallback.
+    #[serde(default = "default_limits_mode")]
+    pub limits_mode: String,
+
+    /// `LIMIT_MAX_DEVICES`: active computers per account (fixed mode).
+    #[serde(default)]
+    pub limit_max_devices: Option<u32>,
+
+    /// `LIMIT_MAX_BACKUP_CONFIGS`: backup folders per account (fixed mode).
+    #[serde(default)]
+    pub limit_max_backup_configs: Option<u32>,
+
+    /// `LIMIT_SCHEDULED_BACKUPS`: whether scheduled backups are allowed (fixed
+    /// mode; unset = allowed).
+    #[serde(default)]
+    pub limit_scheduled_backups: Option<bool>,
+
+    /// `LIMIT_MIN_SCHEDULE_INTERVAL_SECS`: shortest schedule interval (fixed mode).
+    #[serde(default)]
+    pub limit_min_schedule_interval_secs: Option<u32>,
+
+    /// `LIMIT_HISTORY_DAYS`: days of version history shown (fixed mode).
+    #[serde(default)]
+    pub limit_history_days: Option<u32>,
+
+    /// `LIMIT_REPLACE_COOLDOWN_DAYS`: days between computer replacements (fixed mode).
+    #[serde(default)]
+    pub limit_replace_cooldown_days: Option<u32>,
+}
+
+/// A `LIMITS_MODE` / `LIMIT_*` combination the server refuses to start with.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum LimitsConfigError {
+    #[error("LIMITS_MODE must be \"unlimited\" or \"fixed\", got {0:?}")]
+    UnknownMode(String),
+    /// `LIMIT_*` values would be ignored, which would silently run without the
+    /// limits the operator asked for.
+    #[error("LIMIT_* settings are only used with LIMITS_MODE=fixed (LIMITS_MODE is {0:?})")]
+    LimitsWithoutFixedMode(String),
 }
 
 /// `Debug` view of an optional secret: shows whether it is set, never its value.
@@ -127,7 +169,13 @@ impl fmt::Debug for AppServerConfig {
             aws_region,
             media_s3_bucket,
             cors_origins,
-            billing_mode,
+            limits_mode,
+            limit_max_devices,
+            limit_max_backup_configs,
+            limit_scheduled_backups,
+            limit_min_schedule_interval_secs,
+            limit_history_days,
+            limit_replace_cooldown_days,
         } = self;
         f.debug_struct("AppServerConfig")
             .field("database_url", &REDACTED_SECRET)
@@ -150,7 +198,16 @@ impl fmt::Debug for AppServerConfig {
             .field("aws_region", aws_region)
             .field("media_s3_bucket", media_s3_bucket)
             .field("cors_origins", cors_origins)
-            .field("billing_mode", billing_mode)
+            .field("limits_mode", limits_mode)
+            .field("limit_max_devices", limit_max_devices)
+            .field("limit_max_backup_configs", limit_max_backup_configs)
+            .field("limit_scheduled_backups", limit_scheduled_backups)
+            .field(
+                "limit_min_schedule_interval_secs",
+                limit_min_schedule_interval_secs,
+            )
+            .field("limit_history_days", limit_history_days)
+            .field("limit_replace_cooldown_days", limit_replace_cooldown_days)
             .finish()
     }
 }
@@ -169,6 +226,36 @@ impl AppServerConfig {
             let _ = dotenvy::from_path(&manifest_env);
         }
         envy::from_env::<Self>()
+    }
+
+    /// The capability provider selected by `LIMITS_MODE` and `LIMIT_*`.
+    ///
+    /// Fails (instead of guessing) on an unknown mode, or when `LIMIT_*` values
+    /// are set without `LIMITS_MODE=fixed`, so a typo can't quietly turn limits off.
+    pub fn capabilities(&self) -> Result<ConfiguredCapabilities, LimitsConfigError> {
+        let fixed = Capabilities {
+            max_devices: self.limit_max_devices,
+            max_backup_configs: self.limit_max_backup_configs,
+            scheduled_backups: self.limit_scheduled_backups.unwrap_or(true),
+            min_schedule_interval_secs: self.limit_min_schedule_interval_secs,
+            history_days: self.limit_history_days,
+            replace_cooldown_days: self.limit_replace_cooldown_days,
+        };
+        let any_limit_set = self.limit_max_devices.is_some()
+            || self.limit_max_backup_configs.is_some()
+            || self.limit_scheduled_backups.is_some()
+            || self.limit_min_schedule_interval_secs.is_some()
+            || self.limit_history_days.is_some()
+            || self.limit_replace_cooldown_days.is_some();
+
+        match self.limits_mode.trim() {
+            "unlimited" if any_limit_set => Err(LimitsConfigError::LimitsWithoutFixedMode(
+                self.limits_mode.clone(),
+            )),
+            "unlimited" => Ok(ConfiguredCapabilities::Unlimited(UnlimitedCapabilities)),
+            "fixed" => Ok(ConfiguredCapabilities::Fixed(FixedCapabilities::new(fixed))),
+            other => Err(LimitsConfigError::UnknownMode(other.to_string())),
+        }
     }
 }
 
@@ -220,8 +307,8 @@ fn default_media_s3_bucket() -> String {
     "cloudless-media".to_string()
 }
 
-fn default_billing_mode() -> String {
-    "disabled".to_string()
+fn default_limits_mode() -> String {
+    "unlimited".to_string()
 }
 
 #[cfg(test)]
@@ -257,6 +344,89 @@ mod tests {
         assert!(
             config.email_log_body.is_none(),
             "email_log_body must be absent by default"
+        );
+    }
+
+    /// A config with only defaults (no env vars read).
+    fn default_config() -> AppServerConfig {
+        envy::prefixed("_TEST_NONEXISTENT_PREFIX_")
+            .from_env()
+            .unwrap()
+    }
+
+    /// The resolved capabilities of `config`, for comparing with expectations.
+    async fn resolved(config: &AppServerConfig) -> Capabilities {
+        use crate::core::ports::capabilities::CapabilityProvider;
+        config
+            .capabilities()
+            .expect("valid limits config")
+            .resolve(uuid::Uuid::now_v7())
+            .await
+            .expect("resolve")
+            .capabilities
+    }
+
+    /// With nothing set, the server is unlimited (self-hosted default).
+    #[tokio::test]
+    async fn limits_default_to_unlimited() {
+        let config = default_config();
+        assert_eq!(config.limits_mode, "unlimited");
+        assert_eq!(resolved(&config).await, Capabilities::unlimited());
+    }
+
+    /// `LIMITS_MODE=fixed` hands every account exactly the `LIMIT_*` values; the
+    /// CI shape (1 computer, 1 folder, no schedule, 7 days, 30-day cooldown).
+    #[tokio::test]
+    async fn fixed_mode_uses_limit_settings() {
+        let mut config = default_config();
+        config.limits_mode = "fixed".into();
+        config.limit_max_devices = Some(1);
+        config.limit_max_backup_configs = Some(1);
+        config.limit_scheduled_backups = Some(false);
+        config.limit_history_days = Some(7);
+        config.limit_replace_cooldown_days = Some(30);
+        assert_eq!(
+            resolved(&config).await,
+            Capabilities {
+                max_devices: Some(1),
+                max_backup_configs: Some(1),
+                scheduled_backups: false,
+                min_schedule_interval_secs: None,
+                history_days: Some(7),
+                replace_cooldown_days: Some(30),
+            }
+        );
+    }
+
+    /// In fixed mode an unset `LIMIT_*` means "no limit" (scheduled backups allowed).
+    #[tokio::test]
+    async fn fixed_mode_without_limits_is_unlimited() {
+        let mut config = default_config();
+        config.limits_mode = "fixed".into();
+        assert_eq!(resolved(&config).await, Capabilities::unlimited());
+    }
+
+    /// A typo in the mode is a startup error, never a silent "unlimited".
+    #[test]
+    fn unknown_limits_mode_is_rejected() {
+        let mut config = default_config();
+        config.limits_mode = "enforce".into();
+        assert_eq!(
+            config.capabilities().err(),
+            Some(LimitsConfigError::UnknownMode("enforce".into()))
+        );
+    }
+
+    /// `LIMIT_*` without `LIMITS_MODE=fixed` would be ignored: refuse to start.
+    #[test]
+    fn limits_without_fixed_mode_are_rejected() {
+        let mut config = default_config();
+        config.limit_max_devices = Some(1);
+        assert_eq!(
+            config.capabilities().err(),
+            Some(LimitsConfigError::LimitsWithoutFixedMode(
+                "unlimited".into()
+            ))
         );
     }
 

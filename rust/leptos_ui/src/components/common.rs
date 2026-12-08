@@ -8,9 +8,10 @@ use wasm_bindgen_futures::spawn_local;
 
 /// Typed error returned by all `tauri_invoke*` helpers.
 /// Mirrors `TauriError` from the Tauri crate. On the wire it is
-/// `{"code", "message", "user_facing"?, "network"?}`; the two flags turn an
-/// `internal` code into [`TauriClientError::UserFacing`] or
-/// [`TauriClientError::Network`] (UX-COPY-01).
+/// `{"code", "message", "user_facing"?, "network"?, "limit"?, "upgrade_url"?}`;
+/// the two flags turn an `internal` code into [`TauriClientError::UserFacing`]
+/// or [`TauriClientError::Network`] (UX-COPY-01), and code `limit_reached`
+/// becomes [`TauriClientError::LimitReached`].
 #[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "RawTauriError")]
 pub enum TauriClientError {
@@ -41,6 +42,14 @@ pub enum TauriClientError {
     Network {
         message: String,
     },
+    /// The account's capabilities don't allow this. `message` is plan-free text
+    /// from the server or core and is shown as-is; `upgrade_url` is set only when
+    /// the server offered an upgrade page (never on self-hosted by default).
+    LimitReached {
+        limit: Option<api_types::capabilities::LimitKind>,
+        message: String,
+        upgrade_url: Option<String>,
+    },
 }
 
 /// The flat object the Tauri side sends; see [`TauriClientError`].
@@ -52,6 +61,10 @@ struct RawTauriError {
     user_facing: bool,
     #[serde(default)]
     network: bool,
+    #[serde(default)]
+    limit: Option<api_types::capabilities::LimitKind>,
+    #[serde(default)]
+    upgrade_url: Option<String>,
 }
 
 impl TryFrom<RawTauriError> for TauriClientError {
@@ -66,6 +79,11 @@ impl TryFrom<RawTauriError> for TauriClientError {
             "unauthorized" => Self::Unauthorized { message },
             "validation" => Self::Validation { message },
             "conflict" => Self::Conflict { message },
+            "limit_reached" => Self::LimitReached {
+                limit: raw.limit,
+                message,
+                upgrade_url: raw.upgrade_url,
+            },
             "internal" if raw.user_facing => Self::UserFacing { message },
             "internal" if raw.network => Self::Network { message },
             "internal" => Self::Internal { message },
@@ -90,7 +108,8 @@ impl fmt::Display for TauriClientError {
             | Self::Internal { message }
             | Self::Conflict { message }
             | Self::UserFacing { message }
-            | Self::Network { message } => message,
+            | Self::Network { message }
+            | Self::LimitReached { message, .. } => message,
         };
         write!(f, "{}", msg)
     }
@@ -108,7 +127,16 @@ impl TauriClientError {
             | Self::Unauthorized { message }
             | Self::Validation { message }
             | Self::Conflict { message }
-            | Self::UserFacing { message } => message,
+            | Self::UserFacing { message }
+            | Self::LimitReached { message, .. } => message,
+        }
+    }
+
+    /// The server's upgrade page for a limit refusal, if it offered one.
+    pub fn upgrade_url(&self) -> Option<&str> {
+        match self {
+            Self::LimitReached { upgrade_url, .. } => upgrade_url.as_deref(),
+            _ => None,
         }
     }
 
@@ -635,8 +663,45 @@ mod tauri_client_error_tests {
             message: "m".to_string(),
             user_facing,
             network,
+            limit: None,
+            upgrade_url: None,
         })
         .expect("known code")
+    }
+
+    /// `limit_reached` keeps the server's message (shown as-is), the limit kind
+    /// and the upgrade URL, so the UI can offer the server's page and nothing else.
+    #[test]
+    fn limit_reached_parses_with_message_and_url() {
+        let e = TauriClientError::try_from(RawTauriError {
+            code: "limit_reached".to_string(),
+            message: "Your plan includes up to 1 computer.".to_string(),
+            user_facing: false,
+            network: false,
+            limit: Some(api_types::capabilities::LimitKind::MaxDevices),
+            upgrade_url: Some("https://example.com/up".to_string()),
+        })
+        .expect("known code");
+        assert!(matches!(
+            e,
+            TauriClientError::LimitReached {
+                limit: Some(api_types::capabilities::LimitKind::MaxDevices),
+                ..
+            }
+        ));
+        assert_eq!(e.user_message(), "Your plan includes up to 1 computer.");
+        assert_eq!(e.upgrade_url(), Some("https://example.com/up"));
+    }
+
+    /// Without `limit`/`upgrade_url` keys (self-hosted) it still parses, and
+    /// no upgrade link is offered.
+    #[test]
+    fn limit_reached_without_url_offers_no_link() {
+        let e = parse("limit_reached", "Not included in your plan.").expect("parses");
+        assert_eq!(e.user_message(), "Not included in your plan.");
+        assert_eq!(e.upgrade_url(), None);
+        // Other variants never carry an upgrade link.
+        assert_eq!(parse("conflict", "x").expect("parses").upgrade_url(), None);
     }
 
     /// `internal` + `user_facing` is a curated message and is shown as-is.

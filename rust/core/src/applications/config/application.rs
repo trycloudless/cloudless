@@ -7,6 +7,7 @@ use api_types::{
         UpdateCleanupTypeRequest, UpdateCleanupTypeResponse, UpdateExclusionConfigRequest,
         UpdateExclusionConfigResponse,
     },
+    capabilities::Capabilities,
     local_device::{
         CreateLocalDeviceRequest, CreateLocalDeviceResponse, DeviceSummary,
         GetLocalDeviceByPhysicalIdRequest, GetLocalDeviceByPhysicalIdResponse,
@@ -19,7 +20,6 @@ use api_types::{
         ReauthRemoteStorageRequest, ReauthRemoteStorageResponse, RemoteStorageConfig,
         S3Credentials,
     },
-    subscription::TierLimits,
 };
 
 use tracing::{debug, info};
@@ -243,12 +243,12 @@ pub use api_types::local_device::DeviceStep;
 /// * `this_machine`: the device row for this machine's `machine_uid`, if any.
 /// * `devices`: every device on the account (`list_all`, which includes retired
 ///   ones; they are filtered out here and never offered for replacement).
-/// * `limits`: the effective plan limits (`max_devices: None` = unlimited, e.g.
-///   self-hosted).
+/// * `capabilities`: what the account may do, from the server
+///   (`max_devices: None` = unlimited, e.g. self-hosted).
 pub fn decide_device_step(
     this_machine: Option<GetLocalDeviceByPhysicalIdResponse>,
     devices: &[DeviceSummary],
-    limits: &TierLimits,
+    capabilities: &Capabilities,
 ) -> DeviceStep {
     if let Some(device) = this_machine {
         if device.retired_at.is_none() {
@@ -272,12 +272,9 @@ pub fn decide_device_step(
     if replaceable.is_empty() {
         return DeviceStep::RegisterNew;
     }
-    // usize -> u64 never truncates on supported targets; saturate just in case.
-    let active = u64::try_from(replaceable.len()).unwrap_or(u64::MAX);
-    let full = limits
-        .max_devices
-        .is_some_and(|max| active >= u64::from(max));
-    if full {
+    // Saturate: more than u32::MAX devices can't fit any cap anyway.
+    let active = u32::try_from(replaceable.len()).unwrap_or(u32::MAX);
+    if !capabilities.allows_another_device(active) {
         DeviceStep::MustReplace { replaceable }
     } else {
         DeviceStep::ChooseNewOrReplace { replaceable }
@@ -1093,13 +1090,11 @@ mod tests {
         }
     }
 
-    /// Plan limits with the given device cap (`None` = unlimited).
-    fn limits(max_devices: Option<u32>) -> TierLimits {
-        TierLimits {
+    /// Capabilities with the given device cap (`None` = unlimited).
+    fn limits(max_devices: Option<u32>) -> Capabilities {
+        Capabilities {
             max_devices,
-            max_backup_configs: None,
-            auto_backup_enabled: false,
-            metadata_retention_days: None,
+            ..Capabilities::unlimited()
         }
     }
 

@@ -37,23 +37,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/sitemap.xml", get(pages::seo::sitemap_handler))
         .route("/admin", get(pages::admin_page::admin_handler))
         .route("/", get(pages::home_page::home_handler))
-        .route("/pricing", get(pages::pricing_page::pricing_handler))
         .route("/download", get(pages::download_page::download_handler))
         .route(
             "/api/download",
             get(pages::download_page::download_redirect_handler),
-        )
-        .route(
-            "/checkout",
-            get(pages::billing_page::checkout_initiate_handler),
-        )
-        .route(
-            "/billing/return/{checkout_id}",
-            get(pages::billing_page::billing_return_handler),
-        )
-        .route(
-            "/billing/cancel",
-            get(pages::billing_page::billing_cancel_handler),
         )
         .route("/blog", get(pages::blog_list_page::blog_list_handler))
         .route(

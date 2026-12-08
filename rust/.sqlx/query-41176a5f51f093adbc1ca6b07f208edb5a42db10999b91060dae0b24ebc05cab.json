@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                SELECT COUNT(*) AS \"count!\"\n                FROM backup_config bc\n                JOIN local_devices ld ON ld.id = bc.local_device_id AND ld.user_id = bc.user_id\n                WHERE bc.user_id = $1 AND ld.retired_at IS NULL\n                ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "41176a5f51f093adbc1ca6b07f208edb5a42db10999b91060dae0b24ebc05cab"
+}

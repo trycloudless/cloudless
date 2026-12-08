@@ -4,17 +4,13 @@ use api_types::gc::{
 };
 use api_types::policy::{
     AcceptPolicyRequest, AcceptPolicyResponse, CreatePolicyRequest, CreatePolicyResponse,
-    CreatePolicyVersionRequest, CreatePolicyVersionResponse, GetCheckoutPolicyResponse,
-    GetPendingPoliciesResponse, ListPoliciesResponse, ListPolicyVersionsResponse, PolicyResponse,
-    PolicyType, PolicyVersionResponse, PublicPolicyResponse, PublishPolicyVersionRequest,
-    SkipPolicyRequest, SkipPolicyResponse, UpdatePolicyRequest, UpdatePolicyVersionRequest,
+    CreatePolicyVersionRequest, CreatePolicyVersionResponse, GetPendingPoliciesResponse,
+    ListPoliciesResponse, ListPolicyVersionsResponse, PolicyResponse, PolicyType,
+    PolicyVersionResponse, PublicPolicyResponse, PublishPolicyVersionRequest, SkipPolicyRequest,
+    SkipPolicyResponse, UpdatePolicyRequest, UpdatePolicyVersionRequest,
 };
 use api_types::security_event::{
     ListSecurityEventsResponse, StoreSecurityEventRequest, StoreSecurityEventResponse,
-};
-use api_types::subscription::{
-    Subscription, SubscriptionHistoryEntry, SubscriptionStatus, SubscriptionTier, TierChangeReason,
-    TierLimits,
 };
 use api_types::{
     backup_config::{
@@ -211,13 +207,18 @@ pub trait RemoteStorageRepo {
 
 #[async_trait]
 pub trait BackupConfigRepo {
-    /// Creates a backup config. `Conflict` (`RETIRED_DEVICE_MESSAGE`) if the device
-    /// was replaced by another computer.
+    /// Creates a backup config, unless the user already has `max_backup_configs`
+    /// configs on active devices (`None` = no limit). `Conflict`
+    /// (`RETIRED_DEVICE_MESSAGE`) if the device was replaced by another computer.
+    ///
+    /// The count and the insert run in one transaction under a per-user advisory
+    /// lock, so concurrent creates can never end up over the limit.
     async fn create(
         &self,
         user_id: Uuid,
         config: CreateBackupConfigRequest,
-    ) -> CoreResult<CreateBackupConfigResponse>;
+        max_backup_configs: Option<u32>,
+    ) -> CoreResult<CreateBackupConfigOutcome>;
     async fn get_by_id(&self, user_id: Uuid, id: Uuid) -> CoreResult<BackupConfig>;
     async fn list_config_with_storage(
         &self,
@@ -260,10 +261,15 @@ pub trait BackupConfigRepo {
         encrypted_exclusion_config: Vec<u8>,
         exclusion_config_nonce: Vec<u8>,
     ) -> CoreResult<UpdateExclusionConfigResponse>;
+}
 
-    /// Count the user's backup configs on **active** devices (folders of a replaced
-    /// computer don't count towards the plan's folder limit).
-    async fn count_for_user(&self, user_id: Uuid) -> CoreResult<u32>;
+/// Result of [`BackupConfigRepo::create`].
+#[derive(Debug)]
+pub enum CreateBackupConfigOutcome {
+    /// The config was created.
+    Created(CreateBackupConfigResponse),
+    /// The user already has `max_backup_configs` configs; nothing was written.
+    LimitReached,
 }
 
 #[async_trait]
@@ -290,13 +296,18 @@ pub trait RemoteFileVersionRepo {
         request: CreateFileVersionRequest,
     ) -> CoreResult<CreateFileVersionResponse>;
 
+    /// One page of files with their versions. `retention_cutoff` hides versions
+    /// created before it, except each file's newest version, which is always
+    /// listed (so every file stays restorable); `None` = no filter.
     async fn list_backed_up_files(
         &self,
         user_id: Uuid,
         request: ListBackedUpFilesRequest,
+        retention_cutoff: Option<DateTime<Utc>>,
     ) -> CoreResult<ListBackedUpFilesResponse>;
 
-    /// `retention_cutoff` — oldest visible version timestamp; `None` = no filter.
+    /// All versions of a config's files. `retention_cutoff` hides versions
+    /// created before it, except each file's newest version; `None` = no filter.
     async fn list_all_versions(
         &self,
         user_id: Uuid,
@@ -332,11 +343,18 @@ pub trait RemoteFileVersionRepo {
 
 #[async_trait]
 pub trait LocalDeviceRepo {
+    /// Registers a new device for `user_id`, unless that would exceed
+    /// `max_devices` active devices (`None` = no limit).
+    ///
+    /// The count and the insert happen in one transaction that holds the same
+    /// per-user advisory lock as [`LocalDeviceRepo::replace`], so concurrent
+    /// registrations can never end up over the limit.
     async fn create(
         &self,
         user_id: Uuid,
         local_device: CreateLocalDeviceRequest,
-    ) -> CoreResult<CreateLocalDeviceResponse>;
+        max_devices: Option<u32>,
+    ) -> CoreResult<CreateDeviceOutcome>;
 
     async fn get_by_physical_id(
         &self,
@@ -353,10 +371,6 @@ pub trait LocalDeviceRepo {
     /// Lists every device of the user, retired ones included (so folders of a replaced
     /// computer can still be labelled), with each device's latest completed backup.
     async fn list_all(&self, user_id: Uuid) -> CoreResult<ListAllDevicesResponse>;
-
-    /// Count the user's **active** devices (retired devices don't count towards the
-    /// plan's device limit).
-    async fn count_for_user(&self, user_id: Uuid) -> CoreResult<u32>;
 
     /// Replaces `request.replaced_device_id` with a device for this machine, in one
     /// transaction (serialised per user): retires the old device, pauses its folders,
@@ -391,6 +405,15 @@ pub trait LocalDeviceRepo {
         platform: &str,
         display_name: Option<&str>,
     ) -> CoreResult<Option<GetLocalDeviceByPhysicalIdResponse>>;
+}
+
+/// Result of [`LocalDeviceRepo::create`].
+#[derive(Debug)]
+pub enum CreateDeviceOutcome {
+    /// The device was registered.
+    Created(CreateLocalDeviceResponse),
+    /// The user already has `max_devices` active devices; nothing was written.
+    LimitReached,
 }
 
 /// Result of [`LocalDeviceRepo::replace`]. Business refusals that need a
@@ -538,9 +561,6 @@ pub trait PolicyRepo {
         &self,
         policy_type: PolicyType,
     ) -> CoreResult<Option<PublicPolicyResponse>>;
-
-    /// Returns the pending Refund & Cancellation policy for the user, or None if already accepted.
-    async fn get_checkout_policy(&self, user_id: Uuid) -> CoreResult<GetCheckoutPolicyResponse>;
 }
 
 #[async_trait]
@@ -691,213 +711,4 @@ pub trait VerificationCodeRepo {
     async fn invalidate_all(&self, user_id: Uuid) -> CoreResult<()>;
 }
 
-// ---------------------------------------------------------------------------
-// Internal structs for provider-specific subscription fields
-// ---------------------------------------------------------------------------
-
-/// Provider-specific fields on a subscription row. Not exposed to clients.
-pub struct SubscriptionProviderFields {
-    pub subscription_id: Uuid,
-    pub provider: String,
-    pub provider_subscription_id: Option<String>,
-    pub provider_customer_id: Option<String>,
-    pub provider_status: Option<String>,
-    pub provider_product_id: Option<String>,
-    pub last_webhook_at: Option<DateTime<Utc>>,
-    pub last_synced_at: Option<DateTime<Utc>>,
-}
-
-/// Parameters for recording an incoming webhook event row.
-pub struct RecordWebhookEventParams<'a> {
-    pub subscription_id: Option<Uuid>,
-    pub webhook_id: &'a str,
-    pub event_type: &'a str,
-    pub provider: &'a str,
-    pub raw_headers: serde_json::Value,
-    pub payload: serde_json::Value,
-    pub verification_status: &'a str,
-}
-
-/// Parameters for inserting a checkout session row.
-pub struct CreateCheckoutSessionRecord {
-    pub id: Uuid,
-    pub user_id: Uuid,
-    pub tier: SubscriptionTier,
-    pub provider: String,
-    pub provider_checkout_session_id: Option<String>,
-    pub provider_product_id: String,
-    pub checkout_url: String,
-    pub return_url: String,
-    pub cancel_url: String,
-    pub metadata: serde_json::Value,
-}
-
-// ---------------------------------------------------------------------------
-// SubscriptionRepo trait
-// ---------------------------------------------------------------------------
-
-#[async_trait]
-pub trait SubscriptionRepo {
-    /// Get a user's subscription, if one exists.
-    async fn get_by_user_id(&self, user_id: Uuid) -> CoreResult<Option<Subscription>>;
-
-    /// Get a subscription by its provider subscription ID.
-    async fn get_by_provider_subscription_id(
-        &self,
-        provider_subscription_id: &str,
-    ) -> CoreResult<Option<Subscription>>;
-
-    /// Create a new subscription for a user.
-    async fn create(
-        &self,
-        user_id: Uuid,
-        tier: SubscriptionTier,
-        status: SubscriptionStatus,
-    ) -> CoreResult<Subscription>;
-
-    /// Update a subscription's tier, status, period, and provider metadata.
-    async fn update_tier_and_status(
-        &self,
-        id: Uuid,
-        tier: SubscriptionTier,
-        status: SubscriptionStatus,
-        period_start: Option<DateTime<Utc>>,
-        period_end: Option<DateTime<Utc>>,
-        cancel_at_period_end: bool,
-    ) -> CoreResult<Subscription>;
-
-    /// Set or update the payment provider IDs on a subscription.
-    /// Pass `None` for `provider_subscription_id` on one-time purchases (Lifetime)
-    /// where there is no recurring subscription ID; the column is preserved via COALESCE.
-    async fn set_provider_ids(
-        &self,
-        subscription_id: Uuid,
-        provider_subscription_id: Option<&str>,
-        provider_customer_id: &str,
-    ) -> CoreResult<()>;
-
-    /// Update provider-specific metadata fields (status string, product, billing dates).
-    async fn update_provider_fields(
-        &self,
-        subscription_id: Uuid,
-        provider_status: &str,
-        provider_product_id: Option<&str>,
-        next_billing_date: Option<DateTime<Utc>>,
-        expires_at: Option<DateTime<Utc>>,
-        last_webhook_at: Option<DateTime<Utc>>,
-    ) -> CoreResult<()>;
-
-    /// Fetch provider-specific fields for a subscription. Not part of the public DTO.
-    async fn get_provider_fields(
-        &self,
-        subscription_id: Uuid,
-    ) -> CoreResult<Option<SubscriptionProviderFields>>;
-
-    /// Record a webhook event and return `false` if the webhook_id already exists
-    /// (idempotency: caller should skip processing on false).
-    async fn record_webhook_event(&self, params: RecordWebhookEventParams<'_>) -> CoreResult<bool>;
-
-    /// Mark a previously-recorded webhook event as processed (or failed).
-    async fn mark_event_processed(&self, webhook_id: &str, error: Option<&str>) -> CoreResult<()>;
-
-    /// Insert a new checkout session tracking row.
-    async fn create_checkout_session_record(
-        &self,
-        record: CreateCheckoutSessionRecord,
-    ) -> CoreResult<()>;
-
-    /// Mark a checkout session as completed.
-    async fn complete_checkout_session(&self, provider_checkout_session_id: &str)
-    -> CoreResult<()>;
-
-    /// Mark a checkout session as completed using the internal cloudless checkout ID.
-    /// Called from webhook handlers where `cloudless_checkout_id` is available in metadata.
-    /// No-op if the session was already completed or the ID is not found.
-    async fn complete_checkout_session_by_id(&self, checkout_id: Uuid) -> CoreResult<()>;
-
-    /// Mark a checkout session as failed using the internal cloudless checkout ID.
-    /// Called from payment.failed webhook handlers so failed purchases are
-    /// distinguishable from still-processing ones in ops/support tooling.
-    async fn fail_checkout_session_by_id(&self, checkout_id: Uuid) -> CoreResult<()>;
-
-    /// Return the status string of a checkout session ("pending", "completed", "failed").
-    /// Returns None when the checkout_id is not found.
-    async fn get_checkout_session_status(
-        &self,
-        checkout_id: Uuid,
-        user_id: Uuid,
-    ) -> CoreResult<Option<String>>;
-
-    /// Record a subscription history entry for audit trail.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one column per argument; a params struct would change the port"
-    )]
-    async fn record_history(
-        &self,
-        subscription_id: Uuid,
-        user_id: Uuid,
-        previous_tier: Option<SubscriptionTier>,
-        new_tier: SubscriptionTier,
-        previous_status: Option<SubscriptionStatus>,
-        new_status: SubscriptionStatus,
-        reason: TierChangeReason,
-        webhook_id: Option<&str>,
-        metadata: Option<serde_json::Value>,
-    ) -> CoreResult<()>;
-
-    /// Get the full subscription history for a user, ordered by most recent first.
-    async fn get_history(&self, user_id: Uuid) -> CoreResult<Vec<SubscriptionHistoryEntry>>;
-
-    /// Get the configurable limits for a subscription tier from the database.
-    async fn get_tier_limits(&self, tier: SubscriptionTier) -> CoreResult<TierLimits>;
-
-    /// Return webhook events stuck in `pending` state for longer than `min_age_secs`.
-    async fn list_pending_webhook_events(
-        &self,
-        min_age_secs: i64,
-    ) -> CoreResult<Vec<PendingWebhookEvent>>;
-
-    /// Apply a complete subscription state change atomically in one DB transaction.
-    /// Replaces the three-call sequence of update_tier_and_status + update_provider_fields
-    /// + record_history, eliminating partial-state windows on process failure.
-    async fn apply_subscription_change_atomic(
-        &self,
-        params: SubscriptionChangeParams<'_>,
-    ) -> CoreResult<()>;
-}
-
-/// All parameters needed to atomically update subscription tier, status, provider
-/// fields, and history in a single DB transaction.
-pub struct SubscriptionChangeParams<'a> {
-    pub subscription_id: Uuid,
-    pub user_id: Uuid,
-    pub new_tier: SubscriptionTier,
-    pub new_status: SubscriptionStatus,
-    pub period_start: Option<DateTime<Utc>>,
-    pub period_end: Option<DateTime<Utc>>,
-    pub cancel_at_period_end: bool,
-    pub provider_status: &'a str,
-    pub provider_product_id: Option<&'a str>,
-    pub next_billing_date: Option<DateTime<Utc>>,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub previous_tier: Option<SubscriptionTier>,
-    pub previous_status: Option<SubscriptionStatus>,
-    pub reason: TierChangeReason,
-    pub webhook_id: Option<&'a str>,
-    pub metadata: Option<serde_json::Value>,
-    /// Set for webhook-triggered changes; preserved via COALESCE when None.
-    pub last_webhook_at: Option<DateTime<Utc>>,
-    /// Set for reconciliation-triggered changes; preserved via COALESCE when None.
-    pub last_synced_at: Option<DateTime<Utc>>,
-}
-
-/// A webhook event row that was persisted but not yet fully processed.
-pub struct PendingWebhookEvent {
-    pub webhook_id: String,
-    pub event_type: String,
-    pub payload: serde_json::Value,
-}
-
-pub mod payment_provider;
-pub mod payment_webhook;
+pub mod capabilities;

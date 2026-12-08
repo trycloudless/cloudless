@@ -1,3 +1,4 @@
+use crate::core::ports::capabilities::CapabilityProvider;
 use crate::{
     app_env::AppEnv,
     core::{
@@ -19,18 +20,18 @@ use cloudless_core::model::file::ObjectKey;
 use cloudless_core::ports::storage::StoragePort;
 
 /// Protected route: requires JWT auth.
-pub fn protected_router() -> Router<AppEnv> {
-    Router::new().route("/upload", post(upload_handler))
+pub fn protected_router<C: CapabilityProvider>() -> Router<AppEnv<C>> {
+    Router::new().route("/upload", post(upload_handler::<C>))
 }
 
 /// Public route: serves uploaded media files.
-pub fn public_router() -> Router<AppEnv> {
-    Router::new().route("/{filename}", get(serve_media_handler))
+pub fn public_router<C: CapabilityProvider>() -> Router<AppEnv<C>> {
+    Router::new().route("/{filename}", get(serve_media_handler::<C>))
 }
 
 /// Accepts a multipart file upload, stores it in S3, and returns the URL.
-async fn upload_handler(
-    State(env): State<AppEnv>,
+async fn upload_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Extension(_ctx): Extension<AuthContext>,
     mut multipart: Multipart,
 ) -> WebAppResult<Json<UploadMediaResponse>> {
@@ -60,8 +61,8 @@ async fn upload_handler(
 }
 
 /// Fetches a media file from S3 and returns it with appropriate headers.
-async fn serve_media_handler(
-    State(env): State<AppEnv>,
+async fn serve_media_handler<C: CapabilityProvider>(
+    State(env): State<AppEnv<C>>,
     Path(filename): Path<String>,
 ) -> Result<Response<Body>, impl IntoResponse> {
     // Validate filename format to prevent path traversal

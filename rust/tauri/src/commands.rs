@@ -14,6 +14,7 @@ use api_types::{
         GetResumableBackupJobRequest, GetResumableBackupJobResponse, ListBackupJobsRequest,
         ListBackupJobsResponse,
     },
+    capabilities::{Capabilities, CapabilitiesResponse, LimitKind},
     dashboard::GetDashboardStatsResponse,
     email_verification::{
         ResendVerificationRequest, ResendVerificationResponse, VerifyEmailRequest,
@@ -27,8 +28,8 @@ use api_types::{
         ReplaceLocalDeviceRequest, ReplaceLocalDeviceResponse, RETIRED_DEVICE_MESSAGE,
     },
     policy::{
-        AcceptPolicyRequest, AcceptPolicyResponse, GetCheckoutPolicyResponse,
-        GetPendingPoliciesResponse, SkipPolicyRequest, SkipPolicyResponse,
+        AcceptPolicyRequest, AcceptPolicyResponse, GetPendingPoliciesResponse, SkipPolicyRequest,
+        SkipPolicyResponse,
     },
     remote_file_version::{
         ListBackedUpFilesResponse, ListBinVersionsResponse, MoveAllVersionsToBinRequest,
@@ -46,7 +47,6 @@ use api_types::{
         DecryptedRestoreJobDetailResponse, GetLatestRestoreJobResponse, GetRestoreJobDetailRequest,
         InterruptedRestoreSummary, ListRestoreJobsRequest, ListRestoreJobsResponse,
     },
-    subscription::SubscriptionResponse,
     user::{UserCreateRequest, UserCreateResponse},
 };
 use cloudless_core::{
@@ -292,11 +292,11 @@ pub(crate) async fn close_stale_backup_jobs(state: &AppState, device_id: uuid::U
 }
 
 /// Whether the auto-backup scheduler may be started right now, before asking the
-/// server about the subscription.
+/// server about the account's capabilities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SchedulerStartGate {
-    /// Everything local is in place: go on to the subscription check.
-    CheckSubscription,
+    /// Everything local is in place: go on to the capabilities check.
+    CheckCapabilities,
     /// Auto-backup is not turned on in this app's settings.
     AutoBackupOff,
     /// The encryption key is not unlocked (locked or signed out meanwhile).
@@ -326,7 +326,7 @@ pub(crate) fn scheduler_start_gate(
     } else if restore_only {
         SchedulerStartGate::RestoreOnly
     } else {
-        SchedulerStartGate::CheckSubscription
+        SchedulerStartGate::CheckCapabilities
     }
 }
 
@@ -334,13 +334,13 @@ pub(crate) fn scheduler_start_gate(
 /// device step, registering this device, replacing a computer, mobile resolution).
 ///
 /// Starts only if auto-backup is locally enabled, the session is unlocked, the device
-/// is known and active, and the subscription allows auto-backup. A user who enabled
-/// auto-backup while paid and then downgraded must not silently keep the scheduler
-/// running, so a definite "not allowed" turns the saved setting off; a failed check
+/// is known and active, and the account's capabilities allow scheduled backups. A
+/// user whose capabilities no longer include scheduled backups must not silently keep
+/// the scheduler running, so a definite "not allowed" turns the saved setting off; a failed check
 /// keeps the setting but does not start. Never fails the calling command: problems
 /// are logged, the device step itself already succeeded.
 pub(crate) async fn auto_start_scheduler_if_enabled(state: &AppState, app_handle: &AppHandle) {
-    use cloudless_core::ports::api::subscription_api_port::SubscriptionApiPort;
+    use cloudless_core::ports::api::capabilities_api_port::CapabilitiesApiPort;
 
     let Some(settings) = load_auto_backup_settings(app_handle) else {
         return;
@@ -355,33 +355,52 @@ pub(crate) async fn auto_start_scheduler_if_enabled(state: &AppState, app_handle
         device_resolved,
         restore_only,
     );
-    let (SchedulerStartGate::CheckSubscription, Some(dek)) = (gate, dek) else {
+    let (SchedulerStartGate::CheckCapabilities, Some(dek)) = (gate, dek) else {
         tracing::debug!(?gate, "Auto-backup scheduler not started");
         return;
     };
 
-    let allowed = state
+    let caps = state
         .env
-        .subscription_api()
-        .get_subscription()
+        .capabilities_api()
+        .get_capabilities()
         .await
-        .map(|s| s.limits.auto_backup_enabled);
-    if let Err(e) = &allowed {
+        .map(|c| c.capabilities);
+    if let Err(e) = &caps {
         tracing::warn!(
-            "Could not check subscription after device resolution; keeping auto-backup setting: {}",
+            "Could not check capabilities after device resolution; keeping auto-backup setting: {}",
             e
         );
     }
+    let allowed = caps.as_ref().map(|c| c.scheduled_backups).map_err(|_| ());
 
-    match auto_backup_decision(allowed.map_err(|_| ())) {
+    match auto_backup_decision(allowed) {
         AutoBackupDecision::Start => {
+            // `Start` only follows a successful capabilities check.
+            let settings = match &caps {
+                Ok(c) => {
+                    let adjusted = settings_within_capabilities(&settings, c);
+                    if adjusted.interval_minutes != settings.interval_minutes {
+                        tracing::info!(
+                            saved = settings.interval_minutes,
+                            adjusted = adjusted.interval_minutes,
+                            "Saved schedule is shorter than the account allows; running at the minimum interval"
+                        );
+                        if let Err(e) = save_auto_backup_settings(app_handle, &adjusted) {
+                            tracing::warn!("Failed to save adjusted auto-backup interval: {}", e);
+                        }
+                    }
+                    adjusted
+                }
+                Err(_) => settings,
+            };
             if let Err(e) = start_scheduler_internal(state, app_handle, dek, &settings).await {
                 tracing::warn!("Failed to auto-start backup scheduler: {}", e);
             }
         }
         AutoBackupDecision::Disable => {
             tracing::info!(
-                "Auto-backup not permitted by subscription tier — disabling saved setting"
+                "Scheduled backups not included in the account's capabilities; disabling saved setting"
             );
             let disabled = AutoBackupSettings {
                 enabled: false,
@@ -398,16 +417,16 @@ pub(crate) async fn auto_start_scheduler_if_enabled(state: &AppState, app_handle
 /// What to do with a locally enabled auto-backup setting after unlock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AutoBackupDecision {
-    /// The subscription allows auto-backup: start the scheduler.
+    /// The capabilities allow scheduled backups: start the scheduler.
     Start,
-    /// The subscription definitely does not allow it: turn the saved setting off.
+    /// The capabilities definitely do not allow it: turn the saved setting off.
     Disable,
-    /// The subscription could not be checked (offline, server error): keep the saved
+    /// The capabilities could not be checked (offline, server error): keep the saved
     /// setting as it is, but do not start the scheduler this time.
     KeepWithoutStarting,
 }
 
-/// Decide what to do with an enabled auto-backup setting given the subscription check.
+/// Decide what to do with an enabled auto-backup setting given the capabilities check.
 ///
 /// Before this existed a failed check was treated as "not allowed" and silently turned
 /// the user's setting off, so one offline unlock lost their choice. Only a definite
@@ -755,8 +774,7 @@ pub(crate) fn ensure_can_back_up(restore_only: &std::sync::atomic::AtomicBool) -
 /// carry on, register it, ask "new computer or replaces X", require a replace at the
 /// device limit, or restore-only for a replaced machine.
 ///
-/// Only uses endpoints a v0.2.1 server already has (device lookup, list-all,
-/// subscription), so a new app keeps working there. A known, active machine needs
+/// Uses the device lookup, list-all and capabilities endpoints. A known, active machine needs
 /// just the lookup, so existing users see no change. A lookup that fails for any
 /// reason other than "not found" is an error, never "unknown machine": that would
 /// offer to register a machine that is already registered.
@@ -770,7 +788,7 @@ pub async fn resolve_desktop_device(
     app_handle: AppHandle,
 ) -> TauriResult<DeviceStep> {
     use cloudless_core::model::app_error::AppError;
-    use cloudless_core::ports::api::subscription_api_port::SubscriptionApiPort;
+    use cloudless_core::ports::api::capabilities_api_port::CapabilitiesApiPort;
 
     let physical_device_id = desktop_physical_device_id()?;
     let this_machine = match cloudless_core::applications::config::application::get_local_device(
@@ -792,16 +810,16 @@ pub async fn resolve_desktop_device(
                 cloudless_core::applications::config::application::list_all_devices(&*state.env)
                     .await?
                     .devices;
-            let limits = state
+            let capabilities = state
                 .env
-                .subscription_api()
-                .get_subscription()
+                .capabilities_api()
+                .get_capabilities()
                 .await?
-                .limits;
+                .capabilities;
             cloudless_core::applications::config::application::decide_device_step(
                 this_machine,
                 &devices,
-                &limits,
+                &capabilities,
             )
         }
     };
@@ -2064,12 +2082,61 @@ pub async fn get_dashboard_stats(
     )
 }
 
-// ── Subscription ───────────────────────────────────────────────────
+// ── Capabilities ───────────────────────────────────────────────────
 
+/// What the signed-in account may do, plus optional plan display data (label,
+/// upgrade and manage URLs). The UI gates features on `capabilities` and never
+/// names a plan or price itself: any plan wording comes from the server.
 #[tauri::command]
-pub async fn get_subscription(state: State<'_, AppState>) -> TauriResult<SubscriptionResponse> {
-    use cloudless_core::ports::api::subscription_api_port::SubscriptionApiPort;
-    Ok(state.env.subscription_api().get_subscription().await?)
+pub async fn get_capabilities(state: State<'_, AppState>) -> TauriResult<CapabilitiesResponse> {
+    use cloudless_core::ports::api::capabilities_api_port::CapabilitiesApiPort;
+    Ok(state.env.capabilities_api().get_capabilities().await?)
+}
+
+/// Which server-provided plan page the UI wants to open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanPage {
+    /// `plan.upgrade_url`: where the user can get more than they have now.
+    Upgrade,
+    /// `plan.manage_url`: where the user manages an existing plan.
+    Manage,
+}
+
+/// Picks the requested plan URL from a capabilities response, accepting only
+/// absolute http(s) URLs. Pure so it can be unit-tested.
+///
+/// The URL is re-read from the server instead of taken from the UI, so the
+/// WebView can never make the app open an arbitrary link; anything that is not
+/// http(s) (e.g. `file:` or a custom scheme) is refused.
+pub(crate) fn plan_page_url(resp: &CapabilitiesResponse, page: PlanPage) -> Option<String> {
+    let plan = resp.plan.as_ref()?;
+    let url = match page {
+        PlanPage::Upgrade => plan.upgrade_url.as_deref()?,
+        PlanPage::Manage => plan.manage_url.as_deref()?,
+    };
+    let parsed = url::Url::parse(url).ok()?;
+    matches!(parsed.scheme(), "https" | "http").then(|| parsed.to_string())
+}
+
+/// Opens the server-provided upgrade or manage page in the system browser.
+/// Fails with a user-facing message when the server offered no such page
+/// (self-hosted servers normally offer none).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn open_plan_page(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    page: PlanPage,
+) -> TauriResult<()> {
+    use cloudless_core::ports::api::capabilities_api_port::CapabilitiesApiPort;
+    use tauri_plugin_opener::OpenerExt;
+    let resp = state.env.capabilities_api().get_capabilities().await?;
+    let url = plan_page_url(&resp, page)
+        .ok_or_else(|| TauriError::user_facing("This server doesn't offer a plan page."))?;
+    app.opener()
+        .open_url(&url, None::<&str>)
+        .map_err(|e| TauriError::from(format!("Cannot open plan page: {}", e)))?;
+    Ok(())
 }
 
 // ── Restore (uses cached DEK) ──────────────────────────────────────
@@ -2445,47 +2512,6 @@ pub async fn open_restored_file(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn open_billing_portal(state: State<'_, AppState>, app: AppHandle) -> TauriResult<()> {
-    use cloudless_core::ports::api::subscription_api_port::SubscriptionApiPort;
-    use tauri_plugin_opener::OpenerExt;
-    let portal_url = state.env.subscription_api().create_portal_session().await?;
-    app.opener()
-        .open_url(&portal_url, None::<&str>)
-        .map_err(|e| TauriError::from(format!("Cannot open billing portal: {}", e)))?;
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn open_checkout(
-    state: State<'_, AppState>,
-    app: AppHandle,
-    tier: api_types::subscription::SubscriptionTier,
-) -> TauriResult<String> {
-    use cloudless_core::ports::api::subscription_api_port::SubscriptionApiPort;
-    use tauri_plugin_opener::OpenerExt;
-    let (checkout_url, checkout_id) = state
-        .env
-        .subscription_api()
-        .create_checkout_session(tier)
-        .await?;
-    app.opener()
-        .open_url(&checkout_url, None::<&str>)
-        .map_err(|e| TauriError::from(format!("Cannot open checkout: {}", e)))?;
-    Ok(checkout_id.to_string())
-}
-
-#[tauri::command(rename_all = "snake_case")]
-pub async fn get_checkout_status(
-    state: State<'_, AppState>,
-    checkout_id: String,
-) -> TauriResult<String> {
-    use cloudless_core::ports::api::subscription_api_port::SubscriptionApiPort;
-    let id = uuid::Uuid::parse_str(&checkout_id)
-        .map_err(|e| TauriError::from(format!("Invalid checkout ID: {}", e)))?;
-    Ok(state.env.subscription_api().get_checkout_status(id).await?)
-}
-
 // ── Auto-backup scheduler ─────────────────────────────────────────
 
 const AUTO_BACKUP_STORE: &str = "auto-backup.json";
@@ -2711,18 +2737,60 @@ pub async fn sign_out(state: State<'_, AppState>) -> TauriResult<()> {
     Ok(())
 }
 
+/// The refusal shown when scheduled backups are not in the account's
+/// capabilities: a plan-free sentence plus the server's upgrade URL, if any.
+pub(crate) fn scheduled_backups_not_included(resp: &CapabilitiesResponse) -> TauriError {
+    TauriError::LimitReached {
+        limit: LimitKind::ScheduledBackups,
+        message: LimitKind::ScheduledBackups.default_message(None),
+        upgrade_url: resp.upgrade_url().map(str::to_string),
+    }
+}
+
+/// The refusal for a schedule shorter than the account's minimum interval, or
+/// `None` when `interval_minutes` is allowed. Plan-free wording plus the
+/// server's upgrade URL, if any.
+pub(crate) fn schedule_interval_refusal(
+    resp: &CapabilitiesResponse,
+    interval_minutes: u64,
+) -> Option<TauriError> {
+    let caps = &resp.capabilities;
+    if caps.allows_schedule_interval_minutes(interval_minutes) {
+        return None;
+    }
+    Some(TauriError::LimitReached {
+        limit: LimitKind::ScheduleInterval,
+        message: LimitKind::ScheduleInterval.default_message(caps.min_schedule_interval_secs),
+        upgrade_url: resp.upgrade_url().map(str::to_string),
+    })
+}
+
+/// The saved settings adjusted to the account's capabilities: a schedule
+/// shorter than the minimum interval is raised to the minimum, so a schedule
+/// saved before the limit applied keeps running, just less often.
+pub(crate) fn settings_within_capabilities(
+    settings: &AutoBackupSettings,
+    caps: &Capabilities,
+) -> AutoBackupSettings {
+    AutoBackupSettings {
+        enabled: settings.enabled,
+        interval_minutes: caps.clamp_schedule_interval_minutes(settings.interval_minutes),
+    }
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn enable_auto_backup(
     state: State<'_, AppState>,
     app_handle: AppHandle,
     interval_minutes: u64,
 ) -> TauriResult<()> {
-    use cloudless_core::ports::api::subscription_api_port::SubscriptionApiPort;
-    let sub = state.env.subscription_api().get_subscription().await?;
-    if !sub.limits.auto_backup_enabled {
-        return Err(TauriError::from(
-            "Scheduled backups require a paid subscription. Upgrade to Starter or higher.",
-        ));
+    use cloudless_core::ports::api::capabilities_api_port::CapabilitiesApiPort;
+    let resp = state.env.capabilities_api().get_capabilities().await?;
+    if !resp.capabilities.scheduled_backups {
+        return Err(scheduled_backups_not_included(&resp));
+    }
+    if let Some(refusal) = schedule_interval_refusal(&resp, interval_minutes) {
+        return Err(refusal);
     }
 
     let dek = state
@@ -2768,14 +2836,6 @@ pub async fn get_auto_backup_settings(app_handle: AppHandle) -> TauriResult<Auto
 }
 
 // ── Policy acceptance ─────────────────────────────────────────────
-
-#[tauri::command]
-pub async fn get_checkout_policy(
-    state: State<'_, AppState>,
-) -> TauriResult<GetCheckoutPolicyResponse> {
-    let response = state.env.policy_api().get_checkout_policy().await?;
-    Ok(response)
-}
 
 #[tauri::command]
 pub async fn get_pending_policies(
@@ -3538,16 +3598,142 @@ pub async fn is_start_at_login_enabled(app_handle: AppHandle) -> TauriResult<boo
 mod tests {
     use super::*;
 
-    /// Subscription says auto-backup is allowed: start the scheduler.
+    /// A capabilities response with the given plan URLs (no label).
+    fn caps_with_plan(upgrade: Option<&str>, manage: Option<&str>) -> CapabilitiesResponse {
+        CapabilitiesResponse {
+            capabilities: Capabilities::unlimited(),
+            plan: Some(api_types::capabilities::PlanDisplay {
+                label: None,
+                upgrade_url: upgrade.map(str::to_string),
+                manage_url: manage.map(str::to_string),
+            }),
+        }
+    }
+
+    /// The plan page URL comes from the server response, and only http(s) is
+    /// ever opened: a `file:` or custom-scheme URL is refused.
     #[test]
-    fn auto_backup_starts_when_subscription_allows_it() {
+    fn plan_page_url_accepts_only_http_urls_from_the_server() {
+        let resp = caps_with_plan(Some("https://example.com/up"), Some("file:///etc/passwd"));
+        assert_eq!(
+            plan_page_url(&resp, PlanPage::Upgrade).as_deref(),
+            Some("https://example.com/up")
+        );
+        assert_eq!(plan_page_url(&resp, PlanPage::Manage), None);
+
+        let resp = caps_with_plan(Some("javascript:alert(1)"), Some("not a url"));
+        assert_eq!(plan_page_url(&resp, PlanPage::Upgrade), None);
+        assert_eq!(plan_page_url(&resp, PlanPage::Manage), None);
+    }
+
+    /// Self-hosted servers send no plan at all: there is nothing to open.
+    #[test]
+    fn plan_page_url_is_none_without_plan() {
+        let resp = CapabilitiesResponse {
+            capabilities: api_types::capabilities::Capabilities::unlimited(),
+            plan: None,
+        };
+        assert_eq!(plan_page_url(&resp, PlanPage::Upgrade), None);
+        assert_eq!(plan_page_url(&resp, PlanPage::Manage), None);
+    }
+
+    /// A response whose capabilities only set a minimum schedule interval.
+    fn caps_with_min_interval(secs: Option<u32>) -> CapabilitiesResponse {
+        CapabilitiesResponse {
+            capabilities: Capabilities {
+                min_schedule_interval_secs: secs,
+                ..Capabilities::unlimited()
+            },
+            plan: None,
+        }
+    }
+
+    /// With a daily minimum, an hourly schedule is refused with the
+    /// schedule_interval limit and plan-free wording; daily is accepted.
+    #[test]
+    fn schedule_interval_refusal_enforces_minimum() {
+        let resp = caps_with_min_interval(Some(24 * 3600));
+        match schedule_interval_refusal(&resp, 60) {
+            Some(TauriError::LimitReached {
+                limit,
+                message,
+                upgrade_url,
+            }) => {
+                assert_eq!(limit, LimitKind::ScheduleInterval);
+                assert_eq!(
+                    message,
+                    "Your plan runs scheduled backups at most every day."
+                );
+                // Self-hosted style response: no upgrade page to offer.
+                assert_eq!(upgrade_url, None);
+            }
+            other => panic!("expected LimitReached, got {other:?}"),
+        }
+        assert!(schedule_interval_refusal(&resp, 24 * 60).is_none());
+    }
+
+    /// Without a minimum (self-hosted default) every interval is accepted.
+    #[test]
+    fn schedule_interval_refusal_allows_any_interval_without_minimum() {
+        assert!(schedule_interval_refusal(&caps_with_min_interval(None), 15).is_none());
+    }
+
+    /// A saved schedule shorter than the minimum is raised to it at scheduler
+    /// start; a long enough one, and the enabled flag, are left alone.
+    #[test]
+    fn settings_within_capabilities_raises_short_interval() {
+        let caps = caps_with_min_interval(Some(7 * 24 * 3600)).capabilities;
+        let saved = AutoBackupSettings {
+            enabled: true,
+            interval_minutes: 15,
+        };
+        let adjusted = settings_within_capabilities(&saved, &caps);
+        assert!(adjusted.enabled);
+        assert_eq!(adjusted.interval_minutes, 7 * 24 * 60);
+
+        let long = AutoBackupSettings {
+            enabled: true,
+            interval_minutes: 14 * 24 * 60,
+        };
+        assert_eq!(
+            settings_within_capabilities(&long, &caps).interval_minutes,
+            14 * 24 * 60
+        );
+    }
+
+    /// Enabling auto-backup without the capability is a LimitReached refusal
+    /// with plan-free wording and the server's upgrade URL (if any).
+    #[test]
+    fn scheduled_backups_refusal_is_plan_free_and_carries_server_url() {
+        let err =
+            scheduled_backups_not_included(&caps_with_plan(Some("https://example.com/up"), None));
+        match err {
+            TauriError::LimitReached {
+                limit,
+                message,
+                upgrade_url,
+            } => {
+                assert_eq!(limit, LimitKind::ScheduledBackups);
+                assert_eq!(upgrade_url.as_deref(), Some("https://example.com/up"));
+                let lower = message.to_lowercase();
+                for word in ["$", "€", "£", "price"] {
+                    assert!(!lower.contains(word), "{message} mentions {word}");
+                }
+            }
+            other => panic!("expected LimitReached, got {other:?}"),
+        }
+    }
+
+    /// Capabilities include scheduled backups: start the scheduler.
+    #[test]
+    fn auto_backup_starts_when_capabilities_allow_it() {
         assert_eq!(auto_backup_decision(Ok(true)), AutoBackupDecision::Start);
     }
 
-    /// Subscription definitely forbids auto-backup (e.g. after a downgrade): the saved
+    /// Capabilities definitely exclude scheduled backups (e.g. after a plan change): the saved
     /// setting is turned off so the scheduler does not keep running.
     #[test]
-    fn auto_backup_disabled_when_subscription_forbids_it() {
+    fn auto_backup_disabled_when_capabilities_forbid_it() {
         assert_eq!(auto_backup_decision(Ok(false)), AutoBackupDecision::Disable);
     }
 
@@ -3569,12 +3755,12 @@ mod tests {
     // run could slip in before restore-only mode was known. The start now happens
     // after device resolution and goes through `scheduler_start_gate`.
 
-    /// Normal device after unlock + device step: go on to the subscription check.
+    /// Normal device after unlock + device step: go on to the capabilities check.
     #[test]
     fn scheduler_gate_passes_for_unlocked_resolved_active_device() {
         assert_eq!(
             scheduler_start_gate(true, true, true, false),
-            SchedulerStartGate::CheckSubscription
+            SchedulerStartGate::CheckCapabilities
         );
     }
 
@@ -3607,7 +3793,7 @@ mod tests {
     }
 
     /// Auto-backup turned off in settings wins over everything else, so the
-    /// subscription is not even checked.
+    /// capabilities are not even checked.
     #[test]
     fn scheduler_gate_refuses_when_auto_backup_off() {
         for unlocked in [false, true] {
@@ -3631,7 +3817,7 @@ mod tests {
                 for resolved in [false, true] {
                     for restore_only in [false, true] {
                         if scheduler_start_gate(enabled, unlocked, resolved, restore_only)
-                            == SchedulerStartGate::CheckSubscription
+                            == SchedulerStartGate::CheckCapabilities
                         {
                             passing += 1;
                         }
@@ -3655,7 +3841,7 @@ mod tests {
             gate_for(&DeviceStep::Proceed {
                 device: device_row(false),
             }),
-            SchedulerStartGate::CheckSubscription
+            SchedulerStartGate::CheckCapabilities
         );
         assert_eq!(
             gate_for(&DeviceStep::Retired {

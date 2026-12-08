@@ -19,7 +19,6 @@ This document defines trust boundaries, threats, and mitigations for the CloudLe
 | **API Server (control plane)** | Trusted, must be hardened | Stateless, never sees plaintext data |
 | **PostgreSQL** | Trusted, single source of truth | Stores all metadata, encrypted DEKs, audit trail |
 | **Object Storage (S3/Google Drive)** | Untrusted, eventually consistent | Stores only encrypted chunks, no metadata authority |
-| **Dodo Payments (payment provider)** | Untrusted external service | Webhook events verified via HMAC-SHA256 signature; never trust payload without verification |
 | **Network** | Untrusted | All communication over TLS, JWT-authenticated |
 
 ---
@@ -136,22 +135,13 @@ This document defines trust boundaries, threats, and mitigations for the CloudLe
 - Refresh token rotation
 - Token revocation capability
 
-### 12. Webhook payload forgery (payment provider)
-**Threat**: Attacker forges a Dodo Payments webhook to grant fraudulent subscription upgrades or trigger billing state changes.
+### 12. Account limit bypass
+**Threat**: A user gets past the limits set for their account (devices, backup folders, replace cooldown) by calling the API directly or racing requests.
 **Mitigation**:
-- Every incoming webhook verified with HMAC-SHA256 signature before processing (`verify_webhook_signature` uses constant-time comparison)
-- Stale timestamps rejected (replay window limited)
-- Webhook secret stored server-side only: never exposed to clients
-- Subscription state transitions driven by verified webhook events only; no client-controlled upgrade path
-- Server-side reconciliation endpoint (admin only) to re-sync state from payment provider if webhook is missed
-
-### 13. Subscription state fraud
-**Threat**: User bypasses payment to gain premium subscription entitlements.
-**Mitigation**:
-- Subscription state stored and enforced server-side in PostgreSQL
-- Entitlement checks performed on each protected API call
-- Subscription managed exclusively via payment-provider webhook: no user-facing endpoint grants subscription status directly
-- Admin reconcile endpoint behind `SuperAdmin` role for manual correction only
+- Limits come from the server's `CapabilityProvider`; clients never send or set them
+- Device and backup-folder caps are checked inside the same database write that would exceed them, so concurrent requests cannot go over the limit
+- A refusal is HTTP 409 `limit_reached`; nothing is written
+- Limits the server cannot see (scheduled backups, schedule interval) are app-side conveniences, not security boundaries: they cost the user nothing to bypass but grant no access to anyone else's data
 
 ---
 

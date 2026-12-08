@@ -37,12 +37,6 @@ fn DefaultHomePage() -> impl IntoView {
                     >
                         "Download for macOS"
                     </a>
-                    <a
-                        href="/pricing"
-                        class="border border-primary text-primary-light px-8 py-3 rounded-xl font-semibold text-lg hover:bg-primary-tint transition-all inline-block"
-                    >
-                        "View pricing"
-                    </a>
                 </div>
             </div>
 
@@ -123,12 +117,6 @@ fn DefaultHomePage() -> impl IntoView {
                         class="btn-gradient text-white px-8 py-3 rounded-xl font-semibold text-lg shadow-lg shadow-primary-tint hover:shadow-xl hover:-translate-y-0.5 transition-all inline-block"
                     >
                         "Download for macOS"
-                    </a>
-                    <a
-                        href="/pricing"
-                        class="border border-primary text-primary-light px-8 py-3 rounded-xl font-semibold text-lg hover:bg-primary-tint transition-all inline-block"
-                    >
-                        "View pricing"
                     </a>
                 </div>
             </div>

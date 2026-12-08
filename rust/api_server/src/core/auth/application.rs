@@ -9,14 +9,14 @@ use crate::core::{
         env::AuthEnv,
         refresh::{generate_refresh_token, hash_refresh_token},
     },
+    capabilities::{application as capabilities_app, env::CapabilityEnv},
     ports::{AuthRepo, RefreshTokenRepo},
-    subscription::{
-        application as subscription_app,
-        env::{PaymentEnv, SubscriptionEnv},
-    },
 };
 
-pub async fn login<E: AuthEnv + SubscriptionEnv + PaymentEnv>(
+/// Checks the password and issues an access/refresh token pair. The response
+/// also carries the account's capabilities so the app can gate features
+/// without a second request.
+pub async fn login<E: AuthEnv + CapabilityEnv>(
     env: &E,
     req: LoginRequest,
 ) -> CoreResult<LoginResponse> {
@@ -30,6 +30,10 @@ pub async fn login<E: AuthEnv + SubscriptionEnv + PaymentEnv>(
     Argon2::default()
         .verify_password(req.password.as_bytes(), &hash)
         .map_err(|_| CoreError::authentication("Invalid credentials"))?;
+
+    // Resolved before any token is stored: if the provider can't answer
+    // (it must fail closed), the login fails without leaving a token behind.
+    let capabilities = capabilities_app::get_capabilities(env, user.id).await?;
 
     let access_token = env.jwt_service().create_access_token(user.id)?;
     let refresh_token = generate_refresh_token()?;
@@ -45,8 +49,6 @@ pub async fn login<E: AuthEnv + SubscriptionEnv + PaymentEnv>(
         })
         .await?;
 
-    let subscription = subscription_app::get_subscription(env, user.id).await?;
-
     Ok(LoginResponse {
         access_token,
         refresh_token,
@@ -54,7 +56,7 @@ pub async fn login<E: AuthEnv + SubscriptionEnv + PaymentEnv>(
         name: user.name,
         email: user.email,
         role: user.role,
-        subscription,
+        capabilities,
         encryption_setup_required: false, // overridden by the route handler after DEK check
     })
 }

@@ -48,7 +48,14 @@ jobs:
       PORT: "9099"
       HOST: "0.0.0.0"
       API_BASE_URL: "http://localhost:9099"
-      BILLING_MODE: "enforce"
+      # Fixed limits (one computer, one folder, no scheduled backups, 7 days of
+      # history, 30-day replace cooldown) so the limit tests run against a real server.
+      LIMITS_MODE: "fixed"
+      LIMIT_MAX_DEVICES: "1"
+      LIMIT_MAX_BACKUP_CONFIGS: "1"
+      LIMIT_SCHEDULED_BACKUPS: "false"
+      LIMIT_HISTORY_DAYS: "7"
+      LIMIT_REPLACE_COOLDOWN_DAYS: "30"
       # "log" auto-verifies new users, so the test can sign up and log in.
       EMAIL_PROVIDER: "log"
       CLOUDLESS_LARGE_FILE_MIB: ${{ inputs.file_mib || '1024' }}

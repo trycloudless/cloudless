@@ -6,6 +6,7 @@ use sha2::digest::crypto_common;
 use uuid::Uuid;
 
 use crate::ports::api::ApiClientError;
+use api_types::capabilities::LimitKind;
 use api_types::error::ApiError;
 
 #[derive(thiserror::Error, Debug)]
@@ -54,6 +55,16 @@ pub enum AppError {
         message: String,
         #[source]
         source: Option<Box<dyn Error + Send + Sync>>,
+    },
+
+    /// The server refused because the account is at one of its capabilities.
+    /// `message` is ready to show (the server's wording, or a plan-free
+    /// default); `upgrade_url` is offered only when the server sent one.
+    #[error("{message}")]
+    LimitReached {
+        limit: LimitKind,
+        message: String,
+        upgrade_url: Option<String>,
     },
 
     /// The OAuth refresh token for a remote storage has expired or been revoked.
@@ -164,6 +175,13 @@ impl From<ApiClientError> for AppError {
                     message: api_error.to_string(),
                     source: None,
                 },
+                ApiError::LimitReached {
+                    limit, upgrade_url, ..
+                } => AppError::LimitReached {
+                    limit: *limit,
+                    message: api_error.to_string(),
+                    upgrade_url: upgrade_url.clone(),
+                },
                 _ => AppError::Internal {
                     message: api_error.to_string(),
                     source: None,
@@ -179,5 +197,54 @@ impl From<serde_json::Error> for AppError {
             message: format!("JSON serialization error: {}", error),
             source: Some(Box::new(error)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server `LimitReached` keeps which limit was hit and the upgrade page,
+    /// and carries the sentence to show (server wording wins over the default).
+    #[test]
+    fn api_limit_reached_maps_to_app_limit_reached() {
+        let err: AppError = ApiClientError::Api(ApiError::LimitReached {
+            limit: LimitKind::MaxDevices,
+            allowed: Some(1),
+            message: None,
+            upgrade_url: Some("https://example.com/up".into()),
+        })
+        .into();
+        match err {
+            AppError::LimitReached {
+                limit,
+                message,
+                upgrade_url,
+            } => {
+                assert_eq!(limit, LimitKind::MaxDevices);
+                assert_eq!(message, "Your plan includes up to 1 computer.");
+                assert_eq!(upgrade_url.as_deref(), Some("https://example.com/up"));
+            }
+            other => panic!("expected LimitReached, got {other:?}"),
+        }
+
+        let err: AppError = ApiClientError::Api(ApiError::LimitReached {
+            limit: LimitKind::MaxBackupConfigs,
+            allowed: Some(1),
+            message: Some("Server wording.".into()),
+            upgrade_url: None,
+        })
+        .into();
+        assert_eq!(err.to_string(), "Server wording.");
+    }
+
+    /// Plain conflicts (stale version, idempotency mismatch) stay `Conflict`.
+    #[test]
+    fn api_conflict_stays_conflict() {
+        let err: AppError = ApiClientError::Api(ApiError::Conflict {
+            message: "stale".into(),
+        })
+        .into();
+        assert!(matches!(err, AppError::Conflict { .. }));
     }
 }

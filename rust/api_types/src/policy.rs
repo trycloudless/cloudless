@@ -167,13 +167,6 @@ pub struct GetPendingPoliciesResponse {
     pub list: Vec<PendingPolicyResponse>,
 }
 
-/// The pending Refund & Cancellation policy version, or `None` if already accepted.
-/// Returned before opening checkout so the user can accept it in-app.
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct GetCheckoutPolicyResponse {
-    pub policy: Option<PendingPolicyResponse>,
-}
-
 #[derive(Debug, Deserialize, Serialize)]
 pub struct AcceptPolicyRequest {
     pub policy_version_id: Uuid,

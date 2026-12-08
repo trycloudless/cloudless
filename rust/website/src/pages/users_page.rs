@@ -1,6 +1,5 @@
 use crate::auth::{RequestEnv, extract_auth, verify_auth};
 use crate::env::WebsiteEnv;
-use api_types::subscription::{SubscriptionStatus, SubscriptionTier};
 use api_types::user::AdminUserListResponse;
 use axum::extract::Query;
 use axum::response::Html;
@@ -17,50 +16,6 @@ use crate::{components::layout::Layout, error::WebsiteError};
 #[derive(Deserialize, Default)]
 pub struct PageQuery {
     pub page: Option<u32>,
-}
-
-fn plan_badge(tier: SubscriptionTier) -> impl IntoView {
-    let (label, class) = match tier {
-        SubscriptionTier::Free => (
-            "Free",
-            "bg-surface border border-border text-text-secondary",
-        ),
-        SubscriptionTier::Starter => (
-            "Starter",
-            "bg-primary-tint text-primary border border-primary-glow",
-        ),
-        SubscriptionTier::Pro => (
-            "Pro",
-            "bg-accent-tint text-accent-light border border-accent-light",
-        ),
-        SubscriptionTier::Lifetime => (
-            "Lifetime",
-            "bg-warning-tint text-warning border border-warning",
-        ),
-    };
-    view! {
-        <span class={format!("inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium {}", class)}>
-            {label}
-        </span>
-    }
-}
-
-fn status_badge(status: SubscriptionStatus) -> impl IntoView {
-    let (label, class) = match status {
-        SubscriptionStatus::Active => ("Active", "bg-accent-tint text-accent-light"),
-        SubscriptionStatus::PastDue => ("Past Due", "bg-warning-tint text-warning"),
-        SubscriptionStatus::OnHold => ("On Hold", "bg-warning-tint text-warning"),
-        SubscriptionStatus::Canceled => ("Canceled", "bg-error-tint text-error"),
-        SubscriptionStatus::Expired => (
-            "Expired",
-            "bg-surface text-text-disabled border border-border",
-        ),
-    };
-    view! {
-        <span class={format!("inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium {}", class)}>
-            {label}
-        </span>
-    }
 }
 
 #[component]
@@ -96,8 +51,6 @@ fn UsersPage(resp: AdminUserListResponse) -> impl IntoView {
                             <th class="px-6 py-3 font-medium">"Name"</th>
                             <th class="px-6 py-3 font-medium">"Email"</th>
                             <th class="px-6 py-3 font-medium">"Joined Since"</th>
-                            <th class="px-6 py-3 font-medium">"Plan"</th>
-                            <th class="px-6 py-3 font-medium">"Status"</th>
                             <th class="px-6 py-3 font-medium text-center">"Verified"</th>
                         </tr>
                     </thead>
@@ -109,8 +62,6 @@ fn UsersPage(resp: AdminUserListResponse) -> impl IntoView {
                                     <td class="px-6 py-4 text-text-primary font-medium">{user.name}</td>
                                     <td class="px-6 py-4 text-text-secondary text-sm">{user.email}</td>
                                     <td class="px-6 py-4 text-text-secondary text-sm">{joined}</td>
-                                    <td class="px-6 py-4">{plan_badge(user.plan)}</td>
-                                    <td class="px-6 py-4">{status_badge(user.plan_status)}</td>
                                     <td class="px-6 py-4 text-center">
                                         {if user.email_verified {
                                             view! {

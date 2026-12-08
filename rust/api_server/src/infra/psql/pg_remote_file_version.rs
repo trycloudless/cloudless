@@ -201,6 +201,7 @@ impl RemoteFileVersionRepo for PgRemoteFileVersionRepo {
         &self,
         user_id: Uuid,
         request: ListBackedUpFilesRequest,
+        retention_cutoff: Option<DateTime<Utc>>,
     ) -> CoreResult<ListBackedUpFilesResponse> {
         let limit = request.limit.clamp(1, 200);
         // Fetch limit+1 files to detect has_more
@@ -237,6 +238,19 @@ impl RemoteFileVersionRepo for PgRemoteFileVersionRepo {
             WHERE rfv.user_id = $1
               AND rfv.backup_config_id = $2
               AND rfv.status NOT IN ('"MovedToBin"', '"Deleted"')
+              -- History cutoff (same rule as list_all_versions): older versions
+              -- are hidden, but each file's newest version is always listed.
+              AND (
+                rfv.created_at >= COALESCE($5, '-infinity'::timestamptz)
+                OR rfv.version = (
+                    SELECT MAX(rfv2.version)
+                    FROM remote_file_versions rfv2
+                    WHERE rfv2.user_id = rfv.user_id
+                      AND rfv2.backup_config_id = rfv.backup_config_id
+                      AND rfv2.name_blind_index = rfv.name_blind_index
+                      AND rfv2.status NOT IN ('"MovedToBin"', '"Deleted"')
+                )
+              )
             ORDER BY rfv.name_blind_index, rfv.version DESC
             "#,
         )
@@ -244,6 +258,7 @@ impl RemoteFileVersionRepo for PgRemoteFileVersionRepo {
         .bind(request.backup_config_id)
         .bind(&request.cursor)
         .bind(fetch_limit)
+        .bind(retention_cutoff)
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_error)?;

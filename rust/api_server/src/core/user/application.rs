@@ -1,19 +1,14 @@
-use crate::core::{
-    CoreResult,
-    ports::UserRepo,
-    subscription::{application as subscription_app, env::SubscriptionEnv},
-    user::env::UserEnv,
-};
+use crate::core::{CoreResult, ports::UserRepo, user::env::UserEnv};
 use api_types::user::{AdminUserListResponse, UserCreateRequest, UserCreateResponse, UserInfo};
 use uuid::Uuid;
 
-pub async fn create_user<E: UserEnv + SubscriptionEnv>(
+/// Creates a user account. Nothing else is provisioned here: what the account
+/// may do comes from the configured `CapabilityProvider` at request time.
+pub async fn create_user<E: UserEnv>(
     env: E,
     payload: UserCreateRequest,
 ) -> CoreResult<UserCreateResponse> {
-    let user = env.user_repo().create_user(payload).await?;
-    subscription_app::ensure_subscription(&env, user.id).await?;
-    Ok(user)
+    env.user_repo().create_user(payload).await
 }
 
 pub async fn get_me<E: UserEnv>(env: E, user_id: Uuid) -> CoreResult<UserInfo> {

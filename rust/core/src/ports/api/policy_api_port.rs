@@ -1,9 +1,9 @@
 use api_types::policy::{
     AcceptPolicyRequest, AcceptPolicyResponse, CreatePolicyRequest, CreatePolicyResponse,
-    CreatePolicyVersionRequest, CreatePolicyVersionResponse, GetCheckoutPolicyResponse,
-    GetPendingPoliciesResponse, ListPoliciesResponse, ListPolicyVersionsResponse, PolicyResponse,
-    PolicyVersionResponse, PublicPolicyResponse, PublishPolicyVersionRequest, SkipPolicyRequest,
-    SkipPolicyResponse, UpdatePolicyRequest, UpdatePolicyVersionRequest,
+    CreatePolicyVersionRequest, CreatePolicyVersionResponse, GetPendingPoliciesResponse,
+    ListPoliciesResponse, ListPolicyVersionsResponse, PolicyResponse, PolicyVersionResponse,
+    PublicPolicyResponse, PublishPolicyVersionRequest, SkipPolicyRequest, SkipPolicyResponse,
+    UpdatePolicyRequest, UpdatePolicyVersionRequest,
 };
 use async_trait::async_trait;
 use uuid::Uuid;
@@ -38,7 +38,4 @@ pub trait PolicyApiPort: Send + Sync {
 
     /// Fetch the latest published version of a policy by slug (kebab-case, no auth required).
     async fn get_public_policy(&self, slug: &str) -> ApiResult<Option<PublicPolicyResponse>>;
-
-    /// Returns the pending Refund & Cancellation policy, or None if already accepted.
-    async fn get_checkout_policy(&self) -> ApiResult<GetCheckoutPolicyResponse>;
 }

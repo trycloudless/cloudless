@@ -1,6 +1,5 @@
 pub mod backup_outcome_panel;
 pub mod backup_view;
-pub mod checkout_policy_modal;
 pub mod dashboard;
 pub mod files_view;
 pub mod interrupted_restore_banner;

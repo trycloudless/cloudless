@@ -2,13 +2,13 @@ use crate::{
     adapters::{
         api::{
             http_api_with_auth::HttpApi, http_backup_config_api::HttpBackupConfigApi,
-            http_backup_job_api::HttpBackupJobApi, http_chunk_api::HttpChunkApi,
-            http_dashboard_api::HttpDashboardApi, http_encrypted_dek_api::HttpEncryptedDekApi,
-            http_gc_api::HttpGcApi, http_local_device_api::HttpLocalDeviceApi,
-            http_policy_api::HttpPolicyApi, http_remote_file_version_api::HttpRemoteFileVersionApi,
+            http_backup_job_api::HttpBackupJobApi, http_capabilities_api::HttpCapabilitiesApi,
+            http_chunk_api::HttpChunkApi, http_dashboard_api::HttpDashboardApi,
+            http_encrypted_dek_api::HttpEncryptedDekApi, http_gc_api::HttpGcApi,
+            http_local_device_api::HttpLocalDeviceApi, http_policy_api::HttpPolicyApi,
+            http_remote_file_version_api::HttpRemoteFileVersionApi,
             http_remote_storage_api::HttpRemoteStorageApi, http_restore_job_api::HttpRestoreJobApi,
-            http_security_event_api::HttpSecurityEventApi,
-            http_subscription_api::HttpSubscriptionApi, http_user_api::HttpUserApi,
+            http_security_event_api::HttpSecurityEventApi, http_user_api::HttpUserApi,
         },
         local_fs_restore_file_writer::LocalFsRestoreFileWriter,
         sqlite_local_index::SqliteLocalIndex,
@@ -33,7 +33,7 @@ pub struct AppEnv {
     restore_job_api: HttpRestoreJobApi,
     encrypted_dek_api: HttpEncryptedDekApi,
     security_event_api: HttpSecurityEventApi,
-    subscription_api: HttpSubscriptionApi,
+    capabilities_api: HttpCapabilitiesApi,
     policy_api: HttpPolicyApi,
     gc_api: HttpGcApi,
     file_writer: LocalFsRestoreFileWriter,
@@ -56,7 +56,7 @@ impl AppEnv {
         let restore_job_api = HttpRestoreJobApi::new(http_api.clone());
         let encrypted_dek_api = HttpEncryptedDekApi::new(http_api.clone());
         let security_event_api = HttpSecurityEventApi::new(http_api.clone());
-        let subscription_api = HttpSubscriptionApi::new(http_api.clone());
+        let capabilities_api = HttpCapabilitiesApi::new(http_api.clone());
         let policy_api = HttpPolicyApi::new(http_api.clone());
         let gc_api = HttpGcApi::new(http_api.clone());
         AppEnv {
@@ -72,7 +72,7 @@ impl AppEnv {
             restore_job_api,
             encrypted_dek_api,
             security_event_api,
-            subscription_api,
+            capabilities_api,
             policy_api,
             gc_api,
             file_writer: LocalFsRestoreFileWriter,
@@ -93,8 +93,9 @@ impl AppEnv {
         self.http_api.take_tokens().await
     }
 
-    pub fn subscription_api(&self) -> &HttpSubscriptionApi {
-        &self.subscription_api
+    /// Client for `GET api/account/capabilities`.
+    pub fn capabilities_api(&self) -> &HttpCapabilitiesApi {
+        &self.capabilities_api
     }
 
     pub fn encrypted_dek_api(&self) -> &HttpEncryptedDekApi {

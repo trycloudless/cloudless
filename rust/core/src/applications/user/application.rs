@@ -479,7 +479,7 @@ mod tests {
                 name: "Test User".to_string(),
                 email: "test@example.com".to_string(),
                 role: UserRole::User,
-                subscription: Default::default(),
+                capabilities: Default::default(),
                 encryption_setup_required: false,
             })
         }

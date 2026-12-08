@@ -1,15 +1,15 @@
 /// Self-hosted binary entrypoint.
 ///
-/// Runs the API server with billing disabled — all users receive Pro-equivalent
-/// limits at no cost. The private `cloudless_hosting_app` binary mirrors this
-/// file but wires `BillingAdapter::Dodo` (built with the `billing-dodo` feature).
+/// Runs the API server. Account capabilities come from `LIMITS_MODE`
+/// (unlimited by default). Another binary can reuse the same pieces from the
+/// library (`AppEnv<C>` with its own `CapabilityProvider`, and
+/// `web::create_router_with_extra_routes` for routes of its own).
 use api_server::{
     MIGRATOR,
-    app_env::{AppEnv, BillingProductIds},
+    app_env::AppEnv,
     config::AppServerConfig,
     core::auth::jwt_service::JwtService,
     infra::{
-        billing::{BillingAdapter, disabled::DisabledPaymentProvider},
         psql::{
             pg_auth_repo::PgAuthRepo, pg_backup_config_repo::PgBackupConfigRepo,
             pg_backup_job_repo::PgBackupJobRepo, pg_blog_repo::PgBlogPostRepo,
@@ -20,8 +20,8 @@ use api_server::{
             pg_refresh_token_repo::PgRefreshTokenRepo,
             pg_remote_file_version::PgRemoteFileVersionRepo,
             pg_remote_storage_repo::PgRemoteStorageRepo, pg_restore_job_repo::PgRestoreJobRepo,
-            pg_security_event_repo::PgSecurityEventRepo, pg_subscription_repo::PgSubscriptionRepo,
-            pg_user_repo::PgUserRepo, pg_verification_code_repo::PgVerificationCodeRepo,
+            pg_security_event_repo::PgSecurityEventRepo, pg_user_repo::PgUserRepo,
+            pg_verification_code_repo::PgVerificationCodeRepo,
         },
         ses::EmailAdapter,
     },
@@ -80,11 +80,17 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(Box::new(adaptor))
     };
 
-    // Self-hosted: billing is disabled by default.
-    // Set BILLING_MODE=enforce to enable tier-limit enforcement without a payment provider
-    // (useful for integration tests and CI). The private cloudless_hosting binary uses
-    // BillingAdapter::Dodo instead.
-    let billing_enforcement_enabled = config.billing_mode == "enforce";
+    // What accounts may do: unlimited by default (self-hosted), or the same fixed
+    // limits for everyone with LIMITS_MODE=fixed + LIMIT_* (tests and CI). An
+    // invalid combination stops the server rather than running without limits.
+    let capabilities = match config.capabilities() {
+        Ok(capabilities) => capabilities,
+        Err(e) => {
+            tracing::error!(error = %e, "Invalid limits configuration");
+            std::process::exit(1);
+        }
+    };
+    tracing::info!(?capabilities, "Account capabilities configured");
     let app_env = AppEnv {
         user_repo: PgUserRepo::new(pg_pool.clone()),
         auth_repo: PgAuthRepo::new(pg_pool.clone()),
@@ -104,19 +110,13 @@ async fn main() -> anyhow::Result<()> {
         password_reset_token_repo: PgPasswordResetTokenRepo::new(pg_pool.clone()),
         policy_repo: PgPolicyRepo::new(pg_pool.clone()),
         restore_job_repo: PgRestoreJobRepo::new(pg_pool.clone()),
-        subscription_repo: PgSubscriptionRepo::new(pg_pool.clone()),
         verification_code_repo: PgVerificationCodeRepo::new(pg_pool.clone()),
         email_adapter,
         frontend_base_url: config.frontend_base_url,
         media_storage,
         jwt_service: JwtService::new(config.jwt_secret, config.jwt_access_ttl_secs),
         email_sending_enabled: config.email_provider != "log",
-        billing: BillingAdapter::Disabled(DisabledPaymentProvider),
-        billing_enforcement_enabled,
-        billing_product_ids: BillingProductIds::default(),
-        payment_environment: String::new(),
-        return_url_base: String::new(),
-        cancel_url_base: String::new(),
+        capabilities,
     };
 
     // Parse CORS_ORIGINS env var (comma-separated) into the router options.
@@ -130,12 +130,7 @@ async fn main() -> anyhow::Result<()> {
         .map(String::from)
         .collect();
 
-    // Billing routes and webhooks are hosted-only — not mounted in self-hosted mode.
-    let router_opts = RouterOptions {
-        enable_billing_webhooks: false,
-        enable_checkout_routes: false,
-        extra_cors_origins,
-    };
+    let router_opts = RouterOptions { extra_cors_origins };
 
     let app = web::create_router(app_env, router_opts);
 

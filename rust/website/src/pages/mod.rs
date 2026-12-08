@@ -1,5 +1,4 @@
 pub mod admin_page;
-pub mod billing_page;
 pub mod blog_list_page;
 pub mod blog_post_page;
 pub mod create_blog_page;
@@ -18,7 +17,6 @@ pub mod login_page;
 pub mod not_found_page;
 pub mod policy_list_page;
 pub mod policy_versions_page;
-pub mod pricing_page;
 pub mod reset_password_page;
 pub mod seo;
 pub mod upload_image;

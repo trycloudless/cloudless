@@ -14,7 +14,7 @@ CloudLess is a backup engine, not a sync tool. Files are chunked, hashed, compre
 - **Content-addressed deduplication**: chunks deduplicated by SHA-256 of plaintext; duplicate content uploaded once per user.
 - **Multiple storage backends**: AWS S3, Google Drive, Microsoft OneDrive (all via user OAuth), SFTP, and local filesystem for dev/test.
 - **Per-device file versioning**: linear integer versions per `(backup_config_id, path)`. Each device is an independent namespace; files are never merged across devices.
-- **Self-hosted mode**: run your own server with Docker Compose. Billing is disabled; all users get full backup features.
+- **Self-hosted mode**: run your own server with Docker Compose. By default there are no limits: every account gets every backup feature (`LIMITS_MODE=unlimited`).
 - **Desktop and mobile clients**: Tauri + Leptos (WASM) client for macOS, Linux, and Windows, with Android and iOS support in progress.
 
 ---
@@ -89,7 +89,8 @@ Create `rust/api_server/.env`:
 DATABASE_URL=postgres://postgres:postgres@localhost:5432/cloudless
 JWT_SECRET=dev_secret_change_me
 FRONTEND_BASE_URL=http://localhost:3000
-BILLING_MODE=disabled
+# No account limits (default). See rust/api_server/.env.example for LIMITS_MODE=fixed.
+LIMITS_MODE=unlimited
 EMAIL_PROVIDER=log
 # Optional: print email bodies (password reset links) to the server log.
 # EMAIL_LOG_BODY=true
@@ -152,7 +153,7 @@ cargo sqlx prepare --workspace
 
 ## Self-Hosting
 
-CloudLess ships a Docker Compose configuration for self-hosted deployments. Billing is always disabled in self-hosted mode: all users receive Pro-equivalent limits.
+CloudLess ships a Docker Compose configuration for self-hosted deployments. By default the server applies no limits (`LIMITS_MODE=unlimited`); set `LIMITS_MODE=fixed` with `LIMIT_*` variables to give every account the same limits.
 
 ### Prerequisites
 
@@ -179,8 +180,6 @@ JWT_SECRET=change_me_strong_secret
 
 # The URL where users access the frontend (used for email links)
 FRONTEND_BASE_URL=https://backup.yourdomain.com
-
-BILLING_MODE=disabled
 
 # "log" sends nothing: no external service needed. Only the subject and length
 # of each email are logged, never the recipient.

@@ -41,7 +41,7 @@ fn CreateBlogPage(success: Option<String>, error: Option<String>) -> impl IntoVi
                         class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary-tint transition-all"
                         required
                     />
-                    <p class="text-xs text-text-secondary mt-1">"URL-friendly identifier. Use 'home' or 'pricing' for page content."</p>
+                    <p class="text-xs text-text-secondary mt-1">"URL-friendly identifier. Use 'home' for the home page content."</p>
                 </div>
 
                 <div>
@@ -98,7 +98,7 @@ fn CreateBlogPage(success: Option<String>, error: Option<String>) -> impl IntoVi
                     </label>
                     <label class="flex items-center gap-2 text-sm text-text-secondary cursor-pointer">
                         <input type="checkbox" name="is_page" value="true" class="rounded border-border" />
-                        "Is Page (home/pricing)"
+                        "Is Page (e.g. home)"
                     </label>
                 </div>
 
