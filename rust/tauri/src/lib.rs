@@ -25,7 +25,9 @@ pub fn run() {
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default();
 
-    #[cfg(feature = "e2e")]
+    // Embedded WebDriver for UI automation. Enabled by the `webdriver`
+    // feature (and by `e2e`, which includes it); never in default builds.
+    #[cfg(feature = "webdriver")]
     {
         builder = builder.plugin(tauri_plugin_webdriver::init());
     }

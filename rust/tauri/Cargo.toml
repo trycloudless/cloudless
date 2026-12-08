@@ -49,7 +49,13 @@ tauri-plugin-updater = "2.14"
 tauri-plugin-autostart = "2"
 
 [features]
-e2e = ["tauri-plugin-webdriver", "cloudless_core/e2e"]
+# Neither feature is a default; release builds contain neither.
+# `webdriver`: embed the WebDriver plugin so the UI can be driven by
+# WebdriverIO. Key derivation is unchanged (full-strength Argon2).
+webdriver = ["dep:tauri-plugin-webdriver"]
+# `e2e`: `webdriver` plus lightweight Argon2 parameters in cloudless_core,
+# for the functional test suite only. Never ship a build with this feature.
+e2e = ["webdriver", "cloudless_core/e2e"]
 
 [dependencies.tauri-plugin-webdriver]
 version = "0.2"
