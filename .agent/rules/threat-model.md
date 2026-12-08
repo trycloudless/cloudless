@@ -92,7 +92,9 @@ This document defines trust boundaries, threats, and mitigations for the CloudLe
 **Threat**: Attacker gains access to a user's device.
 **Mitigation**:
 - DEK held in memory only during active session (zeroized on drop)
-- Biometric unlock backed by OS keychain (Face ID / Touch ID / fingerprint)
+- Biometric unlock backed by OS keychain (Face ID / Touch ID / fingerprint), enrolled per
+  account and server; the account is bound into the encrypted key and the unlocked key is
+  checked against the account's records before it is used
 - SQLite local index is a rebuildable cache: no secrets stored
 - Device isolation: compromising one device doesn't affect others
 
@@ -155,6 +157,7 @@ This document defines trust boundaries, threats, and mitigations for the CloudLe
 6. Device namespaces are strictly isolated: no cross-device data mixing
 7. Idempotency enforced at database level for all mutating operations
 8. System fails loudly on integrity issues: never silently corrupts or drops data
+9. The client only caches a DEK shown to belong to the signed-in account
 
 ---
 

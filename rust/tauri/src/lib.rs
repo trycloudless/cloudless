@@ -1,3 +1,4 @@
+pub mod biometric;
 pub mod bootstrap;
 #[cfg(test)]
 mod command_args_lint;
@@ -7,6 +8,7 @@ pub mod google_auth;
 pub mod models;
 pub mod oauth_flow;
 pub mod onedrive_auth;
+pub mod session_keys;
 
 pub use commands::*;
 pub use models::AppState;
@@ -86,6 +88,7 @@ pub fn run() {
             create_backup_config,
             list_backup_configs,
             list_all_backup_configs,
+            list_unreadable_backup_configs,
             toggle_backup_config,
             rename_backup_config,
             update_cleanup_type,
@@ -200,12 +203,16 @@ pub fn run() {
                     .expect("Failed to open local SQLite index")
             });
 
+            let api_server = base_url.as_str().to_string();
             let env = Arc::new(AppEnv::new(base_url, local_index));
 
             app.manage(AppState {
                 env,
+                api_server,
+                signed_in_user: Arc::new(RwLock::new(None)),
                 dek_cache: Arc::new(RwLock::new(None)),
                 derived_keys_cache: Arc::new(RwLock::new(None)),
+                dek_owner: Arc::new(RwLock::new(None)),
                 device_id_cache: Arc::new(RwLock::new(None)),
                 restore_only: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 scheduler_handle: Arc::new(RwLock::new(None)),

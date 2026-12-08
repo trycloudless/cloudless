@@ -444,6 +444,45 @@ pub struct DecryptedBackupConfigWithRemoteStorage {
     pub exclusion_config: BackupExclusionConfig,
 }
 
+/// Shown for a backup folder whose stored settings cannot be decrypted with the
+/// signed-in account's encryption key. Such a folder is listed but never backed up,
+/// scheduled, cleaned up or re-indexed; the user can turn it off.
+pub const UNREADABLE_BACKUP_CONFIG_MESSAGE: &str = "This backup folder can't be read with your account's encryption key, so it isn't backed up. You can turn it off in Settings.";
+
+/// A backup folder the client could not decrypt with the signed-in account's key.
+///
+/// Carries only what the server stores in plain form (ids, display name, storage
+/// type, device, on/off state), so it can be shown and turned off without the key.
+/// It deliberately has no source directory or exclusions: nothing that runs a
+/// backup, cleanup or index rebuild can be built from it.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct UnreadableBackupConfig {
+    pub config_id: Uuid,
+    pub display_name: String,
+    pub storage_id: Uuid,
+    pub storage_type: RemoteStorageType,
+    #[serde(default)]
+    pub local_device_id: Option<Uuid>,
+    #[serde(default)]
+    pub physical_device_id: Option<String>,
+    pub is_active: bool,
+}
+
+impl From<&BackupConfigWithRemoteStorage> for UnreadableBackupConfig {
+    /// Keeps only the plain (not encrypted) fields of a server record.
+    fn from(c: &BackupConfigWithRemoteStorage) -> Self {
+        Self {
+            config_id: c.config_id,
+            display_name: c.display_name.clone(),
+            storage_id: c.storage_id,
+            storage_type: c.storage_type.clone(),
+            local_device_id: c.local_device_id,
+            physical_device_id: c.physical_device_id.clone(),
+            is_active: c.is_active,
+        }
+    }
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

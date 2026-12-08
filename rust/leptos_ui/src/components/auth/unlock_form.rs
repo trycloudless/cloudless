@@ -376,6 +376,12 @@ pub fn UnlockForm() -> impl IntoView {
         spawn_local(async move {
             if let Err(e) = tauri_invoke_no_args::<()>("biometric_unlock").await {
                 let _ = set_error.try_set(Some(e.user_message().to_string()));
+                // Re-check enrolment after an unlock error and hide the button
+                // when biometrics are no longer set up; the password form remains.
+                let still_enabled = tauri_invoke_no_args::<bool>("is_biometric_enabled")
+                    .await
+                    .unwrap_or(false);
+                let _ = set_biometric_ready.try_set(still_enabled);
                 let _ = set_biometric_loading.try_set(false);
                 return;
             }

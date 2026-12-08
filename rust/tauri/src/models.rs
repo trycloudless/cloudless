@@ -35,8 +35,17 @@ pub struct TrayState {
 
 pub struct AppState {
     pub env: Arc<AppEnv>,
+    /// The API server this app talks to (set at startup). Part of a biometric
+    /// enrolment's owner, together with the app identifier and the account.
+    pub api_server: String,
+    /// The account signed in in this process, set by a successful sign-in and
+    /// cleared first by sign-in and sign-out. See [`crate::session_keys`].
+    pub signed_in_user: Arc<RwLock<Option<Uuid>>>,
     pub dek_cache: Arc<RwLock<Option<Dek>>>,
     pub derived_keys_cache: Arc<RwLock<Option<DerivedKeys>>>,
+    /// The account the cached key was unlocked for. Set only together with the
+    /// key by [`crate::session_keys::KeySlots::cache`]; cleared with it.
+    pub dek_owner: Arc<RwLock<Option<Uuid>>>,
     pub device_id_cache: Arc<RwLock<Option<Uuid>>>,
     /// True when this computer was replaced by another one (DEV-1): restoring still
     /// works, but every backup path (button, tray, scheduler) refuses to start.

@@ -5,7 +5,9 @@ use crate::components::common::{
     file_basename, format_local_date, format_local_datetime, format_local_datetime_compact,
     format_local_datetime_sec, tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args,
 };
-use crate::components::device_card::{device_name, folder_device, replaced_on_text};
+use crate::components::device_card::{
+    device_label, folder_device, folder_device_name, replaced_on_text,
+};
 use crate::state::*;
 use api_types::backup_config::DecryptedBackupConfigWithRemoteStorage;
 use api_types::backup_job::{
@@ -90,8 +92,11 @@ struct BackupReportIdentity {
 }
 
 /// Builds the human report identity from decrypted config metadata kept on the client.
+/// The device is named from the account's device list, the same way as on the
+/// Backups tab ([`folder_device_name`]).
 fn backup_report_identity(
     configs: &[DecryptedBackupConfigWithRemoteStorage],
+    devices: &[DeviceSummary],
     backup_config_id: Uuid,
 ) -> BackupReportIdentity {
     configs
@@ -101,31 +106,19 @@ fn backup_report_identity(
             display_name: config.display_name.clone(),
             source_directory: config.source_directory.clone(),
             storage_label: format!("{}", config.storage_type),
-            device_label: config
-                .physical_device_id
-                .clone()
-                .unwrap_or_else(|| "Unknown device".to_string()),
+            device_label: folder_device_name(config, devices),
         })
         .unwrap_or_else(|| BackupReportIdentity {
             display_name: "Unknown backup".to_string(),
             source_directory: "Unknown source".to_string(),
             storage_label: "Unknown storage".to_string(),
-            device_label: "Unknown device".to_string(),
+            device_label: device_label(None),
         })
 }
 
 /// Shortens a UUID to a stable support identifier that fits dense report tables.
 fn short_job_id(id: Uuid) -> String {
     id.to_string().chars().take(8).collect()
-}
-
-/// Keeps long machine identifiers readable in report headers while preserving full value in tooltips.
-fn short_device_label(label: &str) -> String {
-    if label.len() > 12 {
-        label.chars().take(8).collect()
-    } else {
-        label.to_string()
-    }
 }
 
 /// Returns true when a raw backend status belongs in the selected report filter.
@@ -279,7 +272,7 @@ pub fn BackupView(#[prop(default = "backups")] initial_tab: &'static str) -> imp
 
             // Tab content
             {move || match active_tab.get() {
-                "reports" => view! { <ReportsTab configs=configs /> }.into_any(),
+                "reports" => view! { <ReportsTab configs=configs devices=devices /> }.into_any(),
                 _ => view! { <BackupsTab configs=configs devices=devices loading=loading load_error=load_error on_retry=retry_configs session=session /> }.into_any(),
             }}
         </div>
@@ -387,7 +380,11 @@ fn BackupsTab(
 // ── Reports Tab ────────────────────────────────────────────────────
 
 #[component]
-fn ReportsTab(configs: RwSignal<Vec<DecryptedBackupConfigWithRemoteStorage>>) -> impl IntoView {
+fn ReportsTab(
+    configs: RwSignal<Vec<DecryptedBackupConfigWithRemoteStorage>>,
+    /// The account's computers, to name each report's device.
+    devices: RwSignal<Vec<DeviceSummary>>,
+) -> impl IntoView {
     let (report_tab, set_report_tab) = signal("backup");
     let (selected_backup_job, set_selected_backup_job) = signal(Option::<Uuid>::None);
     let (selected_restore_job, set_selected_restore_job) = signal(Option::<Uuid>::None);
@@ -423,20 +420,20 @@ fn ReportsTab(configs: RwSignal<Vec<DecryptedBackupConfigWithRemoteStorage>>) ->
                 "restore" => {
                     match selected_restore_job.get() {
                         Some(job_id) => {
-                            view! { <RestoreJobDetailView job_id=job_id configs=configs on_back=move || set_selected_restore_job.set(None) /> }.into_any()
+                            view! { <RestoreJobDetailView job_id=job_id configs=configs devices=devices on_back=move || set_selected_restore_job.set(None) /> }.into_any()
                         }
                         None => {
-                            view! { <RestoreJobsList configs=configs on_select=Callback::new(move |id| set_selected_restore_job.set(Some(id))) /> }.into_any()
+                            view! { <RestoreJobsList configs=configs devices=devices on_select=Callback::new(move |id| set_selected_restore_job.set(Some(id))) /> }.into_any()
                         }
                     }
                 }
                 _ => {
                     match selected_backup_job.get() {
                         Some(job_id) => {
-                            view! { <BackupJobDetailView job_id=job_id configs=configs on_back=move || set_selected_backup_job.set(None) /> }.into_any()
+                            view! { <BackupJobDetailView job_id=job_id configs=configs devices=devices on_back=move || set_selected_backup_job.set(None) /> }.into_any()
                         }
                         None => {
-                            view! { <BackupJobsList configs=configs on_select=Callback::new(move |id| set_selected_backup_job.set(Some(id))) /> }.into_any()
+                            view! { <BackupJobsList configs=configs devices=devices on_select=Callback::new(move |id| set_selected_backup_job.set(Some(id))) /> }.into_any()
                         }
                     }
                 }
@@ -450,6 +447,7 @@ fn ReportsTab(configs: RwSignal<Vec<DecryptedBackupConfigWithRemoteStorage>>) ->
 #[component]
 fn BackupJobsList(
     configs: RwSignal<Vec<DecryptedBackupConfigWithRemoteStorage>>,
+    devices: RwSignal<Vec<DeviceSummary>>,
     on_select: Callback<Uuid>,
 ) -> impl IntoView {
     let (jobs, set_jobs) = signal(Vec::<BackupJobSummary>::new());
@@ -541,13 +539,14 @@ fn BackupJobsList(
 
                 let bp = backup_progress.get();
                 let config_list = configs.get();
+                let device_list = devices.get();
                 let query = search_query.get();
                 let active_status_filter = status_filter.get();
                 let visible_jobs: Vec<_> = job_list
                     .into_iter()
                     .filter(|job| report_status_matches(&job.status, active_status_filter))
                     .filter(|job| {
-                        let identity = backup_report_identity(&config_list, job.backup_config_id);
+                        let identity = backup_report_identity(&config_list, &device_list, job.backup_config_id);
                         let started = format_local_datetime(&job.started_at);
                         backup_report_matches_query(&query, &identity, &job.status, &started, job.id)
                     })
@@ -623,7 +622,7 @@ fn BackupJobsList(
                                 <tbody>
                                     {visible_jobs.iter().map(|job| {
                                         let job_id = job.id;
-                                        let identity = backup_report_identity(&config_list, job.backup_config_id);
+                                        let identity = backup_report_identity(&config_list, &device_list, job.backup_config_id);
                                         let is_running = matches!(job.status.as_str(), "running" | "in_progress" | "queued");
                                         let status_class = match job.status.as_str() {
                                             "completed" => "bg-success-tint text-success",
@@ -679,7 +678,7 @@ fn BackupJobsList(
                         <div class="md:hidden divide-y divide-border-alpha">
                             {visible_jobs.into_iter().map(|job| {
                                 let job_id = job.id;
-                                let identity = backup_report_identity(&config_list, job.backup_config_id);
+                                let identity = backup_report_identity(&config_list, &device_list, job.backup_config_id);
                                 let is_running = matches!(job.status.as_str(), "running" | "in_progress" | "queued");
                                 let status_class = match job.status.as_str() {
                                     "completed" => "bg-success-tint text-success",
@@ -808,6 +807,7 @@ fn file_parent_dir(path: &str) -> String {
 fn BackupJobDetailView<F: Fn() + 'static>(
     job_id: Uuid,
     configs: RwSignal<Vec<DecryptedBackupConfigWithRemoteStorage>>,
+    devices: RwSignal<Vec<DeviceSummary>>,
     on_back: F,
 ) -> impl IntoView {
     let (detail, set_detail) = signal(Option::<DecryptedBackupJobDetail>::None);
@@ -984,9 +984,8 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                         };
                         let skipped_label = format_bytes(deduplicated_bytes as u64);
                         let has_dedup = deduplicated_bytes > 0;
-                        let identity = backup_report_identity(&configs.get(), job.backup_config_id);
+                        let identity = backup_report_identity(&configs.get(), &devices.get(), job.backup_config_id);
                         let job_short_id = short_job_id(job.id);
-                        let device_short_label = short_device_label(&identity.device_label);
 
                         view! {
                             <div>
@@ -1004,7 +1003,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                         <span class="text-text-muted">"→"</span>
                                         <span>{identity.storage_label.clone()}</span>
                                         <span class="text-text-muted">"•"</span>
-                                        <span title={identity.device_label.clone()}>{format!("Device {}", device_short_label)}</span>
+                                        <span class="truncate max-w-full">{format!("Device: {}", identity.device_label)}</span>
                                     </div>
                                 </div>
 
@@ -1425,18 +1424,8 @@ fn BackupConfigCard(
     let storage_type = format!("{}", config.storage_type);
     let icon = storage_type_icon(&config.storage_type);
     let is_active = config.is_active;
-    // The computer's name when known; otherwise the start of its machine id, as
-    // before.
-    let device_label = match &device {
-        Some(d) => device_name(d.display_name.as_deref(), &d.platform),
-        None => {
-            let id = config
-                .physical_device_id
-                .clone()
-                .unwrap_or_else(|| "Unknown device".to_string());
-            id.chars().take(12).collect()
-        }
-    };
+    // The computer's name (shared rule with Settings › Backups and reports).
+    let device_label = device_label(device.as_ref());
     let replaced_on = replaced_on_text(
         device
             .as_ref()
@@ -1606,6 +1595,7 @@ fn BackupConfigCard(
 #[component]
 fn RestoreJobsList(
     configs: RwSignal<Vec<DecryptedBackupConfigWithRemoteStorage>>,
+    devices: RwSignal<Vec<DeviceSummary>>,
     on_select: Callback<Uuid>,
 ) -> impl IntoView {
     let (jobs, set_jobs) = signal(Vec::<RestoreJobSummary>::new());
@@ -1694,13 +1684,15 @@ fn RestoreJobsList(
                 }
 
                 let config_list = configs.get();
+
+                let device_list = devices.get();
                 let query = search_query.get();
                 let active_status_filter = status_filter.get();
                 let visible_jobs: Vec<_> = job_list
                     .into_iter()
                     .filter(|job| report_status_matches(&job.status, active_status_filter))
                     .filter(|job| {
-                        let identity = backup_report_identity(&config_list, job.backup_config_id);
+                        let identity = backup_report_identity(&config_list, &device_list, job.backup_config_id);
                         let started = format_local_datetime(&job.started_at);
                         backup_report_matches_query(&query, &identity, &job.status, &started, job.id)
                     })
@@ -1775,7 +1767,7 @@ fn RestoreJobsList(
                                 <tbody>
                                     {visible_jobs.iter().map(|job| {
                                         let job_id = job.id;
-                                        let identity = backup_report_identity(&config_list, job.backup_config_id);
+                                        let identity = backup_report_identity(&config_list, &device_list, job.backup_config_id);
                                         let status_class = match job.status.as_str() {
                                             "completed" => "bg-success-tint text-success",
                                             "failed" | "interrupted" => "bg-error-tint text-error",
@@ -1822,7 +1814,7 @@ fn RestoreJobsList(
                         <div class="md:hidden divide-y divide-border-alpha">
                             {visible_jobs.into_iter().map(|job| {
                                 let job_id = job.id;
-                                let identity = backup_report_identity(&config_list, job.backup_config_id);
+                                let identity = backup_report_identity(&config_list, &device_list, job.backup_config_id);
                                 let status_class = match job.status.as_str() {
                                     "completed" => "bg-success-tint text-success",
                                     "failed" | "interrupted" => "bg-error-tint text-error",
@@ -1912,6 +1904,7 @@ fn RestoreJobsList(
 fn RestoreJobDetailView<F: Fn() + 'static>(
     job_id: Uuid,
     configs: RwSignal<Vec<DecryptedBackupConfigWithRemoteStorage>>,
+    devices: RwSignal<Vec<DeviceSummary>>,
     on_back: F,
 ) -> impl IntoView {
     let (detail, set_detail) = signal(Option::<DecryptedRestoreJobDetail>::None);
@@ -1981,9 +1974,8 @@ fn RestoreJobDetailView<F: Fn() + 'static>(
                         };
                         let started = format_local_datetime_sec(&job.started_at);
                         let completed = job.completed_at.as_ref().map(format_local_datetime_sec).unwrap_or_else(|| "--".to_string());
-                        let identity = backup_report_identity(&configs.get(), job.backup_config_id);
+                        let identity = backup_report_identity(&configs.get(), &devices.get(), job.backup_config_id);
                         let job_short_id = short_job_id(job.id);
-                        let device_short_label = short_device_label(&identity.device_label);
 
                         view! {
                             <div>
@@ -2001,7 +1993,7 @@ fn RestoreJobDetailView<F: Fn() + 'static>(
                                         <span class="text-text-muted">"→"</span>
                                         <span>{identity.storage_label.clone()}</span>
                                         <span class="text-text-muted">"•"</span>
-                                        <span title={identity.device_label.clone()}>{format!("Device {}", device_short_label)}</span>
+                                        <span class="truncate max-w-full">{format!("Device: {}", identity.device_label)}</span>
                                     </div>
                                 </div>
 
@@ -2269,7 +2261,7 @@ mod tests {
                 algorithm: EncryptionAlgorithm::Aes256Gcm,
             },
             local_device_id: Some(Uuid::nil()),
-            physical_device_id: Some("MacBook Pro".to_string()),
+            physical_device_id: Some("ACF273F5-9C5A-5AFA-0000-000000000000".to_string()),
             is_active: true,
             cleanup_type: CleanupType::NoCleanup,
             exclusion_config: Default::default(),
@@ -2281,12 +2273,6 @@ mod tests {
         let id = Uuid::parse_str("12345678-90ab-cdef-1234-567890abcdef").unwrap();
 
         assert_eq!(short_job_id(id), "12345678");
-    }
-
-    #[test]
-    fn short_device_label_keeps_long_device_ids_from_cluttering_headers() {
-        assert_eq!(short_device_label("ACF273F5-9C5A-5AFA"), "ACF273F5");
-        assert_eq!(short_device_label("My Mac"), "My Mac");
     }
 
     #[test]
@@ -2316,12 +2302,29 @@ mod tests {
         let config_id = Uuid::parse_str("aaaaaaaa-90ab-cdef-1234-567890abcdef").unwrap();
         let config = test_config(config_id);
 
-        let identity = backup_report_identity(&[config], config_id);
+        // The folder's computer (local_device_id = nil) is named "MacBook Pro".
+        let devices = vec![DeviceSummary {
+            id: Uuid::nil(),
+            physical_device_id: "ACF273F5-9C5A-5AFA-0000-000000000000".to_string(),
+            display_name: Some("MacBook Pro".to_string()),
+            platform: "macos".to_string(),
+            created_at: chrono::Utc::now(),
+            retired_at: None,
+            replaced_by_device_id: None,
+            last_backup_at: None,
+        }];
+
+        let identity = backup_report_identity(std::slice::from_ref(&config), &devices, config_id);
 
         assert_eq!(identity.display_name, "PDF Files");
         assert_eq!(identity.source_directory, "/Users/rohit/PDF");
         assert_eq!(identity.storage_label, "Google Drive");
+        // The device's name, not its machine id.
         assert_eq!(identity.device_label, "MacBook Pro");
+
+        // Device list not loaded: the shared fallback, still not the machine id.
+        let identity = backup_report_identity(&[config], &[], config_id);
+        assert_eq!(identity.device_label, "Unknown computer");
     }
 
     #[test]

@@ -53,6 +53,30 @@ pub fn folder_device<'a>(
     devices.iter().find(|d| d.id == id)
 }
 
+/// Shown for a folder's computer when it isn't in the account's device list
+/// (for example while the list is loading or if it couldn't be loaded).
+pub const UNKNOWN_COMPUTER: &str = "Unknown computer";
+
+/// The name to show for a folder's computer, given the device found for it (see
+/// [`folder_device`]): the device's name via [`device_name`], or
+/// [`UNKNOWN_COMPUTER`] when there is no device. Never the raw machine id. Used
+/// wherever a folder is labelled with its computer (Backup page, Settings ›
+/// Backups, reports) so they all show the same name.
+pub fn device_label(device: Option<&DeviceSummary>) -> String {
+    match device {
+        Some(d) => device_name(d.display_name.as_deref(), &d.platform),
+        None => UNKNOWN_COMPUTER.to_string(),
+    }
+}
+
+/// [`device_label`] for a folder, looked up in the account's device list.
+pub fn folder_device_name(
+    config: &DecryptedBackupConfigWithRemoteStorage,
+    devices: &[DeviceSummary],
+) -> String {
+    device_label(folder_device(config, devices))
+}
+
 /// Label for a folder card in the Files view (fixes checklist G10): the name of
 /// the computer it came from, plus "(replaced)" for a replaced computer. `None`
 /// for this computer's own folders (they carry the "This device" badge instead)
@@ -320,6 +344,34 @@ mod tests {
         assert_eq!(device_name(Some("Studio"), "macos"), "Studio");
         assert_eq!(device_name(Some("  "), "macos"), "Unnamed macos computer");
         assert_eq!(device_name(None, "windows"), "Unnamed windows computer");
+    }
+
+    /// A folder is labelled with its computer's name, the platform fallback for
+    /// an unnamed computer, and "Unknown computer" when its computer isn't in the
+    /// device list. The folder's machine id is never used as the label.
+    #[test]
+    fn folder_device_name_uses_the_device_list() {
+        let named = device(Some("Studio"), false);
+        let unnamed = device(None, false);
+        let devices = vec![named.clone(), unnamed.clone()];
+
+        let mut on_named = folder(Some(named.id), true);
+        on_named.physical_device_id = Some("ACF273F5-9C5A-5AFA-0000".into());
+        assert_eq!(folder_device_name(&on_named, &devices), "Studio");
+
+        let on_unnamed = folder(Some(unnamed.id), true);
+        assert_eq!(
+            folder_device_name(&on_unnamed, &devices),
+            "Unnamed macos computer"
+        );
+
+        // Not in the list (or the list is empty): the fallback, not the id.
+        assert_eq!(folder_device_name(&on_named, &[]), UNKNOWN_COMPUTER);
+        let no_device = folder(None, true);
+        assert_eq!(folder_device_name(&no_device, &devices), UNKNOWN_COMPUTER);
+
+        assert_eq!(device_label(Some(&named)), "Studio");
+        assert_eq!(device_label(None), UNKNOWN_COMPUTER);
     }
 
     /// The card's date lines read naturally with and without a date.
