@@ -497,7 +497,7 @@ pub async fn get_or_create_device(
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let physical_device_id = {
         let _ = &app;
-        machine_uid::get().unwrap_or_default()
+        crate::machine_id::get().unwrap_or_default()
     };
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let physical_device_id =
@@ -751,12 +751,12 @@ pub async fn list_all_devices(state: State<'_, AppState>) -> TauriResult<ListAll
 
 // ── Desktop device resolution and replacing a computer (DEV-1) ─────
 
-/// This desktop's stable id (`machine_uid`). Replacing a computer and the desktop
+/// This desktop's stable id (`machine_id::get`, i.e. `machine_uid`). Replacing a computer and the desktop
 /// device step need it; mobile has no stable machine id, so it is refused there.
 fn desktop_physical_device_id() -> TauriResult<String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        match machine_uid::get() {
+        match crate::machine_id::get() {
             Ok(id) if !id.trim().is_empty() => Ok(id),
             Ok(_) => Err(TauriError::from("machine_uid returned an empty id")),
             Err(e) => Err(TauriError::from(e.to_string())),
@@ -1022,7 +1022,7 @@ pub async fn get_machine_id(app: tauri::AppHandle) -> TauriResult<String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let _ = app;
-        machine_uid::get().map_err(|e| TauriError::from(e.to_string()))
+        crate::machine_id::get().map_err(|e| TauriError::from(e.to_string()))
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
@@ -2577,7 +2577,7 @@ async fn resolve_physical_device_id(app: &AppHandle) -> TauriResult<String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let _ = app;
-        machine_uid::get().map_err(|e| TauriError::from(e.to_string()))
+        crate::machine_id::get().map_err(|e| TauriError::from(e.to_string()))
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
