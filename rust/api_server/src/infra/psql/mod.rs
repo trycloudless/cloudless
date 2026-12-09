@@ -41,6 +41,17 @@ pub fn require_affected(rows_affected: u64, what: &str) -> CoreResult<()> {
     }
 }
 
+/// Turns the result of a `fetch_optional` into the row, or NotFound when there is none.
+///
+/// Why: `fetch_one` reports "no row" as `sqlx::Error::RowNotFound`, which
+/// `map_sqlx_error` turns into a database error (HTTP 500). For lookups by a
+/// caller-supplied id, no row is an expected outcome and must be a 404. Queries
+/// filtered by the authenticated user also return no row for another user's id, so
+/// "does not exist" and "not yours" fail the same way and the caller can't tell which.
+pub fn require_row<T>(row: Option<T>, what: &str) -> CoreResult<T> {
+    row.ok_or_else(|| CoreError::not_found(format!("{what} not found")))
+}
+
 /// Maps a foreign-key violation on a `*_owned_by_user` composite FK to
 /// CoreError::Forbidden: the caller supplied a foreign id that exists but
 /// belongs to a different user — an authz failure, not an infra error.
@@ -88,5 +99,22 @@ mod tests {
         let err = require_affected(0, "restore job file").expect_err("must fail");
         assert!(matches!(err, CoreError::NotFound { .. }), "got {err:?}");
         assert!(err.to_string().contains("restore job file not found"));
+    }
+
+    /// A lookup that found its row hands the row back unchanged.
+    #[test]
+    fn require_row_returns_the_row_when_present() {
+        let row = require_row(Some(42_u32), "backup config").expect("row is present");
+        assert_eq!(row, 42);
+    }
+
+    /// A lookup that found nothing (unknown id, or another user's id when the query
+    /// is filtered by user) is NotFound naming the resource, never a database error
+    /// (which would be answered with HTTP 500).
+    #[test]
+    fn require_row_not_found_when_absent() {
+        let err = require_row(None::<u32>, "backup config").expect_err("must fail");
+        assert!(matches!(err, CoreError::NotFound { .. }), "got {err:?}");
+        assert!(err.to_string().contains("backup config not found"));
     }
 }
