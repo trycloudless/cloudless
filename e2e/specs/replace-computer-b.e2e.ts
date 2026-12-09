@@ -9,6 +9,7 @@ import {
   openFolderInFiles,
   readReplaceHandoff,
   replaceHandoffPath,
+  waitForAfterUnlock,
   waitForBackedUpFile,
   waitForMainAppAcceptingPolicies,
 } from "../helpers/account";
@@ -52,11 +53,12 @@ describe("Replacing a computer: computer B", function () {
 
   it("asks which computer this one replaces after sign-in", async () => {
     await logInAndUnlock(given().email);
-    const step = await $('[data-testid="device-step-replace"]');
-    await step.waitForExist({
-      timeout: 120000,
-      timeoutMsg: "The replace-a-computer step did not appear for a new computer at the limit",
-    });
+    // Fails at once with the unlock screen's error text if device resolution
+    // fails there (it used to: an unknown machine id was a 500, fixed in #48).
+    const step = await waitForAfterUnlock(
+      '[data-testid="device-step-replace"]',
+      "The replace-a-computer step did not appear for a new computer at the limit"
+    );
     assert.ok(
       (await step.getText()).includes("Replace a computer"),
       "at the one-computer limit the step offers only replacing"
@@ -86,7 +88,12 @@ describe("Replacing a computer: computer B", function () {
     await confirm.waitForExist({ timeout: 10000 });
     await browser.execute((el: HTMLElement) => el.click(), confirm);
 
-    await waitForMainAppAcceptingPolicies();
+    // An error on the step or in the replace dialog (for example the replace
+    // cooldown) fails at once with its text.
+    await waitForMainAppAcceptingPolicies(
+      120000,
+      '[data-testid="device-step-replace"] [role="alert"], [role="dialog"] [role="alert"]'
+    );
   });
 
   it("lists computer A's folder and file in Files", async () => {

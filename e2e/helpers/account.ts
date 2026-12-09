@@ -260,15 +260,82 @@ export function readReplaceHandoff(): ReplaceHandoff {
 }
 
 /**
- * Waits for the main app after a device step, accepting updated policies if the
- * policy gate shows up on the way.
+ * Text of the first displayed element matching `selector` (an error box,
+ * `role="alert"`), or undefined when none is shown. Never throws: a lookup that
+ * races a re-render just counts as "nothing shown yet".
  */
-export async function waitForMainAppAcceptingPolicies(timeout = 120000): Promise<void> {
+export async function visibleAlertText(selector: string): Promise<string | undefined> {
+  try {
+    for (const el of Array.from(await $$(selector))) {
+      if (await el.isDisplayed()) {
+        const text = (await el.getText()).trim();
+        if (text) return text;
+      }
+    }
+  } catch {
+    // Element went stale mid-read; the next poll looks again.
+  }
+  return undefined;
+}
+
+/**
+ * Error box of the unlock form: the form that holds the encryption password
+ * field. Scoped to that form so an error toast elsewhere on the page doesn't
+ * count.
+ */
+export const UNLOCK_ERROR_ALERT =
+  '//form[.//*[@data-testid="unlock-password-input"]]//*[@role="alert"]';
+
+/**
+ * After `logInAndUnlock`: waits for `selector` (for example the device step) and
+ * returns it. If the unlock screen shows an error instead ("Couldn't check this
+ * computer", a wrong password, ...), fails at once with that text rather than
+ * waiting out `timeout` for a screen that can no longer appear.
+ */
+export async function waitForAfterUnlock(
+  selector: string,
+  timeoutMsg: string,
+  timeout = 120000
+): Promise<WebdriverIO.Element> {
+  let unlockError: string | undefined;
+  await browser.waitUntil(
+    async () => {
+      try {
+        if (await $(selector).isExisting()) return true;
+      } catch {
+        // Re-rendering; look again.
+      }
+      unlockError = await visibleAlertText(UNLOCK_ERROR_ALERT);
+      return unlockError !== undefined;
+    },
+    { timeout, interval: 500, timeoutMsg }
+  );
+  if (unlockError !== undefined) {
+    throw new Error(`${timeoutMsg}: the unlock screen shows "${unlockError}"`);
+  }
+  return $(selector);
+}
+
+/**
+ * Waits for the main app after a device step, accepting updated policies if the
+ * policy gate shows up on the way. With `failOnAlert` (a selector of error boxes
+ * on the step or its dialog), fails at once with the error text when one shows,
+ * for example "Couldn't replace the computer".
+ */
+export async function waitForMainAppAcceptingPolicies(
+  timeout = 120000,
+  failOnAlert?: string
+): Promise<void> {
+  let stepError: string | undefined;
   await browser.waitUntil(
     async () => {
       try {
         if (await $("//aside").isExisting()) {
           return true;
+        }
+        if (failOnAlert) {
+          stepError = await visibleAlertText(failOnAlert);
+          if (stepError !== undefined) return true;
         }
         const accept = await $("button=I Accept");
         if ((await accept.isExisting()) && (await accept.isClickable())) {
@@ -281,4 +348,7 @@ export async function waitForMainAppAcceptingPolicies(timeout = 120000): Promise
     },
     { timeout, interval: 500, timeoutMsg: "Main app did not appear after the device step" }
   );
+  if (stepError !== undefined) {
+    throw new Error(`Main app did not appear after the device step: "${stepError}"`);
+  }
 }
