@@ -5317,3 +5317,235 @@ async fn e2e_concurrent_setup_encryption_keeps_one_key() {
         .expect("winner's password unlocks");
     assert_eq!(unlocked.key[..], winner_dek.key[..]);
 }
+
+/// Lookups by an id that matches no row of the caller answer 404 (NotFound), not
+/// 500, and another user's id fails exactly like an unknown one.
+///
+/// Two users, each with one device, one local-folder storage and one backup config;
+/// the owner also starts one backup job. The other user (and then the owner, with
+/// random ids) calls each route below.
+///
+/// | Step | Call | Id | Expected |
+/// |---|---|---|---|
+/// | 1 | backup_config get / toggle-active / rename | random | NotFound |
+/// | 2 | backup_config get / toggle-active / rename | owner's config, as the other user | NotFound; config name unchanged |
+/// | 3 | backup_job detail | random, then owner's job as the other user | NotFound |
+/// | 4 | restore_job detail | random | NotFound |
+/// | 5 | remote_storage get | random, then owner's storage as the other user | NotFound |
+/// | 6 | owner reads its own config, job and storage | owner's ids | Ok |
+///
+/// No S3 needed: storage is a local folder and no file is uploaded.
+#[tokio::test]
+async fn e2e_unknown_or_foreign_ids_are_not_found() {
+    use api_types::{
+        backup_config::{
+            GetBackupConfigRequest, RenameBackupConfigRequest, ToggleBackupConfigRequest,
+        },
+        backup_job::{CreateBackupJobRequest, GetBackupJobDetailRequest},
+        error::ApiError,
+        remote_storage::GetRemoteStorageRequest,
+        restore_job::GetRestoreJobDetailRequest,
+    };
+    use cloudless_core::ports::api::{
+        ApiClientError, ApiResult, backup_config_api_port::BackupConfigApiPort,
+        backup_job_api_port::BackupJobApiPort, remote_storage_api_port::RemoteStorageApiPort,
+    };
+
+    /// The owner's config as listed (name and active flag), to check that refused
+    /// writes changed nothing.
+    async fn listed_config(env: &AppEnv, id: Uuid) -> (String, bool) {
+        let listed = env
+            .backup_config_api()
+            .list_all()
+            .await
+            .expect("owner lists configs")
+            .list
+            .into_iter()
+            .find(|c| c.config_id == id)
+            .expect("owner's config is listed");
+        (listed.display_name, listed.is_active)
+    }
+
+    /// Asserts the call failed with NotFound (HTTP 404), not Internal (HTTP 500).
+    fn assert_not_found<T: std::fmt::Debug>(result: ApiResult<T>, what: &str) {
+        assert!(
+            matches!(result, Err(ApiClientError::Api(ApiError::NotFound { .. }))),
+            "{what}: must be NotFound, got {result:?}"
+        );
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    // ── Two users, each with a device, a storage and a backup config ─────────
+    let dirs: Vec<TempDir> = (0..6).map(|_| TempDir::new().expect("temp dir")).collect();
+    let mut envs = Vec::new();
+    let mut storages = Vec::new();
+    let mut configs = Vec::new();
+    for (i, label) in ["lookup_owner", "lookup_other"].into_iter().enumerate() {
+        let (index_dir, storage_dir, source_dir) =
+            (&dirs[i * 3], &dirs[i * 3 + 1], &dirs[i * 3 + 2]);
+        let env = AppEnv::new(
+            api_base_url(),
+            SqliteLocalIndex::open(&index_dir.path().join(".cloudless_index.db"))
+                .await
+                .expect("SQLite index"),
+        );
+        let (dek, keys, device) = setup_e2e_user_dek_and_device(&env, label).await;
+        let storage = register_storage(
+            &env,
+            &dek,
+            &format!("E2E {label} Storage"),
+            RemoteStorageType::LocalFilesystem,
+            RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+                root_path: storage_dir.path().to_string_lossy().to_string(),
+            }),
+        )
+        .await;
+        let config = create_backup_config_on_storage(
+            &env,
+            &keys,
+            device,
+            &source_dir.path().to_string_lossy(),
+            storage,
+            &format!("E2E {label} Backup"),
+        )
+        .await;
+        envs.push(env);
+        storages.push(storage);
+        configs.push(config);
+    }
+    let (owner, other) = (&envs[0], &envs[1]);
+    let (owner_storage, owner_config) = (storages[0], configs[0]);
+    let owner_job = owner
+        .backup_job_api()
+        .create_job(CreateBackupJobRequest {
+            backup_config_id: owner_config,
+            started_at: chrono::Utc::now(),
+        })
+        .await
+        .expect("owner creates a job")
+        .id;
+    let owner_listed = listed_config(owner, owner_config).await;
+
+    // ── 1. Unknown backup config id ───────────────────────────────────────────
+    let unknown = Uuid::now_v7();
+    let configs_api = owner.backup_config_api();
+    assert_not_found(
+        configs_api
+            .get_by_id(GetBackupConfigRequest { id: unknown })
+            .await,
+        "get unknown config",
+    );
+    assert_not_found(
+        configs_api
+            .toggle_active(ToggleBackupConfigRequest {
+                id: unknown,
+                is_active: false,
+            })
+            .await,
+        "toggle unknown config",
+    );
+    assert_not_found(
+        configs_api
+            .rename(RenameBackupConfigRequest {
+                id: unknown,
+                display_name: "renamed".into(),
+            })
+            .await,
+        "rename unknown config",
+    );
+
+    // ── 2. Another user's backup config: same NotFound, nothing changed ───────
+    let other_configs = other.backup_config_api();
+    assert_not_found(
+        other_configs
+            .get_by_id(GetBackupConfigRequest { id: owner_config })
+            .await,
+        "get another user's config",
+    );
+    assert_not_found(
+        other_configs
+            .toggle_active(ToggleBackupConfigRequest {
+                id: owner_config,
+                is_active: false,
+            })
+            .await,
+        "toggle another user's config",
+    );
+    assert_not_found(
+        other_configs
+            .rename(RenameBackupConfigRequest {
+                id: owner_config,
+                display_name: "taken over".into(),
+            })
+            .await,
+        "rename another user's config",
+    );
+
+    // ── 3. Backup job detail: unknown id, then another user's job ─────────────
+    assert_not_found(
+        owner
+            .backup_job_api()
+            .get_job_detail(GetBackupJobDetailRequest { id: unknown })
+            .await,
+        "unknown backup job detail",
+    );
+    assert_not_found(
+        other
+            .backup_job_api()
+            .get_job_detail(GetBackupJobDetailRequest { id: owner_job })
+            .await,
+        "another user's backup job detail",
+    );
+
+    // ── 4. Restore job detail: unknown id ─────────────────────────────────────
+    assert_not_found(
+        // Fully qualified: `BackupEnv` is in scope and also has the config and
+        // storage accessors, so `RestoreEnv` is not imported.
+        cloudless_core::applications::restore::env::RestoreEnv::restore_job_api(owner)
+            .get_job_detail(GetRestoreJobDetailRequest { id: unknown })
+            .await,
+        "unknown restore job detail",
+    );
+
+    // ── 5. Remote storage: unknown id, then another user's storage ────────────
+    assert_not_found(
+        owner
+            .remote_storage_api()
+            .get_by_id(GetRemoteStorageRequest { id: unknown })
+            .await,
+        "unknown storage",
+    );
+    assert_not_found(
+        other
+            .remote_storage_api()
+            .get_by_id(GetRemoteStorageRequest { id: owner_storage })
+            .await,
+        "another user's storage",
+    );
+
+    // ── 6. The owner still reads its own rows; the refused writes changed nothing
+    configs_api
+        .get_by_id(GetBackupConfigRequest { id: owner_config })
+        .await
+        .expect("owner reads its config");
+    assert_eq!(
+        listed_config(owner, owner_config).await,
+        owner_listed,
+        "refused toggle/rename must not change the owner's config"
+    );
+    owner
+        .backup_job_api()
+        .get_job_detail(GetBackupJobDetailRequest { id: owner_job })
+        .await
+        .expect("owner reads its job");
+    owner
+        .remote_storage_api()
+        .get_by_id(GetRemoteStorageRequest { id: owner_storage })
+        .await
+        .expect("owner reads its storage");
+}
