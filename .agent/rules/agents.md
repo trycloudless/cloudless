@@ -49,7 +49,8 @@ Silent failure is strictly forbidden.
 
 ### 2.3 Deduplication
 
-- Deduplication is **by user_id, device_id and chunk hash**
+- Deduplication is **by user_id, storage and chunk hash** (one chunk row per
+  `(hash, user_id, storage_id)`), so it spans devices and backup configs that share a storage
 - Chunk hash = SHA-256 of plaintext
 - Encryption happens **after hashing**
 

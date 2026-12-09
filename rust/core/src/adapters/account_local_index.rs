@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! <data dir>/local_index.db                         shared index of older builds (read only)
+//! <data dir>/local_index.db.migrated-<date>         the shared index once moved out of the way
 //! <data dir>/accounts/<user id>/local_index.db      the account's index
 //! ```
 //!
@@ -31,10 +32,32 @@
 //!   the account index never exists half-filled (a crash leaves the temporary
 //!   file, which the next attempt discards and rebuilds);
 //! - runs once: when the account index exists it is opened as it is;
-//! - only reads the shared index (opened read-only); it is never changed or
-//!   deleted;
+//! - only reads the shared index (opened read-only); its contents are never
+//!   changed and it is never deleted;
 //! - fails with an error, and creates nothing, when the shared index has rows but
 //!   the account's backup configs can't be listed or the rows can't be copied.
+//!
+//! ## Moving the shared index out of the way
+//!
+//! The shared index holds the file paths of every account that used older builds
+//! on this computer. Once the signed-in account's index exists (its copy has been
+//! saved and renamed into place), [`open_account_index`] renames the shared file
+//! to `local_index.db.migrated-<date>` so it is no longer read. It is renamed, not
+//! deleted. The rename:
+//!
+//! - happens only after the account index is complete, never before or during
+//!   the copy, and never when the copy failed;
+//! - is skipped while the shared index has a `-journal` file or a non-empty
+//!   `-wal` file next to it (it may still be open in another app process or hold
+//!   rows not yet written to the main file); a later sign-in tries again;
+//! - never replaces an existing file (a numbered suffix is added instead);
+//! - is best effort: a failure is logged and does not stop the sign-in.
+//!
+//! Another account that signs in later finds no shared index, so its index starts
+//! empty. Its backups still work: the first upload of each file that the server
+//! already has gets a version conflict, adopts the server's latest version and
+//! uploads a new version (see `applications::backup::version_conflict`). An empty
+//! index never selects files for local cleanup.
 
 use std::{
     future::Future,
@@ -46,7 +69,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::{
     Connection, SqliteConnection,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous},
@@ -68,6 +91,10 @@ pub const ACCOUNTS_DIR_NAME: &str = "accounts";
 
 /// Temporary file the account index is built in before it is renamed into place.
 const IMPORT_TEMP_FILE_NAME: &str = "local_index.db.importing";
+
+/// Start of the name the shared index is renamed to once it is no longer read
+/// (followed by the date, `YYYY-MM-DD`).
+pub const MIGRATED_INDEX_PREFIX: &str = "local_index.db.migrated-";
 
 /// Lock file that keeps two app processes from building the same account index
 /// at the same time.
@@ -130,6 +157,8 @@ where
     let index_path = account_index_path(data_dir, user_id);
     if tokio::fs::try_exists(&index_path).await? {
         let index = SqliteLocalIndex::open(&index_path).await?;
+        // The account's copy was saved by an earlier sign-in.
+        retire_legacy_index_logged(data_dir).await;
         return Ok((index, AccountIndexSource::Existing));
     }
 
@@ -140,6 +169,7 @@ where
     let _lock = lock_file(dir.join(IMPORT_LOCK_FILE_NAME)).await?;
     if tokio::fs::try_exists(&index_path).await? {
         let index = SqliteLocalIndex::open(&index_path).await?;
+        retire_legacy_index_logged(data_dir).await;
         return Ok((index, AccountIndexSource::Existing));
     }
 
@@ -170,7 +200,109 @@ where
         "Created this account's local file index"
     );
     let index = SqliteLocalIndex::open(&index_path).await?;
+    // Only now, with the copy saved and in place, is the shared index done with.
+    retire_legacy_index_logged(data_dir).await;
     Ok((index, AccountIndexSource::Created { rows }))
+}
+
+/// Outcome of [`retire_legacy_index`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LegacyRetirement {
+    /// There is no shared index (new install, or already renamed).
+    NotPresent,
+    /// Left in place because a `-journal` or non-empty `-wal` file sits next to it.
+    Skipped,
+    /// Renamed to this path.
+    Renamed(PathBuf),
+}
+
+/// Renames the shared index, if any, out of the way and logs the outcome. A
+/// failure is logged as a warning and otherwise ignored: the account index is
+/// already complete, and the next sign-in tries again.
+async fn retire_legacy_index_logged(data_dir: &Path) {
+    match retire_legacy_index(data_dir, Utc::now().date_naive()).await {
+        Ok(LegacyRetirement::NotPresent) => {}
+        Ok(LegacyRetirement::Skipped) => tracing::info!(
+            "Left the shared local index of older builds in place: it may still be in use"
+        ),
+        Ok(LegacyRetirement::Renamed(to)) => tracing::info!(
+            renamed_to = %to.display(),
+            "Moved the shared local index of older builds out of the way"
+        ),
+        Err(e) => tracing::warn!(
+            error = %e,
+            "Couldn't move the shared local index of older builds out of the way"
+        ),
+    }
+}
+
+/// Renames `<data dir>/local_index.db` to `local_index.db.migrated-<today>` (with
+/// a `.2`, `.3`, ... suffix if that name is taken), and its `-wal`/`-shm` files
+/// with it. Leaves it in place while a `-journal` file or a non-empty `-wal` file
+/// exists. Never deletes or
+/// overwrites a file. Call only once the signed-in account's index is complete.
+async fn retire_legacy_index(data_dir: &Path, today: NaiveDate) -> AppResult<LegacyRetirement> {
+    let legacy_path = legacy_index_path(data_dir);
+    if !tokio::fs::try_exists(&legacy_path).await? {
+        return Ok(LegacyRetirement::NotPresent);
+    }
+    // A rollback journal, or a WAL file with frames in it, may hold rows not yet
+    // in the main file (or a process still writing). An empty WAL file holds
+    // nothing: the read-only opens used for the copy leave one behind.
+    if tokio::fs::try_exists(with_suffix(&legacy_path, "-journal")).await? {
+        return Ok(LegacyRetirement::Skipped);
+    }
+    match tokio::fs::metadata(with_suffix(&legacy_path, "-wal")).await {
+        Ok(meta) if meta.len() > 0 => return Ok(LegacyRetirement::Skipped),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    let base = format!("{MIGRATED_INDEX_PREFIX}{}", today.format("%Y-%m-%d"));
+    let mut target = None;
+    for n in 1..=100u32 {
+        let name = if n == 1 {
+            base.clone()
+        } else {
+            format!("{base}.{n}")
+        };
+        let candidate = data_dir.join(name);
+        if !tokio::fs::try_exists(&candidate).await?
+            && !tokio::fs::try_exists(with_suffix(&candidate, "-wal")).await?
+            && !tokio::fs::try_exists(with_suffix(&candidate, "-shm")).await?
+        {
+            target = Some(candidate);
+            break;
+        }
+    }
+    let Some(target) = target else {
+        return Err(AppError::Internal {
+            message: format!("No free name to rename the shared local index to ({base}.*)"),
+            source: None,
+        });
+    };
+
+    tokio::fs::rename(&legacy_path, &target).await?;
+    // The (empty) -wal and the -shm file hold no rows; they move along so
+    // nothing is left under the old name.
+    for suffix in ["-wal", "-shm"] {
+        let side = with_suffix(&legacy_path, suffix);
+        if tokio::fs::try_exists(&side).await?
+            && let Err(e) = tokio::fs::rename(&side, with_suffix(&target, suffix)).await
+        {
+            tracing::debug!("Renaming {} failed: {e}", side.display());
+        }
+    }
+    sync_dir(data_dir).await;
+    Ok(LegacyRetirement::Renamed(target))
+}
+
+/// `path` with `suffix` appended to its file name (for SQLite's side files).
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 /// Takes an exclusive lock on `path` (created if missing), released when the
@@ -686,11 +818,34 @@ mod tests {
         assert_eq!(legacy_index_path(base), Path::new("/data/local_index.db"));
     }
 
+    /// The single file in `data` whose name starts with [`MIGRATED_INDEX_PREFIX`]
+    /// (ignoring `-wal`/`-shm` side files). Panics unless there is exactly one.
+    fn migrated_file(data: &Path) -> PathBuf {
+        let found: Vec<PathBuf> = std::fs::read_dir(data)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                let name = p.file_name().unwrap().to_string_lossy().to_string();
+                name.starts_with(MIGRATED_INDEX_PREFIX)
+                    && !name.ends_with("-shm")
+                    && !name.ends_with("-wal")
+            })
+            .collect();
+        assert_eq!(
+            found.len(),
+            1,
+            "expected one renamed shared index: {found:?}"
+        );
+        found.into_iter().next().unwrap()
+    }
+
     /// The main upgrade case: one shared index holding rows of two accounts (and a
-    /// config the server no longer lists). Each account gets exactly its own rows,
-    /// a second run changes nothing, and the shared file is untouched.
+    /// config the server no longer lists). The first account to sign in gets
+    /// exactly its own rows; only after its index is saved is the shared file
+    /// renamed to `local_index.db.migrated-<date>`, byte for byte unchanged. A
+    /// second run lists and copies nothing.
     #[tokio::test]
-    async fn shared_index_is_split_per_account_once() {
+    async fn shared_index_is_split_then_renamed() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path();
         let (a1, a2, b1, gone) = (
@@ -711,17 +866,13 @@ mod tests {
         )
         .await;
         let shared_before = file_hash(&legacy_index_path(data));
-        let (user_a, user_b) = (Uuid::now_v7(), Uuid::now_v7());
+        let user_a = Uuid::now_v7();
 
         let (index_a, source_a) =
             open_account_index(data, user_a, || async move { Ok(vec![a1, a2]) })
                 .await
                 .unwrap();
         assert_eq!(source_a, AccountIndexSource::Created { rows: 3 });
-        let (index_b, source_b) = open_account_index(data, user_b, || async move { Ok(vec![b1]) })
-            .await
-            .unwrap();
-        assert_eq!(source_b, AccountIndexSource::Created { rows: 1 });
 
         // Versions came across, so the next backup continues from them.
         let row = index_a
@@ -734,32 +885,168 @@ mod tests {
             index_a.list_all(b1).await.unwrap().is_empty(),
             "no B rows in A"
         );
-        assert!(
-            index_b.list_all(a1).await.unwrap().is_empty(),
-            "no A rows in B"
-        );
         assert!(index_a.list_all(gone).await.unwrap().is_empty());
         index_a.close().await;
-        index_b.close().await;
-
         let a_rows = dump_rows(&account_index_path(data, user_a)).await;
-        let b_rows = dump_rows(&account_index_path(data, user_b)).await;
         assert_eq!(a_rows.len(), 3);
-        assert_eq!(b_rows.len(), 1);
 
-        // Second run: the account indexes exist, nothing is listed or copied.
+        // The shared file is gone under its old name and kept, unchanged, under
+        // the new one, dated today.
+        assert!(!legacy_index_path(data).exists());
+        let migrated = migrated_file(data);
+        let name = migrated.file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(
+            name,
+            format!(
+                "{MIGRATED_INDEX_PREFIX}{}",
+                Utc::now().date_naive().format("%Y-%m-%d")
+            )
+        );
+        assert_eq!(file_hash(&migrated), shared_before, "renamed, not modified");
+
+        // Second run: the account index exists, nothing is listed or copied.
         let (index_a, again) = open_account_index(data, user_a, must_not_list)
             .await
             .unwrap();
         assert_eq!(again, AccountIndexSource::Existing);
         index_a.close().await;
         assert_eq!(dump_rows(&account_index_path(data, user_a)).await, a_rows);
+        assert_eq!(file_hash(&migrated_file(data)), shared_before);
+    }
 
-        assert_eq!(
-            file_hash(&legacy_index_path(data)),
-            shared_before,
-            "the shared index is never modified"
+    /// A second account that signs in after the shared index was renamed: it finds
+    /// no shared index, so its index is created empty without asking the server
+    /// for configs, and the renamed file is neither read into it nor changed.
+    /// Its backups then go through the version-conflict recovery (covered by
+    /// `empty_index_with_existing_server_versions_uploads_a_new_version` in
+    /// `applications::backup::backup_file`).
+    #[tokio::test]
+    async fn second_account_after_rename_starts_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let (a1, b1) = (Uuid::now_v7(), Uuid::now_v7());
+        write_shared_index(
+            data,
+            &[
+                entry(a1, "/a/one.txt", Some(3)),
+                entry(b1, "/b/one.txt", Some(7)),
+            ],
+        )
+        .await;
+        let (index_a, _) = open_account_index(data, Uuid::now_v7(), || async move { Ok(vec![a1]) })
+            .await
+            .unwrap();
+        index_a.close().await;
+        let migrated = migrated_file(data);
+        let migrated_before = file_hash(&migrated);
+
+        let user_b = Uuid::now_v7();
+        let (index_b, source_b) = open_account_index(data, user_b, must_not_list)
+            .await
+            .unwrap();
+        assert_eq!(source_b, AccountIndexSource::Created { rows: 0 });
+        assert!(index_b.list_all(b1).await.unwrap().is_empty());
+        index_b.close().await;
+        assert!(
+            dump_rows(&account_index_path(data, user_b))
+                .await
+                .is_empty()
         );
+        assert_eq!(migrated_file(data), migrated, "no second renamed file");
+        assert_eq!(file_hash(&migrated), migrated_before);
+    }
+
+    /// A rename never overwrites: if today's name is taken (the shared index was
+    /// recreated, for example by an older build, and renamed again the same day),
+    /// a numbered name is used and the earlier file is kept as it was.
+    #[tokio::test]
+    async fn rename_never_overwrites_an_earlier_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        let earlier = data.join(format!("{MIGRATED_INDEX_PREFIX}2026-12-09"));
+        std::fs::write(&earlier, b"earlier").unwrap();
+        std::fs::write(legacy_index_path(data), b"current").unwrap();
+
+        let outcome = retire_legacy_index(data, today).await.unwrap();
+        let second = data.join(format!("{MIGRATED_INDEX_PREFIX}2026-12-09.2"));
+        assert_eq!(outcome, LegacyRetirement::Renamed(second.clone()));
+        assert_eq!(std::fs::read(&earlier).unwrap(), b"earlier");
+        assert_eq!(std::fs::read(&second).unwrap(), b"current");
+        assert!(!legacy_index_path(data).exists());
+    }
+
+    /// An empty -wal file and the -shm file move with the shared index; nothing
+    /// is left under the old name and nothing is deleted.
+    #[tokio::test]
+    async fn rename_moves_empty_wal_and_shm_along() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        let legacy = legacy_index_path(data);
+        std::fs::write(&legacy, b"db").unwrap();
+        std::fs::write(with_suffix(&legacy, "-wal"), b"").unwrap();
+        std::fs::write(with_suffix(&legacy, "-shm"), b"shm").unwrap();
+
+        let outcome = retire_legacy_index(data, today).await.unwrap();
+        let target = data.join(format!("{MIGRATED_INDEX_PREFIX}2026-12-09"));
+        assert_eq!(outcome, LegacyRetirement::Renamed(target.clone()));
+        assert_eq!(std::fs::read(&target).unwrap(), b"db");
+        assert!(with_suffix(&target, "-wal").exists());
+        assert_eq!(std::fs::read(with_suffix(&target, "-shm")).unwrap(), b"shm");
+        assert_eq!(
+            std::fs::read_dir(data).unwrap().count(),
+            3,
+            "nothing left under the old name, nothing deleted"
+        );
+    }
+
+    /// A -journal file, or a -wal file with data in it, means the shared index
+    /// may be in use or hold rows not yet in the main file: it is left exactly
+    /// where it is.
+    #[tokio::test]
+    async fn rename_is_skipped_while_a_journal_or_non_empty_wal_exists() {
+        for suffix in ["-wal", "-journal"] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path();
+            let today = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+            std::fs::write(legacy_index_path(data), b"db").unwrap();
+            std::fs::write(with_suffix(&legacy_index_path(data), suffix), b"x").unwrap();
+
+            let outcome = retire_legacy_index(data, today).await.unwrap();
+            assert_eq!(outcome, LegacyRetirement::Skipped, "{suffix}");
+            assert!(legacy_index_path(data).exists(), "{suffix}");
+            assert_eq!(std::fs::read_dir(data).unwrap().count(), 2, "{suffix}");
+        }
+    }
+
+    /// Nothing to rename on a new install.
+    #[tokio::test]
+    async fn rename_without_shared_index_does_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        let outcome = retire_legacy_index(dir.path(), today).await.unwrap();
+        assert_eq!(outcome, LegacyRetirement::NotPresent);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// An account index from an earlier sign-in (made before the rename existed)
+    /// still gets the shared index moved out of the way on the next sign-in.
+    #[tokio::test]
+    async fn existing_account_index_also_retires_the_shared_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let user = Uuid::now_v7();
+        let (index, _) = open_account_index(data, user, must_not_list).await.unwrap();
+        index.close().await;
+        // The shared index appears afterwards (as if left by an older build).
+        write_shared_index(data, &[entry(Uuid::now_v7(), "/f.txt", Some(1))]).await;
+
+        let (index, source) = open_account_index(data, user, must_not_list).await.unwrap();
+        assert_eq!(source, AccountIndexSource::Existing);
+        index.close().await;
+        assert!(!legacy_index_path(data).exists());
+        migrated_file(data);
     }
 
     /// After the copy, the account's index is its own: rows deleted from it later
@@ -829,6 +1116,10 @@ mod tests {
         .await;
         assert!(failed.is_err());
         assert!(!account_index_path(data, user).exists());
+        assert!(
+            legacy_index_path(data).exists(),
+            "a failed copy leaves the shared index where it is"
+        );
 
         let (index, source) = open_account_index(data, user, || async move { Ok(vec![config]) })
             .await
@@ -878,6 +1169,7 @@ mod tests {
         let result = open_account_index(dir.path(), user, || async { Ok(vec![]) }).await;
         assert!(result.is_err());
         assert!(!account_index_path(dir.path(), user).exists());
+        assert!(legacy_index_path(dir.path()).exists(), "not renamed");
     }
 
     /// The shared index may still be open in another app process (for example a
@@ -908,6 +1200,8 @@ mod tests {
             .unwrap();
         assert_eq!(row.last_backed_up_version, Some(9));
         index.close().await;
+        // Still open elsewhere (it has a -wal file): left in place.
+        assert!(legacy_index_path(data).exists());
         other.close().await;
     }
 

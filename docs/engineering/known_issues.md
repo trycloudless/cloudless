@@ -94,7 +94,6 @@ The account's limits come from `GET /api/account/capabilities` (see
   unchanged limits this can't exceed the limit, but if the limit was lowered meanwhile
   the account ends up above it: nothing is deleted, and new folders are refused until
   it is back under the limit.
-- **`min_schedule_interval_secs`** is served but not yet used by the app.
 
 ## Not Yet Covered by E2E Integration Tests
 
@@ -130,7 +129,9 @@ Not covered:
 - **Two devices, same storage, same chunk, same moment.** The lock is per app process.
   Two devices of one user backing up the same file to the same storage at the same
   moment can still hit the race above. Rare: it needs the same file on two devices
-  backed up within the same few seconds. Planned fix: store the nonce at the start of
+  backed up within the same few seconds. When it happens, both backups report
+  success and the affected chunk can't be decrypted; nothing shows it until a
+  restore of a file using that chunk fails. Planned fix: store the nonce at the start of
   each uploaded object, so whichever upload survives can be decrypted. Restore keeps
   reading the database nonce for older chunks.
 - **Two jobs on the same config at once.** Not tested. The scheduler skips a config
@@ -213,14 +214,15 @@ Fixed (December 2026):
 - **Restore-job file writes did not check ownership (fixed).** `create_job_file`,
   `complete_job_file` and `complete_job` now require the job to belong to the calling
   user, and return Not Found otherwise.
+- **KeepBoth could duplicate one file on resume (fixed).** A file written just before
+  the drop, whose `completed` record never reached the server, was restored again
+  under a suffixed name. On a KeepBoth resume the restore now checks the desired name
+  and the suffixed names the first run could have used
+  (`restore/already_restored.rs`); a file whose size and chunk hashes all match is
+  recorded as skipped. The check only reads.
 
 Remaining gaps:
 
-- **KeepBoth can duplicate one file on resume.** A file may be written to disk just
-  before the drop, while its `completed` record never reaches the server. On resume
-  it is restored again. With KeepBoth, this produces a second copy with a suffixed
-  name. SkipIfExists skips the file and Overwrite rewrites it, so only KeepBoth is
-  affected.
 - **No drop inside a chunk transfer.** Storage in this test is the local filesystem;
   a drop mid-chunk against S3/SFTP is covered only by the restore-writer unit tests
   (a failed or truncated stream never replaces the destination).

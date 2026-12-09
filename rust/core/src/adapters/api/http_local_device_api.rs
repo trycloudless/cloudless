@@ -142,14 +142,11 @@ mod tests {
     /// A 409 (cooldown, already replaced, ...) keeps its message for the UI.
     #[test]
     fn json_conflict_keeps_its_message() {
-        let body = serde_json::to_string(&ApiError::Conflict {
-            message: "wait".to_string(),
-        })
-        .expect("serialize");
+        let body = serde_json::to_string(&ApiError::conflict("wait")).expect("serialize");
         let err = replace_error(reqwest::StatusCode::CONFLICT, &body);
         assert!(matches!(
             err,
-            ApiClientError::Api(ApiError::Conflict { message }) if message == "wait"
+            ApiClientError::Api(ApiError::Conflict { message, .. }) if message == "wait"
         ));
     }
 

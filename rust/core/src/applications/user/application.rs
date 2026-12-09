@@ -623,9 +623,7 @@ mod tests {
             let mut storage = self.storage.lock().unwrap();
             let key = request.key_type.to_string();
             if storage.contains_key(&key) {
-                return Err(ApiClientError::Api(ApiError::Conflict {
-                    message: "exists".to_string(),
-                }));
+                return Err(ApiClientError::Api(ApiError::conflict("exists")));
             }
             storage.insert(key, (request.encrypted_key, request.salt));
             Ok(api_types::encrypted_dek::StoreEncryptedDekResponse { id: Uuid::now_v7() })

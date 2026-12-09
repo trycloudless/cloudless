@@ -2738,7 +2738,7 @@ async fn e2e_replace_device_with_limits_restore() {
         .await
         .expect_err("a retired computer can't create file versions");
     assert!(
-        matches!(&version_err, ApiClientError::Api(ApiError::Conflict { message }) if message.contains(RETIRED)),
+        matches!(&version_err, ApiClientError::Api(ApiError::Conflict { message, .. }) if message.contains(RETIRED)),
         "Expected 409 retired-device error, got: {version_err:?}"
     );
 

@@ -10,15 +10,24 @@
 //! - `base_version` does not match the server's latest version of the file.
 //!
 //! Without help the same request is refused again on every run. This module lets
-//! the backup read the server's latest version number for the file once, adopt it
-//! as the new `base_version`, and retry exactly once with a new idempotency key.
+//! the backup learn the server's latest version number for the file, adopt it as
+//! the new `base_version`, and retry exactly once with a new idempotency key.
 //! The server keeps enforcing both checks on the retry, nothing is overwritten or
 //! removed, and the file is still uploaded as a brand-new version.
+//!
+//! Servers from 0.4.2 on send a machine-readable `code` and the file's
+//! `latest_version` with these conflicts. Older servers send only the message.
+//! So the client:
+//!
+//! 1. classifies by `code` when present, else by the exact message;
+//! 2. uses `latest_version` when present, else lists the folder's versions once
+//!    per job ([`ServerVersionCache`]).
 
 use std::{collections::HashMap, sync::Arc};
 
+pub use api_types::error::{BASE_VERSION_MISMATCH_MESSAGE, IDEMPOTENCY_KEY_REUSED_MESSAGE};
 use api_types::{
-    error::ApiError,
+    error::{ApiError, ConflictCode},
     remote_file_version::{ListAllVersionsRequest, ListBinVersionsRequest},
 };
 use chrono::{DateTime, Utc};
@@ -30,16 +39,6 @@ use crate::{
     model::app_error::AppError,
     ports::api::{ApiClientError, remote_file_version_api_port::RemoteFileVersionApiPort},
 };
-
-/// Server message for an idempotency key reused with a different request body.
-/// Mirrors the text the server sends with its 409 for file-version creation.
-pub const IDEMPOTENCY_KEY_REUSED_MESSAGE: &str =
-    "idempotency key was already used with a different request";
-
-/// Server message for a `base_version` that is not the file's latest version.
-/// Mirrors the text the server sends with its 409 for file-version creation.
-pub const BASE_VERSION_MISMATCH_MESSAGE: &str =
-    "base_version does not match the current server version for this file";
 
 /// Shown for a file whose version history still doesn't line up after the one retry.
 pub const UNRESOLVED_VERSION_CONFLICT_MESSAGE: &str = "This file was not backed up: the server's versions of it don't match this computer's records, even after checking the server. Its existing backups are unchanged.";
@@ -58,16 +57,44 @@ pub enum VersionConflict {
 
 /// Returns which version conflict an API error is, or `None` for any other error.
 ///
-/// Matching is on the exact server message: both cases share the 409 wire path
-/// with unrelated conflicts, and a wrong match would retry something that must not
-/// be retried, so unknown text is treated as "not a version conflict".
+/// A `code` from the server decides on its own: a code that is not one of the
+/// two version conflicts (including one this client doesn't know) is never
+/// treated as one, whatever the message says. Without a code (older servers)
+/// matching is on the exact server message. Both cases share the 409 wire path
+/// with unrelated conflicts, and a wrong match would retry something that must
+/// not be retried, so anything unrecognised is "not a version conflict".
 pub fn classify_version_conflict(error: &ApiClientError) -> Option<VersionConflict> {
     match error {
-        ApiClientError::Api(ApiError::Conflict { message }) => match message.as_str() {
+        ApiClientError::Api(ApiError::Conflict {
+            code: Some(code), ..
+        }) => match code {
+            ConflictCode::IdempotencyKeyReused => Some(VersionConflict::IdempotencyKeyReused),
+            ConflictCode::BaseVersionMismatch => Some(VersionConflict::BaseVersionMismatch),
+            ConflictCode::Unknown => None,
+        },
+        ApiClientError::Api(ApiError::Conflict {
+            message,
+            code: None,
+            ..
+        }) => match message.as_str() {
             IDEMPOTENCY_KEY_REUSED_MESSAGE => Some(VersionConflict::IdempotencyKeyReused),
             BASE_VERSION_MISMATCH_MESSAGE => Some(VersionConflict::BaseVersionMismatch),
             _ => None,
         },
+        _ => None,
+    }
+}
+
+/// The file's latest version as the server reported it with a version conflict.
+///
+/// `None` when the error is not a version conflict, when the server is older
+/// and didn't send it, or when the server has no version of the file. In all
+/// of those cases the caller lists the folder's versions instead, which gives
+/// the same answer the old way.
+pub fn reported_latest_version(error: &ApiClientError) -> Option<u32> {
+    classify_version_conflict(error)?;
+    match error {
+        ApiClientError::Api(ApiError::Conflict { latest_version, .. }) => *latest_version,
         _ => None,
     }
 }
@@ -197,11 +224,7 @@ mod tests {
     /// device, a plan limit or any other error must never be retried.
     #[test]
     fn only_the_two_version_conflicts_are_recognised() {
-        let conflict = |m: &str| {
-            ApiClientError::Api(ApiError::Conflict {
-                message: m.to_string(),
-            })
-        };
+        let conflict = |m: &str| ApiClientError::Api(ApiError::conflict(m));
         assert_eq!(
             classify_version_conflict(&conflict(IDEMPOTENCY_KEY_REUSED_MESSAGE)),
             Some(VersionConflict::IdempotencyKeyReused)
@@ -217,6 +240,86 @@ mod tests {
         assert_eq!(classify_version_conflict(&conflict("something else")), None);
         assert_eq!(
             classify_version_conflict(&ApiClientError::InvalidUrl("x".into())),
+            None
+        );
+    }
+
+    /// A conflict from a server that sends codes.
+    fn coded(code: ConflictCode, message: &str, latest: Option<u32>) -> ApiClientError {
+        ApiClientError::Api(ApiError::Conflict {
+            message: message.to_string(),
+            code: Some(code),
+            latest_version: latest,
+        })
+    }
+
+    /// With a code, the code decides: a known code is classified even if the
+    /// message were ever reworded, and an unknown code is never a version
+    /// conflict even if the message matches one (a newer server's new kind of
+    /// conflict must not be retried).
+    #[test]
+    fn code_takes_precedence_over_the_message() {
+        assert_eq!(
+            classify_version_conflict(&coded(
+                ConflictCode::BaseVersionMismatch,
+                "reworded text",
+                None
+            )),
+            Some(VersionConflict::BaseVersionMismatch)
+        );
+        assert_eq!(
+            classify_version_conflict(&coded(
+                ConflictCode::IdempotencyKeyReused,
+                "reworded text",
+                None
+            )),
+            Some(VersionConflict::IdempotencyKeyReused)
+        );
+        assert_eq!(
+            classify_version_conflict(&coded(
+                ConflictCode::Unknown,
+                BASE_VERSION_MISMATCH_MESSAGE,
+                Some(3)
+            )),
+            None
+        );
+    }
+
+    /// The reported latest version is used only for a version conflict, and is
+    /// `None` from an older server (no field), so the caller falls back to
+    /// listing versions.
+    #[test]
+    fn reported_latest_version_only_for_version_conflicts() {
+        assert_eq!(
+            reported_latest_version(&coded(
+                ConflictCode::BaseVersionMismatch,
+                BASE_VERSION_MISMATCH_MESSAGE,
+                Some(5)
+            )),
+            Some(5)
+        );
+        assert_eq!(
+            reported_latest_version(&coded(
+                ConflictCode::IdempotencyKeyReused,
+                IDEMPOTENCY_KEY_REUSED_MESSAGE,
+                Some(2)
+            )),
+            Some(2)
+        );
+        // Older server: message only.
+        assert_eq!(
+            reported_latest_version(&ApiClientError::Api(ApiError::conflict(
+                BASE_VERSION_MISMATCH_MESSAGE
+            ))),
+            None
+        );
+        // Not a version conflict: a number in the body is ignored.
+        assert_eq!(
+            reported_latest_version(&coded(ConflictCode::Unknown, "other", Some(9))),
+            None
+        );
+        assert_eq!(
+            reported_latest_version(&ApiClientError::InvalidUrl("x".into())),
             None
         );
     }

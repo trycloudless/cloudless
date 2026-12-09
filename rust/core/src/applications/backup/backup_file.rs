@@ -24,7 +24,7 @@ use crate::{
         env::BackupEnv,
         version_conflict::{
             ServerVersionCache, UNRESOLVED_VERSION_CONFLICT_MESSAGE, VersionConflict,
-            adopted_version_idempotency_key, classify_version_conflict,
+            adopted_version_idempotency_key, classify_version_conflict, reported_latest_version,
         },
     },
     domain::dek::Dek,
@@ -80,8 +80,8 @@ fn chunk_idempotency_key(remote_file_version_id: Uuid, chunk_index: i32, hash: &
 ///
 /// When the server refuses the request because the local index is behind its version
 /// history (see [`version_conflict`](crate::applications::backup::version_conflict)), the
-/// server's latest version of the file is read once per job through `server_versions`,
-/// adopted as `base_version`, and the request is sent once more with a new idempotency
+/// server's latest version of the file is taken from the conflict when the server sends it,
+/// else read once per job through `server_versions`; it is adopted as `base_version`, and the request is sent once more with a new idempotency
 /// key. The adopted number is only the precondition of the new version: the file is still
 /// uploaded in full afterwards, and the server still checks both the key and the base.
 /// Any other error, and a second version conflict, fails the file.
@@ -116,9 +116,16 @@ async fn create_file_version<E: BackupEnv>(
         return Err(error.into());
     };
 
-    let adopted = server_versions
-        .latest_version(env, backup_config_id, &candidate.blind_index)
-        .await?;
+    // Newer servers report the file's latest version with the conflict; older
+    // ones don't, and then the folder's versions are listed (once per job).
+    let adopted = match reported_latest_version(&error) {
+        Some(reported) => Some(reported),
+        None => {
+            server_versions
+                .latest_version(env, backup_config_id, &candidate.blind_index)
+                .await?
+        }
+    };
     // The server already refused this exact base: sending it again can only be refused.
     if conflict == VersionConflict::BaseVersionMismatch && adopted == candidate.base_version {
         warn!(
@@ -559,7 +566,7 @@ mod tests {
         remote_file_version_api_port::RemoteFileVersionApiPort,
         remote_storage_api_port::RemoteStorageApiPort, user_api_port::UserApiPort,
     };
-    use api_types::error::ApiError;
+    use api_types::error::{ApiError, ConflictCode};
 
     #[derive(Clone)]
     struct MockStorage {
@@ -638,6 +645,10 @@ mod tests {
         fail_listing: bool,
         list_all_calls: usize,
         list_bin_calls: usize,
+        /// Behave like a server from 0.4.2 on: version conflicts carry a `code`
+        /// and the file's `latest_version`. Off by default, like older servers
+        /// that send only the message.
+        reports_conflict_details: bool,
     }
 
     impl FakeVersionServer {
@@ -657,6 +668,31 @@ mod tests {
             self
         }
 
+        /// Makes this fake answer like a server that sends conflict codes and
+        /// the file's latest version.
+        fn reporting_conflict_details(mut self) -> Self {
+            self.reports_conflict_details = true;
+            self
+        }
+
+        /// A version conflict as this fake's server version would send it.
+        fn version_conflict(
+            &self,
+            code: ConflictCode,
+            blind_index: &[u8],
+        ) -> ApiResult<CreateFileVersionResponse> {
+            let message = code.message().expect("known code").to_string();
+            if self.reports_conflict_details {
+                Err(ApiClientError::Api(ApiError::Conflict {
+                    message,
+                    code: Some(code),
+                    latest_version: self.max_version(blind_index),
+                }))
+            } else {
+                Err(ApiClientError::Api(ApiError::conflict(message)))
+            }
+        }
+
         /// Highest version number of a file over every row.
         fn max_version(&self, blind_index: &[u8]) -> Option<u32> {
             self.rows
@@ -669,15 +705,14 @@ mod tests {
             &mut self,
             request: &CreateFileVersionRequest,
         ) -> ApiResult<CreateFileVersionResponse> {
-            let conflict = |m: &str| {
-                Err(ApiClientError::Api(ApiError::Conflict {
-                    message: m.to_string(),
-                }))
-            };
+            let conflict = |m: &str| Err(ApiClientError::Api(ApiError::conflict(m)));
             let fingerprint = serde_json::to_string(request).unwrap();
             if let Some((stored, id, version)) = self.idempotency.get(&request.idempotency_key) {
                 if *stored != fingerprint {
-                    return conflict(crate::applications::backup::version_conflict::IDEMPOTENCY_KEY_REUSED_MESSAGE);
+                    return self.version_conflict(
+                        ConflictCode::IdempotencyKeyReused,
+                        &request.name_blind_index,
+                    );
                 }
                 return Ok(CreateFileVersionResponse {
                     id: *id,
@@ -697,8 +732,9 @@ mod tests {
             }
             let max = self.max_version(&request.name_blind_index);
             if max != request.base_version {
-                return conflict(
-                    crate::applications::backup::version_conflict::BASE_VERSION_MISMATCH_MESSAGE,
+                return self.version_conflict(
+                    ConflictCode::BaseVersionMismatch,
+                    &request.name_blind_index,
                 );
             }
             let version = max.map_or(1, |v| v + 1);
@@ -778,9 +814,9 @@ mod tests {
                 return result;
             }
             if *self.fail_with_conflict.lock().unwrap() {
-                return Err(ApiClientError::Api(ApiError::Conflict {
-                    message: "stale base_version".to_string(),
-                }));
+                return Err(ApiClientError::Api(ApiError::conflict(
+                    "stale base_version",
+                )));
             }
             let version = request.base_version.map_or(1, |v| v + 1);
             self.created.lock().unwrap().push(request);
@@ -2094,6 +2130,165 @@ mod tests {
 
         assert!(
             matches!(err, AppError::Conflict { ref message, .. } if message == UNRESOLVED_VERSION_CONFLICT_MESSAGE)
+        );
+        assert_eq!(env.file_version_api.created.lock().unwrap().len(), 1);
+    }
+
+    /// New client, old server: the conflict has only the message, so the
+    /// client lists the folder's versions (once) to find the latest one.
+    #[tokio::test]
+    async fn old_server_conflict_falls_back_to_listing_versions() {
+        let server = FakeVersionServer::default().with_rows(&BLIND, &[(1, Live), (2, Live)]);
+        let env = env_with_server(server).await;
+
+        let (_, version) = create_file_version(
+            &env,
+            &conflict_candidate("/unused", 10, Some(1)),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &ServerVersionCache::new(),
+        )
+        .await
+        .expect("recovered through the version list");
+
+        assert_eq!(version, 3);
+        let server = env.file_version_api.server();
+        assert_eq!(server.list_all_calls, 1);
+        assert_eq!(server.list_bin_calls, 1);
+    }
+
+    /// New client, new server, stale index: the base mismatch carries the
+    /// server's latest version (5), which is adopted directly. The folder's
+    /// versions are never listed.
+    #[tokio::test]
+    async fn new_server_base_mismatch_adopts_reported_version_without_listing() {
+        let server = FakeVersionServer::default()
+            .with_rows(
+                &BLIND,
+                &[(1, Live), (2, Live), (3, Live), (4, Live), (5, Live)],
+            )
+            .reporting_conflict_details();
+        let env = env_with_server(server).await;
+
+        let (_, version) = create_file_version(
+            &env,
+            &conflict_candidate("/unused", 10, Some(2)),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &ServerVersionCache::new(),
+        )
+        .await
+        .expect("the retry with the reported version is accepted");
+
+        assert_eq!(version, 6);
+        let created = env.file_version_api.created.lock().unwrap();
+        assert_eq!(created.len(), 2, "one refused attempt, one retry");
+        assert_eq!(created[1].base_version, Some(5));
+        drop(created);
+        let server = env.file_version_api.server();
+        assert_eq!(server.list_all_calls, 0);
+        assert_eq!(server.list_bin_calls, 0);
+    }
+
+    /// New server, reused idempotency key: the conflict carries the latest
+    /// version (3, lower than the local 7), which is adopted without listing.
+    #[tokio::test]
+    async fn new_server_reused_key_adopts_reported_version_without_listing() {
+        let config_id = Uuid::now_v7();
+        let used_key = file_version_idempotency_key(config_id, &BLIND, Some(7));
+        let server = FakeVersionServer::default()
+            .with_rows(&BLIND, &[(1, Live), (2, Live), (3, Live)])
+            .with_used_key(used_key)
+            .reporting_conflict_details();
+        let env = env_with_server(server).await;
+
+        let (_, version) = create_file_version(
+            &env,
+            &conflict_candidate("/unused", 10, Some(7)),
+            config_id,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &ServerVersionCache::new(),
+        )
+        .await
+        .expect("recovered with the reported version");
+
+        assert_eq!(version, 4);
+        assert_eq!(
+            env.file_version_api.created.lock().unwrap()[1].base_version,
+            Some(3)
+        );
+        assert_eq!(env.file_version_api.server().list_all_calls, 0);
+    }
+
+    /// The server's number counts versions no endpoint lists (here 4..6 were
+    /// permanently deleted). An old server can't resolve this (see
+    /// `retry_that_still_conflicts_fails_the_file_clearly`); with the reported
+    /// version the retry uses 6 and the file becomes version 7. Versions 1..3
+    /// are untouched.
+    #[tokio::test]
+    async fn new_server_reported_version_counts_versions_no_endpoint_lists() {
+        let config_id = Uuid::now_v7();
+        let server = FakeVersionServer::default()
+            .with_rows(
+                &BLIND,
+                &[
+                    (1, Live),
+                    (2, Live),
+                    (3, Live),
+                    (4, Deleted),
+                    (5, Deleted),
+                    (6, Deleted),
+                ],
+            )
+            .with_used_key(file_version_idempotency_key(config_id, &BLIND, Some(5)))
+            .reporting_conflict_details();
+        let env = env_with_server(server).await;
+
+        let (_, version) = create_file_version(
+            &env,
+            &conflict_candidate("/unused", 10, Some(5)),
+            config_id,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &ServerVersionCache::new(),
+        )
+        .await
+        .expect("resolved with the reported version");
+
+        assert_eq!(version, 7);
+        let server = env.file_version_api.server();
+        assert_eq!(server.rows[&BLIND.to_vec()].len(), 7, "only one row added");
+        assert_eq!(server.list_all_calls, 0);
+    }
+
+    /// A retired device on a new server is still not a version conflict: no
+    /// code is sent for it, so it reaches the caller unchanged.
+    #[tokio::test]
+    async fn new_server_retired_device_conflict_is_not_retried() {
+        let server = FakeVersionServer {
+            retired_device: true,
+            reports_conflict_details: true,
+            ..Default::default()
+        };
+        let env = env_with_server(server).await;
+
+        let err = create_file_version(
+            &env,
+            &conflict_candidate("/unused", 10, None),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &ServerVersionCache::new(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(err, AppError::Conflict { ref message, .. } if message == api_types::local_device::RETIRED_DEVICE_MESSAGE),
+            "got {err:?}"
         );
         assert_eq!(env.file_version_api.created.lock().unwrap().len(), 1);
     }

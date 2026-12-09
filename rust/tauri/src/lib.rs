@@ -2,6 +2,8 @@ pub mod account_state;
 pub mod biometric;
 pub mod bootstrap;
 #[cfg(test)]
+mod capabilities_lint;
+#[cfg(test)]
 mod command_args_lint;
 pub mod commands;
 pub mod error;

@@ -163,7 +163,7 @@ rust/
 - Each device is an independent namespace
 - File identity: `(backup_config_id, blind_index)`: path encrypted, blind index for equality search
 - Same path on different devices = different files
-- Deduplication happens only by content hash (cross-device, cross-config)
+- Deduplication is per user and storage, by content hash (cross-device and cross-config within one storage)
 - Desktop: device matched by machine UID
 - Mobile: device resolved by platform + display name (no stable machine UID)
 
@@ -204,10 +204,13 @@ There are no snapshots or DAGs.
        ▼                  ▼                  ▼
   ┌──────────┐     ┌──────────────┐    ┌──────────────┐
   │content_key│    │metadata_key  │    │  index_key   │
-  │AES-256-GCM│    │AES-256-GCM  │    │HMAC-SHA256   │
-  │chunk data │    │file paths    │    │blind indexes │
+  │(not used) │    │AES-256-GCM  │    │HMAC-SHA256   │
+  │           │    │file paths    │    │blind indexes │
   └───────────┘    └──────────────┘    └──────────────┘
 ```
+
+Chunk data is encrypted with the DEK itself (AES-256-GCM). The derived `content_key`
+exists but is not used yet.
 
 ### Unlock Methods
 - **Password**: `Argon2id(password, salt) -> KEK -> decrypt DEK`
@@ -252,7 +255,7 @@ There are no snapshots or DAGs.
          │ compressed
          ▼
   ┌──────────────┐
-  │   Encrypt     │  AES-256-GCM with content_key (random nonce per chunk)
+  │   Encrypt     │  AES-256-GCM with the DEK (random nonce per chunk)
   └──────┬───────┘
          │ encrypted ciphertext
          ▼
@@ -294,7 +297,7 @@ There are no snapshots or DAGs.
          │
          ▼
   ┌──────────────┐
-  │   Decrypt     │  AES-256-GCM with content_key (nonce from server metadata)
+  │   Decrypt     │  AES-256-GCM with the DEK (nonce from server metadata)
   └──────┬───────┘
          │
          ▼
@@ -326,9 +329,10 @@ There are no snapshots or DAGs.
 - Each chunk independently compressed then encrypted
 
 ### Deduplication
-- Per user, across all remote storages and backup configs
+- Per user and storage: one chunk row per `(hash, user_id, storage_id)`, shared by every
+  device and backup config of the user that writes to that storage
 - Hash-addressed: same content = same key in storage
-- One chunk stored once per storage backend
+- One chunk stored once per storage backend (the same content on two storages is stored twice)
 - Stale chunks (exist in storage but not in DB) are re-encrypted and re-registered
 
 ---
@@ -559,8 +563,12 @@ Paths use the account id, never the email address.
   server lists for the account are copied (`open_account_index`). The copy is built in
   a temporary file under an exclusive lock and renamed into place, so it happens once,
   survives a crash part way (the leftover is rebuilt) and fails visibly (backups don't
-  start) if the configs can't be listed. The shared file is opened read-only and never
-  changed.
+  start) if the configs can't be listed. The shared file is opened read-only and its
+  contents are never changed. Once the account index is in place, the shared file is
+  renamed to `local_index.db.migrated-<date>` (never deleted; skipped while it has a
+  rollback journal or a non-empty WAL file). An account that signs in after that
+  starts with an empty index; its backups recover through the version-conflict
+  retry (see "Local index behind the server").
 - The auto-backup schedule saved by earlier builds is taken over by the first account
   that reads its schedule.
 
@@ -642,13 +650,13 @@ Enforced server-side via a per-`(backup_config_id, name_blind_index)` advisory t
 
 The client takes `base_version` from its local index. The index can be behind the server: it was rebuilt, an older copy was restored, or an upload was interrupted and the file then changed (the version created by the interrupted run exists on the server, the index never recorded it). The server then answers the create request with one of two `409`s: the idempotency key was already used with a different request, or `base_version` does not match the server's latest version.
 
-On exactly those two messages (`applications/backup/version_conflict.rs`) the backup:
+The `409` body carries a machine-readable `code` (`idempotency_key_reused` or `base_version_mismatch`) and, when the server knows it, the file's `latest_version`. Both fields are optional and left out when absent, and the messages are unchanged (shared constants in `api_types::error`), so older clients and older servers keep working. The client classifies the conflict by `code` when present and by the exact message otherwise (`applications/backup/version_conflict.rs`). On those two conflicts only, the backup:
 
-1. reads the folder's versions once per job (`list_all_versions` plus `list_bin_versions`, highest number per file; the result, or the failure to read it, is shared by every file of the job);
+1. takes the file's latest version from `latest_version` when the server sent it; otherwise reads the folder's versions once per job (`list_all_versions` plus `list_bin_versions`, highest number per file; the result, or the failure to read it, is shared by every file of the job);
 2. adopts the server's latest version of the file as `base_version`, even when it is lower than the local one;
 3. sends the create request once more with a retry-only idempotency key (`fv-adopt:` prefix, adopted version, size and mtime), so it can't collide with a key an earlier run used.
 
-The server still checks the key and the base on the retry. The adopted number is only the precondition: the file is uploaded in full as a new version, and the local index records that new version only after the upload completes. Nothing is overwritten or removed. Any other `409` (retired device and so on), a plan limit, a second version conflict, or a base mismatch with nothing newer to adopt fails the file with a clear message; the other files of the job continue. Versions in `Deleted` status are listed by no endpoint, so a file whose newest versions were all permanently deleted keeps failing this way.
+The server still checks the key and the base on the retry. The adopted number is only the precondition: the file is uploaded in full as a new version, and the local index records that new version only after the upload completes. Nothing is overwritten or removed. Any other `409` (retired device and so on), a plan limit, a second version conflict, or a base mismatch with nothing newer to adopt fails the file with a clear message; the other files of the job continue. Versions in `Deleted` status are listed by no endpoint, so with an older server (no `latest_version` in the `409`) a file whose newest versions were all permanently deleted keeps failing this way. A current server's `latest_version` counts versions in every status.
 
 Cross-device conflicts do not exist by design.
 

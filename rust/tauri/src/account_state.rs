@@ -9,7 +9,7 @@
 //! | Biometric enrolment (`biometric.json` + keychain, see [`crate::biometric`]) | per account (and server, app) |
 //! | Tray config names and last-backup line (memory) | per session, cleared on lock / sign-out / sign-in |
 //! | Keys, device id, restore-only, running jobs, tokens (memory) | per session, cleared on lock / sign-out / sign-in |
-//! | Shared index of older builds (`local_index.db`) | read once per account to copy its rows, never written |
+//! | Shared index of older builds (`local_index.db`) | read once to copy the signed-in account's rows, then renamed to `local_index.db.migrated-<date>` (never written or deleted) |
 //! | Start at login, window, theme and date format, app logs, `device.json` (mobile device id) | per machine |
 //!
 //! The index is opened lazily, when a backup, the auto-backup scheduler or an
