@@ -638,6 +638,18 @@ Resolution: reject with HTTP `409`, preserve existing data, allow client retry.
 
 Enforced server-side via a per-`(backup_config_id, name_blind_index)` advisory transaction lock plus a `base_version` compare-and-insert: the server serializes concurrent writers for the same file identity, checks the client's `base_version` against the current max version, and only assigns the next version if they match. File-version creation and chunk registration additionally carry a deterministic idempotency key (derived from the request's own identity, not randomly generated), so a retried request either replays the original stored response or gets a `409` if the payload diverged: never a silent duplicate or a second side effect.
 
+### Local index behind the server
+
+The client takes `base_version` from its local index. The index can be behind the server: it was rebuilt, an older copy was restored, or an upload was interrupted and the file then changed (the version created by the interrupted run exists on the server, the index never recorded it). The server then answers the create request with one of two `409`s: the idempotency key was already used with a different request, or `base_version` does not match the server's latest version.
+
+On exactly those two messages (`applications/backup/version_conflict.rs`) the backup:
+
+1. reads the folder's versions once per job (`list_all_versions` plus `list_bin_versions`, highest number per file; the result, or the failure to read it, is shared by every file of the job);
+2. adopts the server's latest version of the file as `base_version`, even when it is lower than the local one;
+3. sends the create request once more with a retry-only idempotency key (`fv-adopt:` prefix, adopted version, size and mtime), so it can't collide with a key an earlier run used.
+
+The server still checks the key and the base on the retry. The adopted number is only the precondition: the file is uploaded in full as a new version, and the local index records that new version only after the upload completes. Nothing is overwritten or removed. Any other `409` (retired device and so on), a plan limit, a second version conflict, or a base mismatch with nothing newer to adopt fails the file with a clear message; the other files of the job continue. Versions in `Deleted` status are listed by no endpoint, so a file whose newest versions were all permanently deleted keeps failing this way.
+
 Cross-device conflicts do not exist by design.
 
 ---
@@ -651,6 +663,7 @@ Cross-device conflicts do not exist by design.
 | Partial chunk upload | Chunk not registered in DB until upload verified |
 | Storage chunk missing | Pre-restore integrity check aborts before any writes |
 | Stale S3 chunks | Re-encrypted and re-registered during backup |
+| Local index behind the server | Server's latest version adopted once per file, one retry (section 18) |
 | Password forgotten | Recovery key unlocks DEK |
 | Device lost | New device, same account: all metadata in PostgreSQL |
 

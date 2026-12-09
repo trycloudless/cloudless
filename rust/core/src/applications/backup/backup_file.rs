@@ -11,7 +11,7 @@ use api_types::{
 };
 use chrono::Utc;
 use tokio::sync::mpsc;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::{
@@ -19,13 +19,21 @@ use crate::{
         aes_gcm_encryptor::AesGcmEncryptor, fixed_size_chunker::FixedSizeChunker,
         zstd_compressor::ZstdCompressor,
     },
-    applications::backup::{chunk_lock::chunk_locks, env::BackupEnv},
+    applications::backup::{
+        chunk_lock::chunk_locks,
+        env::BackupEnv,
+        version_conflict::{
+            ServerVersionCache, UNRESOLVED_VERSION_CONFLICT_MESSAGE, VersionConflict,
+            adopted_version_idempotency_key, classify_version_conflict,
+        },
+    },
     domain::dek::Dek,
+    model::app_error::AppError,
     model::backup_candidate::ClientBackupCandidate,
     model::base::{AppResult, BackupFileEvent, ChunkMeta},
     model::file::ObjectKey,
     ports::{
-        AsyncChunker, Compressor, Encryptor, api::chunk_api_port::ChunkApiPort,
+        AsyncChunker, Compressor, Encryptor, api::ApiResult, api::chunk_api_port::ChunkApiPort,
         api::remote_file_version_api_port::RemoteFileVersionApiPort, storage::StoragePort,
     },
 };
@@ -69,18 +77,119 @@ fn chunk_idempotency_key(remote_file_version_id: Uuid, chunk_index: i32, hash: &
 /// version so the server can track the upload lifecycle (Uploading → Completed/Failed). The
 /// server assigns the actual version number based on `base_version` (optimistic concurrency);
 /// returns both the new version id and the server-assigned version number.
+///
+/// When the server refuses the request because the local index is behind its version
+/// history (see [`version_conflict`](crate::applications::backup::version_conflict)), the
+/// server's latest version of the file is read once per job through `server_versions`,
+/// adopted as `base_version`, and the request is sent once more with a new idempotency
+/// key. The adopted number is only the precondition of the new version: the file is still
+/// uploaded in full afterwards, and the server still checks both the key and the base.
+/// Any other error, and a second version conflict, fails the file.
 async fn create_file_version<E: BackupEnv>(
     env: &E,
     candidate: &ClientBackupCandidate,
     backup_config_id: Uuid,
     device_id: Uuid,
     storage_id: Uuid,
+    server_versions: &ServerVersionCache,
 ) -> AppResult<(Uuid, u32)> {
     let idempotency_key = file_version_idempotency_key(
         backup_config_id,
         &candidate.blind_index,
         candidate.base_version,
     );
+    let first_attempt = send_create_file_version(
+        env,
+        candidate,
+        backup_config_id,
+        device_id,
+        storage_id,
+        candidate.base_version,
+        idempotency_key,
+    )
+    .await;
+    let error = match first_attempt {
+        Ok(created) => return Ok(created),
+        Err(error) => error,
+    };
+    let Some(conflict) = classify_version_conflict(&error) else {
+        return Err(error.into());
+    };
+
+    let adopted = server_versions
+        .latest_version(env, backup_config_id, &candidate.blind_index)
+        .await?;
+    // The server already refused this exact base: sending it again can only be refused.
+    if conflict == VersionConflict::BaseVersionMismatch && adopted == candidate.base_version {
+        warn!(
+            ?conflict,
+            local_base_version = ?candidate.base_version,
+            server_latest_version = ?adopted,
+            "Version conflict not resolvable from the versions the server lists"
+        );
+        return Err(unresolved_version_conflict());
+    }
+    warn!(
+        ?conflict,
+        local_base_version = ?candidate.base_version,
+        server_latest_version = ?adopted,
+        "Local index is behind the server: retrying once with the server's latest version"
+    );
+
+    let retry_key = adopted_version_idempotency_key(
+        backup_config_id,
+        &candidate.blind_index,
+        adopted,
+        candidate.size,
+        candidate.mtime,
+    );
+    match send_create_file_version(
+        env,
+        candidate,
+        backup_config_id,
+        device_id,
+        storage_id,
+        adopted,
+        retry_key,
+    )
+    .await
+    {
+        Ok(created) => Ok(created),
+        Err(retry_error) => match classify_version_conflict(&retry_error) {
+            Some(second) => {
+                warn!(
+                    conflict = ?second,
+                    adopted_base_version = ?adopted,
+                    "Version conflict persists after adopting the server's latest version"
+                );
+                Err(unresolved_version_conflict())
+            }
+            None => Err(retry_error.into()),
+        },
+    }
+}
+
+/// The error for a file whose version conflict could not be resolved.
+fn unresolved_version_conflict() -> AppError {
+    AppError::Conflict {
+        message: UNRESOLVED_VERSION_CONFLICT_MESSAGE.to_string(),
+        source: None,
+    }
+}
+
+/// Sends one create request for `candidate` with the given base version and key.
+///
+/// Returns the raw API error so the caller can tell a version conflict apart from
+/// every other failure before converting it.
+async fn send_create_file_version<E: BackupEnv>(
+    env: &E,
+    candidate: &ClientBackupCandidate,
+    backup_config_id: Uuid,
+    device_id: Uuid,
+    storage_id: Uuid,
+    base_version: Option<u32>,
+    idempotency_key: Uuid,
+) -> ApiResult<(Uuid, u32)> {
     let create_request = CreateFileVersionRequest {
         backup_config_id,
         device_id,
@@ -88,7 +197,7 @@ async fn create_file_version<E: BackupEnv>(
         size: candidate.size,
         status: FileVersionStatus::Uploading,
         local_file_updated_at: candidate.mtime,
-        base_version: candidate.base_version,
+        base_version,
         idempotency_key,
         encrypted_name: candidate.encrypted_name.clone(),
         name_nonce: candidate.encrypted_name_nonce.clone(),
@@ -236,11 +345,14 @@ async fn register_chunk<E: BackupEnv>(
 ///
 /// The function spawns a background tokio task and returns a receiver immediately, making it
 /// non-blocking for the caller. If the receiver is dropped, the background task stops gracefully.
+///
+/// `server_versions` is the job's shared cache of the server's latest file versions,
+/// used only when the create request hits a version conflict (see `create_file_version`).
 #[allow(
     clippy::too_many_arguments,
     reason = "existing signature; changing it is out of scope for a lint-only fix"
 )]
-#[tracing::instrument(skip(env, storage, dek, candidate), fields(base_version = ?candidate.base_version, size = candidate.size))]
+#[tracing::instrument(skip(env, storage, dek, candidate, server_versions), fields(base_version = ?candidate.base_version, size = candidate.size))]
 pub fn backup_file<E, S>(
     env: E,
     storage: S,
@@ -250,6 +362,7 @@ pub fn backup_file<E, S>(
     storage_id: Uuid,
     user_id: Uuid,
     dek: Dek,
+    server_versions: ServerVersionCache,
 ) -> mpsc::Receiver<AppResult<BackupFileEvent>>
 where
     E: BackupEnv + Send + Sync + 'static,
@@ -258,17 +371,23 @@ where
     let (tx, rx) = mpsc::channel(16);
 
     tokio::spawn(async move {
-        let (file_version_id, version) =
-            match create_file_version(&env, &candidate, backup_config_id, device_id, storage_id)
-                .await
-            {
-                Ok(result) => result,
-                Err(e) => {
-                    tracing::error!(error = %e, "Failed to create file version");
-                    let _ = tx.send(Err(e)).await;
-                    return;
-                }
-            };
+        let (file_version_id, version) = match create_file_version(
+            &env,
+            &candidate,
+            backup_config_id,
+            device_id,
+            storage_id,
+            &server_versions,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(e) => {
+                tracing::error!(error = %e, "Failed to create file version");
+                let _ = tx.send(Err(e)).await;
+                return;
+            }
+        };
 
         if tx
             .send(Ok(BackupFileEvent::VersionCreated {
@@ -427,6 +546,7 @@ mod tests {
         user::*,
     };
     use async_trait::async_trait;
+    use chrono::TimeZone;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
@@ -489,25 +609,161 @@ mod tests {
         }
     }
 
+    /// State of one version row in [`FakeVersionServer`].
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum FakeRow {
+        /// Listed by `list_all_versions` (any non-bin, non-deleted status).
+        Live,
+        /// Listed only by `list_bin_versions`.
+        Bin,
+        /// Listed by no endpoint, but still counts for the server's latest version.
+        Deleted,
+    }
+
+    /// In-memory stand-in for the server's file-version create and list endpoints.
+    ///
+    /// It applies the same checks in the same order as the real server: the
+    /// idempotency key first (same body replays, different body is a 409), then a
+    /// retired device, then a plan limit, then `base_version` against the highest
+    /// version of the file over *all* rows, deleted ones included. Messages are the
+    /// server's exact texts, so the client's classification is tested for real.
+    #[derive(Default)]
+    struct FakeVersionServer {
+        /// Version rows per blind index, in creation order.
+        rows: HashMap<Vec<u8>, Vec<(u32, FakeRow)>>,
+        /// idempotency key -> (request fingerprint, stored response).
+        idempotency: HashMap<Uuid, (String, Uuid, u32)>,
+        retired_device: bool,
+        limit_reached: bool,
+        fail_listing: bool,
+        list_all_calls: usize,
+        list_bin_calls: usize,
+    }
+
+    impl FakeVersionServer {
+        /// Adds existing version rows for one file, e.g. `&[(1, Live), (2, Bin)]`.
+        fn with_rows(mut self, blind_index: &[u8], rows: &[(u32, FakeRow)]) -> Self {
+            self.rows
+                .entry(blind_index.to_vec())
+                .or_default()
+                .extend_from_slice(rows);
+            self
+        }
+
+        /// Records that `key` was already used for some other request body.
+        fn with_used_key(mut self, key: Uuid) -> Self {
+            self.idempotency
+                .insert(key, ("an earlier request".to_string(), Uuid::now_v7(), 0));
+            self
+        }
+
+        /// Highest version number of a file over every row.
+        fn max_version(&self, blind_index: &[u8]) -> Option<u32> {
+            self.rows
+                .get(blind_index)
+                .and_then(|rows| rows.iter().map(|(v, _)| *v).max())
+        }
+
+        /// Server-side create, see the type docs for the order of checks.
+        fn create(
+            &mut self,
+            request: &CreateFileVersionRequest,
+        ) -> ApiResult<CreateFileVersionResponse> {
+            let conflict = |m: &str| {
+                Err(ApiClientError::Api(ApiError::Conflict {
+                    message: m.to_string(),
+                }))
+            };
+            let fingerprint = serde_json::to_string(request).unwrap();
+            if let Some((stored, id, version)) = self.idempotency.get(&request.idempotency_key) {
+                if *stored != fingerprint {
+                    return conflict(crate::applications::backup::version_conflict::IDEMPOTENCY_KEY_REUSED_MESSAGE);
+                }
+                return Ok(CreateFileVersionResponse {
+                    id: *id,
+                    version: *version,
+                });
+            }
+            if self.retired_device {
+                return conflict(api_types::local_device::RETIRED_DEVICE_MESSAGE);
+            }
+            if self.limit_reached {
+                return Err(ApiClientError::Api(ApiError::LimitReached {
+                    limit: api_types::capabilities::LimitKind::HistoryDays,
+                    allowed: None,
+                    message: None,
+                    upgrade_url: None,
+                }));
+            }
+            let max = self.max_version(&request.name_blind_index);
+            if max != request.base_version {
+                return conflict(
+                    crate::applications::backup::version_conflict::BASE_VERSION_MISMATCH_MESSAGE,
+                );
+            }
+            let version = max.map_or(1, |v| v + 1);
+            let id = Uuid::now_v7();
+            self.rows
+                .entry(request.name_blind_index.clone())
+                .or_default()
+                .push((version, FakeRow::Live));
+            self.idempotency
+                .insert(request.idempotency_key, (fingerprint, id, version));
+            Ok(CreateFileVersionResponse { id, version })
+        }
+
+        /// Rows of one kind, as `(blind_index, version)` pairs.
+        fn rows_of(&self, kind: FakeRow) -> Vec<(Vec<u8>, u32)> {
+            self.rows
+                .iter()
+                .flat_map(|(blind, rows)| {
+                    rows.iter()
+                        .filter(move |(_, k)| *k == kind)
+                        .map(move |(v, _)| (blind.clone(), *v))
+                })
+                .collect()
+        }
+    }
+
     #[derive(Clone)]
     struct MockFileVersionApi {
         created: Arc<Mutex<Vec<CreateFileVersionRequest>>>,
         /// When set, `create` always returns a 409 Conflict instead of succeeding —
         /// used to test that `backup_file` surfaces the conflict without touching chunks.
         fail_with_conflict: Arc<Mutex<bool>>,
+        /// When set, create and list calls are answered by this fake server instead.
+        /// Every create attempt (accepted or refused) is still recorded in `created`.
+        server: Option<Arc<Mutex<FakeVersionServer>>>,
     }
     impl MockFileVersionApi {
         fn new() -> Self {
             Self {
                 created: Arc::new(Mutex::new(vec![])),
                 fail_with_conflict: Arc::new(Mutex::new(false)),
+                server: None,
             }
         }
         fn new_always_conflicting() -> Self {
             Self {
                 created: Arc::new(Mutex::new(vec![])),
                 fail_with_conflict: Arc::new(Mutex::new(true)),
+                server: None,
             }
+        }
+        fn with_server(server: FakeVersionServer) -> Self {
+            Self {
+                created: Arc::new(Mutex::new(vec![])),
+                fail_with_conflict: Arc::new(Mutex::new(false)),
+                server: Some(Arc::new(Mutex::new(server))),
+            }
+        }
+        /// The fake server; panics if this mock was not built with one.
+        fn server(&self) -> std::sync::MutexGuard<'_, FakeVersionServer> {
+            self.server
+                .as_ref()
+                .expect("built with_server")
+                .lock()
+                .unwrap()
         }
     }
     #[async_trait]
@@ -516,6 +772,11 @@ mod tests {
             &self,
             request: CreateFileVersionRequest,
         ) -> ApiResult<CreateFileVersionResponse> {
+            if let Some(server) = &self.server {
+                let result = server.lock().unwrap().create(&request);
+                self.created.lock().unwrap().push(request);
+                return result;
+            }
             if *self.fail_with_conflict.lock().unwrap() {
                 return Err(ApiClientError::Api(ApiError::Conflict {
                     message: "stale base_version".to_string(),
@@ -546,7 +807,31 @@ mod tests {
             &self,
             _: ListAllVersionsRequest,
         ) -> ApiResult<ListAllVersionsResponse> {
-            Ok(ListAllVersionsResponse { versions: vec![] })
+            let Some(server) = &self.server else {
+                return Ok(ListAllVersionsResponse { versions: vec![] });
+            };
+            let mut server = server.lock().unwrap();
+            server.list_all_calls += 1;
+            if server.fail_listing {
+                return Err(ApiClientError::Api(ApiError::Internal));
+            }
+            let versions = server
+                .rows_of(FakeRow::Live)
+                .into_iter()
+                .map(|(blind, version)| RemoteFileVersion {
+                    id: Uuid::now_v7(),
+                    device_id: Uuid::nil(),
+                    encrypted_name: vec![],
+                    name_nonce: vec![],
+                    name_blind_index: blind,
+                    version,
+                    size: 0,
+                    status: FileVersionStatus::VerifiedOnRemoteStorage,
+                    local_file_updated_at: Utc::now(),
+                    created_at: Utc::now(),
+                })
+                .collect();
+            Ok(ListAllVersionsResponse { versions })
         }
         async fn move_to_bin(&self, _: MoveVersionToBinRequest) -> ApiResult<()> {
             unimplemented!()
@@ -561,7 +846,35 @@ mod tests {
             &self,
             _: ListBinVersionsRequest,
         ) -> ApiResult<ListBinVersionsResponse> {
-            unimplemented!()
+            let Some(server) = &self.server else {
+                unimplemented!()
+            };
+            let mut server = server.lock().unwrap();
+            server.list_bin_calls += 1;
+            if server.fail_listing {
+                return Err(ApiClientError::Api(ApiError::Internal));
+            }
+            let files = server
+                .rows_of(FakeRow::Bin)
+                .into_iter()
+                .map(|(blind, version)| BackedUpFile {
+                    file_id: Uuid::now_v7(),
+                    encrypted_name: vec![],
+                    name_nonce: vec![],
+                    blind_index: blind,
+                    path: String::new(),
+                    size: 0,
+                    file_updated_at: Utc::now(),
+                    versions: vec![FileVersionSummary {
+                        version_id: Uuid::now_v7(),
+                        version,
+                        size: 0,
+                        status: FileVersionStatus::MovedToBin,
+                        created_at: Utc::now(),
+                    }],
+                })
+                .collect();
+            Ok(ListBinVersionsResponse { files })
         }
     }
 
@@ -932,6 +1245,7 @@ mod tests {
             storage_id,
             user_id,
             dek,
+            ServerVersionCache::new(),
         );
 
         let (_, _, chunks) = drain_events(&mut rx).await;
@@ -975,6 +1289,7 @@ mod tests {
             storage_id,
             user_id,
             dek,
+            ServerVersionCache::new(),
         );
 
         let (_, _, chunks) = drain_events(&mut rx).await;
@@ -1014,6 +1329,7 @@ mod tests {
             storage_id,
             user_id,
             dek.clone(),
+            ServerVersionCache::new(),
         );
         while let Some(result) = rx.recv().await {
             result.unwrap();
@@ -1032,6 +1348,7 @@ mod tests {
             storage_id,
             user_id,
             dek,
+            ServerVersionCache::new(),
         );
         let (_, _, second_chunks) = drain_events(&mut rx2).await;
 
@@ -1064,6 +1381,7 @@ mod tests {
             storage_id,
             user_id,
             dek.clone(),
+            ServerVersionCache::new(),
         );
         while let Some(result) = rx.recv().await {
             result.unwrap();
@@ -1082,6 +1400,7 @@ mod tests {
             storage_id,
             user_id,
             dek,
+            ServerVersionCache::new(),
         );
         let (_, _, chunks) = drain_events(&mut rx2).await;
 
@@ -1113,6 +1432,7 @@ mod tests {
             storage_id,
             user_id,
             dek,
+            ServerVersionCache::new(),
         );
         let (_, _, chunks) = drain_events(&mut rx).await;
 
@@ -1141,6 +1461,7 @@ mod tests {
             storage_id,
             user_id,
             dek,
+            ServerVersionCache::new(),
         );
 
         let mut got_error = false;
@@ -1186,6 +1507,7 @@ mod tests {
             storage_id,
             user_id,
             dek,
+            ServerVersionCache::new(),
         );
         while rx.recv().await.is_some() {}
 
@@ -1225,6 +1547,7 @@ mod tests {
             storage_id,
             user_id,
             dek,
+            ServerVersionCache::new(),
         );
         while let Some(r) = rx.recv().await {
             r.unwrap();
@@ -1264,6 +1587,7 @@ mod tests {
             storage_id,
             user_id,
             dek,
+            ServerVersionCache::new(),
         );
 
         // The very first event on the channel must be VersionCreated, before any
@@ -1323,6 +1647,7 @@ mod tests {
             storage_id,
             user_id,
             dek,
+            ServerVersionCache::new(),
         );
 
         let first = rx.recv().await.expect("expected a conflict event");
@@ -1381,5 +1706,520 @@ mod tests {
         different_hash[0] ^= 0xFF;
         let key_different_hash = chunk_idempotency_key(file_version_id, 0, &different_hash);
         assert_ne!(key_a, key_different_hash);
+    }
+
+    // ── Local index behind the server ──────────────────────────────────
+    //
+    // The tests below run `create_file_version` / `backup_file` against
+    // `FakeVersionServer`, which applies the server's idempotency and
+    // base_version checks with the server's exact messages.
+
+    use FakeRow::{Bin, Deleted, Live};
+
+    /// Blind index of the file used by the version-conflict tests.
+    const BLIND: [u8; 3] = [7, 8, 9];
+
+    /// Environment whose file-version API is the given fake server.
+    async fn env_with_server(server: FakeVersionServer) -> TestEnv {
+        TestEnv {
+            file_version_api: MockFileVersionApi::with_server(server),
+            chunk_api: MockChunkApi::new(),
+            local_index: SqliteLocalIndex::open_in_memory().await.unwrap(),
+        }
+    }
+
+    /// Candidate for `BLIND` with the given local base version; the scan-time
+    /// fields (size, mtime, encrypted name) are fixed so tests can vary them.
+    fn conflict_candidate(
+        path: &str,
+        size: i64,
+        base_version: Option<u32>,
+    ) -> ClientBackupCandidate {
+        ClientBackupCandidate {
+            path: path.to_string(),
+            size,
+            mtime: Utc.with_ymd_and_hms(2026, 5, 1, 12, 0, 0).unwrap(),
+            base_version,
+            encrypted_name: vec![1, 2, 3],
+            encrypted_name_nonce: vec![4, 5, 6],
+            blind_index: BLIND.to_vec(),
+            remote_file_id: None,
+        }
+    }
+
+    /// Writes a small real file so `backup_file` has something to chunk and upload.
+    fn write_file(dir: &tempfile::TempDir, name: &str, data: &[u8]) -> String {
+        let path = dir.path().join(name);
+        std::fs::write(&path, data).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    /// Index lost or rebuilt: the local index has no version (base None) while the
+    /// server has versions 1..3. The first request is refused (base mismatch), the
+    /// server's latest version 3 is adopted, and the file is uploaded in full as
+    /// the new version 4. Existing versions are untouched.
+    #[tokio::test]
+    async fn empty_index_with_existing_server_versions_uploads_a_new_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = b"content after the index was rebuilt";
+        let path = write_file(&dir, "a.txt", data);
+        let server =
+            FakeVersionServer::default().with_rows(&BLIND, &[(1, Live), (2, Live), (3, Live)]);
+        let env = env_with_server(server).await;
+        let config_id = Uuid::now_v7();
+
+        let mut rx = backup_file(
+            env.clone(),
+            MockStorage::new(),
+            conflict_candidate(&path, data.len() as i64, None),
+            config_id,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Dek::generate().unwrap(),
+            ServerVersionCache::new(),
+        );
+        let (_, version, chunks) = drain_events(&mut rx).await;
+
+        // A real new version with its data uploaded, not a "mark as done".
+        assert_eq!(version, 4);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(env.chunk_api.created.lock().unwrap().len(), 1);
+
+        // Two attempts: the refused one with base None, the retry with base 3
+        // and the retry-only key.
+        let created = env.file_version_api.created.lock().unwrap();
+        assert_eq!(created.len(), 2);
+        assert_eq!(created[0].base_version, None);
+        assert_eq!(created[1].base_version, Some(3));
+        assert_eq!(
+            created[1].idempotency_key,
+            adopted_version_idempotency_key(
+                config_id,
+                &BLIND,
+                Some(3),
+                data.len() as i64,
+                created[1].local_file_updated_at
+            )
+        );
+        drop(created);
+
+        // Versions 1..3 are still there, plus the new one.
+        let server = env.file_version_api.server();
+        assert_eq!(
+            server.rows[&BLIND.to_vec()],
+            vec![(1, Live), (2, Live), (3, Live), (4, Live)]
+        );
+    }
+
+    /// Stale index: the local index says version 2 but the server is at 5. The
+    /// retry adopts 5 and the server assigns 6.
+    #[tokio::test]
+    async fn stale_index_adopts_the_server_latest_version() {
+        let server = FakeVersionServer::default().with_rows(
+            &BLIND,
+            &[(1, Live), (2, Live), (3, Live), (4, Live), (5, Live)],
+        );
+        let env = env_with_server(server).await;
+
+        let (_, version) = create_file_version(
+            &env,
+            &conflict_candidate("/unused", 10, Some(2)),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &ServerVersionCache::new(),
+        )
+        .await
+        .expect("the retry with the adopted version is accepted");
+
+        assert_eq!(version, 6);
+        let created = env.file_version_api.created.lock().unwrap();
+        assert_eq!(created.len(), 2);
+        assert_eq!(created[1].base_version, Some(5));
+    }
+
+    /// Interrupted upload, then the file changes.
+    ///
+    /// Run 1 created version 3 (status Uploading) from base 2 and then stopped,
+    /// so the index still says 2. Without recovery, run 2 sends the same key
+    /// (same file, same base 2) with a different body (new size, mtime, name
+    /// nonce), and the server refuses it as a reused key on every run. With
+    /// recovery the server's version 3 is adopted and the file becomes version 4;
+    /// the unfinished version 3 is kept as it is, never overwritten.
+    #[tokio::test]
+    async fn interrupted_upload_then_edit_recovers_instead_of_failing_every_run() {
+        let server = FakeVersionServer::default().with_rows(&BLIND, &[(1, Live), (2, Live)]);
+        let env = env_with_server(server).await;
+        let config_id = Uuid::now_v7();
+        let device_id = Uuid::now_v7();
+        let storage_id = Uuid::now_v7();
+
+        // Run 1: version 3 is created, then the app stops before the upload ends.
+        let before_edit = conflict_candidate("/unused", 100, Some(2));
+        let (_, v3) = create_file_version(
+            &env,
+            &before_edit,
+            config_id,
+            device_id,
+            storage_id,
+            &ServerVersionCache::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v3, 3);
+
+        // The file is edited. The scan gives it a new size, mtime and name nonce;
+        // the index still says base 2 because run 1 never finished.
+        let mut after_edit = before_edit.clone();
+        after_edit.size = 250;
+        after_edit.mtime += chrono::Duration::minutes(5);
+        after_edit.encrypted_name_nonce = vec![9, 9, 9];
+
+        // Confirms the failure mode: the plain request alone is refused as a reused
+        // key, and it would be refused the same way on every later run.
+        let key = file_version_idempotency_key(config_id, &BLIND, Some(2));
+        let plain = send_create_file_version(
+            &env,
+            &after_edit,
+            config_id,
+            device_id,
+            storage_id,
+            Some(2),
+            key,
+        )
+        .await;
+        assert_eq!(
+            classify_version_conflict(&plain.unwrap_err()),
+            Some(VersionConflict::IdempotencyKeyReused)
+        );
+
+        // Run 2 with recovery: version 3 is adopted and the edit becomes version 4.
+        let (_, v4) = create_file_version(
+            &env,
+            &after_edit,
+            config_id,
+            device_id,
+            storage_id,
+            &ServerVersionCache::new(),
+        )
+        .await
+        .expect("recovered");
+        assert_eq!(v4, 4);
+        assert_eq!(
+            env.file_version_api.server().rows[&BLIND.to_vec()],
+            vec![(1, Live), (2, Live), (3, Live), (4, Live)],
+            "the unfinished version 3 stays; nothing is overwritten or removed"
+        );
+    }
+
+    /// Interrupted upload without an edit: the same request is sent again and
+    /// the server replays its stored answer (same version id). No conflict, so
+    /// the version list is never read.
+    #[tokio::test]
+    async fn interrupted_upload_without_edit_replays_without_reading_versions() {
+        let server = FakeVersionServer::default().with_rows(&BLIND, &[(1, Live)]);
+        let env = env_with_server(server).await;
+        let ids = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let candidate = conflict_candidate("/unused", 100, Some(1));
+
+        let first = create_file_version(
+            &env,
+            &candidate,
+            ids.0,
+            ids.1,
+            ids.2,
+            &ServerVersionCache::new(),
+        )
+        .await
+        .unwrap();
+        let again = create_file_version(
+            &env,
+            &candidate,
+            ids.0,
+            ids.1,
+            ids.2,
+            &ServerVersionCache::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(first, again, "the server replays the same version");
+        let server = env.file_version_api.server();
+        assert_eq!(server.list_all_calls, 0);
+        assert_eq!(server.list_bin_calls, 0);
+    }
+
+    /// Server latest lower than local, with a previously used key: the index
+    /// says 7, the server only has versions 1..3 (the higher ones were removed),
+    /// and the key for base 7 was already used for another request. The first
+    /// attempt is refused as a reused key; the server's 3 is adopted even though
+    /// it is lower than the local number, and the new version is 4.
+    #[tokio::test]
+    async fn server_latest_lower_than_local_with_used_key_adopts_the_lower_version() {
+        let config_id = Uuid::now_v7();
+        let used_key = file_version_idempotency_key(config_id, &BLIND, Some(7));
+        let server = FakeVersionServer::default()
+            .with_rows(&BLIND, &[(1, Live), (2, Live), (3, Live)])
+            .with_used_key(used_key);
+        let env = env_with_server(server).await;
+
+        let (_, version) = create_file_version(
+            &env,
+            &conflict_candidate("/unused", 10, Some(7)),
+            config_id,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &ServerVersionCache::new(),
+        )
+        .await
+        .expect("recovered with the server's lower version");
+
+        assert_eq!(version, 4);
+        let created = env.file_version_api.created.lock().unwrap();
+        assert_eq!(created[0].idempotency_key, used_key);
+        assert_eq!(created[1].base_version, Some(3));
+        assert_ne!(created[1].idempotency_key, used_key);
+    }
+
+    /// Versions in the bin still hold their numbers on the server, so they count:
+    /// live versions end at 3 but the bin holds 4..6, so 6 is adopted, not 3.
+    #[tokio::test]
+    async fn versions_in_the_bin_count_for_the_adopted_version() {
+        let config_id = Uuid::now_v7();
+        let server = FakeVersionServer::default()
+            .with_rows(
+                &BLIND,
+                &[
+                    (1, Live),
+                    (2, Live),
+                    (3, Live),
+                    (4, Bin),
+                    (5, Bin),
+                    (6, Bin),
+                ],
+            )
+            .with_used_key(file_version_idempotency_key(config_id, &BLIND, Some(5)));
+        let env = env_with_server(server).await;
+
+        let (_, version) = create_file_version(
+            &env,
+            &conflict_candidate("/unused", 10, Some(5)),
+            config_id,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &ServerVersionCache::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(version, 7);
+    }
+
+    /// A retry that still conflicts fails the file with a clear message and no
+    /// further attempts: the file's newest versions (4..6) were permanently
+    /// deleted, which no endpoint lists, so the adopted 3 is refused again.
+    /// No chunk is uploaded and no version is created.
+    #[tokio::test]
+    async fn retry_that_still_conflicts_fails_the_file_clearly() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = b"unresolvable";
+        let path = write_file(&dir, "b.txt", data);
+        let config_id = Uuid::now_v7();
+        let server = FakeVersionServer::default()
+            .with_rows(
+                &BLIND,
+                &[
+                    (1, Live),
+                    (2, Live),
+                    (3, Live),
+                    (4, Deleted),
+                    (5, Deleted),
+                    (6, Deleted),
+                ],
+            )
+            .with_used_key(file_version_idempotency_key(config_id, &BLIND, Some(5)));
+        let env = env_with_server(server).await;
+
+        let mut rx = backup_file(
+            env.clone(),
+            MockStorage::new(),
+            conflict_candidate(&path, data.len() as i64, Some(5)),
+            config_id,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Dek::generate().unwrap(),
+            ServerVersionCache::new(),
+        );
+
+        match rx.recv().await {
+            Some(Err(AppError::Conflict { message, .. })) => {
+                assert_eq!(message, UNRESOLVED_VERSION_CONFLICT_MESSAGE)
+            }
+            other => panic!("expected the unresolved conflict, got {other:?}"),
+        }
+        assert!(rx.recv().await.is_none(), "no VersionCreated, no chunks");
+        assert_eq!(
+            env.file_version_api.created.lock().unwrap().len(),
+            2,
+            "exactly one retry"
+        );
+        assert!(env.chunk_api.created.lock().unwrap().is_empty());
+        assert_eq!(
+            env.file_version_api.server().rows[&BLIND.to_vec()].len(),
+            6,
+            "no version was added or removed"
+        );
+    }
+
+    /// A base mismatch where the server lists exactly the base we sent (here:
+    /// nothing at all, every version deleted) can't be fixed by sending that base
+    /// again, so there is no retry: one attempt, then the clear message.
+    #[tokio::test]
+    async fn base_mismatch_with_nothing_new_to_adopt_does_not_retry() {
+        let server = FakeVersionServer::default().with_rows(&BLIND, &[(1, Deleted)]);
+        let env = env_with_server(server).await;
+
+        let err = create_file_version(
+            &env,
+            &conflict_candidate("/unused", 10, None),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &ServerVersionCache::new(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(err, AppError::Conflict { ref message, .. } if message == UNRESOLVED_VERSION_CONFLICT_MESSAGE)
+        );
+        assert_eq!(env.file_version_api.created.lock().unwrap().len(), 1);
+    }
+
+    /// A retired device is a conflict too, but not a version conflict: it reaches
+    /// the caller unchanged, with one attempt and without reading the version list.
+    #[tokio::test]
+    async fn retired_device_conflict_is_not_retried() {
+        let server = FakeVersionServer {
+            retired_device: true,
+            ..Default::default()
+        };
+        let env = env_with_server(server).await;
+
+        let err = create_file_version(
+            &env,
+            &conflict_candidate("/unused", 10, None),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &ServerVersionCache::new(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, AppError::Conflict { ref message, .. }
+            if message == api_types::local_device::RETIRED_DEVICE_MESSAGE));
+        assert_eq!(env.file_version_api.created.lock().unwrap().len(), 1);
+        assert_eq!(env.file_version_api.server().list_all_calls, 0);
+    }
+
+    /// A plan limit is never retried and never triggers a version read.
+    #[tokio::test]
+    async fn limit_reached_is_not_retried() {
+        let server = FakeVersionServer {
+            limit_reached: true,
+            ..Default::default()
+        };
+        let env = env_with_server(server).await;
+
+        let err = create_file_version(
+            &env,
+            &conflict_candidate("/unused", 10, None),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &ServerVersionCache::new(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, AppError::LimitReached { .. }), "got {err:?}");
+        assert_eq!(env.file_version_api.created.lock().unwrap().len(), 1);
+        assert_eq!(env.file_version_api.server().list_all_calls, 0);
+    }
+
+    /// The version list is read once per job, however many files conflict: the
+    /// cache is shared, so three conflicting files cause one read of each list.
+    #[tokio::test]
+    async fn version_list_is_read_once_for_many_conflicting_files() {
+        let blinds: [&[u8]; 3] = [&[1], &[2], &[3]];
+        let mut server = FakeVersionServer::default();
+        for b in blinds {
+            server = server.with_rows(b, &[(1, Live), (2, Live)]);
+        }
+        let env = env_with_server(server).await;
+        let cache = ServerVersionCache::new();
+        let config_id = Uuid::now_v7();
+
+        for b in blinds {
+            let mut candidate = conflict_candidate("/unused", 10, None);
+            candidate.blind_index = b.to_vec();
+            let (_, version) = create_file_version(
+                &env,
+                &candidate,
+                config_id,
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                &cache,
+            )
+            .await
+            .unwrap();
+            assert_eq!(version, 3);
+        }
+
+        let server = env.file_version_api.server();
+        assert_eq!(server.list_all_calls, 1);
+        assert_eq!(server.list_bin_calls, 1);
+    }
+
+    /// If reading the version list fails, the file fails with that reason, and the
+    /// failure is remembered for the job: a second conflicting file doesn't read again.
+    #[tokio::test]
+    async fn failed_version_read_fails_the_file_and_is_not_repeated() {
+        let mut server = FakeVersionServer::default().with_rows(&BLIND, &[(1, Live)]);
+        server.fail_listing = true;
+        let env = env_with_server(server).await;
+        let cache = ServerVersionCache::new();
+        let candidate = conflict_candidate("/unused", 10, None);
+        let ids = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+
+        for _ in 0..2 {
+            let err = create_file_version(&env, &candidate, ids.0, ids.1, ids.2, &cache)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, AppError::Network { .. }), "got {err:?}");
+        }
+        assert_eq!(env.file_version_api.server().list_all_calls, 1);
+        // Nothing was retried without a version to adopt.
+        assert_eq!(env.file_version_api.created.lock().unwrap().len(), 2);
+    }
+
+    /// The retry key can never equal a key the normal path would send for the
+    /// same file, whatever base version that path used.
+    #[test]
+    fn adopted_key_never_matches_a_normal_key() {
+        let config_id = Uuid::now_v7();
+        let mtime = Utc.with_ymd_and_hms(2026, 5, 1, 12, 0, 0).unwrap();
+        for base in [None, Some(1), Some(3), Some(42)] {
+            let adopted = adopted_version_idempotency_key(config_id, &BLIND, base, 10, mtime);
+            for normal_base in [None, Some(1), Some(3), Some(42)] {
+                assert_ne!(
+                    adopted,
+                    file_version_idempotency_key(config_id, &BLIND, normal_base)
+                );
+            }
+        }
     }
 }
