@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::{
     core::{CoreError, CoreResult, ports::RestoreJobRepo},
-    infra::psql::{map_sqlx_error, require_affected},
+    infra::psql::{map_sqlx_error, require_affected, require_row},
 };
 
 #[derive(Clone)]
@@ -291,9 +291,10 @@ impl RestoreJobRepo for PgRestoreJobRepo {
             job_id,
             user_id,
         )
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_error)?;
+        let row = require_row(row, "restore job")?;
 
         let file_rows = sqlx::query!(
             r#"

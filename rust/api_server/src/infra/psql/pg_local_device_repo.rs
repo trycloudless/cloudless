@@ -16,7 +16,7 @@ use crate::{
         CoreError, CoreResult,
         ports::{CreateDeviceOutcome, LocalDeviceRepo, ReplaceDeviceOutcome},
     },
-    infra::psql::map_sqlx_error,
+    infra::psql::{map_sqlx_error, require_row},
 };
 
 #[derive(Clone)]
@@ -77,8 +77,7 @@ impl DeviceRow {
 /// then offers to register or replace a computer), so it is `NotFound` (HTTP 404),
 /// not a database error (HTTP 500).
 fn device_or_not_found(row: Option<DeviceRow>) -> CoreResult<GetLocalDeviceByPhysicalIdResponse> {
-    row.map(Into::into)
-        .ok_or_else(|| CoreError::not_found("device not found"))
+    require_row(row, "device").map(Into::into)
 }
 
 /// Key of the per-user advisory lock that serialises device registrations and

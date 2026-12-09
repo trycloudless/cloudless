@@ -13,7 +13,7 @@ use crate::{
         local_device::RETIRED_DEVICE_MESSAGE,
         ports::{BackupConfigRepo, CreateBackupConfigOutcome},
     },
-    infra::psql::{map_ownership_violation, map_sqlx_error},
+    infra::psql::{map_ownership_violation, map_sqlx_error, require_row},
 };
 
 #[derive(Clone)]
@@ -136,9 +136,10 @@ impl BackupConfigRepo for PgBackupConfigRepo {
             id,
             user_id
         )
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_error)?;
+        let row = require_row(row, "backup config")?;
 
         let cleanup_type =
             serde_json::from_value::<CleanupType>(row.cleanup_type).map_err(|e| {
@@ -343,9 +344,10 @@ impl BackupConfigRepo for PgBackupConfigRepo {
             id,
             user_id
         )
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
+        let row = require_row(row, "backup config")?;
 
         tx.commit().await.map_err(map_sqlx_error)?;
 
@@ -372,9 +374,10 @@ impl BackupConfigRepo for PgBackupConfigRepo {
             id,
             user_id
         )
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_error)?;
+        let row = require_row(row, "backup config")?;
 
         Ok(RenameBackupConfigResponse {
             id: row.id,
