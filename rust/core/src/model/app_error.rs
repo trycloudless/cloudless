@@ -46,10 +46,11 @@ pub enum AppError {
         source: Option<Box<dyn Error + Send + Sync>>,
     },
 
-    /// Server rejected the request due to a stale `base_version` or a reused
-    /// idempotency key with a different payload. Callers should treat this as a
-    /// single-attempt failure — see `backup_file`/`backup_job` for why no
-    /// in-process retry is needed.
+    /// Server rejected the request with a 409 (for example a stale `base_version`,
+    /// a reused idempotency key with a different payload, or a retired device).
+    /// File-version creation retries the two version conflicts once with the
+    /// server's latest version (see `applications::backup::version_conflict`);
+    /// everything that still ends up here is a failure of that one item.
     #[error("Conflict: {message}")]
     Conflict {
         message: String,

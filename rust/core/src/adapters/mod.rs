@@ -1,3 +1,4 @@
+pub mod account_local_index;
 pub mod aes_gcm_encryptor;
 pub mod api;
 pub mod fixed_size_chunker;

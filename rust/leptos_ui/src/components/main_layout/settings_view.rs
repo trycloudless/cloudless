@@ -3374,8 +3374,19 @@ struct BiometricStatusResponse {
     pub is_available: bool,
 }
 
+/// localStorage key holding when `user_id` last confirmed a recovery key. Per
+/// account (by id), so one account never shows another's date; `None` when no one
+/// is signed in.
+fn rk_verified_storage_key(user_id: Option<Uuid>) -> Option<String> {
+    user_id.map(|id| format!("cloudless_rk_verified_at.{id}"))
+}
+
 #[component]
 fn EncryptionSection() -> impl IntoView {
+    // The account signed in now: the "verified on" date is kept per account.
+    let session = use_context::<SessionSignal>().map(|(session, _)| session);
+    let rk_verified_key =
+        move || rk_verified_storage_key(session.and_then(|s| s.get_untracked().user_id));
     let (rk_status, set_rk_status) = signal(RecoveryKeyStatus::Checking);
     let (active_modal, set_active_modal) = signal(EncryptionModal::None);
 
@@ -3439,13 +3450,15 @@ fn EncryptionSection() -> impl IntoView {
     // A key was confirmed and stored: remember when, and show it as present.
     let rk_saved = Callback::new(move |_: ()| {
         set_active_modal.set(EncryptionModal::None);
-        write_local_storage(
-            "cloudless_rk_verified_at",
-            &js_sys::Date::new_0()
-                .to_iso_string()
-                .as_string()
-                .unwrap_or_default(),
-        );
+        if let Some(key) = rk_verified_key() {
+            write_local_storage(
+                &key,
+                &js_sys::Date::new_0()
+                    .to_iso_string()
+                    .as_string()
+                    .unwrap_or_default(),
+            );
+        }
         set_rk_status.set(RecoveryKeyStatus::Present);
     });
 
@@ -3485,7 +3498,8 @@ fn EncryptionSection() -> impl IntoView {
                             </div>
                         }.into_any()
                     } else if status == RecoveryKeyStatus::Present {
-                        let verified_label = read_local_storage("cloudless_rk_verified_at")
+                        let verified_label = rk_verified_key()
+                            .and_then(|key| read_local_storage(&key))
                             .and_then(|iso| {
                                 chrono::DateTime::parse_from_rfc3339(&iso).ok()
                             })
@@ -5105,6 +5119,24 @@ mod recovery_key_status_tests {
             recovery_key_action(&RecoveryKeyStatus::CheckFailed("offline".into())),
             None
         );
+    }
+
+    /// The "recovery key verified on" date is stored per account id, so two
+    /// accounts on one computer never see each other's date, and nothing is read
+    /// or written when no one is signed in.
+    #[test]
+    fn recovery_key_verified_date_is_per_account() {
+        let a = Uuid::from_u128(1);
+        let b = Uuid::from_u128(2);
+        assert_eq!(
+            rk_verified_storage_key(Some(a)).as_deref(),
+            Some("cloudless_rk_verified_at.00000000-0000-0000-0000-000000000001")
+        );
+        assert_ne!(
+            rk_verified_storage_key(Some(a)),
+            rk_verified_storage_key(Some(b))
+        );
+        assert_eq!(rk_verified_storage_key(None), None);
     }
 }
 

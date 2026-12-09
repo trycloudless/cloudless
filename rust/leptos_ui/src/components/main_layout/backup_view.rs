@@ -12,8 +12,8 @@ use crate::state::*;
 use api_types::backup_config::DecryptedBackupConfigWithRemoteStorage;
 use api_types::backup_job::{
     BackupJobSummary, DecryptedBackupJobDetail, DecryptedBackupJobDetailResponse,
-    GetBackupJobDetailRequest, ListBackupJobsRequest, ListBackupJobsResponse, display_file_status,
-    display_job_status,
+    DecryptedBackupJobFileSummary, GetBackupJobDetailRequest, ListBackupJobsRequest,
+    ListBackupJobsResponse, display_file_status, display_job_status,
 };
 use api_types::file_filter::is_system_file;
 use api_types::local_device::{DeviceSummary, ListAllDevicesResponse, RETIRED_DEVICE_MESSAGE};
@@ -153,17 +153,52 @@ fn report_duration_label(
     }
 }
 
-/// Formats backup savings in a status-aware way so failed zero-byte jobs do not look successful.
+/// Formats backup savings for one row of the report list.
+///
+/// The list totals add up every file of the job, failed ones included, so a
+/// percentage is only meaningful when the whole job completed. For any other
+/// finished status the row points to the report, which counts completed files
+/// only (see [`completed_files_savings`]).
 fn backup_savings_label(status: &str, original_bytes: i64, uploaded_bytes: i64) -> String {
     if original_bytes <= 0 {
         return "No source data".to_string();
     }
-    if uploaded_bytes <= 0 && status != "completed" {
-        return "No data stored".to_string();
+    if status != "completed" {
+        if uploaded_bytes <= 0 {
+            return "No data stored".to_string();
+        }
+        return "See report".to_string();
     }
     let saved = (original_bytes - uploaded_bytes).max(0);
     let pct = (saved as f64 / original_bytes as f64 * 100.0).max(0.0);
     format!("{:.1}% saved", pct)
+}
+
+/// Bytes saved and the saved percentage over the files that completed.
+///
+/// Failed or unfinished files are left out: nothing of them was kept as a new
+/// version, so their size is not storage saved. Returns `None` when no file
+/// completed, so the report never shows a saving for a backup that stored nothing.
+fn completed_files_savings(files: &[DecryptedBackupJobFileSummary]) -> Option<(u64, f64)> {
+    let (original, uploaded) = files
+        .iter()
+        .filter(|f| f.status == "completed")
+        .fold((0i64, 0i64), |(o, u), f| {
+            (o + f.original_size.max(0), u + f.uploaded_size.max(0))
+        });
+    if original <= 0 {
+        return None;
+    }
+    let saved = (original - uploaded).max(0);
+    Some((saved as u64, saved as f64 / original as f64 * 100.0))
+}
+
+/// Text of the per-file "Storage saved" cell: a failed or unfinished file saved nothing.
+fn file_savings_label(file: &DecryptedBackupJobFileSummary) -> String {
+    if file.status != "completed" {
+        return "—".to_string();
+    }
+    format_bytes((file.original_size - file.uploaded_size).max(0) as u64)
 }
 
 /// Checks report search text against identity, status, date, and short job id fields.
@@ -969,18 +1004,12 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                         };
                         let original_bytes_label = format_bytes(job.original_bytes as u64);
                         let dedup_chunks = job.deduplicated_chunks;
-                        let original_bytes = job.original_bytes;
-                        let uploaded_bytes = job.uploaded_bytes;
                         let deduplicated_bytes = job.deduplicated_bytes;
-                        let savings_pct = if original_bytes > 0 {
-                            ((original_bytes - uploaded_bytes) as f64 / original_bytes as f64 * 100.0).max(0.0)
-                        } else {
-                            0.0
-                        };
-                        let space_saved_label = if is_running && original_bytes == 0 {
-                            "Calculating...".to_string()
-                        } else {
-                            format!("{} ({:.1}%)", format_bytes((original_bytes - uploaded_bytes).max(0) as u64), savings_pct)
+                        // Counted over completed files only: a failed file saved nothing.
+                        let space_saved_label = match completed_files_savings(&job.files) {
+                            Some((saved, pct)) => format!("{} ({:.1}%)", format_bytes(saved), pct),
+                            None if is_running => "Calculating...".to_string(),
+                            None => "Nothing saved".to_string(),
                         };
                         let skipped_label = format_bytes(deduplicated_bytes as u64);
                         let has_dedup = deduplicated_bytes > 0;
@@ -1217,7 +1246,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                                                     </td>
                                                                     <td class="p-3 text-right whitespace-nowrap">{format_bytes(f.original_size as u64)}</td>
                                                                     <td class="p-3 text-right whitespace-nowrap">{format_bytes(f.uploaded_size as u64)}</td>
-                                                                    <td class="p-3 text-right whitespace-nowrap text-success">{format_bytes((f.original_size - f.uploaded_size).max(0) as u64)}</td>
+                                                                    <td class="p-3 text-right whitespace-nowrap text-success">{file_savings_label(f)}</td>
                                                                     <td class="p-3 text-right whitespace-nowrap" title="Reused from store / total chunks">
                                                                         {format!("{}/{}", f.deduplicated_chunks, f.total_chunks)}
                                                                     </td>
@@ -1252,7 +1281,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                                                     {display_file_status(f.status.as_str())}
                                                                 </span>
                                                                 <span>{format!("{} → {}", format_bytes(f.original_size as u64), format_bytes(f.uploaded_size as u64))}</span>
-                                                                <span class="text-success">{format!("saved {}", format_bytes((f.original_size - f.uploaded_size).max(0) as u64))}</span>
+                                                                <span class="text-success">{format!("saved {}", file_savings_label(&f))}</span>
                                                                 <span>{format!("{} reused / {} chunks", f.deduplicated_chunks, f.total_chunks)}</span>
                                                             </div>
                                                         </div>
@@ -2282,6 +2311,58 @@ mod tests {
             "No data stored"
         );
         assert_eq!(backup_savings_label("completed", 1_000, 750), "25.0% saved");
+        // Totals of a job with failures include the failed files, so the list
+        // row sends the user to the report instead of showing a percentage.
+        assert_eq!(
+            backup_savings_label("completed_with_errors", 1_000, 200),
+            "See report"
+        );
+    }
+
+    /// Builds one report file row with the given sizes and status.
+    fn report_file(status: &str, original: i64, uploaded: i64) -> DecryptedBackupJobFileSummary {
+        DecryptedBackupJobFileSummary {
+            id: Uuid::nil(),
+            file_path: "/tmp/report-file.bin".to_string(),
+            original_size: original,
+            uploaded_size: uploaded,
+            deduplicated_size: 0,
+            total_chunks: 0,
+            deduplicated_chunks: 0,
+            status: status.to_string(),
+            error_message: None,
+        }
+    }
+
+    /// A backup where every file failed stored nothing, so the report must not
+    /// show "100% saved" (it used to count the failed files' full size as saved).
+    #[test]
+    fn storage_saved_is_none_when_every_file_failed() {
+        let files: Vec<_> = (0..17).map(|_| report_file("failed", 800_000, 0)).collect();
+        assert_eq!(completed_files_savings(&files), None);
+    }
+
+    /// With a mix, only the completed files count: the failed file's 1 000 bytes
+    /// are neither "original" nor "saved".
+    #[test]
+    fn storage_saved_counts_completed_files_only() {
+        let files = vec![
+            report_file("completed", 1_000, 250),
+            report_file("failed", 1_000, 100),
+        ];
+        let (saved, pct) = completed_files_savings(&files).expect("one file completed");
+        assert_eq!(saved, 750);
+        assert!((pct - 75.0).abs() < f64::EPSILON);
+    }
+
+    /// The per-file cell shows a dash for a failed file instead of its full size.
+    #[test]
+    fn file_savings_label_is_a_dash_for_failed_files() {
+        assert_eq!(file_savings_label(&report_file("failed", 1_000, 0)), "—");
+        assert_eq!(
+            file_savings_label(&report_file("completed", 2_048, 1_024)),
+            format_bytes(1_024)
+        );
     }
 
     #[test]

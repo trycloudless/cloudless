@@ -1,5 +1,6 @@
 use crate::{
     adapters::{
+        account_local_index::AccountLocalIndex,
         api::{
             http_api_with_auth::HttpApi, http_backup_config_api::HttpBackupConfigApi,
             http_backup_job_api::HttpBackupJobApi, http_capabilities_api::HttpCapabilitiesApi,
@@ -17,13 +18,16 @@ use crate::{
         backup::env::BackupEnv, config::env::ConfigEnv, dashboard::env::DashboardEnv,
         gc::env::GcEnv, restore::env::RestoreEnv, user::env::UserEnv,
     },
+    model::base::AppResult,
 };
 
 #[derive(Clone)]
 pub struct AppEnv {
     user_api: HttpUserApi,
     backup_config_api: HttpBackupConfigApi,
-    local_index: SqliteLocalIndex,
+    /// The local file index. In the desktop app this is the signed-in account's
+    /// index, opened and closed by the session (see [`AccountLocalIndex`]).
+    local_index: AccountLocalIndex,
     local_device_api: HttpLocalDeviceApi,
     remote_storage_api: HttpRemoteStorageApi,
     remote_file_version_api: HttpRemoteFileVersionApi,
@@ -43,7 +47,15 @@ pub struct AppEnv {
 }
 
 impl AppEnv {
+    /// Env that always uses `local_index`, with no account attached. For tools and
+    /// tests that manage one index themselves.
     pub fn new(base_url: url::Url, local_index: SqliteLocalIndex) -> Self {
+        Self::with_account_index(base_url, AccountLocalIndex::fixed(local_index))
+    }
+
+    /// Env whose local index is opened and closed per account by the caller
+    /// (the desktop app: sign-in, sign-out, lock).
+    pub fn with_account_index(base_url: url::Url, local_index: AccountLocalIndex) -> Self {
         let http_api = HttpApi::new(base_url);
         let user_api = HttpUserApi::new(http_api.clone());
         let backup_config_api = HttpBackupConfigApi::new(http_api.clone());
@@ -78,6 +90,21 @@ impl AppEnv {
             file_writer: LocalFsRestoreFileWriter,
             http_api,
         }
+    }
+
+    /// The per-account local index handle, for opening and closing it.
+    pub fn account_index(&self) -> &AccountLocalIndex {
+        &self.local_index
+    }
+
+    /// A copy of this env whose local index only works with `user_id`'s index
+    /// that is open now. Long-running work (backups, index rebuilds) uses it, so
+    /// it stops instead of touching another session's index after sign-out, lock
+    /// or an account switch.
+    pub async fn bound_to_account(&self, user_id: uuid::Uuid) -> AppResult<Self> {
+        let mut env = self.clone();
+        env.local_index = self.local_index.bind_to(user_id).await?;
+        Ok(env)
     }
 
     /// Signs every API adapter out by clearing the shared in-memory tokens. The
@@ -149,7 +176,7 @@ impl ConfigEnv for AppEnv {
 impl BackupEnv for AppEnv {
     type UserApi = HttpUserApi;
     type BackupConfigApi = HttpBackupConfigApi;
-    type LocalIndex = SqliteLocalIndex;
+    type LocalIndex = AccountLocalIndex;
     type LocalDeviceApi = HttpLocalDeviceApi;
     type RemoteStorageApi = HttpRemoteStorageApi;
     type RemoteFileVersionApi = HttpRemoteFileVersionApi;

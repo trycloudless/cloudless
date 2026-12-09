@@ -29,6 +29,7 @@ use crate::{
         cleanup::run_local_cleanup,
         env::BackupEnv,
         filesystem_scan::{ScanOptions, sync_filesystem_to_index},
+        version_conflict::ServerVersionCache,
     },
     domain::{dek::Dek, derived_keys::DerivedKeys},
     model::app_error::AppError,
@@ -282,6 +283,9 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
     let mut completed_bytes: u64 = 0;
     let mut total_uploaded_bytes: u64 = 0;
     let mut total_deduplicated_bytes: u64 = 0;
+    // Shared by every file of this job: the server's version list is read at most
+    // once, and only if some file's local version turns out to be behind the server.
+    let server_versions = ServerVersionCache::new();
 
     for candidate in &candidates {
         // Between files: stop before creating the next job file.
@@ -362,6 +366,7 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
             storage_id,
             user_id,
             dek.clone(),
+            server_versions.clone(),
         );
 
         let mut bytes_uploaded: u64 = 0;
@@ -630,12 +635,13 @@ mod tests {
         user::*,
     };
     use async_trait::async_trait;
+    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
     use crate::adapters::sqlite_local_index::SqliteLocalIndex;
     use crate::model::local_index::LocalIndexEntry;
     use crate::ports::api::{
-        ApiResult, backup_config_api_port::BackupConfigApiPort,
+        ApiClientError, ApiResult, backup_config_api_port::BackupConfigApiPort,
         backup_job_api_port::BackupJobApiPort, chunk_api_port::ChunkApiPort,
         local_device_api_port::LocalDeviceApiPort,
         remote_file_version_api_port::RemoteFileVersionApiPort,
@@ -653,11 +659,33 @@ mod tests {
         /// test can assert the local index recorded the *real* server-assigned
         /// values rather than a placeholder.
         last_created: Arc<Mutex<Option<(Uuid, u32)>>>,
+        /// When set, `create` checks `base_version` like the server does and
+        /// `list_all_versions` answers from it (see [`JobVersionServer`]).
+        server: Option<Arc<Mutex<JobVersionServer>>>,
     }
+
+    /// Minimal server-side version state for job-level tests.
+    #[derive(Default)]
+    struct JobVersionServer {
+        /// Real latest version per blind index (what the server's check uses).
+        latest: HashMap<Vec<u8>, u32>,
+        /// Latest version per blind index that the list endpoint shows; lower than
+        /// `latest` models versions that were permanently deleted.
+        listed: HashMap<Vec<u8>, u32>,
+        list_calls: usize,
+    }
+
     impl MockFileVersionApi {
         fn new() -> Self {
             Self {
                 last_created: Arc::new(Mutex::new(None)),
+                server: None,
+            }
+        }
+        fn with_server(server: JobVersionServer) -> Self {
+            Self {
+                last_created: Arc::new(Mutex::new(None)),
+                server: Some(Arc::new(Mutex::new(server))),
             }
         }
     }
@@ -667,6 +695,25 @@ mod tests {
             &self,
             request: CreateFileVersionRequest,
         ) -> ApiResult<CreateFileVersionResponse> {
+            if let Some(server) = &self.server {
+                let mut server = server.lock().unwrap();
+                let current = server.latest.get(&request.name_blind_index).copied();
+                if current != request.base_version {
+                    return Err(ApiClientError::Api(api_types::error::ApiError::Conflict {
+                        message: crate::applications::backup::version_conflict::BASE_VERSION_MISMATCH_MESSAGE.to_string(),
+                    }));
+                }
+                let version = current.map_or(1, |v| v + 1);
+                server
+                    .latest
+                    .insert(request.name_blind_index.clone(), version);
+                server
+                    .listed
+                    .insert(request.name_blind_index.clone(), version);
+                let id = Uuid::now_v7();
+                *self.last_created.lock().unwrap() = Some((id, version));
+                return Ok(CreateFileVersionResponse { id, version });
+            }
             let id = Uuid::now_v7();
             let version = request.base_version.map_or(1, |v| v + 1);
             *self.last_created.lock().unwrap() = Some((id, version));
@@ -685,7 +732,28 @@ mod tests {
             &self,
             _: ListAllVersionsRequest,
         ) -> ApiResult<ListAllVersionsResponse> {
-            unimplemented!()
+            let Some(server) = &self.server else {
+                unimplemented!()
+            };
+            let mut server = server.lock().unwrap();
+            server.list_calls += 1;
+            let versions = server
+                .listed
+                .iter()
+                .map(|(blind, version)| RemoteFileVersion {
+                    id: Uuid::now_v7(),
+                    device_id: Uuid::nil(),
+                    encrypted_name: vec![],
+                    name_nonce: vec![],
+                    name_blind_index: blind.clone(),
+                    version: *version,
+                    size: 0,
+                    status: FileVersionStatus::VerifiedOnRemoteStorage,
+                    local_file_updated_at: Utc::now(),
+                    created_at: Utc::now(),
+                })
+                .collect();
+            Ok(ListAllVersionsResponse { versions })
         }
         async fn move_to_bin(&self, _: MoveVersionToBinRequest) -> ApiResult<()> {
             unimplemented!()
@@ -700,7 +768,10 @@ mod tests {
             &self,
             _: ListBinVersionsRequest,
         ) -> ApiResult<ListBinVersionsResponse> {
-            unimplemented!()
+            if self.server.is_none() {
+                unimplemented!()
+            }
+            Ok(ListBinVersionsResponse { files: vec![] })
         }
     }
 
@@ -1111,6 +1182,156 @@ mod tests {
             "local index must record the real server-assigned version"
         );
         assert!(entry.synced_at.is_some());
+    }
+
+    /// The local index is behind the server for two files in one job.
+    ///
+    /// - `a.txt`: the index has no version, the server is at 3. The job adopts 3,
+    ///   uploads the file as version 4, and only then records 4 in the index.
+    /// - `b.txt`: the index says 1, the server is really at 4 but lists only 2
+    ///   (versions 3..4 were permanently deleted). The retry with 2 is refused, so
+    ///   the file fails with the clear message and the index keeps saying 1: a file
+    ///   is never marked backed up without a new version being uploaded.
+    ///
+    /// Both conflicts share a single read of the version list, and the job ends
+    /// "completed_with_errors" with only `a.txt` counted.
+    #[tokio::test]
+    async fn job_recovers_files_behind_the_server_and_never_marks_unuploaded_files() {
+        let storage_dir = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let config_id = Uuid::now_v7();
+        let dek = Dek::generate().unwrap();
+        let derived_keys = DerivedKeys::derive(&dek).unwrap();
+        let local_index = SqliteLocalIndex::open_in_memory().await.unwrap();
+
+        // (file name, blind index, local base version)
+        let files: [(&str, Vec<u8>, Option<u32>); 2] =
+            [("a.txt", vec![0xA], None), ("b.txt", vec![0xB], Some(1))];
+        let mut candidates = vec![];
+        for (name, blind, base) in &files {
+            let path = source_dir.path().join(name);
+            std::fs::write(&path, format!("content of {name}")).unwrap();
+            let path = path.to_str().unwrap().to_string();
+            local_index
+                .upsert_file(&LocalIndexEntry {
+                    backup_config_id: config_id,
+                    path: path.clone(),
+                    size: 12,
+                    mtime: Utc::now(),
+                    content_hash: None,
+                    encrypted_name: vec![1],
+                    encrypted_name_nonce: vec![2],
+                    blind_index: blind.clone(),
+                    remote_file_id: None,
+                    last_backed_up_version: base.map(|v| v as i32),
+                    synced_at: None,
+                })
+                .await
+                .unwrap();
+            candidates.push(crate::model::backup_candidate::ClientBackupCandidate {
+                path,
+                size: 12,
+                mtime: Utc::now(),
+                base_version: *base,
+                encrypted_name: vec![1],
+                encrypted_name_nonce: vec![2],
+                blind_index: blind.clone(),
+                remote_file_id: None,
+            });
+        }
+
+        let server = JobVersionServer {
+            latest: HashMap::from([(vec![0xA], 3), (vec![0xB], 4)]),
+            listed: HashMap::from([(vec![0xA], 3), (vec![0xB], 2)]),
+            list_calls: 0,
+        };
+        let file_version_api = MockFileVersionApi::with_server(server);
+        let backup_job_api = MockBackupJobApi::new();
+        let env = TestEnv {
+            file_version_api: file_version_api.clone(),
+            chunk_api: MockChunkApi,
+            backup_job_api: backup_job_api.clone(),
+            local_index,
+        };
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let collected = tokio::spawn(async move {
+            let mut events = vec![];
+            while let Some(e) = rx.recv().await {
+                events.push(e);
+            }
+            events
+        });
+        run_backup_job(
+            &tx,
+            &env,
+            &dek,
+            &derived_keys,
+            Uuid::now_v7(),
+            config_id,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            candidates.clone(),
+            RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+                root_path: storage_dir.path().to_str().unwrap().to_string(),
+            }),
+            api_types::backup_config::CleanupType::NoCleanup,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        drop(tx);
+        let events = collected.await.unwrap();
+
+        // a.txt: uploaded as version 4, recorded only after the upload.
+        let a = env
+            .local_index
+            .get_by_path(config_id, &candidates[0].path)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.last_backed_up_version, Some(4));
+
+        // b.txt: failed, index untouched.
+        let b = env
+            .local_index
+            .get_by_path(config_id, &candidates[1].path)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(b.last_backed_up_version, Some(1));
+        assert!(b.synced_at.is_none());
+        assert!(events.iter().any(|e| matches!(e,
+            BackupResult::FileFailed { file_path, reason }
+                if *file_path == candidates[1].path
+                    && reason.contains(crate::applications::backup::version_conflict::UNRESOLVED_VERSION_CONFLICT_MESSAGE))));
+
+        // One read of the version list for the whole job.
+        assert_eq!(
+            file_version_api
+                .server
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .list_calls,
+            1
+        );
+
+        // Job file statuses and the job outcome.
+        let job_files = backup_job_api.completed_job_files.lock().unwrap();
+        let statuses: Vec<&str> = job_files.iter().map(|f| f.status.as_str()).collect();
+        assert_eq!(statuses, vec!["completed", "failed"]);
+        assert_eq!(
+            backup_job_api.completed_jobs.lock().unwrap()[0].status,
+            "completed_with_errors"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, BackupResult::Completed { total_files: 1, .. }))
+        );
     }
 
     /// D5: the user presses Cancel while a backup is running.

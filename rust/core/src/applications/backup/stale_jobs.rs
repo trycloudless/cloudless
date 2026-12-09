@@ -16,7 +16,8 @@ use uuid::Uuid;
 
 use crate::{model::base::AppResult, ports::api::backup_job_api_port::BackupJobApiPort};
 
-/// Remembers which devices were already cleaned up in this app process.
+/// Remembers which devices were already cleaned up in this app process. Also used
+/// for the device's leftover restore jobs (one instance per kind of job).
 ///
 /// Once a device has been cleaned up, any job it has 'running' later in the same
 /// process was started by this process and may be live (for example after Lock and
@@ -30,7 +31,7 @@ pub struct StaleBackupJobCleanup {
 impl StaleBackupJobCleanup {
     /// Claims the cleanup of `device_id`. True for exactly one caller per device per
     /// process, even when called concurrently.
-    fn claim(&self, device_id: Uuid) -> bool {
+    pub fn claim(&self, device_id: Uuid) -> bool {
         // A poisoned lock only means another thread panicked while holding it; the
         // set itself is still valid.
         let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
@@ -38,7 +39,7 @@ impl StaleBackupJobCleanup {
     }
 
     /// Gives the claim back after a failed cleanup, so the next resolution retries.
-    fn release(&self, device_id: Uuid) {
+    pub fn release(&self, device_id: Uuid) {
         let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
         done.remove(&device_id);
     }
@@ -81,6 +82,20 @@ pub async fn abandon_stale_backup_jobs_once<A: BackupJobApiPort>(
 
 #[cfg(test)]
 mod tests {
+    /// Claims are per device: claiming device A doesn't claim device B (another
+    /// account signed in later in the same process), and a released claim can be
+    /// taken again.
+    #[test]
+    fn claims_are_per_device_and_can_be_released() {
+        let cleanup = super::StaleBackupJobCleanup::default();
+        let (a, b) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        assert!(cleanup.claim(a));
+        assert!(!cleanup.claim(a), "second claim for the same device fails");
+        assert!(cleanup.claim(b), "another device still gets its claim");
+        cleanup.release(a);
+        assert!(cleanup.claim(a), "released claim can be taken again");
+    }
+
     use api_types::backup_job::{
         AbandonStaleJobsResponse, CompleteBackupJobFileRequest, CompleteBackupJobRequest,
         CreateBackupJobFileRequest, CreateBackupJobFileResponse, CreateBackupJobRequest,

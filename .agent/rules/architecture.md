@@ -129,6 +129,7 @@ rust/
 │   │   ├── local_fs_storage_adaptor.rs     LocalFsStorageAdaptor (dev/test)
 │   │   ├── sftp_storage_adaptor.rs         SftpStorageAdaptor
 │   │   ├── sqlite_local_index.rs           SqliteLocalIndex
+│   │   ├── account_local_index.rs          Per-account index file + AccountLocalIndex handle
 │   │   ├── aes_gcm_encryptor.rs            AES-256-GCM encryption
 │   │   ├── zstd_compressor.rs              Zstd compression
 │   │   └── fixed_size_chunker.rs           4 MiB fixed-size chunker
@@ -528,6 +529,40 @@ Tauri emits real-time events that the Leptos UI listens to:
 - Runs sequentially across all active configs for the device
 - Graceful cancellation via `CancellationToken`
 - Survives config changes without restart
+- Schedule saved per account (`auto-backup.json`, key `settings.<user id>`)
+
+### Local state on the computer
+Several accounts can use one computer. Base directory: `CLOUDLESS_DATA_DIR` if set,
+otherwise `data_local_dir()/cloudless` (desktop) or the app data dir (mobile).
+
+| State | Scope | Where |
+|---|---|---|
+| Local file index | per account | `<base>/accounts/<user id>/local_index.db` |
+| Auto-backup schedule | per account | `auto-backup.json`, key `settings.<user id>` |
+| Biometric enrolment and key | per account, server and app | `biometric.json` + keychain (`tauri/src/biometric.rs`) |
+| Recovery key "verified on" date (UI) | per account | localStorage `cloudless_rk_verified_at.<user id>` |
+| Keys, device id, restore-only, running jobs, tokens, tray config names | session (memory) | cleared on lock, sign-out and sign-in |
+| Leftover-job cleanup done (memory) | per device, per process | `StaleBackupJobCleanup` |
+| Start at login, window, theme, date format, logs, mobile `device.json` | per machine | |
+
+Paths use the account id, never the email address.
+
+- The index is opened lazily for the signed-in account (`tauri/src/account_state.rs`)
+  when a backup, the scheduler or an index rebuild starts. Lock, sign-out and sign-in
+  close it, after operations in flight finish.
+- Backups and the scheduler use an env bound to that open index
+  (`AppEnv::bound_to_account`): once it is closed or reopened, the bound env's index
+  calls fail. Work from one session can therefore never read or write the index of
+  the next session's account.
+- The first time an account's index is needed, it is created from the shared
+  `<base>/local_index.db` of earlier builds: only rows whose backup config id the
+  server lists for the account are copied (`open_account_index`). The copy is built in
+  a temporary file under an exclusive lock and renamed into place, so it happens once,
+  survives a crash part way (the leftover is rebuilt) and fails visibly (backups don't
+  start) if the configs can't be listed. The shared file is opened read-only and never
+  changed.
+- The auto-backup schedule saved by earlier builds is taken over by the first account
+  that reads its schedule.
 
 ---
 
@@ -603,6 +638,18 @@ Resolution: reject with HTTP `409`, preserve existing data, allow client retry.
 
 Enforced server-side via a per-`(backup_config_id, name_blind_index)` advisory transaction lock plus a `base_version` compare-and-insert: the server serializes concurrent writers for the same file identity, checks the client's `base_version` against the current max version, and only assigns the next version if they match. File-version creation and chunk registration additionally carry a deterministic idempotency key (derived from the request's own identity, not randomly generated), so a retried request either replays the original stored response or gets a `409` if the payload diverged: never a silent duplicate or a second side effect.
 
+### Local index behind the server
+
+The client takes `base_version` from its local index. The index can be behind the server: it was rebuilt, an older copy was restored, or an upload was interrupted and the file then changed (the version created by the interrupted run exists on the server, the index never recorded it). The server then answers the create request with one of two `409`s: the idempotency key was already used with a different request, or `base_version` does not match the server's latest version.
+
+On exactly those two messages (`applications/backup/version_conflict.rs`) the backup:
+
+1. reads the folder's versions once per job (`list_all_versions` plus `list_bin_versions`, highest number per file; the result, or the failure to read it, is shared by every file of the job);
+2. adopts the server's latest version of the file as `base_version`, even when it is lower than the local one;
+3. sends the create request once more with a retry-only idempotency key (`fv-adopt:` prefix, adopted version, size and mtime), so it can't collide with a key an earlier run used.
+
+The server still checks the key and the base on the retry. The adopted number is only the precondition: the file is uploaded in full as a new version, and the local index records that new version only after the upload completes. Nothing is overwritten or removed. Any other `409` (retired device and so on), a plan limit, a second version conflict, or a base mismatch with nothing newer to adopt fails the file with a clear message; the other files of the job continue. Versions in `Deleted` status are listed by no endpoint, so a file whose newest versions were all permanently deleted keeps failing this way.
+
 Cross-device conflicts do not exist by design.
 
 ---
@@ -616,6 +663,7 @@ Cross-device conflicts do not exist by design.
 | Partial chunk upload | Chunk not registered in DB until upload verified |
 | Storage chunk missing | Pre-restore integrity check aborts before any writes |
 | Stale S3 chunks | Re-encrypted and re-registered during backup |
+| Local index behind the server | Server's latest version adopted once per file, one retry (section 18) |
 | Password forgotten | Recovery key unlocks DEK |
 | Device lost | New device, same account: all metadata in PostgreSQL |
 

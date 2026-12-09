@@ -11,3 +11,4 @@ pub mod preview_exclusions;
 pub mod recovery;
 pub mod scheduler;
 pub mod stale_jobs;
+pub mod version_conflict;
