@@ -72,6 +72,15 @@ impl DeviceRow {
     }
 }
 
+/// Turns a by-physical-id lookup result into the API response. No row means this
+/// machine is not registered for the user, which is an expected answer (the client
+/// then offers to register or replace a computer), so it is `NotFound` (HTTP 404),
+/// not a database error (HTTP 500).
+fn device_or_not_found(row: Option<DeviceRow>) -> CoreResult<GetLocalDeviceByPhysicalIdResponse> {
+    row.map(Into::into)
+        .ok_or_else(|| CoreError::not_found("device not found"))
+}
+
 /// Key of the per-user advisory lock that serialises device registrations and
 /// replacements. (The `replace_device:` prefix predates registrations using it.)
 fn device_lock_key(user_id: Uuid) -> String {
@@ -177,11 +186,11 @@ impl LocalDeviceRepo for PgLocalDeviceRepo {
             user_id,
             physical_device_id
         )
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_error)?;
 
-        Ok(row.into())
+        device_or_not_found(row)
     }
 
     async fn list_by_platform(
@@ -545,5 +554,46 @@ impl LocalDeviceRepo for PgLocalDeviceRepo {
             replaced_device_id: old.id,
             replaced_at: retired_at,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A row for the lookup tests; the values only need to survive the mapping.
+    fn sample_row() -> DeviceRow {
+        DeviceRow {
+            id: Uuid::now_v7(),
+            physical_device_id: "mac-001".into(),
+            display_name: Some("MacBook Pro".into()),
+            platform: "macos".into(),
+            created_at: Utc::now(),
+            retired_at: None,
+            replaced_by_device_id: None,
+        }
+    }
+
+    /// An unknown machine id must be NotFound (HTTP 404), not a database error
+    /// (HTTP 500): the desktop client reads NotFound as "this computer is new" and
+    /// moves on to register / choose / replace a computer.
+    #[test]
+    fn missing_device_is_not_found() {
+        let err = device_or_not_found(None).expect_err("no row must be an error");
+        assert!(matches!(err, CoreError::NotFound { .. }), "got {err:?}");
+        assert!(err.to_string().contains("device not found"));
+    }
+
+    /// A known machine id still returns the device with every field mapped.
+    #[test]
+    fn existing_device_is_returned() {
+        let row = sample_row();
+        let id = row.id;
+        let device = device_or_not_found(Some(row)).expect("row must map to a device");
+        assert_eq!(device.id, id);
+        assert_eq!(device.physical_device_id, "mac-001");
+        assert_eq!(device.display_name.as_deref(), Some("MacBook Pro"));
+        assert_eq!(device.platform, "macos");
+        assert!(device.retired_at.is_none());
     }
 }

@@ -172,6 +172,27 @@ mod tests {
         );
     }
 
+    /// NotFound becomes HTTP 404 with the `NotFound` body the client parses into
+    /// `AppError::NotFound`; the device lookup relies on this to tell the desktop
+    /// app that a computer is not registered yet.
+    #[tokio::test]
+    async fn not_found_maps_to_404_with_body() {
+        let resp = CoreError::not_found("device not found").into_response();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let json = body_json(resp).await;
+        assert_eq!(
+            json,
+            serde_json::json!({"type": "NotFound", "data": {"resource": "device not found"}})
+        );
+        // The same body must parse back into the shared error type.
+        let parsed: api_types::error::ApiError =
+            serde_json::from_value(json).expect("client parses the body");
+        assert!(matches!(
+            parsed,
+            api_types::error::ApiError::NotFound { .. }
+        ));
+    }
+
     /// A coded conflict for a file with no versions omits `latest_version`.
     #[tokio::test]
     async fn coded_conflict_without_latest_version_omits_it() {
