@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::core::{CoreResult, ports::BlogPostRepo};
 
-use super::map_sqlx_error;
+use super::{map_sqlx_error, require_row};
 
 #[derive(Clone)]
 pub struct PgBlogPostRepo {
@@ -90,9 +90,10 @@ impl BlogPostRepo for PgBlogPostRepo {
             req.is_page,
             req.og_image,
         )
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_error)?;
+        let row = require_row(row, "blog post")?;
 
         Ok(BlogPostResponse {
             id: row.id,

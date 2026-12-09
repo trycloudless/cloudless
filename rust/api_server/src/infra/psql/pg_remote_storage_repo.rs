@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     core::{CoreResult, ports::RemoteStorageRepo},
-    infra::psql::map_sqlx_error,
+    infra::psql::{map_sqlx_error, require_row},
 };
 
 #[derive(Clone)]
@@ -108,9 +108,10 @@ impl RemoteStorageRepo for PgRemoteStorageRepo {
             id,
             user_id
         )
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_error)?;
+        let row = require_row(row, "remote storage")?;
 
         let storage_type = row
             .storage_type
