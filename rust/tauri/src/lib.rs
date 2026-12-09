@@ -8,6 +8,8 @@ mod command_args_lint;
 pub mod commands;
 pub mod error;
 pub mod google_auth;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod machine_id;
 pub mod models;
 pub mod oauth_flow;
 pub mod onedrive_auth;
@@ -282,7 +284,7 @@ pub fn run() {
                                         );
                                         return;
                                     };
-                                    let Ok(physical_device_id) = machine_uid::get() else {
+                                    let Ok(physical_device_id) = crate::machine_id::get() else {
                                         return;
                                     };
                                     let (event_tx, mut event_rx) =

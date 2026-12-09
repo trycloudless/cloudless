@@ -1,9 +1,10 @@
 /**
  * Flows shared by specs that sign in and out of several accounts or computers
- * within one app session (account-switch, replace-computer).
+ * within one app session (account-switch), or hand an account from one
+ * computer to another (replace-computer-a, replace-computer-b).
  */
 
-import { mkdirSync, mkdtempSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import path from "path";
 import {
@@ -213,4 +214,71 @@ export async function settingsBackupsTabText(expectedFolderText: string): Promis
     { timeout: 20000, timeoutMsg: `Settings → Backups did not list "${expectedFolderText}"` }
   );
   return text;
+}
+
+/**
+ * What the replace-computer specs pass from computer A's app session to computer
+ * B's. The two run as separate wdio workers (separate apps, data dirs and machine
+ * ids), so this goes through a file.
+ */
+export interface ReplaceHandoff {
+  email: string;
+  sourceDir: string;
+  storageDir: string;
+  fileName: string;
+  content: string;
+}
+
+/**
+ * Path of the handoff file for this test run. `E2E_RUN_ID` is set once by
+ * wdio.conf.ts in the launcher and inherited by every worker, so both specs of
+ * one run agree on it and two runs never read each other's file.
+ */
+export function replaceHandoffPath(): string {
+  const runId = process.env.E2E_RUN_ID;
+  if (!runId) {
+    throw new Error("E2E_RUN_ID is not set; run the specs through wdio.conf.ts");
+  }
+  return path.join(tmpdir(), `cloudless-e2e-replace-${runId}.json`);
+}
+
+/** Writes computer A's handoff for computer B (see `replaceHandoffPath`). */
+export function writeReplaceHandoff(handoff: ReplaceHandoff): void {
+  writeFileSync(replaceHandoffPath(), JSON.stringify(handoff));
+}
+
+/**
+ * Reads computer A's handoff. Fails with a clear message when A's spec did not
+ * get far enough to write it.
+ */
+export function readReplaceHandoff(): ReplaceHandoff {
+  const file = replaceHandoffPath();
+  if (!existsSync(file)) {
+    throw new Error(`${file} is missing: replace-computer-a.e2e.ts must pass first`);
+  }
+  return JSON.parse(readFileSync(file, "utf8")) as ReplaceHandoff;
+}
+
+/**
+ * Waits for the main app after a device step, accepting updated policies if the
+ * policy gate shows up on the way.
+ */
+export async function waitForMainAppAcceptingPolicies(timeout = 120000): Promise<void> {
+  await browser.waitUntil(
+    async () => {
+      try {
+        if (await $("//aside").isExisting()) {
+          return true;
+        }
+        const accept = await $("button=I Accept");
+        if ((await accept.isExisting()) && (await accept.isClickable())) {
+          await accept.click();
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    },
+    { timeout, interval: 500, timeoutMsg: "Main app did not appear after the device step" }
+  );
 }

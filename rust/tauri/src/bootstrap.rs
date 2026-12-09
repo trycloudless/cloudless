@@ -75,7 +75,7 @@ pub async fn bootstrap_test_data(env: &AppEnv) {
 
     // 4. Get or create local device
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let physical_device_id = machine_uid::get().unwrap_or_default();
+    let physical_device_id = crate::machine_id::get().unwrap_or_default();
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let physical_device_id = String::new();
 

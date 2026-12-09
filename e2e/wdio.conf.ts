@@ -21,7 +21,28 @@ const appPath = process.env.E2E_APP_PATH || path.resolve(__dirname, "../rust/tar
 let appProcess: ChildProcess | undefined;
 let testDataDir: string | undefined;
 
-async function startApp(): Promise<void> {
+// One id per test run. Set here in the launcher, before any worker starts, so
+// every worker inherits the same value (the replace-computer specs use it to
+// name their handoff file and machine ids).
+const E2E_RUN_ID = (process.env.E2E_RUN_ID ||= `${Date.now()}-${process.pid}`);
+
+/**
+ * Machine id to give the app for a worker's specs, or undefined for the real one.
+ * The two replace-computer specs must look like two different computers, so each
+ * gets its own id through CLOUDLESS_E2E_MACHINE_ID (read only by builds with the
+ * `e2e` feature; see rust/tauri/src/machine_id.rs).
+ */
+function machineIdFor(specs: string[]): string | undefined {
+  if (specs.some((s) => s.includes("replace-computer-a.e2e"))) {
+    return `e2e-replace-${E2E_RUN_ID}-a`;
+  }
+  if (specs.some((s) => s.includes("replace-computer-b.e2e"))) {
+    return `e2e-replace-${E2E_RUN_ID}-b`;
+  }
+  return undefined;
+}
+
+async function startApp(extraEnv: Record<string, string> = {}): Promise<void> {
   testDataDir = mkdtempSync(path.join(tmpdir(), "cloudless-e2e-"));
 
   appProcess = spawn(appPath, [], {
@@ -31,6 +52,7 @@ async function startApp(): Promise<void> {
       TAURI_WEBDRIVER_PORT: String(WEBDRIVER_PORT),
       CLOUDLESS_DATA_DIR: testDataDir,
       API_BASE_URL: E2E_API_BASE_URL,
+      ...extraEnv,
     },
   });
 
@@ -119,6 +141,10 @@ export const config: Options.Testrunner = {
     "./specs/local-storage-wizard.e2e.ts",
     // Two accounts taking turns on one computer: its own fresh app
     "./specs/account-switch.e2e.ts",
+    // Replacing a computer: two apps with their own data dirs and machine ids,
+    // in this order (A hands its account to B through a file)
+    "./specs/replace-computer-a.e2e.ts",
+    "./specs/replace-computer-b.e2e.ts",
   ],
   maxInstances: 1,
   capabilities: [
@@ -162,11 +188,12 @@ export const config: Options.Testrunner = {
   },
   // Start a fresh Tauri app for each worker (spec group).
   // This ensures each spec group gets clean in-memory state.
-  onWorkerStart: async function () {
+  onWorkerStart: async function (_cid: string, _caps: unknown, specs: string[]) {
     // Ensure any previous app is fully stopped and port is released
     stopApp();
     await new Promise((r) => setTimeout(r, 1000));
-    await startApp();
+    const machineId = machineIdFor(specs);
+    await startApp(machineId ? { CLOUDLESS_E2E_MACHINE_ID: machineId } : {});
   },
   onWorkerEnd: function () {
     stopApp();
