@@ -95,7 +95,8 @@ This document defines trust boundaries, threats, and mitigations for the CloudLe
 - Biometric unlock backed by OS keychain (Face ID / Touch ID / fingerprint), enrolled per
   account and server; the account is bound into the encrypted key and the unlocked key is
   checked against the account's records before it is used
-- SQLite local index is a rebuildable cache: no secrets stored
+- SQLite local index is a rebuildable cache: no secrets stored; one file per account,
+  only the signed-in account's is open (see architecture.md, "Local state on the computer")
 - Device isolation: compromising one device doesn't affect others
 
 ### 7. Password compromise

@@ -233,7 +233,7 @@ ls -la ~/.local/share/cloudless ~/.local/share/com.cloudless.app 2>&1
 ```
 - Expected: "No such file or directory" for each folder; on macOS the `security` command
   says the item could not be found. (Data dir from `dirs::data_local_dir()`, overridable
-  with `CLOUDLESS_DATA_DIR`, `rust/tauri/src/lib.rs:165-178`.)
+  with `CLOUDLESS_DATA_DIR`, `rust/tauri/src/account_state.rs`.)
 - macOS: [ ] Pass [ ] Fail   Linux: [ ] Pass [ ] Fail
 
 **3.2 Install / launch** the build from section 1.1.
@@ -482,11 +482,12 @@ Keys) for CloudLess entries.
 **7.3 Local app files and permissions.**
 ```bash
 # macOS
-ls -la ~/Library/Application\ Support/cloudless ~/Library/Application\ Support/com.cloudless.app
+ls -laR ~/Library/Application\ Support/cloudless ~/Library/Application\ Support/com.cloudless.app
 # Linux
-ls -la ~/.local/share/cloudless ~/.local/share/com.cloudless.app
+ls -laR ~/.local/share/cloudless ~/.local/share/com.cloudless.app
 ```
-- Expected: `local_index.db` (plus `-wal`/`-shm`) and small plugin `.json` files, all owned
+- Expected: `accounts/<user id>/local_index.db` (plus `-wal`/`-shm`, and `local_index.lock`)
+  for each account that has backed up, and small plugin `.json` files, all owned
   by you and **not writable by group or others**. No file contains keys or passwords.
   **[GAP]** The app sets no restrictive modes itself (no `chmod`/0600 anywhere), so modes
   follow your umask (often 755/644). `local_index.db` holds **plaintext absolute paths** of
@@ -545,7 +546,7 @@ G12 is partly covered.
 | G8 | "Downloads folder" restore writes files loose into Downloads (no subfolder). | `core/src/applications/restore/restore_job.rs:1012-1022,1036-1087` |
 | G9 | No reconnect / edit-credentials action for S3 storage. | `leptos_ui/src/components/main_layout/settings_view.rs:2807` |
 | G10 | **Fixed (DEV-1).** Config cards from other devices do not say which device they came from. Now replaced computers' folders show "{name} (replaced)" in Files and "Device: {name}" in Settings › Backups. | `leptos_ui/src/components/main_layout/files_view.rs:731-790` |
-| G11 | App data files get umask-default modes; `local_index.db` stores plaintext paths. | `tauri/src/lib.rs:165-178` (no chmod anywhere) |
+| G11 | App data files get umask-default modes; `local_index.db` stores plaintext paths. | `tauri/src/account_state.rs`, `core/src/adapters/account_local_index.rs` (no chmod anywhere) |
 | G12 | **Partly covered.** Cross-device restore and Google Drive have no automated E2E coverage. The integration test `e2e_replace_device_with_limits_restore` (`core/tests/e2e_backup_restore.rs`) covers replace + cross-device restore on local storage; Google Drive and the desktop UI still have none. | `docs/engineering/functional-tests-list.md` |
 
 ## Appendix: the hash helper

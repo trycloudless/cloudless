@@ -79,6 +79,19 @@ impl SqliteLocalIndex {
         Ok(Self { pool })
     }
 
+    /// Closes the database: waits for operations in flight to finish, then closes
+    /// every connection. Any later call on this index (or a clone of it) fails
+    /// with a "pool closed" error instead of reading or writing the file. Used
+    /// when the account that owns the index signs out, locks or switches.
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+
+    /// True once [`Self::close`] has been called.
+    pub fn is_closed(&self) -> bool {
+        self.pool.is_closed()
+    }
+
     fn map_sqlx_error(e: sqlx::Error) -> AppError {
         AppError::Internal {
             message: format!("SQLite error: {e}"),

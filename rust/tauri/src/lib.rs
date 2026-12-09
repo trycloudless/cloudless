@@ -1,3 +1,4 @@
+pub mod account_state;
 pub mod biometric;
 pub mod bootstrap;
 #[cfg(test)]
@@ -13,7 +14,7 @@ pub mod session_keys;
 pub use commands::*;
 pub use models::AppState;
 
-use cloudless_core::{adapters::sqlite_local_index::SqliteLocalIndex, app_env::AppEnv};
+use cloudless_core::{adapters::account_local_index::AccountLocalIndex, app_env::AppEnv};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -176,38 +177,34 @@ pub fn run() {
         .setup(move |app| {
             use tauri::Manager;
 
-            // Determine the writable data directory.
-            // CLOUDLESS_DATA_DIR env var overrides the default, useful for e2e tests
-            // to isolate test data from the real user database.
+            // Base directory for local state. CLOUDLESS_DATA_DIR overrides it (e2e
+            // tests and the sanity runner use it to stay away from real data).
             // Desktop default: data_local_dir()/cloudless.
             // Mobile: dirs is not usable — use Tauri's app data dir for sandbox storage.
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            let db_dir = std::env::var("CLOUDLESS_DATA_DIR")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|_| {
-                    dirs::data_local_dir()
-                        .unwrap_or_else(|| std::path::PathBuf::from("."))
-                        .join("cloudless")
-                });
+            let data_dir = account_state::data_dir_from_env(|| {
+                dirs::data_local_dir()
+                    .unwrap_or_else(|| std::path::PathBuf::from("."))
+                    .join("cloudless")
+            });
             #[cfg(any(target_os = "android", target_os = "ios"))]
-            let db_dir = app
+            let data_dir = app
                 .path()
                 .app_data_dir()
                 .map_err(|e| format!("Failed to resolve app data dir on mobile: {e}"))?;
-            let db_path = db_dir.join("local_index.db");
 
-            // Open the local SQLite index for client-side file tracking.
-            let local_index = tauri::async_runtime::block_on(async {
-                SqliteLocalIndex::open(&db_path)
-                    .await
-                    .expect("Failed to open local SQLite index")
-            });
-
+            // Each account's local file index lives under
+            // <data_dir>/accounts/<user id>/ and is opened once that account signs
+            // in (see account_state). Nothing is open before sign-in.
             let api_server = base_url.as_str().to_string();
-            let env = Arc::new(AppEnv::new(base_url, local_index));
+            let env = Arc::new(AppEnv::with_account_index(
+                base_url,
+                AccountLocalIndex::closed(),
+            ));
 
             app.manage(AppState {
                 env,
+                data_dir,
                 api_server,
                 signed_in_user: Arc::new(RwLock::new(None)),
                 dek_cache: Arc::new(RwLock::new(None)),
@@ -216,7 +213,7 @@ pub fn run() {
                 device_id_cache: Arc::new(RwLock::new(None)),
                 restore_only: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 scheduler_handle: Arc::new(RwLock::new(None)),
-                restore_stale_jobs_abandoned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                restore_stale_jobs_cleanup: Default::default(),
                 backup_stale_jobs_cleanup: Default::default(),
                 pending_recovery: Arc::new(tokio::sync::Mutex::new(None)),
                 active_backups: Default::default(),
@@ -262,6 +259,15 @@ pub fn run() {
                                         tracing::warn!("Tray: backup-now skipped: {e}");
                                         return;
                                     }
+                                    // Bind to the signed-in account's index first: if
+                                    // the session changes after this, the backup stops.
+                                    let env = match crate::account_state::backup_env(&state).await {
+                                        Ok(env) => env,
+                                        Err(e) => {
+                                            tracing::warn!("Tray: backup-now skipped: {e}");
+                                            return;
+                                        }
+                                    };
                                     let dek = state.dek_cache.read().await.clone();
                                     let derived_keys =
                                         state.derived_keys_cache.read().await.clone();
@@ -277,7 +283,6 @@ pub fn run() {
                                     let Ok(physical_device_id) = machine_uid::get() else {
                                         return;
                                     };
-                                    let env = (*state.env).clone();
                                     let (event_tx, mut event_rx) =
                                         tokio::sync::mpsc::channel(32);
                                     let app2 = app.clone();

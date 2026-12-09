@@ -129,6 +129,7 @@ rust/
 │   │   ├── local_fs_storage_adaptor.rs     LocalFsStorageAdaptor (dev/test)
 │   │   ├── sftp_storage_adaptor.rs         SftpStorageAdaptor
 │   │   ├── sqlite_local_index.rs           SqliteLocalIndex
+│   │   ├── account_local_index.rs          Per-account index file + AccountLocalIndex handle
 │   │   ├── aes_gcm_encryptor.rs            AES-256-GCM encryption
 │   │   ├── zstd_compressor.rs              Zstd compression
 │   │   └── fixed_size_chunker.rs           4 MiB fixed-size chunker
@@ -528,6 +529,40 @@ Tauri emits real-time events that the Leptos UI listens to:
 - Runs sequentially across all active configs for the device
 - Graceful cancellation via `CancellationToken`
 - Survives config changes without restart
+- Schedule saved per account (`auto-backup.json`, key `settings.<user id>`)
+
+### Local state on the computer
+Several accounts can use one computer. Base directory: `CLOUDLESS_DATA_DIR` if set,
+otherwise `data_local_dir()/cloudless` (desktop) or the app data dir (mobile).
+
+| State | Scope | Where |
+|---|---|---|
+| Local file index | per account | `<base>/accounts/<user id>/local_index.db` |
+| Auto-backup schedule | per account | `auto-backup.json`, key `settings.<user id>` |
+| Biometric enrolment and key | per account, server and app | `biometric.json` + keychain (`tauri/src/biometric.rs`) |
+| Recovery key "verified on" date (UI) | per account | localStorage `cloudless_rk_verified_at.<user id>` |
+| Keys, device id, restore-only, running jobs, tokens, tray config names | session (memory) | cleared on lock, sign-out and sign-in |
+| Leftover-job cleanup done (memory) | per device, per process | `StaleBackupJobCleanup` |
+| Start at login, window, theme, date format, logs, mobile `device.json` | per machine | |
+
+Paths use the account id, never the email address.
+
+- The index is opened lazily for the signed-in account (`tauri/src/account_state.rs`)
+  when a backup, the scheduler or an index rebuild starts. Lock, sign-out and sign-in
+  close it, after operations in flight finish.
+- Backups and the scheduler use an env bound to that open index
+  (`AppEnv::bound_to_account`): once it is closed or reopened, the bound env's index
+  calls fail. Work from one session can therefore never read or write the index of
+  the next session's account.
+- The first time an account's index is needed, it is created from the shared
+  `<base>/local_index.db` of earlier builds: only rows whose backup config id the
+  server lists for the account are copied (`open_account_index`). The copy is built in
+  a temporary file under an exclusive lock and renamed into place, so it happens once,
+  survives a crash part way (the leftover is rebuilt) and fails visibly (backups don't
+  start) if the configs can't be listed. The shared file is opened read-only and never
+  changed.
+- The auto-backup schedule saved by earlier builds is taken over by the first account
+  that reads its schedule.
 
 ---
 

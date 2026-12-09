@@ -35,6 +35,9 @@ pub struct TrayState {
 
 pub struct AppState {
     pub env: Arc<AppEnv>,
+    /// Base directory for local state (`CLOUDLESS_DATA_DIR` or the platform
+    /// default). Each account's index lives under `accounts/<user id>/` here.
+    pub data_dir: std::path::PathBuf,
     /// The API server this app talks to (set at startup). Part of a biometric
     /// enrolment's owner, together with the app identifier and the account.
     pub api_server: String,
@@ -53,9 +56,10 @@ pub struct AppState {
     /// and on Lock / Sign out.
     pub restore_only: Arc<AtomicBool>,
     pub scheduler_handle: Arc<RwLock<Option<SchedulerHandle>>>,
-    /// Set once this process has marked the device's leftover 'running' restore jobs
-    /// as interrupted. Doing that again later could flag a restore that is live now.
-    pub restore_stale_jobs_abandoned: Arc<AtomicBool>,
+    /// Devices whose leftover 'running' restore jobs this process already marked as
+    /// interrupted. Doing that again later could flag a restore that is live now.
+    pub restore_stale_jobs_cleanup:
+        Arc<cloudless_core::applications::backup::stale_jobs::StaleBackupJobCleanup>,
     /// Devices whose backup jobs left 'running' by an earlier app run were already
     /// failed in this process. Cleaning up again later could fail a backup that is
     /// live now; see [`close_stale_backup_jobs`](crate::commands::close_stale_backup_jobs).

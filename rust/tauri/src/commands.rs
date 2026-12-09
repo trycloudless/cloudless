@@ -1,3 +1,7 @@
+use crate::account_state::{
+    backup_env, close_account_index, load_auto_backup, save_auto_backup, PluginKeyValueStore,
+    AUTO_BACKUP_STORE,
+};
 use crate::error::{TauriError, TauriResult};
 use crate::models::*;
 use crate::session_keys::KeySlots;
@@ -132,6 +136,7 @@ pub async fn create_user(
 #[tracing::instrument(skip(state, request), fields(email = %request.email))]
 pub async fn signup_and_login(
     state: State<'_, AppState>,
+    app_handle: AppHandle,
     request: SignupAndLoginRequest,
 ) -> TauriResult<SignupAndLoginResponse> {
     tracing::info!("Signup+login for email: {}", request.email);
@@ -154,6 +159,7 @@ pub async fn signup_and_login(
             password: request.password,
         };
         end_session(&state).await;
+        clear_tray_account_state(&app_handle).await;
         let login_resp =
             cloudless_core::applications::user::application::login(&*state.env, login_req).await?;
         KeySlots::of(&state).set_account(login_resp.user_id).await;
@@ -169,12 +175,14 @@ pub async fn signup_and_login(
 #[tracing::instrument(skip(state, request), fields(email = %request.email))]
 pub async fn login(
     state: State<'_, AppState>,
+    app_handle: AppHandle,
     request: LoginRequest,
 ) -> TauriResult<LoginResponse> {
     tracing::info!("Login attempt for email: {}", request.email);
     // Every sign-in starts from a clean session (keys, device, scheduler,
     // recovery key, tokens), whatever the outcome.
     end_session(&state).await;
+    clear_tray_account_state(&app_handle).await;
     let resp = cloudless_core::applications::user::application::login(&*state.env, request).await?;
     KeySlots::of(&state).set_account(resp.user_id).await;
     Ok(resp)
@@ -345,7 +353,10 @@ pub(crate) fn scheduler_start_gate(
 pub(crate) async fn auto_start_scheduler_if_enabled(state: &AppState, app_handle: &AppHandle) {
     use cloudless_core::ports::api::capabilities_api_port::CapabilitiesApiPort;
 
-    let Some(settings) = load_auto_backup_settings(app_handle) else {
+    let Ok(user) = KeySlots::of(state).current_user().await else {
+        return;
+    };
+    let Some(settings) = load_auto_backup_settings(app_handle, user) else {
         return;
     };
     let dek = state.dek_cache.read().await.clone();
@@ -389,7 +400,7 @@ pub(crate) async fn auto_start_scheduler_if_enabled(state: &AppState, app_handle
                             adjusted = adjusted.interval_minutes,
                             "Saved schedule is shorter than the account allows; running at the minimum interval"
                         );
-                        if let Err(e) = save_auto_backup_settings(app_handle, &adjusted) {
+                        if let Err(e) = save_auto_backup_settings(app_handle, user, &adjusted) {
                             tracing::warn!("Failed to save adjusted auto-backup interval: {}", e);
                         }
                     }
@@ -409,7 +420,7 @@ pub(crate) async fn auto_start_scheduler_if_enabled(state: &AppState, app_handle
                 enabled: false,
                 interval_minutes: settings.interval_minutes,
             };
-            if let Err(e) = save_auto_backup_settings(app_handle, &disabled) {
+            if let Err(e) = save_auto_backup_settings(app_handle, user, &disabled) {
                 tracing::warn!("Failed to save disabled auto-backup setting: {}", e);
             }
         }
@@ -1966,8 +1977,9 @@ pub async fn rebuild_index(state: State<'_, AppState>, config_id: uuid::Uuid) ->
         .clone()
         .ok_or_else(TauriError::not_unlocked)?;
 
+    let env = backup_env(&state).await?;
     let result = cloudless_core::applications::backup::recovery::rebuild_local_index(
-        &*state.env,
+        &env,
         config_id,
         &derived_keys,
     )
@@ -1987,6 +1999,9 @@ pub async fn start_backup_command(
 ) -> TauriResult<()> {
     tracing::info!("Starting backup for config: {}", request.config_id);
     ensure_can_back_up(&state.restore_only)?;
+    // Bound to the signed-in account's index before the keys are read: if the
+    // session ends after this, the backup stops instead of using the next one's.
+    let env_clone = backup_env(&state).await?;
 
     let dek = state
         .dek_cache
@@ -2009,7 +2024,6 @@ pub async fn start_backup_command(
             TauriError::from("Device not registered. Please complete setup first.")
         })?;
 
-    let env_clone = (*state.env).clone();
     let cancel = CancellationToken::new();
     let guard = state
         .active_backups
@@ -2289,29 +2303,25 @@ fn forward_restore_events(
 
 /// Returns this device's interrupted restore, if any, for the resume prompt.
 ///
-/// The first call in each app run also marks the device's leftover 'running' jobs as
+/// The first call for each device in each app run also marks its leftover 'running' jobs as
 /// interrupted (they can't be live: this process hasn't restored anything yet).
 /// Returns `None` until the device is known, since jobs are matched by device.
 #[tauri::command]
 pub async fn check_interrupted_restore(
     state: State<'_, AppState>,
 ) -> TauriResult<Option<InterruptedRestoreSummary>> {
-    use std::sync::atomic::Ordering;
-
     let Some(device_id) = *state.device_id_cache.read().await else {
         return Ok(None);
     };
-    // swap: exactly one caller per process gets `true`, even if called concurrently.
-    let abandon_stale = !state
-        .restore_stale_jobs_abandoned
-        .swap(true, Ordering::SeqCst);
+    // Exactly one caller per device per process gets `true`, even if called
+    // concurrently. Per device, so another account signed in later in the same
+    // process still gets its own cleanup.
+    let abandon_stale = state.restore_stale_jobs_cleanup.claim(device_id);
     let result =
         find_interrupted_restore(state.env.restore_job_api(), device_id, abandon_stale).await;
     if result.is_err() && abandon_stale {
         // The cleanup didn't happen; let the next check try again.
-        state
-            .restore_stale_jobs_abandoned
-            .store(false, Ordering::SeqCst);
+        state.restore_stale_jobs_cleanup.release(device_id);
     }
     Ok(result?)
 }
@@ -2540,30 +2550,26 @@ pub async fn open_restored_file(
 
 // ── Auto-backup scheduler ─────────────────────────────────────────
 
-const AUTO_BACKUP_STORE: &str = "auto-backup.json";
-const AUTO_BACKUP_KEY: &str = "settings";
-
-fn load_auto_backup_settings(app: &AppHandle) -> Option<AutoBackupSettings> {
-    use tauri_plugin_store::StoreExt;
-    let store = app.store(AUTO_BACKUP_STORE).ok()?;
-    let val = store.get(AUTO_BACKUP_KEY)?;
-    serde_json::from_value(val).ok()
+/// The signed-in account's auto-backup schedule, if saved (see
+/// [`crate::account_state::load_auto_backup`]).
+fn load_auto_backup_settings(app: &AppHandle, user: uuid::Uuid) -> Option<AutoBackupSettings> {
+    match PluginKeyValueStore::open(app, AUTO_BACKUP_STORE) {
+        Ok(store) => load_auto_backup(&store, user),
+        Err(e) => {
+            tracing::warn!("Couldn't open the auto-backup store: {e}");
+            None
+        }
+    }
 }
 
-fn save_auto_backup_settings(app: &AppHandle, settings: &AutoBackupSettings) -> TauriResult<()> {
-    use tauri_plugin_store::StoreExt;
-    let store = app
-        .store(AUTO_BACKUP_STORE)
-        .map_err(|e| TauriError::from(format!("Failed to open auto-backup store: {}", e)))?;
-    store.set(
-        AUTO_BACKUP_KEY.to_string(),
-        serde_json::to_value(settings)
-            .map_err(|e| TauriError::from(format!("Failed to serialize settings: {}", e)))?,
-    );
-    store
-        .save()
-        .map_err(|e| TauriError::from(format!("Failed to save auto-backup store: {}", e)))?;
-    Ok(())
+/// Saves the signed-in account's auto-backup schedule.
+fn save_auto_backup_settings(
+    app: &AppHandle,
+    user: uuid::Uuid,
+    settings: &AutoBackupSettings,
+) -> TauriResult<()> {
+    let store = PluginKeyValueStore::open(app, AUTO_BACKUP_STORE)?;
+    save_auto_backup(&store, user, settings)
 }
 
 /// Resolves the physical device ID for the current platform.
@@ -2595,6 +2601,9 @@ pub(crate) async fn start_scheduler_internal(
     ensure_can_back_up(&state.restore_only)?;
 
     let physical_device_id = resolve_physical_device_id(app_handle).await?;
+    // Every cycle uses the index of the account signed in now; after lock,
+    // sign-out or sign-in the loop's index calls fail until it is stopped.
+    let env_clone = backup_env(state).await?;
 
     let interval = std::time::Duration::from_secs(settings.interval_minutes * 60);
     let config = SchedulerConfig {
@@ -2606,7 +2615,6 @@ pub(crate) async fn start_scheduler_internal(
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<SchedulerEvent>(32);
     let cancel = tokio_util::sync::CancellationToken::new();
 
-    let env_clone = (*state.env).clone();
     let cancel_clone = cancel.clone();
 
     let derived_keys = state
@@ -2730,9 +2738,11 @@ impl<'a> UnlockedSession<'a> {
 /// encryption keys. The user stays signed in and unlocks with their encryption
 /// password (or biometrics) to continue.
 #[tauri::command]
-pub async fn lock_app(state: State<'_, AppState>) -> TauriResult<()> {
+pub async fn lock_app(state: State<'_, AppState>, app_handle: AppHandle) -> TauriResult<()> {
     stop_scheduler_internal(&state).await;
     UnlockedSession::of(&state).forget().await;
+    close_account_index(&state).await;
+    clear_tray_account_state(&app_handle).await;
     tracing::info!("App locked");
     Ok(())
 }
@@ -2745,21 +2755,25 @@ pub async fn lock_app(state: State<'_, AppState>) -> TauriResult<()> {
 /// sign-out has finished: being offline, a server error or an older server without
 /// the logout route never delays or blocks signing out or clearing the keys.
 #[tauri::command]
-pub async fn sign_out(state: State<'_, AppState>) -> TauriResult<()> {
+pub async fn sign_out(state: State<'_, AppState>, app_handle: AppHandle) -> TauriResult<()> {
     end_session(&state).await;
+    clear_tray_account_state(&app_handle).await;
     tracing::info!("Signed out");
     Ok(())
 }
 
 /// Ends whatever session this process holds: clears the signed-in account
 /// first (keys are cached only for the signed-in account), stops the scheduler,
-/// forgets keys and running work, clears the tokens and revokes the refresh
+/// forgets keys and running work, closes the account's local index, clears the tokens and revokes the refresh
 /// token in the background. Used by sign-out and before every sign-in, so each
 /// sign-in starts from a clean session.
 pub(crate) async fn end_session(state: &AppState) {
     KeySlots::of(state).clear_account().await;
     stop_scheduler_internal(state).await;
     UnlockedSession::of(state).forget().await;
+    // After the scheduler stopped and jobs were cancelled; waits for index
+    // operations in flight.
+    close_account_index(state).await;
     let tokens = state.env.take_tokens().await;
 
     if let Some(tokens) = tokens {
@@ -2842,7 +2856,8 @@ pub async fn enable_auto_backup(
         interval_minutes,
     };
 
-    save_auto_backup_settings(&app_handle, &settings)?;
+    let user = KeySlots::of(&state).current_user().await?;
+    save_auto_backup_settings(&app_handle, user, &settings)?;
     start_scheduler_internal(&state, &app_handle, dek, &settings).await?;
     Ok(())
 }
@@ -2854,18 +2869,23 @@ pub async fn disable_auto_backup(
 ) -> TauriResult<()> {
     stop_scheduler_internal(&state).await;
 
+    let user = KeySlots::of(&state).current_user().await?;
     let settings = AutoBackupSettings {
         enabled: false,
         interval_minutes: 60, // preserve a default
     };
-    save_auto_backup_settings(&app_handle, &settings)?;
+    save_auto_backup_settings(&app_handle, user, &settings)?;
     Ok(())
 }
 
 #[tauri::command]
-pub async fn get_auto_backup_settings(app_handle: AppHandle) -> TauriResult<AutoBackupSettings> {
+pub async fn get_auto_backup_settings(
+    state: State<'_, AppState>,
+    app_handle: AppHandle,
+) -> TauriResult<AutoBackupSettings> {
+    let user = KeySlots::of(&state).current_user().await?;
     Ok(
-        load_auto_backup_settings(&app_handle).unwrap_or(AutoBackupSettings {
+        load_auto_backup_settings(&app_handle, user).unwrap_or(AutoBackupSettings {
             enabled: false,
             interval_minutes: 60,
         }),
@@ -3477,6 +3497,24 @@ pub(crate) fn build_tray_menu(
     let refs: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> =
         items.iter().map(|i| i.as_ref()).collect();
     Menu::with_items(app, &refs)
+}
+
+/// Removes the previous account's backup config names and last-backup line from
+/// the tray (lock, sign-out, sign-in). The UI sets them again after unlock.
+/// No-op on mobile.
+pub(crate) async fn clear_tray_account_state(app: &AppHandle) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri::Manager;
+        let tray_state = app.state::<crate::models::TrayState>();
+        tray_state.configs.write().await.clear();
+        *tray_state.last_backup_label.write().await = None;
+        if let Err(e) = rebuild_tray_menu(app).await {
+            tracing::warn!("Couldn't refresh the tray menu: {e}");
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = app;
 }
 
 /// Reads all tray state (configs, last_backup_label, autostart) and rebuilds + applies the menu.
