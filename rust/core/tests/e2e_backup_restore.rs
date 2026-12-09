@@ -50,7 +50,7 @@ use api_types::{
     encrypted_dek::DekKeyType,
     gc::{GcRunStatus, ListGcRunsRequest, UpdateRetentionSettingsRequest},
     local_device::GetOrCreateLocalDeviceRequest,
-    remote_file_version::MoveVersionToBinRequest,
+    remote_file_version::{ListAllVersionsRequest, MoveVersionToBinRequest},
     remote_storage::{
         CreateRemoteStorageRequest, LocalFilesystemConfig, RemoteStorageConfig, RemoteStorageType,
         S3Credentials, SftpAuthConfig, SftpCredentials, SftpHostKeyPolicy,
@@ -3152,6 +3152,356 @@ async fn e2e_account_switch_keeps_local_state_per_account() {
         "A's rows never reached B's file"
     );
     b_on_disk.close().await;
+}
+
+// ─── Local index behind the server ────────────────────────────────────────────
+
+/// Server versions of every file in `config_id`, keyed by the file's blind index,
+/// as sorted version numbers.
+async fn server_versions_by_blind_index(
+    env: &AppEnv,
+    config_id: Uuid,
+) -> HashMap<Vec<u8>, Vec<u32>> {
+    let response = env
+        .remote_file_version_api()
+        .list_all_versions(ListAllVersionsRequest {
+            backup_config_id: config_id,
+        })
+        .await
+        .expect("listing the folder's server versions failed");
+    let mut by_file: HashMap<Vec<u8>, Vec<u32>> = HashMap::new();
+    for v in response.versions {
+        by_file
+            .entry(v.name_blind_index)
+            .or_default()
+            .push(v.version);
+    }
+    for versions in by_file.values_mut() {
+        versions.sort_unstable();
+    }
+    by_file
+}
+
+/// The open index's row for `relative` (a path under `source`) in `config_id`.
+async fn index_row(
+    env: &AppEnv,
+    config_id: Uuid,
+    source: &Path,
+    relative: &str,
+) -> Option<cloudless_core::model::local_index::LocalIndexEntry> {
+    env.local_index()
+        .list_all(config_id)
+        .await
+        .expect("listing the local index failed")
+        .into_iter()
+        .find(|e| relative_to(&e.path, source) == relative)
+}
+
+/// Copies the SQLite file at `from` (and its `-wal`/`-shm` side files, if any)
+/// to `to`, removing side files at `to` that `from` doesn't have, so `to` opens
+/// as exactly the copied database. The index must be closed while this runs.
+fn copy_sqlite_file(from: &Path, to: &Path) {
+    std::fs::copy(from, to).expect("copying the index file failed");
+    for suffix in ["-wal", "-shm"] {
+        let side_from = Path::new(&format!("{}{suffix}", from.display())).to_path_buf();
+        let side_to = Path::new(&format!("{}{suffix}", to.display())).to_path_buf();
+        if side_from.exists() {
+            std::fs::copy(&side_from, &side_to).expect("copying an index side file failed");
+        } else if side_to.exists() {
+            std::fs::remove_file(&side_to).expect("removing a stale index side file failed");
+        }
+    }
+}
+
+/// The local index is older than the server: it was put back from a copy taken
+/// before the last backup (for example a restored disk image or a file-level
+/// restore of the app's data dir). The next backup must catch up with the server
+/// without losing versions, looping on 409s, or marking unsent files as done.
+///
+/// Steps:
+/// 1. Back up the folder: `edited.txt` (and the rest) at version 1.
+/// 2. Copy the closed index file (the "old copy").
+/// 3. Edit `edited.txt`, add `added-later.txt`, back up: `edited.txt` v2 and
+///    `added-later.txt` v1 on the server.
+/// 4. Put the old copy back. It says `edited.txt` is at v1 and has no row for
+///    `added-later.txt`.
+/// 5. Edit `edited.txt` again and add `unreadable.txt` (mode 000), then back up:
+///    - `edited.txt` is sent once with base 1, the server's 409 makes the client
+///      adopt v2, and it is stored as v3, in the index and on the server;
+///    - `added-later.txt` (missing from the old copy) is sent as v2;
+///    - `unreadable.txt` fails to read: `FileFailed`, and its index row stays
+///      unconfirmed (`last_backed_up_version` and `synced_at` both empty), so it
+///      is retried next time instead of being treated as backed up;
+///    - no file gets more than one version from this run (no 409 loop).
+/// 6. Make `unreadable.txt` readable and back up: it is sent and confirmed, at the
+///    version the server holds.
+/// 7. A last backup finds nothing to do.
+///
+/// Step 5's `unreadable.txt` part is skipped when the process can read a mode-000
+/// file anyway (running as root) or on a non-Unix OS; the rest still runs.
+#[tokio::test]
+async fn e2e_index_behind_server_catches_up_without_409_loop() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    let data_dir = TempDir::new().expect("data dir");
+    let slot = AccountLocalIndex::closed();
+    let env = AppEnv::with_account_index(api_base_url(), slot.clone());
+    let machine_id = format!("index-behind-{}", Uuid::now_v7());
+    let (user_id, dek, keys, device_id) =
+        sign_up_on_computer(&env, "index-behind", &machine_id).await;
+
+    let storage_dir = TempDir::new().expect("storage dir");
+    let source = TempDir::new().expect("source dir");
+    write_file(source.path(), "edited.txt", b"first contents\n");
+    write_file(source.path(), "untouched.txt", b"never changes\n");
+    let storage_id = register_storage(
+        &env,
+        &dek,
+        "E2E index-behind storage",
+        RemoteStorageType::LocalFilesystem,
+        RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+            root_path: storage_dir.path().to_string_lossy().to_string(),
+        }),
+    )
+    .await;
+    let config_id = create_backup_config_on_storage(
+        &env,
+        &keys,
+        device_id,
+        &source.path().to_string_lossy(),
+        storage_id,
+        "Index behind folder",
+    )
+    .await;
+    let index_path = account_index_path(data_dir.path(), user_id);
+
+    // ── 1. First backup: everything at v1 ─────────────────────────────────────
+    open_index_as(&env, data_dir.path(), user_id).await;
+    let bound = env.bound_to_account(user_id).await.expect("index is open");
+    let results = run_backup_once(&bound, &dek, &keys, device_id, config_id).await;
+    assert_no_backup_failures(&results);
+    assert_eq!(
+        index_versions(&env, config_id, source.path()).await,
+        [
+            ("edited.txt".to_string(), Some(1)),
+            ("untouched.txt".to_string(), Some(1)),
+        ]
+        .into_iter()
+        .collect()
+    );
+
+    // ── 2. Take the old copy of the index (closed, so it is complete) ────────
+    slot.close().await;
+    let snapshot_dir = TempDir::new().expect("snapshot dir");
+    let snapshot = snapshot_dir.path().join("local_index.db");
+    copy_sqlite_file(&index_path, &snapshot);
+
+    // ── 3. Second backup moves the server ahead of the old copy ──────────────
+    open_index_as(&env, data_dir.path(), user_id).await;
+    let bound = env.bound_to_account(user_id).await.expect("index is open");
+    write_file(source.path(), "edited.txt", b"second contents, longer\n");
+    write_file(source.path(), "added-later.txt", b"added after the copy\n");
+    let results = run_backup_once(&bound, &dek, &keys, device_id, config_id).await;
+    assert_no_backup_failures(&results);
+    assert_eq!(
+        started_files(&results, source.path()),
+        vec!["added-later.txt".to_string(), "edited.txt".to_string()]
+    );
+    let edited_blind = index_row(&env, config_id, source.path(), "edited.txt")
+        .await
+        .expect("edited.txt row")
+        .blind_index;
+    let added_blind = index_row(&env, config_id, source.path(), "added-later.txt")
+        .await
+        .expect("added-later.txt row")
+        .blind_index;
+    let before = server_versions_by_blind_index(&env, config_id).await;
+    assert_eq!(before.get(&edited_blind), Some(&vec![1, 2]));
+    assert_eq!(before.get(&added_blind), Some(&vec![1]));
+
+    // ── 4. Put the old copy back ──────────────────────────────────────────────
+    slot.close().await;
+    copy_sqlite_file(&snapshot, &index_path);
+    assert_eq!(
+        open_index_as(&env, data_dir.path(), user_id).await,
+        Some(AccountIndexSource::Existing)
+    );
+    let bound = env.bound_to_account(user_id).await.expect("index is open");
+    assert_eq!(
+        index_versions(&env, config_id, source.path()).await,
+        [
+            ("edited.txt".to_string(), Some(1)),
+            ("untouched.txt".to_string(), Some(1)),
+        ]
+        .into_iter()
+        .collect(),
+        "the old copy knows only the first backup"
+    );
+
+    // ── 5. Edit again (and add an unreadable file), then back up ─────────────
+    write_file(
+        source.path(),
+        "edited.txt",
+        b"third contents, longer still\n",
+    );
+    let unreadable = source.path().join("unreadable.txt");
+    let unreadable_tested = make_unreadable(&unreadable, b"cannot be read yet\n");
+    let results = run_backup_once(&bound, &dek, &keys, device_id, config_id).await;
+
+    assert!(
+        !results
+            .iter()
+            .any(|r| matches!(r, BackupResult::Failed { .. })),
+        "the job itself must not fail: {results:?}"
+    );
+    let file_failures: Vec<String> = results
+        .iter()
+        .filter_map(|r| match r {
+            BackupResult::FileFailed { file_path, .. } => {
+                Some(relative_to(file_path, source.path()))
+            }
+            _ => None,
+        })
+        .collect();
+    let expected_failures: Vec<String> = if unreadable_tested {
+        vec!["unreadable.txt".to_string()]
+    } else {
+        Vec::new()
+    };
+    assert_eq!(
+        file_failures, expected_failures,
+        "only the unreadable file may fail: {results:?}"
+    );
+    // Each file is sent once; edited.txt starts from the stale base (v1).
+    let edited_starts: Vec<Option<u32>> = results
+        .iter()
+        .filter_map(|r| match r {
+            BackupResult::FileStarted {
+                file_path,
+                base_version,
+                ..
+            } if relative_to(file_path, source.path()) == "edited.txt" => Some(*base_version),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        edited_starts,
+        vec![Some(1)],
+        "edited.txt is sent exactly once"
+    );
+
+    let rows = index_versions(&env, config_id, source.path()).await;
+    assert_eq!(
+        rows.get("edited.txt"),
+        Some(&Some(3)),
+        "edited.txt is v3: {rows:?}"
+    );
+    assert_eq!(
+        rows.get("added-later.txt"),
+        Some(&Some(2)),
+        "the file missing from the old copy follows the server's v1: {rows:?}"
+    );
+    assert_eq!(rows.get("untouched.txt"), Some(&Some(1)));
+
+    let after = server_versions_by_blind_index(&env, config_id).await;
+    assert_eq!(
+        after.get(&edited_blind),
+        Some(&vec![1, 2, 3]),
+        "v1 and v2 are kept, and exactly one new version is added"
+    );
+    assert_eq!(after.get(&added_blind), Some(&vec![1, 2]));
+
+    if unreadable_tested {
+        let row = index_row(&env, config_id, source.path(), "unreadable.txt")
+            .await
+            .expect("the scan records the unreadable file");
+        assert_eq!(
+            row.last_backed_up_version, None,
+            "a file that was never uploaded must not be marked as backed up"
+        );
+        assert_eq!(row.synced_at, None, "nor confirmed");
+
+        // ── 6. Once readable, the file is sent and confirmed ─────────────────
+        make_readable(&unreadable);
+        let results = run_backup_once(&bound, &dek, &keys, device_id, config_id).await;
+        assert_no_backup_failures(&results);
+        assert_eq!(
+            started_files(&results, source.path()),
+            vec!["unreadable.txt".to_string()]
+        );
+        let row = index_row(&env, config_id, source.path(), "unreadable.txt")
+            .await
+            .expect("unreadable.txt row");
+        assert!(row.synced_at.is_some(), "now confirmed: {row:?}");
+        let server = server_versions_by_blind_index(&env, config_id).await;
+        let latest = server
+            .get(&row.blind_index)
+            .and_then(|v| v.last().copied())
+            .expect("the server has the file");
+        assert_eq!(
+            row.last_backed_up_version,
+            Some(latest as i32),
+            "the index records the server's latest version"
+        );
+    }
+
+    // ── 7. Nothing left to do ─────────────────────────────────────────────────
+    let results = run_backup_once(&bound, &dek, &keys, device_id, config_id).await;
+    assert_no_backup_failures(&results);
+    assert!(
+        started_files(&results, source.path()).is_empty(),
+        "everything is backed up: {results:?}"
+    );
+    assert_eq!(
+        server_versions_by_blind_index(&env, config_id)
+            .await
+            .get(&edited_blind),
+        Some(&vec![1, 2, 3]),
+        "a clean run adds no versions"
+    );
+    slot.close().await;
+}
+
+/// Writes `content` to `path` and removes every permission bit, so the scan sees
+/// the file but reading it fails.
+///
+/// Returns `false` (and leaves the file readable) when the read still works, for
+/// example as root, or on a non-Unix OS; the caller then skips that part.
+fn make_unreadable(path: &Path, content: &[u8]) -> bool {
+    std::fs::write(path, content).expect("writing the unreadable file failed");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 failed");
+        if std::fs::File::open(path).is_ok() {
+            make_readable(path);
+            return false;
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Gives `path` back owner read/write (undoes [`make_unreadable`]).
+fn make_readable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 644 failed");
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
 }
 
 // ─── Large-File Integration Test (nightly) ───────────────────────────────────
