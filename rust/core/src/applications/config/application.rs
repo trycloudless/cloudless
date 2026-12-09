@@ -443,9 +443,9 @@ mod tests {
             req: ReplaceLocalDeviceRequest,
         ) -> ApiResult<ReplaceLocalDeviceResponse> {
             if self.should_fail {
-                return Err(ApiClientError::Api(api_types::error::ApiError::Conflict {
-                    message: "cooldown".into(),
-                }));
+                return Err(ApiClientError::Api(api_types::error::ApiError::conflict(
+                    "cooldown",
+                )));
             }
             let now = Utc::now();
             Ok(ReplaceLocalDeviceResponse {

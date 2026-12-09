@@ -242,10 +242,7 @@ mod tests {
     /// Plain conflicts (stale version, idempotency mismatch) stay `Conflict`.
     #[test]
     fn api_conflict_stays_conflict() {
-        let err: AppError = ApiClientError::Api(ApiError::Conflict {
-            message: "stale".into(),
-        })
-        .into();
+        let err: AppError = ApiClientError::Api(ApiError::conflict("stale")).into();
         assert!(matches!(err, AppError::Conflict { .. }));
     }
 }

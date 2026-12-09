@@ -2,6 +2,7 @@ use std::error::Error;
 use std::time::SystemTimeError;
 
 use api_types::capabilities::LimitKind;
+use api_types::error::ConflictCode;
 use rand::rand_core;
 
 pub mod auth;
@@ -63,9 +64,15 @@ pub enum CoreError {
         source: Option<Box<dyn Error + Send + Sync>>,
     },
 
+    /// Mapped to HTTP 409 with `ApiError::Conflict`; `code` and
+    /// `latest_version` are passed through to the response when set.
     #[error("Conflict: {message}")]
     Conflict {
         message: String,
+        /// Machine-readable reason sent to clients (see [`ConflictCode`]).
+        code: Option<ConflictCode>,
+        /// The file's latest version on the server, for file-version conflicts.
+        latest_version: Option<u32>,
         #[source]
         source: Option<Box<dyn Error + Send + Sync>>,
     },
@@ -151,6 +158,21 @@ impl CoreError {
     pub fn conflict(message: impl Into<String>) -> Self {
         CoreError::Conflict {
             message: message.into(),
+            code: None,
+            latest_version: None,
+            source: None,
+        }
+    }
+
+    /// A conflict with a machine-readable code. The message is the code's
+    /// fixed text (see `api_types::error`), so clients that match on the
+    /// message keep working. `latest_version` is the file's latest version on
+    /// the server, when the conflict is about a file version.
+    pub fn coded_conflict(code: ConflictCode, latest_version: Option<u32>) -> Self {
+        CoreError::Conflict {
+            message: code.message().unwrap_or("conflict").to_string(),
+            code: Some(code),
+            latest_version,
             source: None,
         }
     }

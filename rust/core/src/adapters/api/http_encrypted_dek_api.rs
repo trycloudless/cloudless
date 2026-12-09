@@ -101,13 +101,10 @@ mod tests {
     /// The server's 409 when a key already exists is passed through as Conflict.
     #[test]
     fn conflict_body_is_passed_through() {
-        let body = serde_json::to_string(&ApiError::Conflict {
-            message: "exists".to_string(),
-        })
-        .expect("serialize");
+        let body = serde_json::to_string(&ApiError::conflict("exists")).expect("serialize");
         let err = create_error(reqwest::StatusCode::CONFLICT, &body);
         assert!(
-            matches!(&err, ApiClientError::Api(ApiError::Conflict { message }) if message == "exists"),
+            matches!(&err, ApiClientError::Api(ApiError::Conflict { message, .. }) if message == "exists"),
             "{err:?}"
         );
     }

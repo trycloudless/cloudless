@@ -699,9 +699,7 @@ mod tests {
                 let mut server = server.lock().unwrap();
                 let current = server.latest.get(&request.name_blind_index).copied();
                 if current != request.base_version {
-                    return Err(ApiClientError::Api(api_types::error::ApiError::Conflict {
-                        message: crate::applications::backup::version_conflict::BASE_VERSION_MISMATCH_MESSAGE.to_string(),
-                    }));
+                    return Err(ApiClientError::Api(api_types::error::ApiError::conflict(crate::applications::backup::version_conflict::BASE_VERSION_MISMATCH_MESSAGE)));
                 }
                 let version = current.map_or(1, |v| v + 1);
                 server

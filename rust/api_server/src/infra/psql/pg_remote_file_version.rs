@@ -1,3 +1,4 @@
+use api_types::error::ConflictCode;
 use api_types::remote_file_version::{
     BackedUpFile, CreateFileVersionRequest, CreateFileVersionResponse, FileVersionStatus,
     FileVersionStatusHistory, FileVersionSummary, ListAllVersionsRequest, ListAllVersionsResponse,
@@ -7,7 +8,7 @@ use api_types::remote_file_version::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::{
@@ -26,6 +27,38 @@ impl PgRemoteFileVersionRepo {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
+}
+
+/// Highest version number the server holds for one file (live or in the bin),
+/// `None` when it has none. This is the number a new version's `base_version`
+/// must equal.
+async fn latest_file_version(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    backup_config_id: Uuid,
+    name_blind_index: &[u8],
+) -> CoreResult<Option<i32>> {
+    Ok(sqlx::query!(
+        r#"
+            SELECT MAX(version) as max_version
+            FROM remote_file_versions
+            WHERE backup_config_id = $1 AND name_blind_index = $2 AND user_id = $3
+            "#,
+        backup_config_id,
+        name_blind_index,
+        user_id,
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_sqlx_error)?
+    .max_version)
+}
+
+/// A version number as sent to clients in a conflict. Versions are always >= 1
+/// (a CHECK constraint), so the conversion can't fail in practice; if it did,
+/// the number is left out and the client falls back to listing versions.
+fn version_for_client(version: Option<i32>) -> Option<u32> {
+    version.and_then(|v| u32::try_from(v).ok())
 }
 
 #[async_trait]
@@ -57,8 +90,20 @@ impl RemoteFileVersionRepo for PgRemoteFileVersionRepo {
 
         if let Some(existing) = existing {
             if existing.request_fingerprint != fingerprint {
-                return Err(CoreError::conflict(
-                    "idempotency key was already used with a different request",
+                // Usually the client's local index is behind: tell it the file's
+                // latest version so it doesn't have to list the whole folder. Read
+                // without the file's advisory lock, so it is only a hint; the
+                // client's retry is checked in full like any request.
+                let latest = latest_file_version(
+                    &mut tx,
+                    user_id,
+                    request.backup_config_id,
+                    &request.name_blind_index,
+                )
+                .await?;
+                return Err(CoreError::coded_conflict(
+                    ConflictCode::IdempotencyKeyReused,
+                    version_for_client(latest),
                 ));
             }
             let response: CreateFileVersionResponse =
@@ -114,24 +159,18 @@ impl RemoteFileVersionRepo for PgRemoteFileVersionRepo {
             return Err(CoreError::conflict(RETIRED_DEVICE_MESSAGE));
         }
 
-        let max_version = sqlx::query!(
-            r#"
-            SELECT MAX(version) as max_version
-            FROM remote_file_versions
-            WHERE backup_config_id = $1 AND name_blind_index = $2 AND user_id = $3
-            "#,
+        let max_version = latest_file_version(
+            &mut tx,
+            user_id,
             request.backup_config_id,
             &request.name_blind_index,
-            user_id,
         )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_sqlx_error)?
-        .max_version;
+        .await?;
 
         if max_version.map(|v| v as u32) != request.base_version {
-            return Err(CoreError::conflict(
-                "base_version does not match the current server version for this file",
+            return Err(CoreError::coded_conflict(
+                ConflictCode::BaseVersionMismatch,
+                version_for_client(max_version),
             ));
         }
 

@@ -3,6 +3,7 @@ use api_types::{
         ChunkObjectStoreMeta, ChunkStorageMeta, CreateChunkRequest, CreateChunkResponse,
         UpdateChunkStorageMetaRequest,
     },
+    error::ConflictCode,
     restore_file_info::{
         GetFileVersionChunksRequest, GetFileVersionChunksResponse, RestoreChunkInfo,
     },
@@ -65,8 +66,9 @@ impl ChunkRepo for PgChunkRepo {
 
         if let Some(existing) = existing {
             if existing.request_fingerprint != fingerprint {
-                return Err(CoreError::conflict(
-                    "idempotency key was already used with a different request",
+                return Err(CoreError::coded_conflict(
+                    ConflictCode::IdempotencyKeyReused,
+                    None,
                 ));
             }
             let response: CreateChunkResponse = serde_json::from_value(existing.response_snapshot)

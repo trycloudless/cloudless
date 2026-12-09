@@ -53,12 +53,19 @@ impl IntoResponse for CoreError {
                 tracing::warn!(error = %error_chain, "Forbidden");
                 (StatusCode::FORBIDDEN, ApiError::Forbidden)
             }
-            CoreError::Conflict { message, .. } => {
-                tracing::warn!(error = %error_chain, "Conflict");
+            CoreError::Conflict {
+                message,
+                code,
+                latest_version,
+                ..
+            } => {
+                tracing::warn!(error = %error_chain, code = ?code, "Conflict");
                 (
                     StatusCode::CONFLICT,
                     ApiError::Conflict {
                         message: message.clone(),
+                        code: *code,
+                        latest_version: *latest_version,
                     },
                 )
             }
@@ -101,6 +108,7 @@ impl IntoResponse for CoreError {
 mod tests {
     use super::*;
     use api_types::capabilities::LimitKind;
+    use api_types::error::ConflictCode;
 
     /// A limit refusal becomes HTTP 409 with the `LimitReached` body, keeping
     /// the server's message and upgrade URL.
@@ -123,5 +131,54 @@ mod tests {
         assert_eq!(json["data"]["allowed"], 1);
         assert_eq!(json["data"]["message"], "One computer.");
         assert_eq!(json["data"]["upgrade_url"], "https://example.com/up");
+    }
+
+    /// Reads a response body as JSON.
+    async fn body_json(resp: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        serde_json::from_slice(&bytes).expect("json")
+    }
+
+    /// A base_version conflict becomes HTTP 409 with the unchanged message
+    /// (what older clients match on) plus the code and the server's latest
+    /// version (what newer clients use).
+    #[tokio::test]
+    async fn coded_conflict_maps_to_409_with_code_and_latest_version() {
+        let resp =
+            CoreError::coded_conflict(ConflictCode::BaseVersionMismatch, Some(4)).into_response();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let json = body_json(resp).await;
+        assert_eq!(json["type"], "Conflict");
+        assert_eq!(
+            json["data"]["message"],
+            api_types::error::BASE_VERSION_MISMATCH_MESSAGE
+        );
+        assert_eq!(json["data"]["code"], "base_version_mismatch");
+        assert_eq!(json["data"]["latest_version"], 4);
+    }
+
+    /// A conflict without a code keeps the exact body older servers sent:
+    /// only `message`, no `code` or `latest_version` keys.
+    #[tokio::test]
+    async fn plain_conflict_body_is_unchanged() {
+        let resp = CoreError::conflict("busy").into_response();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let json = body_json(resp).await;
+        assert_eq!(
+            json,
+            serde_json::json!({"type": "Conflict", "data": {"message": "busy"}})
+        );
+    }
+
+    /// A coded conflict for a file with no versions omits `latest_version`.
+    #[tokio::test]
+    async fn coded_conflict_without_latest_version_omits_it() {
+        let resp =
+            CoreError::coded_conflict(ConflictCode::IdempotencyKeyReused, None).into_response();
+        let json = body_json(resp).await;
+        assert_eq!(json["data"]["code"], "idempotency_key_reused");
+        assert!(json["data"].get("latest_version").is_none());
     }
 }
