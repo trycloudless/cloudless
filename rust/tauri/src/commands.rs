@@ -3382,9 +3382,31 @@ pub async fn check_for_updates(
     }
 }
 
-/// Download and install the latest update. The app will restart automatically
-/// on Windows (passive mode) or prompt the user on macOS/Linux.
-/// No-op stub on mobile.
+/// Whether `install_update` has to restart the app itself after a successful
+/// install.
+///
+/// - macOS / Linux: the updater replaces the app on disk and returns; the old
+///   process keeps running until it is restarted, so we restart it.
+/// - Windows: the updater starts the installer (passive mode, which relaunches
+///   the app when it finishes) and exits the process itself, so it never
+///   returns to us. Restarting here as well could start a second copy while
+///   the installer is still running, so we don't.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) const fn restart_after_install() -> bool {
+    !cfg!(target_os = "windows")
+}
+
+/// Download and install the latest update, then restart the app so the new
+/// version runs.
+///
+/// - macOS / Linux: restarts through `AppHandle::restart` after the install
+///   succeeds; the command never returns in that case.
+/// - Windows: the updater exits the app and the passive installer relaunches
+///   it (see [`restart_after_install`]).
+/// - Returns `Ok(())` without restarting when no update is available, or if
+///   the install returned without a restart; the UI then asks the user to
+///   quit and reopen CloudLess.
+/// - No-op stub on mobile.
 #[tauri::command]
 pub async fn install_update(
     #[cfg(not(any(target_os = "android", target_os = "ios")))] app: AppHandle,
@@ -3404,6 +3426,13 @@ pub async fn install_update(
                 .map_err(|e| TauriError::Internal {
                     message: e.to_string(),
                 })?;
+            if restart_after_install() {
+                tracing::info!(
+                    version = %update.version,
+                    "Update installed; restarting to run the new version"
+                );
+                app.restart();
+            }
         }
         Ok(())
     }
@@ -3627,6 +3656,20 @@ pub async fn is_start_at_login_enabled(app_handle: AppHandle) -> TauriResult<boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After a successful update install the app restarts itself on macOS and
+    /// Linux, where the updater returns and the old process keeps running.
+    /// On Windows the updater exits the app and the passive installer
+    /// relaunches it, so a second restart from us must not happen.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn restart_after_install_only_where_the_updater_does_not_relaunch() {
+        if cfg!(target_os = "windows") {
+            assert!(!restart_after_install());
+        } else {
+            assert!(restart_after_install());
+        }
+    }
 
     /// A capabilities response with the given plan URLs (no label).
     fn caps_with_plan(upgrade: Option<&str>, manage: Option<&str>) -> CapabilitiesResponse {
