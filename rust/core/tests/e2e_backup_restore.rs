@@ -674,6 +674,61 @@ async fn e2e_gc_with_nothing_to_collect_marks_run_completed() {
     assert_eq!(run.storage_freed_bytes, 0);
 }
 
+/// Looking up a machine id that is not registered must answer `AppError::NotFound`,
+/// while a registered one still returns its device.
+///
+/// Regression test for a missing-device lookup returning the wrong status: the server
+/// used `fetch_one` for `POST /api/local_device/get`, so an unknown machine id became
+/// a database error (HTTP 500) instead of 404. The desktop client reads NotFound as
+/// "this computer is new" and only then offers to register / choose / replace a
+/// computer, so a 500 left it stuck. No storage needed.
+#[tokio::test]
+async fn e2e_unknown_device_lookup_is_not_found() {
+    use cloudless_core::model::app_error::AppError;
+
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init()
+        .ok();
+
+    let index_dir = TempDir::new().expect("Failed to create temp index dir");
+    let local_index = SqliteLocalIndex::open(&index_dir.path().join(".cloudless_index.db"))
+        .await
+        .expect("SQLite index creation failed");
+    let env = AppEnv::new(api_base_url(), local_index);
+    // The helper signs a fresh account in and registers exactly one computer.
+    let (_dek, _derived_keys, device_id) =
+        setup_e2e_user_dek_and_device(&env, "unknown_device_lookup").await;
+
+    // The registered computer's machine id, as the server stored it.
+    let devices = config_app::list_all_devices(&env)
+        .await
+        .expect("list_all_devices failed")
+        .devices;
+    assert_eq!(devices.len(), 1, "the account has exactly one computer");
+    let known = &devices[0];
+    assert_eq!(known.id, device_id);
+
+    // An unknown machine id: NotFound, not an internal error.
+    let unknown_physical_id = format!("e2e-never-registered-{}", Uuid::now_v7());
+    let err = config_app::get_local_device(&env, unknown_physical_id)
+        .await
+        .expect_err("an unregistered machine id must not resolve to a device");
+    assert!(
+        matches!(err, AppError::NotFound { .. }),
+        "an unregistered machine id must be NotFound (HTTP 404), got: {err:?}"
+    );
+
+    // The registered machine id still resolves to the same device.
+    let found = config_app::get_local_device(&env, known.physical_device_id.clone())
+        .await
+        .expect("a registered machine id must resolve");
+    assert_eq!(found.id, device_id);
+    assert_eq!(found.physical_device_id, known.physical_device_id);
+    assert!(found.retired_at.is_none(), "the device is active");
+}
+
 #[tokio::test]
 async fn sftp_backup_config_pipeline() {
     tracing_subscriber::fmt()
