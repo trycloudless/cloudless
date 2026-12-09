@@ -559,8 +559,12 @@ Paths use the account id, never the email address.
   server lists for the account are copied (`open_account_index`). The copy is built in
   a temporary file under an exclusive lock and renamed into place, so it happens once,
   survives a crash part way (the leftover is rebuilt) and fails visibly (backups don't
-  start) if the configs can't be listed. The shared file is opened read-only and never
-  changed.
+  start) if the configs can't be listed. The shared file is opened read-only and its
+  contents are never changed. Once the account index is in place, the shared file is
+  renamed to `local_index.db.migrated-<date>` (never deleted; skipped while it has a
+  rollback journal or a non-empty WAL file). An account that signs in after that
+  starts with an empty index; its backups recover through the version-conflict
+  retry (see "Local index behind the server").
 - The auto-backup schedule saved by earlier builds is taken over by the first account
   that reads its schedule.
 
