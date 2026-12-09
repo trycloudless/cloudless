@@ -40,7 +40,8 @@ This document defines trust boundaries, threats, and mitigations for the CloudLe
 ### Key hierarchy integrity
 - KEK derived via `Argon2id(password, salt)`: password never leaves client
 - DEK is random 256-bit, encrypted under KEK
-- Content key, metadata key, index key derived from DEK via `HKDF-SHA256` with domain separation
+- Metadata key and index key derived from DEK via `HKDF-SHA256` with domain separation. A
+  content key is derived the same way but not used yet: chunk data is encrypted with the DEK
 - All sensitive keys wrapped in `Zeroizing<T>` (zeroed on drop)
 
 ---
@@ -102,7 +103,8 @@ This document defines trust boundaries, threats, and mitigations for the CloudLe
 ### 7. Password compromise
 **Threat**: User's password is leaked or brute-forced.
 **Mitigation**:
-- Argon2id with configurable parameters for key derivation (slow by design)
+- Argon2id key derivation with fixed settings (m = 19456 KiB, t = 2, p = 1, version 0x13),
+  pinned in `core/src/domain/kek.rs` and covered by a known-answer test (slow by design)
 - Password rotation support (re-encrypts DEK under new KEK)
 - Recovery key as independent unlock path
 - Security events logged on password change
