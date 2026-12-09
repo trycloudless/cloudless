@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     core::{CoreError, CoreResult, local_device::RETIRED_DEVICE_MESSAGE, ports::BackupJobRepo},
-    infra::psql::{map_sqlx_error, require_affected},
+    infra::psql::{map_sqlx_error, require_affected, require_row},
 };
 
 #[derive(Clone)]
@@ -278,9 +278,10 @@ impl BackupJobRepo for PgBackupJobRepo {
             job_id,
             user_id,
         )
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_error)?;
+        let row = require_row(row, "backup job")?;
 
         let file_rows = sqlx::query!(
             r#"

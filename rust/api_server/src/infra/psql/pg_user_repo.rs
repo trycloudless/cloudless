@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::core::{CoreError, CoreResult, ports::UserRepo};
 
-use super::{map_sqlx_error, user_role_type::PgUserRole};
+use super::{map_sqlx_error, require_row, user_role_type::PgUserRole};
 
 #[derive(Clone)]
 pub struct PgUserRepo {
@@ -64,9 +64,10 @@ impl UserRepo for PgUserRepo {
             r#"SELECT id, name, email, role as "role: PgUserRole" FROM users WHERE id = $1"#,
             id
         )
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_error)?;
+        let row = require_row(row, "user")?;
 
         Ok(UserInfo {
             id: row.id,

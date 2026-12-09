@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::core::{CoreResult, ports::EmailTemplateRepo};
 
-use super::map_sqlx_error;
+use super::{map_sqlx_error, require_row};
 
 #[derive(Clone)]
 pub struct PgEmailTemplateRepo {
@@ -69,9 +69,10 @@ impl EmailTemplateRepo for PgEmailTemplateRepo {
             req.body_html,
             template_type_str,
         )
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_error)?;
+        let row = require_row(row, "email template")?;
 
         Ok(EmailTemplateResponse {
             id: row.id,

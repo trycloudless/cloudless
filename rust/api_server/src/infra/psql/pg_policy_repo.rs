@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::core::{CoreError, CoreResult, ports::PolicyRepo};
 
-use super::map_sqlx_error;
+use super::{map_sqlx_error, require_row};
 
 #[derive(Clone)]
 pub struct PgPolicyRepo {
@@ -60,9 +60,10 @@ impl PolicyRepo for PgPolicyRepo {
             req.is_required,
             req.max_skips,
         )
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_error)?;
+        let row = require_row(row, "policy")?;
 
         Ok(PolicyResponse {
             id: row.id,
