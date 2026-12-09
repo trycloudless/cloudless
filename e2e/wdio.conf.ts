@@ -117,6 +117,8 @@ export const config: Options.Testrunner = {
     ],
     // Local filesystem wizard — gets its own fresh app (no S3 credentials needed)
     "./specs/local-storage-wizard.e2e.ts",
+    // Two accounts taking turns on one computer: its own fresh app
+    "./specs/account-switch.e2e.ts",
   ],
   maxInstances: 1,
   capabilities: [
