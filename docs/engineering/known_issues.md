@@ -312,3 +312,24 @@ buffers the whole file because `StoragePort::put` takes a `Vec<u8>`.
 Google Drive and OneDrive 429/5xx responses and dropped connections are now retried with
 exponential backoff and full jitter (`adapters/transient_retry.rs`, up to 6 attempts,
 ~15 s worst case) before a file is failed. `Retry-After` headers are not read yet.
+
+### Slow or Stalled Cloud-Drive Transfers
+
+Google Drive and OneDrive chunk uploads and downloads have a deadline of 60 s plus the
+payload at 32 KiB/s (about 3 minutes for a full 4 MiB chunk object,
+`adapters/transfer_deadline.rs`); metadata calls keep the 60-second timeout. SFTP times
+out per SFTP request (at most one 256 KiB packet) and S3 uses the SDK's stalled-stream
+check (fails only below 1 byte/s after a 5 s grace period), so neither has a limit that
+depends on chunk size.
+
+- **A stalled connection is detected late.** The deadline covers the whole request, so a
+  connection that stops sending data entirely is only abandoned when the deadline passes.
+  With up to 6 attempts per object, a dead link can hold one chunk for about 25 minutes
+  on Google Drive (file search plus transfer per attempt) and about 19 minutes on
+  OneDrive before the file is failed. Before this change it was about 12 and 6 minutes.
+- **Cancelling a backup does not stop the chunk upload already in flight.** The job ends
+  at once (the file is marked failed and the job cancelled), but the background task for
+  that file finishes its current upload, including retries, and registers that chunk
+  before it notices the cancel. The version is never marked complete. Cancelling a
+  restore drops the download in flight immediately.
+

@@ -9,5 +9,6 @@ pub mod onedrive_storage_adaptor;
 pub mod s3_storage_adaptor;
 pub mod sftp_storage_adaptor;
 pub mod sqlite_local_index;
+pub mod transfer_deadline;
 pub mod transient_retry;
 pub mod zstd_compressor;

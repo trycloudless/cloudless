@@ -7,6 +7,7 @@ use serde::Deserialize;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+use crate::adapters::transfer_deadline::{max_object_deadline, transfer_deadline_for_len};
 use crate::adapters::transient_retry::retry_cloud_drive;
 use crate::model::app_error::AppError;
 use crate::model::base::AppResult;
@@ -439,6 +440,43 @@ impl OneDriveStorageAdaptor {
     }
 }
 
+impl OneDriveStorageAdaptor {
+    /// Builds the PUT that uploads object content to `url`.
+    ///
+    /// Carries a size-aware deadline ([`transfer_deadline_for_len`]) instead of
+    /// the client's short metadata timeout, so a slow link can finish a full chunk.
+    fn upload_request(
+        client: &reqwest::Client,
+        url: &str,
+        token: &str,
+        data: Vec<u8>,
+    ) -> reqwest::RequestBuilder {
+        let deadline = transfer_deadline_for_len(data.len());
+        client
+            .put(url)
+            .bearer_auth(token)
+            .header("Content-Type", "application/octet-stream")
+            .timeout(deadline)
+            .body(data)
+    }
+
+    /// Builds the GET that downloads object content from `url`.
+    ///
+    /// Graph does not report the size before the body arrives, so the deadline
+    /// (which covers the redirect and the whole body) is the one for the
+    /// largest chunk object ([`max_object_deadline`]).
+    fn download_request(
+        client: &reqwest::Client,
+        url: &str,
+        token: &str,
+    ) -> reqwest::RequestBuilder {
+        client
+            .get(url)
+            .bearer_auth(token)
+            .timeout(max_object_deadline())
+    }
+}
+
 #[async_trait]
 impl StoragePort for OneDriveStorageAdaptor {
     /// Uploads encrypted chunk bytes into the OneDrive app folder.
@@ -450,11 +488,7 @@ impl StoragePort for OneDriveStorageAdaptor {
             let data = data.clone();
 
             async move {
-                let resp = client
-                    .put(url)
-                    .bearer_auth(token)
-                    .header("Content-Type", "application/octet-stream")
-                    .body(data)
+                let resp = Self::upload_request(&client, &url, &token, data)
                     .send()
                     .await?;
                 let status = resp.status();
@@ -476,7 +510,7 @@ impl StoragePort for OneDriveStorageAdaptor {
             let url = url.clone();
 
             async move {
-                let resp = client.get(url).bearer_auth(token).send().await?;
+                let resp = Self::download_request(&client, &url, &token).send().await?;
                 let status = resp.status();
                 if status.is_success() {
                     let bytes = resp
@@ -816,5 +850,46 @@ mod tests {
 
         assert_eq!(detail.len(), 243);
         assert!(detail.ends_with("..."));
+    }
+
+    /// Chunk uploads get a deadline that grows with the payload instead of the
+    /// client's 60-second metadata timeout, so a full 4 MiB chunk on a slow
+    /// link is not cut off. Built without sending: no network needed.
+    #[test]
+    fn upload_request_has_size_aware_deadline() {
+        use crate::adapters::fixed_size_chunker::BACKUP_CHUNK_SIZE;
+        let adaptor = test_adaptor();
+        let url = adaptor
+            .content_url(&ObjectKey::new("user/hash".to_string()))
+            .expect("content url");
+        let request = OneDriveStorageAdaptor::upload_request(
+            &adaptor.client,
+            &url,
+            "token",
+            vec![0u8; BACKUP_CHUNK_SIZE],
+        )
+        .build()
+        .expect("build request");
+        assert_eq!(request.method(), reqwest::Method::PUT);
+        assert_eq!(
+            request.timeout().copied(),
+            Some(transfer_deadline_for_len(BACKUP_CHUNK_SIZE))
+        );
+        assert!(request.timeout().copied() > Some(std::time::Duration::from_secs(60)));
+    }
+
+    /// Downloads cannot know the size in advance, so they get the deadline for
+    /// the largest chunk object (enough for 32 KiB/s), not the 60-second one.
+    #[test]
+    fn download_request_uses_max_object_deadline() {
+        let adaptor = test_adaptor();
+        let url = adaptor
+            .content_url(&ObjectKey::new("user/hash".to_string()))
+            .expect("content url");
+        let request = OneDriveStorageAdaptor::download_request(&adaptor.client, &url, "token")
+            .build()
+            .expect("build request");
+        assert_eq!(request.method(), reqwest::Method::GET);
+        assert_eq!(request.timeout().copied(), Some(max_object_deadline()));
     }
 }

@@ -753,4 +753,24 @@ mod tests {
             "/backups/cloudless/chunks/abc"
         );
     }
+
+    /// SFTP has no whole-object deadline: russh-sftp applies `OPERATION_TIMEOUT`
+    /// to each request, and a chunk moves as a series of requests of at most one
+    /// SFTP packet (russh-sftp's default `max_packet_len`, 256 KiB, lowered by a
+    /// server's limits). The russh inactivity timer also uses `OPERATION_TIMEOUT`
+    /// but resets whenever data flows. So 4 MiB chunks need no size-aware
+    /// deadline here: one full packet at the 32 KiB/s floor must finish well
+    /// within a single request timeout (8 s of 60 s).
+    #[test]
+    fn one_sftp_packet_at_min_rate_fits_the_request_timeout() {
+        use crate::adapters::transfer_deadline::MIN_TRANSFER_RATE;
+        // russh-sftp's default (and maximum) packet length.
+        const SFTP_MAX_PACKET_LEN: u64 = 262_144;
+        let packet_secs = SFTP_MAX_PACKET_LEN.div_ceil(MIN_TRANSFER_RATE);
+        // Leave at least half of the timeout for latency and server work.
+        assert!(
+            Duration::from_secs(packet_secs * 2) <= OPERATION_TIMEOUT,
+            "one {SFTP_MAX_PACKET_LEN}-byte packet takes {packet_secs}s at the minimum rate"
+        );
+    }
 }
