@@ -117,3 +117,26 @@ impl AsyncChunker for FixedSizeChunker {
         rx
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixtures::legacy::{CHUNK_PLAINTEXT, CHUNK_SHA256_HEX};
+
+    /// Golden: the chunker's per-chunk hash is the plain SHA-256 of the chunk
+    /// bytes, with the exact fixture value. Legacy chunk names, `chunks.hash`
+    /// and the legacy restore check all depend on it.
+    #[tokio::test]
+    async fn legacy_chunk_hash_golden() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("fixture.bin");
+        std::fs::write(&path, CHUNK_PLAINTEXT).expect("write fixture");
+
+        let mut rx = FixedSizeChunker::new(4 * 1024 * 1024).stream_chunks(path);
+        let chunk = rx.recv().await.expect("one chunk").expect("chunk ok");
+        assert_eq!(chunk.index, 0);
+        assert_eq!(chunk.data, CHUNK_PLAINTEXT);
+        assert_eq!(chunk.hash_string(), CHUNK_SHA256_HEX);
+        assert!(rx.recv().await.is_none(), "exactly one chunk");
+    }
+}

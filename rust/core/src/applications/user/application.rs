@@ -701,6 +701,54 @@ mod tests {
         assert_eq!(response.email, "test@example.com");
     }
 
+    /// Golden: a wrapped DEK row in the legacy form (bare base64 salt, as every
+    /// row stored so far has) unlocks to the fixed DEK. The row is given exactly
+    /// as the server returns it (base64 nonce and ciphertext); the ciphertext was
+    /// computed independently from the KEK known-answer value in `kek.rs`.
+    /// Unlocking existing accounts depends on this; it must keep passing after
+    /// the salt format gains a PHC form.
+    #[cfg(not(feature = "e2e"))]
+    #[tokio::test]
+    async fn legacy_wrapped_dek_bare_salt_golden_unlocks() {
+        use crate::test_fixtures::legacy::{
+            DEK, WRAP_NONCE, WRAP_PASSWORD, WRAP_SALT, WRAPPED_DEK_HEX, unhex,
+        };
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        // The stored row, in its wire form.
+        let row = api_types::common::Base64EncryptedData {
+            nonce: "UFFSU1RVVldYWVpb".to_string(),
+            ciphertext: "TJVc4V0S32/xUdM0MX10eRKQufo7BBowhFK35Qhntz5vPUJfNiQunaPB3zXMiyvl"
+                .to_string(),
+            algorithm: api_types::common::EncryptionAlgorithm::Aes256Gcm,
+        };
+        // The base64 strings are exactly the fixture bytes.
+        assert_eq!(STANDARD.decode(&row.nonce).unwrap(), WRAP_NONCE.to_vec());
+        assert_eq!(
+            STANDARD.decode(&row.ciphertext).unwrap(),
+            unhex(WRAPPED_DEK_HEX)
+        );
+
+        let dek_api = MockEncryptedDekApi::new(false);
+        dek_api.storage.lock().unwrap().insert(
+            DekKeyType::Password.to_string(),
+            (row, WRAP_SALT.to_string()),
+        );
+        let env = MockUserEnv::new(MockUserApi::new(), dek_api);
+
+        let dek = unlock_dek(&env, WRAP_PASSWORD, DekKeyType::Password)
+            .await
+            .expect("legacy row unlocks");
+        assert_eq!(*dek.key, DEK);
+
+        // A wrong password does not unlock it.
+        assert!(
+            unlock_dek(&env, "wrong password", DekKeyType::Password)
+                .await
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn test_create_user_failure() {
         let mock_api = MockUserApi::with_failure("user creation failed");

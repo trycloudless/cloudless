@@ -326,6 +326,45 @@ mod tests {
         (ciphertext, nonce, dek)
     }
 
+    /// Golden: the restore path reads a legacy chunk object exactly as every
+    /// existing backup stores it. The object bytes, the nonce in the DB row, the
+    /// object name and the SHA-256 in `chunks.hash` are the fixed fixture values;
+    /// the chunk must come back as the fixed plaintext. This must keep passing
+    /// unchanged for as long as legacy backups exist.
+    #[tokio::test]
+    async fn legacy_chunk_object_golden_restores() {
+        use crate::test_fixtures::legacy::{
+            CHUNK_NONCE, CHUNK_OBJECT_HEX, CHUNK_OBJECT_KEY, CHUNK_PLAINTEXT, CHUNK_SHA256_HEX,
+            dek, unhex,
+        };
+
+        let storage = MockStorage::new();
+        storage.insert(CHUNK_OBJECT_KEY, unhex(CHUNK_OBJECT_HEX));
+        let chunk_info = RestoreChunkInfo {
+            chunk_id: uuid::Uuid::now_v7(),
+            chunk_index: 0,
+            hash: unhex(CHUNK_SHA256_HEX),
+            size: CHUNK_PLAINTEXT.len() as i64,
+            storage_meta: ChunkStorageMeta::ObjectStore(ChunkObjectStoreMeta {
+                key: CHUNK_OBJECT_KEY.into(),
+                hash: CHUNK_SHA256_HEX.into(),
+                encryption: Some(ChunkEncryptionMeta {
+                    nonce: CHUNK_NONCE.to_vec(),
+                    algorithm: EncryptionAlgorithm::Aes256Gcm,
+                }),
+            }),
+        };
+
+        let encryptor = AesGcmEncryptor::new(&dek()).expect("encryptor");
+        let (plaintext, meta) =
+            restore_single_chunk(&storage, &encryptor, &ZstdCompressor::new(4), &chunk_info)
+                .await
+                .expect("legacy chunk restores");
+        assert_eq!(plaintext, CHUNK_PLAINTEXT);
+        assert_eq!(meta.index, 0);
+        assert_eq!(meta.size, CHUNK_PLAINTEXT.len() as u32);
+    }
+
     /// Tests that restore_file successfully restores a single-chunk file.
     #[tokio::test]
     async fn test_restore_file_single_chunk_success() {

@@ -71,6 +71,14 @@ fn chunk_idempotency_key(remote_file_version_id: Uuid, chunk_index: i32, hash: &
     Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes())
 }
 
+/// The storage object name of a chunk: `{user_id}/{hex(hash)}`.
+///
+/// Flat on purpose (one level under the user id): OneDrive lists objects as
+/// `{user_id}/{name}`, and GC deletes by this exact key from `storage_meta.key`.
+fn chunk_object_key(user_id: Uuid, hash: &[u8; 32]) -> ObjectKey {
+    ObjectKey::new(format!("{}/{}", user_id, hex::encode(hash)))
+}
+
 /// Creates a remote file version entry with `Uploading` status to track an in-progress backup.
 ///
 /// This is the first step of backing up a file — it registers the intent to upload a new
@@ -429,7 +437,7 @@ where
         while let Some(chunk_result) = chunk_rx.recv().await {
             let result = async {
                 let chunk = chunk_result?;
-                let hash_key = ObjectKey::new(format!("{}/{}", user_id, chunk.hash_string()));
+                let hash_key = chunk_object_key(user_id, &chunk.hash);
 
                 // Another job in this app may be uploading the same chunk to the same
                 // storage right now. Hold the chunk's lock from the existence check
@@ -1722,6 +1730,39 @@ mod tests {
         let key_none_base_version =
             file_version_idempotency_key(backup_config_id, &blind_index, None);
         assert_ne!(key_a, key_none_base_version);
+    }
+
+    /// Golden: a legacy chunk's object name is `{user_id}/{hex(SHA-256)}` of the
+    /// plaintext, with the exact fixture values. GC and restore look objects up
+    /// by this name, so it must not change for legacy chunks.
+    #[test]
+    fn legacy_chunk_object_key_golden() {
+        use crate::test_fixtures::legacy::{
+            CHUNK_OBJECT_KEY, CHUNK_PLAINTEXT, CHUNK_SHA256_HEX, USER_ID,
+        };
+        use sha2::{Digest, Sha256};
+
+        let hash: [u8; 32] = Sha256::digest(CHUNK_PLAINTEXT).into();
+        assert_eq!(hex::encode(hash), CHUNK_SHA256_HEX);
+        assert_eq!(chunk_object_key(USER_ID, &hash).as_str(), CHUNK_OBJECT_KEY);
+    }
+
+    /// Golden: the chunk registration idempotency key for fixed inputs (UUIDv5 of
+    /// `chunk:{version_id}:{index}:{hex(hash)}` in the OID namespace). The value
+    /// was computed independently (Python `uuid.uuid5`). A retry after an app
+    /// update must still send the same key for a legacy chunk.
+    #[test]
+    fn legacy_chunk_idempotency_key_golden() {
+        use crate::test_fixtures::legacy::{CHUNK_SHA256_HEX, unhex};
+
+        let version_id = Uuid::from_u128(0x0190a1b2_c3d4_7e5f_8a9b_0c1d2e3f4a5c);
+        let hash: [u8; 32] = unhex(CHUNK_SHA256_HEX)
+            .try_into()
+            .expect("fixture hash is 32 bytes");
+        assert_eq!(
+            chunk_idempotency_key(version_id, 3, &hash).to_string(),
+            "419a23a0-e0b2-5ae2-be3d-e24d1e304276"
+        );
     }
 
     /// See `test_create_file_version_idempotency_key_is_deterministic` for why

@@ -97,6 +97,31 @@ pub fn compute_blind_index(path: &str, index_key: &[u8; 32]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Golden: the HKDF-derived keys and the blind index of a fixed path under
+    /// the fixed DEK are exactly the fixture values. The server stores blind
+    /// indexes (file identity is `(backup_config_id, name_blind_index)`), so any
+    /// change here would split every existing file from its history.
+    #[test]
+    fn legacy_blind_index_golden() {
+        use crate::test_fixtures::legacy::{
+            BLIND_INDEX_HEX, BLIND_INDEX_PATH, CONTENT_KEY_HEX, INDEX_KEY_HEX, METADATA_KEY_HEX,
+            dek,
+        };
+
+        let keys = DerivedKeys::derive(&dek()).expect("derive");
+        assert_eq!(hex::encode(*keys.content_key), CONTENT_KEY_HEX);
+        assert_eq!(hex::encode(*keys.metadata_key), METADATA_KEY_HEX);
+        assert_eq!(hex::encode(*keys.index_key), INDEX_KEY_HEX);
+        assert_eq!(
+            hex::encode(compute_blind_index(BLIND_INDEX_PATH, &keys.index_key)),
+            BLIND_INDEX_HEX
+        );
+        // `encrypt_file_path` returns the same blind index alongside the ciphertext.
+        let encrypted =
+            encrypt_file_path(BLIND_INDEX_PATH, &keys.metadata_key, &keys.index_key).expect("enc");
+        assert_eq!(hex::encode(&encrypted.blind_index), BLIND_INDEX_HEX);
+    }
     use zeroize::Zeroizing;
 
     use crate::domain::dek::Dek;
