@@ -15,7 +15,7 @@ It explains *why* decisions exist so they are not accidentally reversed.
 
 CloudLess is an encrypted backup engine. It provides:
 - Client-side encryption (zero-knowledge: server never sees plaintext)
-- Chunk-based deduplication (content-addressable by SHA-256)
+- Chunk-based deduplication (addressed by a keyed hash of the plaintext)
 - Per-device file versioning with soft-delete bin
 - Multi-device support (desktop, iOS, Android)
 - Hybrid storage backends (AWS S3, Google Drive)
@@ -200,20 +200,31 @@ There are no snapshots or DAGs.
   │   DEK   │  Data Encryption Key (256-bit, random, stored encrypted on server)
   └────┬────┘
        │ HKDF-SHA256 (domain separation)
-       ├──────────────────┬──────────────────┐
-       ▼                  ▼                  ▼
-  ┌──────────┐     ┌──────────────┐    ┌──────────────┐
-  │content_key│    │metadata_key  │    │  index_key   │
-  │(not used) │    │AES-256-GCM  │    │HMAC-SHA256   │
-  │           │    │file paths    │    │blind indexes │
-  └───────────┘    └──────────────┘    └──────────────┘
+       ├──────────────────┬──────────────────┬──────────────────┐
+       ▼                  ▼                  ▼                  ▼
+  ┌──────────────┐ ┌──────────────┐  ┌──────────────┐   ┌──────────────┐
+  │  chunk_key   │ │ chunk_id_key │  │metadata_key  │   │  index_key   │
+  │AES-256-GCM   │ │HMAC-SHA256   │  │AES-256-GCM   │   │HMAC-SHA256   │
+  │chunk objects │ │chunk ids     │  │file paths    │   │blind indexes │
+  └──────────────┘ └──────────────┘  └──────────────┘   └──────────────┘
 ```
 
-Chunk data is encrypted with the DEK itself (AES-256-GCM). The derived `content_key`
-exists but is not used yet.
+- `chunk_key = HKDF-SHA256(DEK, "cloudless-chunk-v2")`,
+  `chunk_id_key = HKDF-SHA256(DEK, "cloudless-chunk-id-v1")`
+  (`core/src/domain/chunk_format_v2.rs`).
+- Chunks written before format v2 are encrypted with the DEK itself and are still read.
+  The `content_key` in `derived_keys.rs` is not used.
+
+### Password-wrapped key settings
+- New wraps store the salt as `$argon2id$v=19$m=19456,t=2,p=1$<salt>`; the Argon2id salt
+  input is the salt text, as before. A bare salt (written by older versions) uses
+  m = 19456 KiB, t = 2, p = 1. Existing rows are not rewritten on unlock.
+- The client accepts m 19456 KiB..1 GiB, t 1..10, p 1..4. Anything else, or a form it
+  cannot parse, fails with a message asking the user to update the app
+  (`core/src/domain/kdf_settings.rs`).
 
 ### Unlock Methods
-- **Password**: `Argon2id(password, salt) -> KEK -> decrypt DEK`
+- **Password**: `Argon2id(password, salt, stored settings) -> KEK -> decrypt DEK`
 - **Recovery Key**: `HKDF-SHA256(recovery_secret) -> recovery_key -> decrypt DEK`
   - Display format: `CLRK-XXXX-XXXX-...` (Base32 with 2-byte checksum)
 - **Biometric**: OS keychain stores raw key -> `decrypt DEK`
@@ -244,7 +255,7 @@ exists but is not used yet.
          │ candidates (new + modified files)
          ▼
   ┌──────────────┐
-  │  Fixed-Size   │  4 MiB chunks, SHA-256 hash per chunk (plaintext)
+  │  Fixed-Size   │  4 MiB chunks, keyed chunk id per chunk (plaintext)
   │   Chunker     │  Streams via mpsc channel for progress
   └──────┬───────┘
          │ chunks
@@ -255,12 +266,13 @@ exists but is not used yet.
          │ compressed
          ▼
   ┌──────────────┐
-  │   Encrypt     │  AES-256-GCM with the DEK (random nonce per chunk)
+  │   Encrypt     │  Format v2: 24-byte header + AES-256-GCM with chunk_key
+  │               │  (random nonce in the header; AAD = header || chunk id)
   └──────┬───────┘
          │ encrypted ciphertext
          ▼
   ┌──────────────┐
-  │  Dedup Check  │  Check if SHA-256 hash exists in storage
+  │  Dedup Check  │  Check if an object named by the chunk id exists in storage
   │               │  If yes: skip upload (deduplicated)
   │               │  If no: PUT to S3/Google Drive
   └──────┬───────┘
@@ -268,7 +280,7 @@ exists but is not used yet.
          ▼
   ┌──────────────┐
   │  Register     │  POST chunk metadata to API server
-  │  Chunk        │  (hash, index, storage_meta, nonce, algorithm)
+  │  Chunk        │  (chunk id, index, storage_meta; no nonce: it is in the object)
   └──────────────┘
 ```
 
@@ -297,7 +309,9 @@ exists but is not used yet.
          │
          ▼
   ┌──────────────┐
-  │   Decrypt     │  AES-256-GCM with the DEK (nonce from server metadata)
+  │   Decrypt     │  Row without nonce: format v2 only (header, chunk_key)
+  │               │  Row with nonce: v2 if the object starts with "CLv2" and
+  │               │  opens, otherwise legacy (DEK, nonce from the row)
   └──────┬───────┘
          │
          ▼
@@ -307,7 +321,8 @@ exists but is not used yet.
          │
          ▼
   ┌──────────────┐
-  │  Verify Hash  │  SHA-256 of plaintext chunk must match original
+  │  Verify Hash  │  Chunk id of the plaintext must match the row
+  │               │  (keyed hash for v2, SHA-256 for legacy)
   │               │  Abort on mismatch (integrity failure)
   └──────┬───────┘
          │
@@ -324,14 +339,36 @@ exists but is not used yet.
 
 ### Chunk Properties
 - Fixed-size: 4 MiB
-- Hash: SHA-256 of plaintext (before compression/encryption)
-- Content-addressable: hash used as storage key (ObjectKey)
+- Chunk id: `HMAC-SHA256(chunk_id_key, plaintext)` (before compression/encryption); chunks
+  written before format v2 keep their SHA-256 id
+- The chunk id names the object in storage (`{user_id}/{hex(chunk id)}`)
 - Each chunk independently compressed then encrypted
+- Object format v2 header (24 bytes, then ciphertext and 16-byte tag):
+
+  | offset | size | field | value |
+  |---:|---:|---|---|
+  | 0 | 4 | magic | `CLv2` |
+  | 4 | 1 | format | 2 |
+  | 5 | 1 | alg | 1 = AES-256-GCM |
+  | 6 | 1 | id_scheme | 1 = SHA-256, 2 = HMAC-SHA256 (written today) |
+  | 7 | 1 | flags | 0x01 = zstd |
+  | 8 | 4 | key_version | u32 big-endian, 1 |
+  | 12 | 12 | nonce | random per object |
+
+  Readers refuse any value they do not know, with a message to update the app.
+
+### Compatibility with older app versions
+- This version reads chunks and password-wrapped keys written by older versions.
+- Older app versions cannot restore data written by this version: they cannot unlock a key
+  wrapped in the PHC form, and cannot read format v2 chunks (their rows carry no nonce).
+  Every computer on an account must be updated. See `docs/engineering/known_issues.md`.
 
 ### Deduplication
 - Per user and storage: one chunk row per `(hash, user_id, storage_id)`, shared by every
   device and backup config of the user that writes to that storage
-- Hash-addressed: same content = same key in storage
+- Id-addressed: same content under the same DEK = same chunk id and object name. Chunks
+  written before format v2 have SHA-256 ids, so new backups do not deduplicate against
+  them and upload that content again under its keyed id
 - One chunk stored once per storage backend (the same content on two storages is stored twice)
 - Stale chunks (exist in storage but not in DB) are re-encrypted and re-registered
 

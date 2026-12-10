@@ -7,33 +7,99 @@ Tracked issues that are acknowledged but not yet fixed.
 **File:** `rust/core/src/applications/backup/backup_file.rs`
 **Severity:** Low (handled automatically)
 
-When a chunk's SHA-256 hash exists in S3 but not in the DB (e.g. DB was reset while S3
-retained old objects), the backup detects this via `CreateChunkResponse.existed_in_db` and
-automatically re-encrypts, re-uploads the chunk, then updates the DB row's `storage_meta`
-via `update_storage_meta`. This ensures the nonce in the DB always matches the ciphertext
-in storage.
+When a chunk's object exists in storage but its row is not in the DB (e.g. DB was reset
+while S3 retained old objects), the backup detects this via
+`CreateChunkResponse.existed_in_db`. It writes the complete chunk object again in format
+v2 (nonce in the object header), and only then updates the DB row's `storage_meta` via
+`update_storage_meta` (no encryption metadata in the row). The header is what restore
+reads, so the stored object and the row always agree.
 
 Normal dedup (chunk exists in both S3 and DB) skips the upload entirely, preserving
 bandwidth savings.
 
-## DEK Rotation and Deduplication
+A crash after the row is registered but before the object is rewritten leaves the row
+pointing at the earlier object. Its name is the keyed chunk id, which depends on the DEK,
+so it was written under the same DEK and carries its own nonce: it restores if it is
+intact, and restore verification fails loudly if it is not.
+
+## DEK Rotation
+
+**Files:** `rust/core/src/domain/chunk_format_v2.rs`, `rust/core/src/domain/chunk_codec.rs`
+**Status:** Not implemented. Password and recovery-key changes re-wrap the same DEK
+(`test_key_rotation_preserves_dek`), and `rotate_dek` has been removed from the
+`KeyManager` port so it can't be wired up by accident.
+
+Format v2 chunk objects carry a `key_version` field in their header (`1` = the account's
+current DEK). Readers refuse any other value with a message asking the user to update the
+app. How a rotation would use it:
+
+- Objects written under a new DEK would carry a new `key_version`, so a reader knows which
+  DEK opens each object. Older DEKs would have to stay available (wrapped) for as long as
+  objects that use them exist; that needs server and schema support that does not exist.
+- Chunk ids are keyed by the DEK (`HMAC-SHA256` under a key derived from it), so the same
+  plaintext gets a different id under a new DEK. New uploads never reuse an existing row
+  made under the old DEK; the cost is that chunks are not deduplicated across DEKs.
+- Legacy chunks (written before format v2) keep their nonce in the DB row and are opened
+  with the raw DEK they were written with; a rotation must keep that DEK for them.
+
+## Older App Versions Cannot Read Data Written by This Version
+
+**Files:** `rust/core/src/domain/chunk_format_v2.rs`, `rust/core/src/domain/kdf_settings.rs`
+**Severity:** Expected; every computer of an account must run this version or later.
+
+This version writes new chunks in format v2 and new password-wrapped keys with the
+key-derivation settings in PHC form. App versions before it (up to and including
+desktop v0.7.0) cannot read either:
+
+- **Chunks.** A v2 chunk row has no encryption metadata, and an older app refuses it
+  ("Chunk N has no encryption metadata — cannot decrypt"). The restore stops before
+  anything is written. Files backed up only before the upgrade stay restorable by older
+  apps.
+- **Wrapped key.** After setting up encryption or changing the encryption password on
+  this version, an older app cannot unlock the account ("Password hash error: salt
+  invalid: contains invalid character: '$'"). Rows that were never rewritten keep the
+  bare-salt form and still unlock everywhere. Unlocking never rewrites a row.
+
+Both failures are loud; neither corrupts data. Behaviour of v0.7.0 on both kinds of data
+was checked against the code of the v0.7.0 release. This version reads everything older
+versions wrote (see `released_app_compat.rs`).
+
+## Chunks Written Before Format v2 Are Not Deduplicated Against
 
 **File:** `rust/core/src/applications/backup/backup_file.rs`
-**Severity:** Medium if DEK rotation is ever added. **Unreachable today:** there is no DEK
-rotation. Password and recovery-key changes re-wrap the same DEK
-(`test_key_rotation_preserves_dek`), and `rotate_dek` has been removed from the
-`KeyManager` port so it can't be wired up by accident without this fix.
+**Severity:** Low (costs storage, not correctness)
 
-If the DEK is rotated between backups, deduplicated chunks will be re-encrypted with the new
-DEK (since we always encrypt now). However, the DB's `ON CONFLICT DO NOTHING` preserves the
-original chunk row, which still references the old DEK's nonce. Restore would use the old
-nonce against ciphertext encrypted with the new DEK, causing decryption failure.
+Chunk ids changed from the plaintext SHA-256 to a keyed hash, so a v2 chunk never has the
+same id or object name as a legacy chunk with the same content. After the upgrade, a
+changed file's unchanged chunks are uploaded again as v2 objects, and a file that is new
+to one device is not deduplicated against legacy chunks of other devices. Storage grows by
+up to one more copy of the data that is backed up again; GC removes legacy chunks once no
+remaining version references them. Files that do not change are not re-uploaded.
 
-**Workaround:** Do not rotate the DEK while deduplicated chunks from the old DEK still exist
-in storage. A full re-backup after DEK rotation avoids this issue.
+## Resumed Upload After Upgrade Can Leave an Unreferenced Object
 
-**Proper fix:** Change `ON CONFLICT DO NOTHING` to `ON CONFLICT DO UPDATE SET storage_meta = ...`
-so the encryption metadata is always updated to match the latest upload.
+**File:** `rust/core/src/applications/backup/backup_file.rs` (`adopt_registered_slot`)
+**Severity:** Low (storage only)
+
+If an older app started a file version and stopped part-way, this version resumes the same
+version. For a chunk slot the older app already registered, the server refuses the new v2
+chunk id ("chunk_index already registered with a different chunk for this file version").
+The backup then reads the version's chunks once and keeps the existing slot if it holds the
+same data. The v2 object uploaded just before the refusal has no row, so GC never sees it;
+it stays in storage until the same chunk is backed up again (same object name).
+
+## Chunker Reads Less Than the Configured Chunk Size
+
+**File:** `rust/core/src/adapters/fixed_size_chunker.rs`
+**Severity:** Low (efficiency); not changed yet, because fixing it changes chunk boundaries
+
+`FixedSizeChunker` is configured for 4 MiB chunks and fills each chunk with a single
+`read` call on a `tokio::fs::File`. Tokio returns at most 2 MiB per `read` on a file, so
+chunks are at most 2 MiB, and any shorter read ends a chunk early. Boundaries therefore
+depend on how reads return rather than on fixed offsets. Restore is not affected: each row
+records its chunk's size and order. The effects are twice as many chunks and objects as
+intended, and deduplication between versions of a file relies on reads returning the same
+lengths each time.
 
 ## Old Desktop Apps Still Fail Every Device's Running Backup Jobs
 
@@ -126,21 +192,20 @@ deduplicates.
 
 Not covered:
 
-- **Two devices, same storage, same chunk, same moment.** The lock is per app process.
-  Two devices of one user backing up the same file to the same storage at the same
-  moment can still hit the race above. Rare: it needs the same file on two devices
-  backed up within the same few seconds. When it happens, both backups report
-  success and the affected chunk can't be decrypted; nothing shows it until a
-  restore of a file using that chunk fails. Planned fix: store the nonce at the start of
-  each uploaded object, so whichever upload survives can be decrypted. Restore keeps
-  reading the database nonce for older chunks.
+- **Two devices, same storage, same chunk, same moment.** The lock is per app process,
+  so two devices of one user can both upload the same chunk to the same storage at the
+  same moment. For chunks written by this version (format v2) this is harmless: each
+  object carries its own nonce in its header and the row stores none, so whichever
+  upload storage keeps can be decrypted. The only cost is the duplicate upload. Chunks
+  written by older app versions (nonce in the DB row) can still end up unreadable in
+  this case, if two older apps upload the same chunk at the same moment.
 - **Two jobs on the same config at once.** Not tested. The scheduler skips a config
   with a running job, but the manual "Back up now" does not check.
 
 ### DEK Rotation During Active Backup
 
-**Reason:** DEK rotation does not exist (see above). Add this test together with the
-upsert fix if rotation is ever implemented.
+**Reason:** DEK rotation does not exist (see "DEK Rotation" above). Add this test if
+rotation is ever implemented.
 
 ### Token Expiry and Auto-Refresh
 

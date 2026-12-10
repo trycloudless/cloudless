@@ -34,14 +34,22 @@ This document defines trust boundaries, threats, and mitigations for the CloudLe
 ### What the server stores
 - Encrypted DEKs (password-encrypted, biometric-encrypted, recovery-key-encrypted)
 - Encrypted file paths + blind indexes (HMAC-SHA256 for equality search)
-- Chunk metadata (hash, index, storage location, nonce, algorithm)
+- Chunk metadata (chunk id, index, storage location; for chunks written before format v2
+  also the nonce and algorithm). The chunk id of new chunks is a keyed hash, so equal
+  plaintext under two different DEKs gives two unrelated ids
 - User/device/config metadata
 
 ### Key hierarchy integrity
-- KEK derived via `Argon2id(password, salt)`: password never leaves client
+- KEK derived via `Argon2id(password, salt)`: password never leaves client. The Argon2id
+  settings are stored with the wrapped key (see "Password compromise")
 - DEK is random 256-bit, encrypted under KEK
-- Metadata key and index key derived from DEK via `HKDF-SHA256` with domain separation. A
-  content key is derived the same way but not used yet: chunk data is encrypted with the DEK
+- Metadata key and index key derived from DEK via `HKDF-SHA256` with domain separation
+- Chunk objects (format v2) are encrypted with `chunk_key = HKDF-SHA256(DEK, "cloudless-chunk-v2")`;
+  the chunk id is keyed with `HKDF-SHA256(DEK, "cloudless-chunk-id-v1")`. Each object starts
+  with a 24-byte header (magic, format, algorithm, id scheme, flags, key version, nonce) that
+  is authenticated together with the chunk id as AES-GCM associated data, so an object
+  cannot be moved to another chunk id or have a header field changed without decryption
+  failing. Chunks written before format v2 stay encrypted with the DEK and are read as before
 - All sensitive keys wrapped in `Zeroizing<T>` (zeroed on drop)
 
 ---
@@ -52,7 +60,9 @@ This document defines trust boundaries, threats, and mitigations for the CloudLe
 **Threat**: Attacker or storage failure removes/corrupts encrypted chunks.
 **Mitigation**:
 - Pre-restore integrity check (HEAD request per chunk): aborts before any writes
-- SHA-256 hash verification of plaintext after decrypt+decompress
+- Chunk id verification of plaintext after decrypt+decompress (keyed hash for format v2,
+  SHA-256 for older chunks); the object header is authenticated, unknown header values are
+  refused
 - Fail loudly: never silently skip missing chunks
 - GC re-verifies chunk orphan status before database deletion (two-phase)
 
@@ -103,8 +113,11 @@ This document defines trust boundaries, threats, and mitigations for the CloudLe
 ### 7. Password compromise
 **Threat**: User's password is leaked or brute-forced.
 **Mitigation**:
-- Argon2id key derivation with fixed settings (m = 19456 KiB, t = 2, p = 1, version 0x13),
-  pinned in `core/src/domain/kek.rs` and covered by a known-answer test (slow by design)
+- Argon2id key derivation (version 0x13), settings m = 19456 KiB, t = 2, p = 1, covered by
+  known-answer tests (slow by design). New wraps store the settings with the salt in PHC form
+  (`$argon2id$v=19$m=…,t=…,p=…$<salt>`); a bare salt is read with those same settings.
+  The client refuses settings outside m 19456 KiB..1 GiB, t 1..10, p 1..4 and any form it
+  cannot parse, asking the user to update the app (`core/src/domain/kdf_settings.rs`)
 - Password rotation support (re-encrypts DEK under new KEK)
 - Recovery key as independent unlock path
 - Security events logged on password change
@@ -155,8 +168,8 @@ This document defines trust boundaries, threats, and mitigations for the CloudLe
 1. Server never sees plaintext file data or paths
 2. DEK never stored in plaintext: always encrypted under KEK, biometric key, or recovery key
 3. All sensitive keys `Zeroizing<T>`: zeroed on drop, no accidental leaks
-4. Chunk hash computed on plaintext BEFORE encryption (content-addressable dedup)
-5. Per-chunk random nonces for IND-CPA security
+4. Chunk id computed on plaintext BEFORE encryption, keyed with a DEK-derived key for format v2 (dedup per user and storage)
+5. Per-chunk random nonces for IND-CPA security; chunk objects authenticate their header and chunk id
 6. Device namespaces are strictly isolated: no cross-device data mixing
 7. Idempotency enforced at database level for all mutating operations
 8. System fails loudly on integrity issues: never silently corrupts or drops data

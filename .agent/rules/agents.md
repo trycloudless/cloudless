@@ -49,9 +49,12 @@ Silent failure is strictly forbidden.
 
 ### 2.3 Deduplication
 
-- Deduplication is **by user_id, storage and chunk hash** (one chunk row per
+- Deduplication is **by user_id, storage and chunk id** (one chunk row per
   `(hash, user_id, storage_id)`), so it spans devices and backup configs that share a storage
-- Chunk hash = SHA-256 of plaintext
+- The chunk id of new chunks is a **keyed hash** of the plaintext:
+  `HMAC-SHA256(HKDF-SHA256(DEK, "cloudless-chunk-id-v1"), plaintext)`. It is stored in
+  `chunks.hash` and names the object. Chunks written before format v2 keep their
+  SHA-256-of-plaintext id and stay readable
 - Encryption happens **after hashing**
 
 ### 2.4 Encryption order (MANDATORY)
