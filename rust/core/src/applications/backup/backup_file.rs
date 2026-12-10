@@ -17,7 +17,10 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::{
-    adapters::{fixed_size_chunker::FixedSizeChunker, zstd_compressor::ZstdCompressor},
+    adapters::{
+        fixed_size_chunker::{BACKUP_CHUNK_SIZE, FixedSizeChunker},
+        zstd_compressor::ZstdCompressor,
+    },
     applications::backup::{
         chunk_lock::chunk_locks,
         env::BackupEnv,
@@ -342,16 +345,30 @@ async fn register_chunk<E: BackupEnv>(
 /// registration is refused with a conflict.
 type RegisteredSlots = HashMap<i32, Vec<u8>>;
 
-/// Decides whether a chunk index already registered for this file version holds
-/// exactly `chunk.data`, reading the version's chunks from the server once.
+/// What a file version's slot holds, compared with the chunk being registered.
+#[derive(Debug, PartialEq, Eq)]
+enum SlotState {
+    /// The slot holds exactly this plaintext, under the returned chunk id
+    /// (legacy SHA-256 or keyed v2 id).
+    Same([u8; CHUNK_ID_LEN]),
+    /// The slot holds other bytes: an earlier attempt cut the file differently
+    /// (another chunk size) or read other content.
+    Other,
+    /// Nothing is registered at this index.
+    Empty,
+}
+
+/// Decides what a chunk index already registered for this file version holds,
+/// compared with `data`, reading the version's chunks from the server once.
 ///
 /// This is the resume path: a retried file version replays the same version id
 /// (its idempotency key is deterministic), and an earlier attempt may have
 /// registered some of its chunks already, possibly under a different chunk id
 /// for the same bytes (a legacy SHA-256 id written by an older app). The server
 /// refuses a different chunk id in a claimed slot, so the slot is kept as it is
-/// when its id matches this plaintext under either scheme. Returns the id held in
-/// the slot when it matches, `None` otherwise (including an empty slot).
+/// when its id matches this plaintext under either scheme ([`SlotState::Same`]).
+/// A slot with other bytes ([`SlotState::Other`]) can never be completed, so the
+/// caller moves the upload to a new version (see [`upload_version_chunks`]).
 async fn adopt_registered_slot<E: BackupEnv>(
     env: &E,
     codec: &ChunkCodec,
@@ -359,7 +376,7 @@ async fn adopt_registered_slot<E: BackupEnv>(
     file_version_id: Uuid,
     chunk_index: i32,
     data: &[u8],
-) -> AppResult<Option<[u8; CHUNK_ID_LEN]>> {
+) -> AppResult<SlotState> {
     if slots.is_none() {
         let response = env
             .chunk_api()
@@ -375,10 +392,23 @@ async fn adopt_registered_slot<E: BackupEnv>(
                 .collect(),
         );
     }
-    let registered = slots.as_ref().and_then(|s| s.get(&chunk_index));
-    Ok(registered
-        .filter(|id| codec.plaintext_matches_id(data, id))
-        .and_then(|id| <[u8; CHUNK_ID_LEN]>::try_from(id.as_slice()).ok()))
+    let Some(registered) = slots.as_ref().and_then(|s| s.get(&chunk_index)) else {
+        return Ok(SlotState::Empty);
+    };
+    match <[u8; CHUNK_ID_LEN]>::try_from(registered.as_slice()) {
+        Ok(id) if codec.plaintext_matches_id(data, &id) => Ok(SlotState::Same(id)),
+        _ => Ok(SlotState::Other),
+    }
+}
+
+/// Result of [`backup_chunk`] when no error occurred.
+#[derive(Debug)]
+enum ChunkOutcome {
+    /// The chunk is registered in its slot (uploaded, deduplicated or kept).
+    Registered(ChunkMeta),
+    /// The slot was claimed by an earlier attempt with other bytes, so this
+    /// version can never hold the file's current chunks.
+    SlotHoldsOtherData,
 }
 
 /// True when `error` is a 409 from the server (any conflict code).
@@ -395,8 +425,9 @@ fn is_conflict(error: &ApiClientError) -> bool {
 ///
 /// When the server refuses the registration with a conflict, the version's
 /// registered chunks are checked (see [`adopt_registered_slot`]): a slot that
-/// already holds this plaintext is kept and the chunk counts as deduplicated;
-/// anything else fails the chunk with the server's error.
+/// already holds this plaintext is kept and the chunk counts as deduplicated; a
+/// slot holding other bytes is reported as [`ChunkOutcome::SlotHoldsOtherData`];
+/// a conflict on an empty slot fails the chunk with the server's error.
 #[allow(
     clippy::too_many_arguments,
     reason = "one call site; the arguments are the per-file context of the upload loop"
@@ -412,7 +443,7 @@ async fn backup_chunk<E: BackupEnv>(
     storage_id: Uuid,
     file_version_id: Uuid,
     chunk_index: i32,
-) -> AppResult<ChunkMeta> {
+) -> AppResult<ChunkOutcome> {
     let keys = codec.v2_keys();
     let chunk_id = keys.chunk_id(&chunk.data);
     let object_key = chunk_object_key(user_id, &chunk_id);
@@ -425,13 +456,13 @@ async fn backup_chunk<E: BackupEnv>(
         && codec.plaintext_matches_id(&chunk.data, &registered)
     {
         debug!(chunk_index, "Chunk slot already registered with this data");
-        return Ok(ChunkMeta {
+        return Ok(ChunkOutcome::Registered(ChunkMeta {
             index: chunk.index,
             hash: registered,
             size: original_size,
             uploaded_size: 0,
             deduplicated: true,
-        });
+        }));
     }
 
     // Another job in this app may be uploading the same chunk to the same storage
@@ -472,21 +503,29 @@ async fn backup_chunk<E: BackupEnv>(
             )
             .await?
             {
-                Some(registered) => {
+                SlotState::Same(registered) => {
                     warn!(
                         chunk_index,
                         version_id = %file_version_id,
                         "Chunk slot was registered by an earlier attempt with the same data; keeping it"
                     );
-                    return Ok(ChunkMeta {
+                    return Ok(ChunkOutcome::Registered(ChunkMeta {
                         index: chunk.index,
                         hash: registered,
                         size: original_size,
                         uploaded_size,
                         deduplicated: true,
-                    });
+                    }));
                 }
-                None => return Err(error.into()),
+                SlotState::Other => {
+                    warn!(
+                        chunk_index,
+                        version_id = %file_version_id,
+                        "Chunk slot was registered by an earlier attempt with other data"
+                    );
+                    return Ok(ChunkOutcome::SlotHoldsOtherData);
+                }
+                SlotState::Empty => return Err(error.into()),
             }
         }
         Err(error) => return Err(error.into()),
@@ -530,7 +569,137 @@ async fn backup_chunk<E: BackupEnv>(
         meta.uploaded_size = uploaded_size;
     }
 
-    Ok(meta)
+    Ok(ChunkOutcome::Registered(meta))
+}
+
+/// Error message for a file version whose registered chunks still do not match
+/// the file after the upload was moved to a new version once.
+pub(crate) const VERSION_CHUNKS_MISMATCH_MESSAGE: &str =
+    "The file version's registered chunks do not match the file; it was not marked as backed up";
+
+/// Whether the chunks registered for `file_version_id` are exactly `expected`:
+/// indices `0..n` with no gap or extra index, and at each index the chunk id and
+/// size this upload produced or kept. Checked before a version is marked
+/// complete, so a version with missing, extra or mixed chunks is never marked
+/// backed up.
+async fn version_chunks_match<E: BackupEnv>(
+    env: &E,
+    file_version_id: Uuid,
+    expected: &[([u8; CHUNK_ID_LEN], u32)],
+) -> AppResult<bool> {
+    let mut registered = env
+        .chunk_api()
+        .get_chunks_for_version(GetFileVersionChunksRequest {
+            version_id: file_version_id,
+        })
+        .await?
+        .chunks;
+    registered.sort_by_key(|c| c.chunk_index);
+    Ok(registered.len() == expected.len()
+        && registered
+            .iter()
+            .zip(expected)
+            .enumerate()
+            .all(|(i, (chunk, (id, size)))| {
+                usize::try_from(chunk.chunk_index).ok() == Some(i)
+                    && chunk.hash.as_slice() == id.as_slice()
+                    && chunk.size == i64::from(*size)
+            }))
+}
+
+/// How uploading one file version's chunks ended.
+#[derive(Debug, PartialEq, Eq)]
+enum VersionUpload {
+    /// Every chunk is registered and the version holds exactly these chunks.
+    Complete,
+    /// The version holds chunks of an earlier attempt that differ from the
+    /// file's current chunks: the upload must continue on a new version.
+    NeedsNewVersion,
+    /// An error was sent to the caller, or the caller stopped listening. The
+    /// version stays `Uploading` and is not marked complete.
+    Stopped,
+}
+
+/// Per-file context shared by every version upload attempt of one file.
+struct FileUploadContext<'a, E, S> {
+    env: &'a E,
+    storage: &'a S,
+    compressor: &'a ZstdCompressor,
+    codec: &'a ChunkCodec,
+    path: &'a PathBuf,
+    user_id: Uuid,
+    storage_id: Uuid,
+}
+
+/// Chunks the file from the start and uploads and registers every chunk into
+/// `file_version_id`, sending a `Chunk` event per registered chunk.
+///
+/// Chunks are exactly [`BACKUP_CHUNK_SIZE`] bytes except the last. Stops at the
+/// first error (sent to the caller) and as soon as a slot turns out to hold
+/// other data ([`VersionUpload::NeedsNewVersion`]). After the last chunk, the
+/// version's registered chunks are compared with what was produced (see
+/// [`version_chunks_match`]); a mismatch also asks for a new version.
+async fn upload_version_chunks<E: BackupEnv, S: StoragePort>(
+    ctx: &FileUploadContext<'_, E, S>,
+    file_version_id: Uuid,
+    tx: &mpsc::Sender<AppResult<BackupFileEvent>>,
+) -> VersionUpload {
+    let mut chunk_rx = FixedSizeChunker::new(BACKUP_CHUNK_SIZE).stream_chunks(ctx.path.clone());
+    let mut slots: Option<RegisteredSlots> = None;
+    let mut produced: Vec<([u8; CHUNK_ID_LEN], u32)> = Vec::new();
+    while let Some(chunk_result) = chunk_rx.recv().await {
+        let result = match chunk_result {
+            Ok(chunk) => match i32::try_from(chunk.index) {
+                Ok(chunk_index) => {
+                    backup_chunk(
+                        ctx.env,
+                        ctx.storage,
+                        ctx.compressor,
+                        ctx.codec,
+                        &mut slots,
+                        &chunk,
+                        ctx.user_id,
+                        ctx.storage_id,
+                        file_version_id,
+                        chunk_index,
+                    )
+                    .await
+                }
+                Err(_) => Err(AppError::Validation {
+                    message: "file has too many chunks".to_string(),
+                    source: None,
+                }),
+            },
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(ChunkOutcome::Registered(meta)) => {
+                produced.push((meta.hash, meta.size));
+                if tx.send(Ok(BackupFileEvent::Chunk(meta))).await.is_err() {
+                    // Receiver dropped (e.g. cancelled): never mark the version complete.
+                    return VersionUpload::Stopped;
+                }
+            }
+            Ok(ChunkOutcome::SlotHoldsOtherData) => return VersionUpload::NeedsNewVersion,
+            Err(e) => {
+                // The version stays Uploading; the caller (backup_job) marks the
+                // job file as failed and a later run tries again.
+                let _ = tx.send(Err(e)).await;
+                return VersionUpload::Stopped;
+            }
+        }
+    }
+    match version_chunks_match(ctx.env, file_version_id, &produced).await {
+        Ok(true) => VersionUpload::Complete,
+        Ok(false) => {
+            warn!(version_id = %file_version_id, chunks = produced.len(), "Registered chunks do not match the file");
+            VersionUpload::NeedsNewVersion
+        }
+        Err(e) => {
+            let _ = tx.send(Err(e)).await;
+            VersionUpload::Stopped
+        }
+    }
 }
 
 /// Backs up a single file by chunking, compressing, encrypting, and uploading it to remote storage.
@@ -538,7 +707,8 @@ async fn backup_chunk<E: BackupEnv>(
 /// This is the core file-level backup routine. It works as follows:
 ///
 /// 1. Creates a new `RemoteFileVersion` entry with status `Uploading` to track this upload.
-/// 2. Splits the file into fixed-size chunks (4 MiB each) using `FixedSizeChunker`.
+/// 2. Splits the file into fixed-size chunks using `FixedSizeChunker`: every chunk is exactly
+///    [`BACKUP_CHUNK_SIZE`] (4 MiB) except the last, whatever sizes the file reads return.
 /// 3. For each chunk, computes its keyed chunk id (HMAC-SHA256 under a key derived from the
 ///    DEK) and checks whether an object with that name already exists in remote storage. If
 ///    it does, it is marked as deduplicated and the upload is skipped.
@@ -550,7 +720,14 @@ async fn backup_chunk<E: BackupEnv>(
 ///    progress in real time (bytes uploaded, deduplication stats, etc.).
 ///
 /// The function spawns a background tokio task and returns a receiver immediately, making it
-/// non-blocking for the caller. If the receiver is dropped, the background task stops gracefully.
+/// non-blocking for the caller. If the receiver is dropped, the background task stops gracefully
+/// and the version is not marked complete.
+///
+/// Resume: when the version (replayed from an interrupted attempt) holds chunks that differ from
+/// the file's chunks now, for example ones an older app cut at other boundaries, the file is
+/// uploaded again into a new version on top of it and a second `VersionCreated` is sent. This
+/// happens at most once per call. Before a version is marked complete, its registered chunks are
+/// checked against the uploaded ones (see [`version_chunks_match`]).
 ///
 /// `server_versions` is the job's shared cache of the server's latest file versions,
 /// used only when the create request hits a version conflict (see `create_file_version`).
@@ -577,7 +754,7 @@ where
     let (tx, rx) = mpsc::channel(16);
 
     tokio::spawn(async move {
-        let (file_version_id, version) = match create_file_version(
+        let (mut file_version_id, mut version) = match create_file_version(
             &env,
             &candidate,
             backup_config_id,
@@ -610,8 +787,6 @@ where
         info!(file_size = candidate.size, version, "Backing up file");
 
         let path = PathBuf::from(&candidate.path);
-        let chunker = FixedSizeChunker::new(4 * 1024 * 1024);
-        let mut chunk_rx = chunker.stream_chunks(path);
         let compressor = ZstdCompressor::new(4);
 
         let codec = match ChunkCodec::new(&dek) {
@@ -622,47 +797,86 @@ where
                 return;
             }
         };
+        let ctx = FileUploadContext {
+            env: &env,
+            storage: &storage,
+            compressor: &compressor,
+            codec: &codec,
+            path: &path,
+            user_id,
+            storage_id,
+        };
 
-        let mut slots: Option<RegisteredSlots> = None;
-        let mut chunk_index: i32 = 0;
-        let mut chunk_error = false;
-        while let Some(chunk_result) = chunk_rx.recv().await {
-            let result = match chunk_result {
-                Ok(chunk) => {
-                    backup_chunk(
+        // At most one move to a new version per call, so a file can never loop.
+        let mut moved_to_new_version = false;
+        loop {
+            match upload_version_chunks(&ctx, file_version_id, &tx).await {
+                VersionUpload::Complete => break,
+                VersionUpload::Stopped => return,
+                VersionUpload::NeedsNewVersion if moved_to_new_version => {
+                    tracing::error!(version_id = %file_version_id, "Registered chunks still do not match the file on the new version");
+                    let _ = tx
+                        .send(Err(AppError::Conflict {
+                            message: VERSION_CHUNKS_MISMATCH_MESSAGE.to_string(),
+                            source: None,
+                        }))
+                        .await;
+                    return;
+                }
+                VersionUpload::NeedsNewVersion => {
+                    moved_to_new_version = true;
+                    // The version holds chunks of an earlier attempt that differ
+                    // from the file's chunks now (e.g. an older app cut the file
+                    // into smaller chunks). It is left as it is (never marked
+                    // complete) and the file is uploaded again into a new version
+                    // on top of it, through the normal create path: same API,
+                    // deterministic idempotency key, same conflict recovery.
+                    warn!(
+                        version_id = %file_version_id,
+                        version,
+                        "File version holds chunks of an earlier attempt that differ from the file; uploading into a new version"
+                    );
+                    let on_top = ClientBackupCandidate {
+                        base_version: Some(version),
+                        ..candidate.clone()
+                    };
+                    match create_file_version(
                         &env,
-                        &storage,
-                        &compressor,
-                        &codec,
-                        &mut slots,
-                        &chunk,
-                        user_id,
+                        &on_top,
+                        backup_config_id,
+                        device_id,
                         storage_id,
-                        file_version_id,
-                        chunk_index,
+                        &server_versions,
                     )
                     .await
+                    {
+                        Ok((id, number)) => {
+                            file_version_id = id;
+                            version = number;
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, "Failed to create a new file version");
+                            let _ = tx.send(Err(e)).await;
+                            return;
+                        }
+                    }
+                    // The caller records the last VersionCreated and restarts
+                    // the file's progress from it.
+                    if tx
+                        .send(Ok(BackupFileEvent::VersionCreated {
+                            file_version_id,
+                            version,
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
-                Err(e) => Err(e),
-            };
-
-            if result.is_err() {
-                chunk_error = true;
-            }
-            chunk_index += 1;
-
-            if tx.send(result.map(BackupFileEvent::Chunk)).await.is_err() {
-                // Receiver dropped, stop processing
-                break;
             }
         }
-        if chunk_error {
-            // Leave status as Uploading — the caller (backup_job) will mark
-            // the job file as failed. The next backup run will reset via ON CONFLICT.
-            return;
-        }
 
-        info!(total_chunks = chunk_index, "File backup completed");
+        info!(version, "File backup completed");
 
         // Mark the file version as UploadCompleted, then VerifiedOnRemoteStorage.
         if let Err(e) = env
@@ -686,6 +900,8 @@ where
         {
             tracing::error!(version_id = %file_version_id, error = %e, "Failed to mark file version as VerifiedOnRemoteStorage");
         }
+
+        let _ = tx.send(Ok(BackupFileEvent::Completed)).await;
     });
 
     rx
@@ -961,6 +1177,8 @@ mod tests {
         /// When set, create and list calls are answered by this fake server instead.
         /// Every create attempt (accepted or refused) is still recorded in `created`.
         server: Option<Arc<Mutex<FakeVersionServer>>>,
+        /// Every status update, in order: `(version id, status)`.
+        statuses: Arc<Mutex<Vec<(Uuid, FileVersionStatus)>>>,
     }
     impl MockFileVersionApi {
         fn new() -> Self {
@@ -968,6 +1186,7 @@ mod tests {
                 created: Arc::new(Mutex::new(vec![])),
                 fail_with_conflict: Arc::new(Mutex::new(false)),
                 server: None,
+                statuses: Arc::new(Mutex::new(vec![])),
             }
         }
         fn new_always_conflicting() -> Self {
@@ -975,6 +1194,7 @@ mod tests {
                 created: Arc::new(Mutex::new(vec![])),
                 fail_with_conflict: Arc::new(Mutex::new(true)),
                 server: None,
+                statuses: Arc::new(Mutex::new(vec![])),
             }
         }
         fn with_server(server: FakeVersionServer) -> Self {
@@ -982,6 +1202,7 @@ mod tests {
                 created: Arc::new(Mutex::new(vec![])),
                 fail_with_conflict: Arc::new(Mutex::new(false)),
                 server: Some(Arc::new(Mutex::new(server))),
+                statuses: Arc::new(Mutex::new(vec![])),
             }
         }
         /// The fake server; panics if this mock was not built with one.
@@ -1016,7 +1237,11 @@ mod tests {
                 version,
             })
         }
-        async fn update_status(&self, _: UpdateFileVersionStatusRequest) -> ApiResult<()> {
+        async fn update_status(&self, request: UpdateFileVersionStatusRequest) -> ApiResult<()> {
+            self.statuses
+                .lock()
+                .unwrap()
+                .push((request.id, request.status));
             Ok(())
         }
         async fn list_backed_up_files(
@@ -1551,18 +1776,22 @@ mod tests {
                 file_version_id,
                 version,
             } => (file_version_id, version),
-            BackupFileEvent::Chunk(_) => panic!("expected VersionCreated as the first event"),
+            other => panic!("expected VersionCreated as the first event, got {other:?}"),
         };
 
         let mut chunks = vec![];
+        let mut completed = false;
         while let Some(result) = rx.recv().await {
+            assert!(!completed, "Completed must be the last event");
             match result.expect("chunk should succeed") {
                 BackupFileEvent::VersionCreated { .. } => {
                     panic!("VersionCreated must only be sent once")
                 }
                 BackupFileEvent::Chunk(meta) => chunks.push(meta),
+                BackupFileEvent::Completed => completed = true,
             }
         }
+        assert!(completed, "a finished backup ends with Completed");
         (file_version_id, version, chunks)
     }
 
@@ -1945,9 +2174,7 @@ mod tests {
             .expect("first event should not be an error");
         match first {
             BackupFileEvent::VersionCreated { version, .. } => assert_eq!(version, 1),
-            BackupFileEvent::Chunk(_) => {
-                panic!("VersionCreated must be sent before any Chunk event")
-            }
+            other => panic!("VersionCreated must be sent before any other event, got {other:?}"),
         }
 
         let mut saw_chunk = false;
@@ -2874,8 +3101,8 @@ mod tests {
         (dir, candidate)
     }
 
-    /// At least three chunks with different contents: 9 MiB of a repeating ramp
-    /// and a short tail (the chunker may cut it into reads smaller than 4 MiB).
+    /// Three chunks with different contents: 9 MiB of a repeating ramp and a
+    /// short tail, cut into 4 MiB, 4 MiB and the rest.
     fn multi_chunk_data() -> Vec<u8> {
         let mut data: Vec<u8> = (0..9 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
         data.extend_from_slice(b"tail of the file, in its own chunk");
@@ -3092,7 +3319,7 @@ mod tests {
             &dek,
         )
         .await;
-        // Chunk boundaries as the chunker actually cuts them (one read per chunk).
+        // Chunk boundaries as the chunker cuts them (4 MiB, then the rest).
         let mut bounds = vec![0usize];
         for chunk in &probe_chunks {
             bounds.push(bounds.last().unwrap() + chunk.size as usize);
@@ -3130,7 +3357,8 @@ mod tests {
             run_backup(&env, &storage, &candidate, storage_id, user_id, &dek).await;
 
         assert_eq!(resumed_id, version_id, "the retry replays the same version");
-        assert_eq!(*env.chunk_api.version_reads.lock().unwrap(), 1);
+        // One read when slot 0 was refused, one to check the finished version.
+        assert_eq!(*env.chunk_api.version_reads.lock().unwrap(), 2);
         assert_eq!(chunks.len(), probe_chunks.len());
         assert!(chunks[0].deduplicated, "slot 0 kept as registered");
         assert_eq!(chunks[0].hash, sha0);
@@ -3160,16 +3388,106 @@ mod tests {
         );
     }
 
-    /// A slot already holding a *different* plaintext is a real conflict: the
-    /// chunk fails with the server's error and nothing is adopted.
-    #[tokio::test]
-    async fn slot_holding_different_data_still_fails_the_chunk() {
-        let data = b"what the file holds now";
-        let (_dir, candidate) = temp_candidate(data);
-        let dek = Dek::generate().unwrap();
-        let user_id = Uuid::now_v7();
-        let storage_id = Uuid::now_v7();
-        let versions = MockFileVersionApi::with_server(FakeVersionServer::default());
+    // ---------------------------------------------------------------------
+    // Resume of a version whose slots hold other chunks (e.g. 2 MiB chunks)
+    // ---------------------------------------------------------------------
+
+    const MIB: usize = 1024 * 1024;
+
+    /// Starts `backup_file` with the ids `run_backup` uses, so requests match a
+    /// probe run's and the fake server replays them.
+    fn start_backup(
+        env: &TestEnv,
+        storage: &MockStorage,
+        candidate: &ClientBackupCandidate,
+        storage_id: Uuid,
+        user_id: Uuid,
+        dek: &Dek,
+    ) -> mpsc::Receiver<AppResult<BackupFileEvent>> {
+        backup_file(
+            env.clone(),
+            storage.clone(),
+            candidate.clone(),
+            Uuid::from_u128(1),
+            Uuid::from_u128(2),
+            storage_id,
+            user_id,
+            dek.clone(),
+            ServerVersionCache::new(),
+        )
+    }
+
+    /// Everything one `backup_file` call sent, split up: the `VersionCreated`
+    /// events in order, the chunk events (with the version they followed), and
+    /// the error that ended the stream, if any.
+    struct Events {
+        versions: Vec<(Uuid, u32)>,
+        chunks: Vec<(Uuid, ChunkMeta)>,
+        error: Option<AppError>,
+        /// Whether the stream ended with `Completed`.
+        completed: bool,
+    }
+
+    /// Drains a `backup_file` stream into [`Events`]; asserts nothing follows an error.
+    async fn collect_events(mut rx: mpsc::Receiver<AppResult<BackupFileEvent>>) -> Events {
+        let mut events = Events {
+            versions: vec![],
+            chunks: vec![],
+            error: None,
+            completed: false,
+        };
+        while let Some(event) = rx.recv().await {
+            assert!(events.error.is_none(), "nothing may follow an error");
+            assert!(!events.completed, "nothing may follow Completed");
+            match event {
+                Ok(BackupFileEvent::VersionCreated {
+                    file_version_id,
+                    version,
+                }) => events.versions.push((file_version_id, version)),
+                Ok(BackupFileEvent::Chunk(meta)) => {
+                    let (current, _) = *events.versions.last().expect("chunk before any version");
+                    events.chunks.push((current, meta));
+                }
+                Ok(BackupFileEvent::Completed) => events.completed = true,
+                Err(e) => events.error = Some(e),
+            }
+        }
+        events
+    }
+
+    /// Writes `data` as this branch wrote chunks before full-size chunking: a v2
+    /// object at the keyed-id name and its row (no encryption metadata); `slot`
+    /// also claims a slot of a file version. Returns the keyed id.
+    fn seed_v2_chunk(
+        storage: &MockStorage,
+        chunks: &MockChunkApi,
+        dek: &Dek,
+        user_id: Uuid,
+        data: &[u8],
+        slot: Option<(Uuid, i32)>,
+    ) -> [u8; 32] {
+        let codec = ChunkCodec::new(dek).expect("codec");
+        let id = codec.v2_keys().chunk_id(data);
+        let key = chunk_object_key(user_id, &id);
+        let compressed = ZstdCompressor::new(4).compress(data).expect("compress");
+        let object = seal_chunk_v2(codec.v2_keys(), ChunkIdScheme::HmacSha256, &id, &compressed)
+            .expect("seal");
+        storage.insert(key.as_str(), object);
+        chunks.seed_row(&id, data.len() as i64, v2_storage_meta(&key, &id), slot);
+        id
+    }
+
+    /// The file version the first, interrupted attempt created for `candidate`:
+    /// the same create request goes to `versions`' fake server through a probe run
+    /// with a throwaway chunk API and storage. The probe's status updates are
+    /// forgotten, so the version counts as never completed.
+    async fn interrupted_version(
+        versions: &MockFileVersionApi,
+        candidate: &ClientBackupCandidate,
+        storage_id: Uuid,
+        user_id: Uuid,
+        dek: &Dek,
+    ) -> Uuid {
         let probe = TestEnv {
             file_version_api: versions.clone(),
             ..make_env().await
@@ -3177,13 +3495,320 @@ mod tests {
         let (version_id, _) = run_backup(
             &probe,
             &MockStorage::new(),
-            &candidate,
+            candidate,
             storage_id,
             user_id,
-            &dek,
+            dek,
         )
         .await;
+        versions.statuses.lock().unwrap().clear();
+        version_id
+    }
 
+    /// Status updates per version id, in order.
+    fn statuses_of(env: &TestEnv, version_id: Uuid) -> Vec<FileVersionStatus> {
+        env.file_version_api
+            .statuses
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| *id == version_id)
+            .map(|(_, s)| s.clone())
+            .collect()
+    }
+
+    /// Upgrade with an unfinished upload: an earlier app (`legacy`: SHA-256
+    /// ids, or this branch before full-size chunks: v2 ids) registered the first
+    /// two 2 MiB chunks of a 9 MiB file and stopped. The new app replays the same
+    /// version, cuts 4 MiB chunks, finds slot 0 holding other bytes and uploads
+    /// the file again into a new version on top of it. That version completes
+    /// with exactly 4 MiB, 4 MiB and the rest, and restores byte-identical; the
+    /// old version is left as it was and never marked complete. A second run
+    /// (e.g. the app stopped before recording the result) replays both versions
+    /// and creates no third one.
+    async fn resume_of_2mib_partial_moves_to_new_version(legacy: bool) {
+        let data = multi_chunk_data();
+        let (_dir, candidate) = temp_candidate(&data);
+        let dek = Dek::generate().unwrap();
+        let user_id = Uuid::now_v7();
+        let storage_id = Uuid::now_v7();
+        let versions = MockFileVersionApi::with_server(FakeVersionServer::default());
+        let old_version =
+            interrupted_version(&versions, &candidate, storage_id, user_id, &dek).await;
+
+        let env = TestEnv {
+            file_version_api: versions,
+            ..make_env().await
+        };
+        let storage = MockStorage::new();
+        for (slot, piece) in [&data[..2 * MIB], &data[2 * MIB..4 * MIB]]
+            .iter()
+            .enumerate()
+        {
+            let slot = Some((old_version, slot as i32));
+            if legacy {
+                seed_legacy_chunk(&storage, &env.chunk_api, &dek, user_id, piece, slot);
+            } else {
+                seed_v2_chunk(&storage, &env.chunk_api, &dek, user_id, piece, slot);
+            }
+        }
+
+        // Create requests so far: the interrupted attempt's.
+        let creates = || env.file_version_api.created.lock().unwrap().len();
+        let creates_before = creates();
+        let events = collect_events(start_backup(
+            &env, &storage, &candidate, storage_id, user_id, &dek,
+        ))
+        .await;
+
+        assert!(events.error.is_none(), "{:?}", events.error);
+        assert!(events.completed);
+        assert_eq!(events.versions.len(), 2, "replayed version, then a new one");
+        assert_eq!(events.versions[0], (old_version, 1));
+        let (new_version, number) = events.versions[1];
+        assert_eq!(number, 2);
+        // Every chunk event belongs to the new version: slot 0 of the old one was
+        // refused before anything was reported for it.
+        assert!(events.chunks.iter().all(|(v, _)| *v == new_version));
+        let sizes: Vec<u32> = events.chunks.iter().map(|(_, c)| c.size).collect();
+        assert_eq!(
+            sizes,
+            vec![
+                4 * MIB as u32,
+                4 * MIB as u32,
+                (data.len() - 8 * MIB) as u32
+            ]
+        );
+        assert_eq!(
+            restore_version(&env, &storage, &dek, new_version).await,
+            data
+        );
+
+        // Only the new version is marked complete; the old one keeps its chunks.
+        assert!(statuses_of(&env, old_version).is_empty());
+        assert_eq!(
+            statuses_of(&env, new_version),
+            vec![
+                FileVersionStatus::UploadCompleted,
+                FileVersionStatus::VerifiedOnRemoteStorage
+            ]
+        );
+        let old_chunks = env
+            .chunk_api
+            .get_chunks_for_version(GetFileVersionChunksRequest {
+                version_id: old_version,
+            })
+            .await
+            .unwrap()
+            .chunks;
+        assert_eq!(
+            old_chunks.iter().map(|c| c.size).collect::<Vec<_>>(),
+            vec![2 * MIB as i64; 2]
+        );
+        assert_eq!(
+            creates() - creates_before,
+            2,
+            "the replay and the new version"
+        );
+
+        // A second run with the same scan result replays both versions.
+        let again = collect_events(start_backup(
+            &env, &storage, &candidate, storage_id, user_id, &dek,
+        ))
+        .await;
+        assert!(again.error.is_none(), "{:?}", again.error);
+        assert!(again.completed);
+        assert_eq!(again.versions, vec![(old_version, 1), (new_version, 2)]);
+        assert_eq!(
+            env.file_version_api
+                .server()
+                .max_version(&candidate.blind_index),
+            Some(2)
+        );
+        assert_eq!(
+            creates() - creates_before,
+            4,
+            "two more requests, both replayed"
+        );
+        assert_eq!(
+            restore_version(&env, &storage, &dek, new_version).await,
+            data
+        );
+    }
+
+    /// See [`resume_of_2mib_partial_moves_to_new_version`]: legacy chunks.
+    #[tokio::test]
+    async fn legacy_2mib_partial_version_resumes_into_new_version_and_restores() {
+        resume_of_2mib_partial_moves_to_new_version(true).await;
+    }
+
+    /// See [`resume_of_2mib_partial_moves_to_new_version`]: v2 chunks.
+    #[tokio::test]
+    async fn v2_2mib_partial_version_resumes_into_new_version_and_restores() {
+        resume_of_2mib_partial_moves_to_new_version(false).await;
+    }
+
+    /// Upgrade with an unfinished upload, and the file edited before the next
+    /// run: the scan gives it a new size, mtime and name nonce, so the replayed
+    /// key is refused as reused, the unfinished version is adopted as the base
+    /// (the existing conflict recovery) and the edit becomes a fresh version
+    /// with only 4 MiB chunks. It completes and restores the edited bytes; the
+    /// unfinished version is never marked complete.
+    #[tokio::test]
+    async fn legacy_2mib_partial_then_edit_completes_on_a_fresh_version() {
+        let before = multi_chunk_data();
+        let (dir, candidate) = temp_candidate(&before);
+        let dek = Dek::generate().unwrap();
+        let user_id = Uuid::now_v7();
+        let storage_id = Uuid::now_v7();
+        let versions = MockFileVersionApi::with_server(FakeVersionServer::default());
+        let old_version =
+            interrupted_version(&versions, &candidate, storage_id, user_id, &dek).await;
+        let env = TestEnv {
+            file_version_api: versions,
+            ..make_env().await
+        };
+        let storage = MockStorage::new();
+        for (slot, piece) in [&before[..2 * MIB], &before[2 * MIB..4 * MIB]]
+            .iter()
+            .enumerate()
+        {
+            seed_legacy_chunk(
+                &storage,
+                &env.chunk_api,
+                &dek,
+                user_id,
+                piece,
+                Some((old_version, slot as i32)),
+            );
+        }
+
+        // The edit: other bytes, another size, a later mtime, a new name nonce.
+        let mut after = before.clone();
+        after[0] ^= 0xFF;
+        after.extend_from_slice(&[7u8; 5 * MIB]);
+        std::fs::write(dir.path().join("file.bin"), &after).unwrap();
+        let edited = ClientBackupCandidate {
+            size: after.len() as i64,
+            mtime: candidate.mtime + chrono::Duration::minutes(5),
+            encrypted_name_nonce: vec![9, 9, 9],
+            ..candidate.clone()
+        };
+
+        let mut rx = start_backup(&env, &storage, &edited, storage_id, user_id, &dek);
+        let (new_version, number, chunks) = drain_events(&mut rx).await;
+
+        assert_ne!(new_version, old_version);
+        assert_eq!(number, 2);
+        assert!(
+            chunks[..chunks.len() - 1]
+                .iter()
+                .all(|c| c.size == 4 * MIB as u32)
+        );
+        assert_eq!(
+            restore_version(&env, &storage, &dek, new_version).await,
+            after
+        );
+        assert!(statuses_of(&env, old_version).is_empty());
+        assert_eq!(statuses_of(&env, new_version).len(), 2);
+    }
+
+    /// No loop: the file moves to a new version at most once per run. Run 2
+    /// finds slot 0 of the replayed version holding other bytes and completes on
+    /// version 2. In run 3 (another chunk API whose state disagrees with the
+    /// file for both versions), the new version's slot 0 holds other bytes too:
+    /// the file fails with a clear error after exactly two create requests, and
+    /// no version is marked complete.
+    #[tokio::test]
+    async fn moving_to_a_new_version_happens_at_most_once_per_run() {
+        let data = b"what the file holds now";
+        let (_dir, candidate) = temp_candidate(data);
+        let dek = Dek::generate().unwrap();
+        let user_id = Uuid::now_v7();
+        let storage_id = Uuid::now_v7();
+        let versions = MockFileVersionApi::with_server(FakeVersionServer::default());
+        let v1 = interrupted_version(&versions, &candidate, storage_id, user_id, &dek).await;
+
+        // Run 2: slot 0 holds other bytes, the file completes on version 2.
+        let env = TestEnv {
+            file_version_api: versions.clone(),
+            ..make_env().await
+        };
+        let storage = MockStorage::new();
+        seed_legacy_chunk(
+            &storage,
+            &env.chunk_api,
+            &dek,
+            user_id,
+            b"what the file held before",
+            Some((v1, 0)),
+        );
+        let run2 = collect_events(start_backup(
+            &env, &storage, &candidate, storage_id, user_id, &dek,
+        ))
+        .await;
+        assert!(run2.error.is_none(), "{:?}", run2.error);
+        assert!(run2.completed);
+        let (v2, _) = run2.versions[1];
+        assert_eq!(restore_version(&env, &storage, &dek, v2).await, data);
+
+        // Run 3: both versions disagree with the file.
+        versions.statuses.lock().unwrap().clear();
+        let creates_before = versions.created.lock().unwrap().len();
+        let env = TestEnv {
+            file_version_api: versions.clone(),
+            ..make_env().await
+        };
+        let storage = MockStorage::new();
+        seed_legacy_chunk(
+            &storage,
+            &env.chunk_api,
+            &dek,
+            user_id,
+            b"other bytes one",
+            Some((v1, 0)),
+        );
+        seed_legacy_chunk(
+            &storage,
+            &env.chunk_api,
+            &dek,
+            user_id,
+            b"other bytes two",
+            Some((v2, 0)),
+        );
+        let run3 = collect_events(start_backup(
+            &env, &storage, &candidate, storage_id, user_id, &dek,
+        ))
+        .await;
+
+        assert_eq!(run3.versions, vec![(v1, 1), (v2, 2)]);
+        assert!(!run3.completed);
+        match run3.error {
+            Some(AppError::Conflict { message, .. }) => {
+                assert_eq!(message, VERSION_CHUNKS_MISMATCH_MESSAGE)
+            }
+            other => panic!("expected the mismatch error, got {other:?}"),
+        }
+        assert_eq!(versions.created.lock().unwrap().len() - creates_before, 2);
+        assert!(
+            versions.statuses.lock().unwrap().is_empty(),
+            "nothing marked complete"
+        );
+    }
+
+    /// The check before completion: every chunk registered fine, but the version
+    /// also holds a chunk at an index past the end of the file (left by an
+    /// earlier attempt). Such a version is never marked complete; the file is
+    /// uploaded into a new version, which completes.
+    #[tokio::test]
+    async fn version_with_an_extra_registered_chunk_is_not_marked_complete() {
+        let data = b"one small chunk";
+        let (_dir, candidate) = temp_candidate(data);
+        let dek = Dek::generate().unwrap();
+        let user_id = Uuid::now_v7();
+        let storage_id = Uuid::now_v7();
+        let versions = MockFileVersionApi::with_server(FakeVersionServer::default());
+        let v1 = interrupted_version(&versions, &candidate, storage_id, user_id, &dek).await;
         let env = TestEnv {
             file_version_api: versions,
             ..make_env().await
@@ -3194,40 +3819,71 @@ mod tests {
             &env.chunk_api,
             &dek,
             user_id,
-            b"what the file held before",
-            Some((version_id, 0)),
+            b"leftover",
+            Some((v1, 1)),
         );
 
-        let mut rx = backup_file(
-            env.clone(),
-            storage,
-            candidate,
-            Uuid::from_u128(1),
-            Uuid::from_u128(2),
-            storage_id,
-            user_id,
-            dek,
-            ServerVersionCache::new(),
+        let events = collect_events(start_backup(
+            &env, &storage, &candidate, storage_id, user_id, &dek,
+        ))
+        .await;
+
+        assert!(events.error.is_none(), "{:?}", events.error);
+        assert!(events.completed);
+        assert_eq!(events.versions.len(), 2);
+        let (v2, _) = events.versions[1];
+        assert!(statuses_of(&env, v1).is_empty());
+        assert_eq!(statuses_of(&env, v2).len(), 2);
+        assert_eq!(restore_version(&env, &storage, &dek, v2).await, data);
+    }
+
+    /// A caller that stops listening mid-file (e.g. a cancelled job) leaves the
+    /// version `Uploading`: it is never marked complete with missing chunks.
+    #[tokio::test]
+    async fn dropped_receiver_never_marks_the_version_complete() {
+        let data = multi_chunk_data();
+        let (_dir, candidate) = temp_candidate(&data);
+        let env = make_env().await;
+        let storage = MockStorage::new();
+        let dek = Dek::generate().unwrap();
+        let mut rx = start_backup(
+            &env,
+            &storage,
+            &candidate,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &dek,
         );
         assert!(matches!(
             rx.recv().await,
             Some(Ok(BackupFileEvent::VersionCreated { .. }))
         ));
-        match rx.recv().await {
-            Some(Err(AppError::Conflict { message, .. })) => {
-                assert!(
-                    message.contains("chunk_index already registered"),
-                    "{message}"
-                );
+        // Read one chunk, then stop listening.
+        assert!(matches!(
+            rx.recv().await,
+            Some(Ok(BackupFileEvent::Chunk(_)))
+        ));
+        drop(rx);
+
+        // The task ends at its next send; wait until it registered that chunk.
+        for _ in 0..500 {
+            if env.chunk_api.created.lock().unwrap().len() >= 2 {
+                break;
             }
-            other => panic!("expected a conflict, got {other:?}"),
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(env.chunk_api.created.lock().unwrap().is_empty());
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            env.chunk_api.created.lock().unwrap().len() < 3,
+            "stopped early"
+        );
+        assert!(env.file_version_api.statuses.lock().unwrap().is_empty());
     }
 
     /// A slot learned from an earlier conflict in the same file is reused without
     /// another upload: `adopt_registered_slot` reads the version once and answers
-    /// for every index from that read, matching either id scheme.
+    /// for every index from that read, matching either id scheme, and tells a
+    /// slot with other bytes apart from an empty one.
     #[tokio::test]
     async fn adopt_registered_slot_reads_the_version_once() {
         let env = make_env().await;
@@ -3257,10 +3913,10 @@ mod tests {
         let wrong = adopt_registered_slot(&env, &codec, &mut slots, version_id, 1, b"x").await;
         let empty = adopt_registered_slot(&env, &codec, &mut slots, version_id, 2, b"a").await;
 
-        assert_eq!(a.unwrap(), Some(Sha256::digest(b"a").into()));
-        assert_eq!(b.unwrap(), Some(id_b));
-        assert_eq!(wrong.unwrap(), None);
-        assert_eq!(empty.unwrap(), None);
+        assert_eq!(a.unwrap(), SlotState::Same(Sha256::digest(b"a").into()));
+        assert_eq!(b.unwrap(), SlotState::Same(id_b));
+        assert_eq!(wrong.unwrap(), SlotState::Other);
+        assert_eq!(empty.unwrap(), SlotState::Empty);
         assert_eq!(*env.chunk_api.version_reads.lock().unwrap(), 1);
     }
 }

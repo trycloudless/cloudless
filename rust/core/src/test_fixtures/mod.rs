@@ -6,6 +6,7 @@
 //! code instead.
 
 pub(crate) mod legacy;
+pub(crate) mod short_reads;
 // Only the non-e2e tests use these (the key needs the real Argon2id settings).
 #[cfg(not(feature = "e2e"))]
 pub(crate) mod v070;

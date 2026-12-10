@@ -152,7 +152,7 @@ scripts/restore-hash-manifest.sh generate ~/cloudless-restore-test/source
 ```
 - Expected: `Generated test data in …`. The folder holds 17 files: an empty file, a small
   text file, a 64 KiB binary, an exactly-4 MiB file, a 9 MiB+ multi-chunk file (chunks are
-  4 MiB, `rust/core/src/applications/backup/backup_file.rs:280`), nested folders, names with
+  4 MiB, `BACKUP_CHUNK_SIZE` in `rust/core/src/adapters/fixed_size_chunker.rs`), nested folders, names with
   spaces, accented / Japanese / Cyrillic / emoji names, a hidden file, a leading-dash name,
   a 755 script and a 600 file. The command refuses a non-empty folder.
 - [ ] Pass [ ] Fail

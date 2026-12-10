@@ -766,4 +766,104 @@ mod tests {
         assert_eq!(meta.index, 5);
         assert_eq!(meta.size, 4096);
     }
+
+    /// Two MiB, the chunk size every backup made before chunks became exactly
+    /// 4 MiB (one tokio read per chunk).
+    const OLD_CHUNK: usize = 2 * 1024 * 1024;
+
+    /// Restores `chunks_info` from `storage` into a temp dir through the real
+    /// [`restore_file`] path and returns the chunk count and the file's bytes.
+    async fn restore_to_bytes(
+        storage: MockStorage,
+        chunks_info: Vec<RestoreChunkInfo>,
+        dek: Dek,
+    ) -> (usize, Vec<u8>) {
+        let dest_dir = tempfile::tempdir().expect("failed to create temp dir");
+        let dest_path = dest_dir.path().join("restored.bin");
+        let rx = restore_file(
+            storage,
+            LocalFsRestoreFileWriter,
+            chunks_info,
+            dest_path.clone(),
+            dek,
+            CancellationToken::new(),
+        );
+        let (count, err) = drain(rx).await;
+        assert!(err.is_none(), "restore failed: {err:?}");
+        let bytes = tokio::fs::read(&dest_path).await.expect("read restored");
+        (count, bytes)
+    }
+
+    /// Existing legacy backups hold 2 MiB chunks (SHA-256 ids, nonce in the row).
+    /// Restore takes each chunk's size from the server and assumes no chunk
+    /// size, so such a file (two full 2 MiB chunks and a short last one) still
+    /// restores byte for byte now that new backups use 4 MiB chunks.
+    #[tokio::test]
+    async fn legacy_2mib_chunks_restore_byte_identical() {
+        let data = crate::test_fixtures::short_reads::test_bytes(2 * OLD_CHUNK + 12_345);
+        let dek = Dek::generate().expect("DEK generation should succeed");
+        let storage = MockStorage::new();
+        let parts: Vec<&[u8]> = data.chunks(OLD_CHUNK).collect();
+        let chunks_info = build_chunks(&storage, &dek, "legacy-2mib", &parts);
+        assert_eq!(chunks_info.len(), 3);
+
+        let (count, restored) = restore_to_bytes(storage, chunks_info, dek).await;
+        assert_eq!(count, 3);
+        assert_eq!(restored, data);
+    }
+
+    /// The same for 2 MiB chunks written in the v2 object format (keyed chunk
+    /// id, written by this branch before chunks became 4 MiB), and for a file
+    /// whose chunks mix the two formats and both sizes.
+    #[tokio::test]
+    async fn v2_2mib_and_mixed_size_chunks_restore_byte_identical() {
+        use crate::domain::chunk_format_v2::{ChunkIdScheme, seal_chunk_v2};
+
+        let dek = Dek::generate().expect("DEK generation should succeed");
+        let codec = ChunkCodec::new(&dek).expect("codec");
+        let compressor = ZstdCompressor::new(4);
+        // Stores `part` as a v2 object and returns its manifest entry.
+        let v2_chunk = |storage: &MockStorage, index: i32, part: &[u8]| {
+            let id = codec.v2_keys().chunk_id(part);
+            let key = format!("chunks/v2-{index}");
+            let compressed = compressor.compress(part).expect("compress");
+            let object =
+                seal_chunk_v2(codec.v2_keys(), ChunkIdScheme::HmacSha256, &id, &compressed)
+                    .expect("seal");
+            storage.insert(&key, object);
+            RestoreChunkInfo {
+                chunk_id: uuid::Uuid::now_v7(),
+                chunk_index: index,
+                hash: id.to_vec(),
+                size: part.len() as i64,
+                storage_meta: ChunkStorageMeta::ObjectStore(ChunkObjectStoreMeta {
+                    key,
+                    hash: hex::encode(id),
+                    encryption: None,
+                }),
+            }
+        };
+
+        // All v2, 2 MiB chunks.
+        let data = crate::test_fixtures::short_reads::test_bytes(2 * OLD_CHUNK + 777);
+        let storage = MockStorage::new();
+        let chunks_info: Vec<_> = data
+            .chunks(OLD_CHUNK)
+            .enumerate()
+            .map(|(i, part)| v2_chunk(&storage, i as i32, part))
+            .collect();
+        let (count, restored) = restore_to_bytes(storage, chunks_info, dek.clone()).await;
+        assert_eq!(count, 3);
+        assert_eq!(restored, data);
+
+        // Mixed: a legacy 2 MiB chunk, then a v2 4 MiB chunk, then a v2 tail.
+        let data = crate::test_fixtures::short_reads::test_bytes(3 * OLD_CHUNK + 5);
+        let storage = MockStorage::new();
+        let mut chunks_info = build_chunks(&storage, &dek, "mixed", &[&data[..OLD_CHUNK]]);
+        chunks_info.push(v2_chunk(&storage, 1, &data[OLD_CHUNK..3 * OLD_CHUNK]));
+        chunks_info.push(v2_chunk(&storage, 2, &data[3 * OLD_CHUNK..]));
+        let (count, restored) = restore_to_bytes(storage, chunks_info, dek).await;
+        assert_eq!(count, 3);
+        assert_eq!(restored, data);
+    }
 }

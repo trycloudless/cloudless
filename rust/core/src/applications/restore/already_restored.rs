@@ -295,6 +295,49 @@ mod tests {
         );
     }
 
+    /// The check reads each chunk with `read_exact`, so it does not depend on
+    /// how many bytes one read returns, and it takes chunk sizes from the
+    /// manifest, so existing 2 MiB chunks and new 4 MiB chunks both match.
+    /// Read patterns of 1 byte, 2 MiB and a mix give the same answer.
+    #[tokio::test]
+    async fn reader_check_ignores_read_sizes_and_chunk_size() {
+        use crate::test_fixtures::short_reads::{ShortReader, test_bytes};
+        const MIB: usize = 1024 * 1024;
+
+        let data = test_bytes(4 * MIB + 3);
+        let manifests = [chunks_for(&data, 2 * MIB), v2_chunks_for(&data, 4 * MIB)];
+        let mut changed = data.clone();
+        changed[3 * MIB] ^= 0x01;
+        for chunks in &manifests {
+            for pattern in [&[2 * MIB][..], &[7, MIB + 1, 2 * MIB], &[64 * 1024 + 1]] {
+                let mut same = ShortReader::new(data.clone(), pattern);
+                assert!(
+                    reader_matches_chunks(&mut same, chunks, &codec())
+                        .await
+                        .expect("read"),
+                    "pattern {pattern:?} must match"
+                );
+                let mut other = ShortReader::new(changed.clone(), pattern);
+                assert!(
+                    !reader_matches_chunks(&mut other, chunks, &codec())
+                        .await
+                        .expect("read"),
+                    "pattern {pattern:?} must not match changed data"
+                );
+            }
+        }
+
+        // 1-byte reads on a small file across several chunks.
+        let small = test_bytes(100);
+        let chunks = chunks_for(&small, 16);
+        let mut reader = ShortReader::new(small.clone(), &[1]);
+        assert!(
+            reader_matches_chunks(&mut reader, &chunks, &codec())
+                .await
+                .expect("read")
+        );
+    }
+
     /// Keyed ids from another account's DEK do not match: the HMAC check really
     /// is keyed, so a file is only "already restored" under the right key.
     #[tokio::test]

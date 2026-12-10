@@ -255,8 +255,8 @@ There are no snapshots or DAGs.
          │ candidates (new + modified files)
          ▼
   ┌──────────────┐
-  │  Fixed-Size   │  4 MiB chunks, keyed chunk id per chunk (plaintext)
-  │   Chunker     │  Streams via mpsc channel for progress
+  │  Fixed-Size   │  4 MiB chunks (last one shorter), keyed chunk id per chunk
+  │   Chunker     │  Reads until each chunk is full; streams via mpsc channel
   └──────┬───────┘
          │ chunks
          ▼
@@ -338,7 +338,14 @@ There are no snapshots or DAGs.
 ## 9. CHUNKING & DEDUPLICATION
 
 ### Chunk Properties
-- Fixed-size: 4 MiB
+- Fixed-size: exactly 4 MiB (`BACKUP_CHUNK_SIZE`) except the last chunk of a file. The
+  chunker reads until the chunk is full or the file ends, so boundaries are fixed offsets
+  and do not depend on how many bytes one read returns. Backups made by older versions
+  hold chunks of at most 2 MiB
+- Restore never assumes a chunk size: each chunk row records its size and index
+- Resuming a version whose registered chunks differ from the ones being produced (another
+  chunk size, or the file changed) moves the file to a new version; a version is marked
+  complete only when its server chunk list is exactly the produced chunks
 - Chunk id: `HMAC-SHA256(chunk_id_key, plaintext)` (before compression/encryption); chunks
   written before format v2 keep their SHA-256 id
 - The chunk id names the object in storage (`{user_id}/{hex(chunk id)}`)

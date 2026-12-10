@@ -76,30 +76,28 @@ to one device is not deduplicated against legacy chunks of other devices. Storag
 up to one more copy of the data that is backed up again; GC removes legacy chunks once no
 remaining version references them. Files that do not change are not re-uploaded.
 
-## Resumed Upload After Upgrade Can Leave an Unreferenced Object
+## Resumed Upload After Upgrade Moves the File to a New Version
 
-**File:** `rust/core/src/applications/backup/backup_file.rs` (`adopt_registered_slot`)
+**File:** `rust/core/src/applications/backup/backup_file.rs` (`adopt_registered_slot`,
+`upload_version_chunks`)
 **Severity:** Low (storage only)
 
 If an older app started a file version and stopped part-way, this version resumes the same
 version. For a chunk slot the older app already registered, the server refuses the new v2
 chunk id ("chunk_index already registered with a different chunk for this file version").
-The backup then reads the version's chunks once and keeps the existing slot if it holds the
-same data. The v2 object uploaded just before the refusal has no row, so GC never sees it;
-it stays in storage until the same chunk is backed up again (same object name).
+The backup then reads the version's chunks once:
 
-## Chunker Reads Less Than the Configured Chunk Size
+- If the slot holds the same data (same bytes under the legacy id), it keeps the slot. The
+  v2 object uploaded just before the refusal has no row, so GC never sees it; it stays in
+  storage until the same chunk is backed up again (same object name).
+- If the slot holds other data (older apps wrote chunks of at most 2 MiB, this version
+  writes 4 MiB chunks, or the file changed), the backup leaves that version as it is and
+  creates the next version with the normal create call, then uploads the whole file into
+  it. This happens at most once per file per run. The abandoned version stays in the
+  `uploading` state and keeps its chunks referenced, so their storage is not reclaimed.
 
-**File:** `rust/core/src/adapters/fixed_size_chunker.rs`
-**Severity:** Low (efficiency); not changed yet, because fixing it changes chunk boundaries
-
-`FixedSizeChunker` is configured for 4 MiB chunks and fills each chunk with a single
-`read` call on a `tokio::fs::File`. Tokio returns at most 2 MiB per `read` on a file, so
-chunks are at most 2 MiB, and any shorter read ends a chunk early. Boundaries therefore
-depend on how reads return rather than on fixed offsets. Restore is not affected: each row
-records its chunk's size and order. The effects are twice as many chunks and objects as
-intended, and deduplication between versions of a file relies on reads returning the same
-lengths each time.
+Before a version is marked complete, its chunk list on the server must be exactly the
+chunks this run produced, in order; otherwise the file is not marked backed up.
 
 ## Old Desktop Apps Still Fail Every Device's Running Backup Jobs
 
