@@ -5,13 +5,13 @@ use api_types::{
     error::ApiError,
     user::{UserCreateRequest, UserCreateResponse},
 };
-use argon2::password_hash::{SaltString, rand_core::OsRng};
 use tracing::{debug, info, warn};
 
 use crate::{
     applications::user::env::UserEnv,
     domain::{
         dek::Dek,
+        kdf_settings::WrappedKeySalt,
         kek::Kek,
         recovery_key::{RecoveryKey, RecoverySecret},
     },
@@ -114,18 +114,23 @@ pub async fn update_dek<E: UserEnv>(
 
 /// Encrypts `dek` with a key derived from `password` (fresh salt) and builds the
 /// request that stores it as `key_type`.
+///
+/// The `salt` field is written in the PHC form with the key-derivation settings
+/// (`$argon2id$v=19$m=19456,t=2,p=1$<salt>`; see `kdf_settings`), so the
+/// settings can be raised later without locking anyone out. Apps older than
+/// this form cannot unlock such a row.
 fn password_wrapped_request(
     dek: &Dek,
     password: &str,
     key_type: DekKeyType,
 ) -> AppResult<StoreEncryptedDekRequest> {
-    let salt = SaltString::generate(&mut OsRng);
-    let kek = Kek::derive(password, &salt)?;
+    let salt = WrappedKeySalt::generate();
+    let kek = Kek::derive_for(password, &salt)?;
     let encrypted = dek.encrypt_dek(&kek)?;
     Ok(StoreEncryptedDekRequest {
         key_type,
         encrypted_key: encrypted.into(),
-        salt: salt.to_string(),
+        salt: salt.to_stored_string(),
     })
 }
 
@@ -168,6 +173,14 @@ async fn create_key_once<E: UserEnv>(
     }
 }
 
+/// Fetches the `key_type` wrapped DEK and decrypts it with a key derived from
+/// `password`.
+///
+/// The stored `salt` is parsed first ([`WrappedKeySalt::parse`]): a bare base64
+/// salt uses the V1 settings, the PHC form uses the settings it records, and any
+/// other value fails with the "update the app" message
+/// (`kdf_settings::KEY_SETTINGS_UNSUPPORTED`) before any derivation. The row is
+/// never rewritten here: a legacy row stays as it is until the password changes.
 pub async fn unlock_dek<E: UserEnv>(
     env: &E,
     password: &str,
@@ -181,8 +194,8 @@ pub async fn unlock_dek<E: UserEnv>(
         })
         .await?;
 
-    let salt = SaltString::from_b64(&dek_response.salt)?;
-    let kek = Kek::derive(password, &salt)?;
+    let salt = WrappedKeySalt::parse(&dek_response.salt)?;
+    let kek = Kek::derive_for(password, &salt)?;
     let encrypted_data: EncryptedData = dek_response.encrypted_key.try_into()?;
     let dek = Dek::decrypt_dek(&kek, &encrypted_data)?;
     info!(key_type = %key_type, "DEK unlocked");
@@ -385,16 +398,12 @@ pub async fn unlock_with_recovery_key<E: UserEnv>(
 /// ([`validate_new_encryption_password`]); nothing is stored otherwise.
 pub async fn change_password<E: UserEnv>(env: &E, dek: &Dek, new_password: &str) -> AppResult<()> {
     validate_new_password(new_password)?;
-    let salt = SaltString::generate(&mut OsRng);
-    let kek = Kek::derive(new_password, &salt)?;
-    let encrypted = dek.encrypt_dek(&kek)?;
-
     env.encrypted_dek_api()
-        .store(StoreEncryptedDekRequest {
-            key_type: DekKeyType::Password,
-            encrypted_key: encrypted.into(),
-            salt: salt.to_string(),
-        })
+        .store(password_wrapped_request(
+            dek,
+            new_password,
+            DekKeyType::Password,
+        )?)
         .await?;
 
     info!("Password changed — DEK re-encrypted with new KEK");
@@ -747,6 +756,165 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// The legacy golden row's nonce and ciphertext in wire form (see
+    /// `legacy_wrapped_dek_bare_salt_golden_unlocks`).
+    #[cfg(not(feature = "e2e"))]
+    fn golden_wrapped_row() -> api_types::common::Base64EncryptedData {
+        api_types::common::Base64EncryptedData {
+            nonce: "UFFSU1RVVldYWVpb".to_string(),
+            ciphertext: "TJVc4V0S32/xUdM0MX10eRKQufo7BBowhFK35Qhntz5vPUJfNiQunaPB3zXMiyvl"
+                .to_string(),
+            algorithm: api_types::common::EncryptionAlgorithm::Aes256Gcm,
+        }
+    }
+
+    /// Env whose server holds one password-wrapped row with `salt`.
+    fn env_with_password_row(
+        row: api_types::common::Base64EncryptedData,
+        salt: &str,
+    ) -> MockUserEnv {
+        let dek_api = MockEncryptedDekApi::new(false);
+        dek_api
+            .storage
+            .lock()
+            .unwrap()
+            .insert(DekKeyType::Password.to_string(), (row, salt.to_string()));
+        MockUserEnv::new(MockUserApi::new(), dek_api)
+    }
+
+    /// The stored `salt` of the `key_type` row.
+    fn stored_salt(env: &MockUserEnv, key_type: DekKeyType) -> String {
+        env.dek_api
+            .storage
+            .lock()
+            .unwrap()
+            .get(&key_type.to_string())
+            .map(|(_, salt)| salt.clone())
+            .expect("row stored")
+    }
+
+    /// Golden, PHC form: the same wrapped key as the legacy golden row, with
+    /// its salt written as `$argon2id$v=19$m=19456,t=2,p=1$<same salt text>`,
+    /// unlocks to the same DEK. The derivation input and settings are
+    /// unchanged; only how they are recorded differs.
+    #[cfg(not(feature = "e2e"))]
+    #[tokio::test]
+    async fn phc_wrapped_dek_golden_unlocks() {
+        use crate::test_fixtures::legacy::{DEK, WRAP_PASSWORD, WRAP_SALT};
+
+        let phc = format!("$argon2id$v=19$m=19456,t=2,p=1${WRAP_SALT}");
+        let env = env_with_password_row(golden_wrapped_row(), &phc);
+
+        let dek = unlock_dek(&env, WRAP_PASSWORD, DekKeyType::Password)
+            .await
+            .expect("phc row unlocks");
+        assert_eq!(*dek.key, DEK);
+        assert!(
+            unlock_dek(&env, "wrong password", DekKeyType::Password)
+                .await
+                .is_err()
+        );
+    }
+
+    /// Unlocking a legacy row never rewrites it: no store call, and the salt
+    /// stays the bare value.
+    #[cfg(not(feature = "e2e"))]
+    #[tokio::test]
+    async fn unlocking_a_legacy_row_does_not_rewrap_it() {
+        use crate::test_fixtures::legacy::{WRAP_PASSWORD, WRAP_SALT};
+
+        let env = env_with_password_row(golden_wrapped_row(), WRAP_SALT);
+        unlock_dek(&env, WRAP_PASSWORD, DekKeyType::Password)
+            .await
+            .expect("legacy row unlocks");
+
+        assert_eq!(
+            env.dek_api
+                .store_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(stored_salt(&env, DekKeyType::Password), WRAP_SALT);
+    }
+
+    /// A salt this version cannot parse (here: a different Argon2 version)
+    /// fails with the "update the app" message, not a wrong-password error.
+    #[tokio::test]
+    async fn unknown_salt_form_asks_to_update_the_app() {
+        use crate::domain::kdf_settings::is_unsupported_key_settings;
+
+        let row = api_types::common::Base64EncryptedData {
+            nonce: "UFFSU1RVVldYWVpb".to_string(),
+            ciphertext: "AAAA".to_string(),
+            algorithm: api_types::common::EncryptionAlgorithm::Aes256Gcm,
+        };
+        let env =
+            env_with_password_row(row, "$argon2id$v=20$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA");
+
+        let err = unlock_dek(&env, "any password", DekKeyType::Password)
+            .await
+            .expect_err("refused");
+        assert!(is_unsupported_key_settings(&err), "{err:?}");
+        assert!(err.to_string().contains("Update the app"), "{err}");
+    }
+
+    /// Setting up encryption, changing the password and `update_dek` all store
+    /// the salt in the PHC form with V1 settings, and the stored row unlocks
+    /// with the password. The recovery row keeps its fixed marker.
+    #[tokio::test]
+    async fn new_wraps_are_stored_in_phc_form_and_unlock() {
+        const PHC_V1_PREFIX: &str = "$argon2id$v=19$m=19456,t=2,p=1$";
+        let env = MockUserEnv::new(MockUserApi::new(), MockEncryptedDekApi::new(false));
+
+        // Setup.
+        let dek = setup_encryption(&env, "Correct-Horse-9-Battery")
+            .await
+            .expect("setup succeeds");
+        let salt = stored_salt(&env, DekKeyType::Password);
+        assert!(salt.starts_with(PHC_V1_PREFIX), "{salt}");
+        let unlocked = unlock_dek(&env, "Correct-Horse-9-Battery", DekKeyType::Password)
+            .await
+            .expect("unlocks");
+        assert_eq!(*unlocked.key, *dek.key);
+
+        // Password change: a new salt, still PHC, and only the new password works.
+        change_password(&env, &dek, "Another-Strong-7-Phrase")
+            .await
+            .expect("change succeeds");
+        let changed = stored_salt(&env, DekKeyType::Password);
+        assert!(changed.starts_with(PHC_V1_PREFIX), "{changed}");
+        assert_ne!(changed, salt);
+        let unlocked = unlock_dek(&env, "Another-Strong-7-Phrase", DekKeyType::Password)
+            .await
+            .expect("unlocks with the new password");
+        assert_eq!(*unlocked.key, *dek.key);
+
+        // update_dek writes the same form.
+        update_dek(
+            &env,
+            dek.clone(),
+            "Third-Strong-5-Phrase",
+            DekKeyType::Password,
+        )
+        .await
+        .expect("update succeeds");
+        assert!(stored_salt(&env, DekKeyType::Password).starts_with(PHC_V1_PREFIX));
+
+        // Recovery rows are untouched by the new form.
+        let secret = new_recovery_secret().expect("secret");
+        store_recovery_key(&env, &dek, &secret, RecoveryKeyStoreMode::Replace)
+            .await
+            .expect("recovery stored");
+        assert_eq!(
+            stored_salt(&env, DekKeyType::Recovery),
+            RECOVERY_SALT_SENTINEL
+        );
+        let recovered = unlock_with_recovery_key(&env, &secret.to_display_string())
+            .await
+            .expect("recovery unlocks");
+        assert_eq!(*recovered.key, *dek.key);
     }
 
     #[tokio::test]

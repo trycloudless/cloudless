@@ -5,7 +5,6 @@ use api_types::{
     backup_config::ListBackupConfigWithRemoteStorageRequest,
     encrypted_dek::{DekKeyType, GetEncryptedDekRequest},
 };
-use argon2::password_hash::SaltString;
 use cloudless_core::{
     adapters::sqlite_local_index::SqliteLocalIndex,
     app_env::AppEnv,
@@ -17,7 +16,7 @@ use cloudless_core::{
         },
         user::application::login,
     },
-    domain::{dek::Dek, derived_keys::DerivedKeys, kek::Kek},
+    domain::{dek::Dek, derived_keys::DerivedKeys, kdf_settings::WrappedKeySalt, kek::Kek},
     model::base::EncryptedData,
     ports::api::{
         backup_config_api_port::BackupConfigApiPort, encrypted_dek_api_port::EncryptedDekApiPort,
@@ -48,9 +47,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .await?;
 
-    let salt =
-        SaltString::from_b64(&dek_response.salt).map_err(|e| format!("invalid salt: {e}"))?;
-    let kek = Kek::derive(util::PASSWORD, &salt)?;
+    // Accepts both the legacy bare salt and the PHC form with settings.
+    let salt = WrappedKeySalt::parse(&dek_response.salt)?;
+    let kek = Kek::derive_for(util::PASSWORD, &salt)?;
     let encrypted_data: EncryptedData = dek_response.encrypted_key.try_into()?;
     let dek = Dek::decrypt_dek(&kek, &encrypted_data)?;
     let derived_keys = DerivedKeys::derive(&dek)?;

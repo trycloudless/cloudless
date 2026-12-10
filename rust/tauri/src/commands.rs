@@ -3079,14 +3079,22 @@ pub async fn change_encryption_password(
     state: State<'_, AppState>,
     request: ChangeEncryptionPasswordRequest,
 ) -> TauriResult<()> {
-    // Verify current password by attempting to unlock
+    // Verify current password by attempting to unlock. A stored key this
+    // version cannot read keeps its "update the app" message; every other
+    // failure is reported as a wrong password.
     let dek = cloudless_core::applications::user::application::unlock_dek(
         &*state.env,
         &request.current_password,
         DekKeyType::Password,
     )
     .await
-    .map_err(|_| TauriError::user_facing("Current password is incorrect."))?;
+    .map_err(|e| {
+        if cloudless_core::domain::kdf_settings::is_unsupported_key_settings(&e) {
+            TauriError::from(e)
+        } else {
+            TauriError::user_facing("Current password is incorrect.")
+        }
+    })?;
 
     // Re-encrypt DEK with new password
     cloudless_core::applications::user::application::change_password(
