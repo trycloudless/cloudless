@@ -8,8 +8,10 @@
 //!
 //! On resume, before picking a new "Keep both" name, these helpers look at the
 //! original name and the existing `name (n).ext` copies and report one whose
-//! content is proven to be the version being restored: same size and every chunk's
-//! SHA-256 equal to the manifest hash, read in restore order. Anything less (other
+//! content is proven to be the version being restored: same size and every chunk
+//! matching its manifest chunk id, read in restore order. A chunk id is either the
+//! plain SHA-256 (legacy chunks) or the keyed HMAC (v2 chunks); see
+//! [`ChunkCodec::plaintext_matches_id`]. Anything less (other
 //! size, other bytes, a symlink, a read error) is not proof, and the caller falls
 //! back to the normal "Keep both" behaviour. Nothing here writes, renames or
 //! deletes a file.
@@ -17,12 +19,12 @@
 use std::path::{Path, PathBuf};
 
 use api_types::restore_file_info::RestoreChunkInfo;
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::{info, warn};
 
 use crate::{
     applications::restore::restore_job::with_keep_both_suffix,
+    domain::chunk_codec::ChunkCodec,
     model::{base::AppResult, file::ObjectKey},
     ports::storage::StoragePort,
 };
@@ -34,11 +36,13 @@ const MAX_KEEP_BOTH_CANDIDATES: u32 = 10_000;
 
 /// Reads `reader` to the end and reports whether its bytes are exactly the chunks
 /// in `chunks` (in that order, which is the order restore writes them): each
-/// chunk's SHA-256 must equal its manifest hash and nothing may follow the last
-/// chunk. A short read means "no match", not an error.
+/// chunk must match its manifest chunk id under either id scheme (legacy SHA-256
+/// or v2 keyed HMAC, checked by `codec`) and nothing may follow the last chunk.
+/// A short read means "no match", not an error.
 pub(crate) async fn reader_matches_chunks<R: AsyncRead + Unpin>(
     reader: &mut R,
     chunks: &[RestoreChunkInfo],
+    codec: &ChunkCodec,
 ) -> AppResult<bool> {
     let mut buf = Vec::new();
     for chunk in chunks {
@@ -51,7 +55,7 @@ pub(crate) async fn reader_matches_chunks<R: AsyncRead + Unpin>(
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
             Err(e) => return Err(e.into()),
         }
-        if Sha256::digest(&buf).as_slice() != chunk.hash.as_slice() {
+        if !codec.plaintext_matches_id(&buf, &chunk.hash) {
             return Ok(false);
         }
     }
@@ -83,14 +87,19 @@ pub(crate) fn local_keep_both_candidate(dest: &Path, counter: u32) -> PathBuf {
 /// Whether the local file at `path` is a regular file (symlinks are not followed)
 /// holding exactly the version described by `chunks`. Read errors are logged and
 /// count as "not proven".
-async fn local_file_matches(path: &Path, chunks: &[RestoreChunkInfo], expected_size: i64) -> bool {
+async fn local_file_matches(
+    path: &Path,
+    chunks: &[RestoreChunkInfo],
+    codec: &ChunkCodec,
+    expected_size: i64,
+) -> bool {
     let check = async {
         let meta = tokio::fs::symlink_metadata(path).await?;
         if !meta.is_file() || i64::try_from(meta.len()).ok() != Some(expected_size) {
             return Ok(false);
         }
         let mut file = tokio::fs::File::open(path).await?;
-        reader_matches_chunks(&mut file, chunks).await
+        reader_matches_chunks(&mut file, chunks, codec).await
     };
     match check.await {
         Ok(matches) => matches,
@@ -107,6 +116,7 @@ async fn local_file_matches(path: &Path, chunks: &[RestoreChunkInfo], expected_s
 pub(crate) async fn find_restored_local_copy(
     desired: &Path,
     chunks: &[RestoreChunkInfo],
+    codec: &ChunkCodec,
     expected_size: i64,
 ) -> AppResult<Option<PathBuf>> {
     let candidates = std::iter::once(desired.to_path_buf())
@@ -115,7 +125,7 @@ pub(crate) async fn find_restored_local_copy(
         if !tokio::fs::try_exists(&candidate).await? {
             break;
         }
-        if local_file_matches(&candidate, chunks, expected_size).await {
+        if local_file_matches(&candidate, chunks, codec, expected_size).await {
             info!(path = %candidate.display(), "Resume: this version is already at the destination");
             return Ok(Some(candidate));
         }
@@ -131,6 +141,7 @@ pub(crate) async fn find_restored_remote_copy(
     storage: &dyn StoragePort,
     desired_key: &ObjectKey,
     chunks: &[RestoreChunkInfo],
+    codec: &ChunkCodec,
     expected_size: i64,
 ) -> AppResult<Option<ObjectKey>> {
     let candidates = std::iter::once(desired_key.clone())
@@ -147,7 +158,7 @@ pub(crate) async fn find_restored_remote_copy(
             }
         };
         if i64::try_from(data.len()).ok() == Some(expected_size)
-            && reader_matches_chunks(&mut data.as_slice(), chunks).await?
+            && reader_matches_chunks(&mut data.as_slice(), chunks, codec).await?
         {
             info!(key = %candidate.as_str(), "Resume: this version is already in the destination storage");
             return Ok(Some(candidate));
@@ -167,7 +178,13 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::model::app_error::AppError;
+    use crate::{model::app_error::AppError, test_fixtures::legacy};
+    use sha2::{Digest, Sha256};
+
+    /// Chunk codec for the fixed fixture DEK.
+    fn codec() -> ChunkCodec {
+        ChunkCodec::new(&legacy::dek()).expect("codec")
+    }
 
     /// Manifest entries for `data` split into chunks of `chunk_size` bytes, the
     /// way the backup chunker records them (plaintext SHA-256 per chunk).
@@ -194,7 +211,7 @@ mod tests {
         let data = b"hello world, this is a restored file".to_vec();
         let chunks = chunks_for(&data, 8);
         assert!(
-            reader_matches_chunks(&mut data.as_slice(), &chunks)
+            reader_matches_chunks(&mut data.as_slice(), &chunks, &codec())
                 .await
                 .expect("read")
         );
@@ -209,14 +226,14 @@ mod tests {
         let mut changed = data.clone();
         changed[20] ^= 0xff;
         assert!(
-            !reader_matches_chunks(&mut changed.as_slice(), &chunks)
+            !reader_matches_chunks(&mut changed.as_slice(), &chunks, &codec())
                 .await
                 .expect("read")
         );
 
         let short = &data[..data.len() - 1];
         assert!(
-            !reader_matches_chunks(&mut &short[..], &chunks)
+            !reader_matches_chunks(&mut &short[..], &chunks, &codec())
                 .await
                 .expect("read")
         );
@@ -224,10 +241,93 @@ mod tests {
         let mut long = data.clone();
         long.push(b'!');
         assert!(
-            !reader_matches_chunks(&mut long.as_slice(), &chunks)
+            !reader_matches_chunks(&mut long.as_slice(), &chunks, &codec())
                 .await
                 .expect("read")
         );
+    }
+
+    /// Manifest entries like [`chunks_for`], but with the v2 keyed chunk id
+    /// (HMAC under the fixture DEK) that v2 backups record in `chunks.hash`.
+    fn v2_chunks_for(data: &[u8], chunk_size: usize) -> Vec<RestoreChunkInfo> {
+        let codec = codec();
+        let mut chunks = chunks_for(data, chunk_size);
+        for (chunk, part) in chunks.iter_mut().zip(data.chunks(chunk_size)) {
+            chunk.hash = codec.v2_keys().chunk_id(part).to_vec();
+        }
+        chunks
+    }
+
+    /// A version backed up in the v2 format records keyed chunk ids, not plain
+    /// SHA-256. The already-restored check must still recognise the file.
+    #[tokio::test]
+    async fn reader_matches_v2_chunk_ids() {
+        let data = b"hello world, this is a restored file".to_vec();
+        let chunks = v2_chunks_for(&data, 8);
+        assert!(
+            reader_matches_chunks(&mut data.as_slice(), &chunks, &codec())
+                .await
+                .expect("read")
+        );
+        let mut changed = data.clone();
+        changed[3] ^= 0x01;
+        assert!(
+            !reader_matches_chunks(&mut changed.as_slice(), &chunks, &codec())
+                .await
+                .expect("read")
+        );
+    }
+
+    /// A file whose chunks were written partly by an older app (legacy SHA-256
+    /// ids) and partly by a newer one (keyed ids) still matches: each chunk is
+    /// checked against whichever id its row holds.
+    #[tokio::test]
+    async fn reader_matches_mixed_legacy_and_v2_chunk_ids() {
+        let data = b"hello world, this is a restored file".to_vec();
+        let mut chunks = chunks_for(&data, 8);
+        let v2 = v2_chunks_for(&data, 8);
+        chunks[1].hash = v2[1].hash.clone();
+        chunks[3].hash = v2[3].hash.clone();
+        assert!(
+            reader_matches_chunks(&mut data.as_slice(), &chunks, &codec())
+                .await
+                .expect("read")
+        );
+    }
+
+    /// Keyed ids from another account's DEK do not match: the HMAC check really
+    /// is keyed, so a file is only "already restored" under the right key.
+    #[tokio::test]
+    async fn reader_rejects_v2_ids_from_another_key() {
+        let data = b"hello world, this is a restored file".to_vec();
+        let other =
+            ChunkCodec::new(&crate::domain::dek::Dek::generate().expect("dek")).expect("codec");
+        let mut chunks = chunks_for(&data, 8);
+        for (chunk, part) in chunks.iter_mut().zip(data.chunks(8)) {
+            chunk.hash = other.v2_keys().chunk_id(part).to_vec();
+        }
+        assert!(
+            !reader_matches_chunks(&mut data.as_slice(), &chunks, &codec())
+                .await
+                .expect("read")
+        );
+    }
+
+    /// Configured storage: a copy of a v2-backed-up version is found too.
+    #[tokio::test]
+    async fn remote_copy_found_for_v2_chunk_ids() {
+        let data = vec![9u8; 64];
+        let storage = MemStorage::with(&[("restored/u/a.txt", data.clone())]);
+        let found = find_restored_remote_copy(
+            &storage,
+            &ObjectKey::new("restored/u/a.txt".to_string()),
+            &v2_chunks_for(&data, 16),
+            &codec(),
+            64,
+        )
+        .await
+        .expect("scan");
+        assert_eq!(found, Some(ObjectKey::new("restored/u/a.txt".to_string())));
     }
 
     /// Keep-both names put the counter before the extension, as the restore does.
@@ -252,7 +352,7 @@ mod tests {
         let dest = dir.path().join("photo.jpg");
         tokio::fs::write(&dest, &data).await.expect("write");
 
-        let found = find_restored_local_copy(&dest, &chunks_for(&data, 30), 100)
+        let found = find_restored_local_copy(&dest, &chunks_for(&data, 30), &codec(), 100)
             .await
             .expect("scan");
         assert_eq!(found, Some(dest));
@@ -271,7 +371,7 @@ mod tests {
         let copy = dir.path().join("photo (1).jpg");
         tokio::fs::write(&copy, &data).await.expect("write copy");
 
-        let found = find_restored_local_copy(&dest, &chunks_for(&data, 30), 100)
+        let found = find_restored_local_copy(&dest, &chunks_for(&data, 30), &codec(), 100)
             .await
             .expect("scan");
         assert_eq!(found, Some(copy));
@@ -291,7 +391,7 @@ mod tests {
             .await
             .expect("write");
 
-        let found = find_restored_local_copy(&dest, &chunks_for(&data, 30), 100)
+        let found = find_restored_local_copy(&dest, &chunks_for(&data, 30), &codec(), 100)
             .await
             .expect("scan");
         assert_eq!(found, None);
@@ -302,10 +402,14 @@ mod tests {
     async fn local_no_copy_when_destination_empty() {
         let dir = TempDir::new().expect("tempdir");
         let data = vec![7u8; 10];
-        let found =
-            find_restored_local_copy(&dir.path().join("photo.jpg"), &chunks_for(&data, 4), 10)
-                .await
-                .expect("scan");
+        let found = find_restored_local_copy(
+            &dir.path().join("photo.jpg"),
+            &chunks_for(&data, 4),
+            &codec(),
+            10,
+        )
+        .await
+        .expect("scan");
         assert_eq!(found, None);
     }
 
@@ -321,7 +425,7 @@ mod tests {
         let dest = dir.path().join("photo.jpg");
         tokio::fs::symlink(&target, &dest).await.expect("symlink");
 
-        let found = find_restored_local_copy(&dest, &chunks_for(&data, 30), 100)
+        let found = find_restored_local_copy(&dest, &chunks_for(&data, 30), &codec(), 100)
             .await
             .expect("scan");
         assert_eq!(found, None);
@@ -393,6 +497,7 @@ mod tests {
             &storage,
             &ObjectKey::new("restored/u/a.txt".to_string()),
             &chunks_for(&data, 16),
+            &codec(),
             64,
         )
         .await
@@ -412,6 +517,7 @@ mod tests {
             &storage,
             &ObjectKey::new("restored/u/a.txt".to_string()),
             &chunks_for(&data, 16),
+            &codec(),
             64,
         )
         .await

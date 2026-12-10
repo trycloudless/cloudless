@@ -38,6 +38,18 @@ pub(crate) const CHUNK_OBJECT_HEX: &str = "cead53d0459387bd62c783c210fa6bd010287
 pub(crate) const CHUNK_SHA256_HEX: &str =
     "72df293b5ab50db1009377a9482cd63f97324c5ccf3503610b3f73cd62b8812a";
 
+/// A legacy chunk nonce chosen so that the legacy object below starts with the
+/// v2 magic `CLv2`. It was found by search over nonces of the form
+/// `"FMT1" || counter`; nothing about it is special apart from that prefix.
+pub(crate) const MAGIC_PREFIXED_CHUNK_NONCE: [u8; 12] = [
+    0x46, 0x4d, 0x54, 0x31, 0x00, 0x00, 0x00, 0x02, 0xc0, 0x9e, 0x75, 0x14,
+];
+
+/// The legacy object for [`CHUNK_COMPRESSED_HEX`] under [`DEK`] with
+/// [`MAGIC_PREFIXED_CHUNK_NONCE`] (AES-256-GCM, no AAD). Its first four bytes are
+/// `434c7632` ("CLv2"), so readers must not treat the magic alone as proof of v2.
+pub(crate) const MAGIC_PREFIXED_CHUNK_OBJECT_HEX: &str = "434c763216a74aa035f7e965e59af200bd95e79d1bc0c3a2db5c9675bb20c6fc55964b6e68b28e76557f3a16d6b5c97bc0be2ca60059f85aea8d9a3dd7c5eff565c82a44026739dd2f017e359073db4b7897e4c520a18f5430592971470bdbba9c87f299931eaafbf5";
+
 /// Fixed user id used to build object names.
 pub(crate) const USER_ID: Uuid = Uuid::from_u128(0x0190a1b2_c3d4_7e5f_8a9b_0c1d2e3f4a5b);
 

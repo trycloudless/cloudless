@@ -33,7 +33,10 @@ use crate::{
             storage_factory::{StorageLayout, create_storage_port},
         },
     },
-    domain::{dek::Dek, derived_keys::DerivedKeys, metadata_crypto::encrypt_file_path},
+    domain::{
+        chunk_codec::ChunkCodec, dek::Dek, derived_keys::DerivedKeys,
+        metadata_crypto::encrypt_file_path,
+    },
     model::app_error::AppError,
     model::base::{AppResult, EncryptedData},
     model::file::ObjectKey,
@@ -954,8 +957,9 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
                 destination,
                 &OverwriteBehavior::Overwrite,
             );
+            let codec = ChunkCodec::new(dek)?;
             if let Some(existing) =
-                find_restored_local_copy(&desired, &chunks, selection.size).await?
+                find_restored_local_copy(&desired, &chunks, &codec, selection.size).await?
             {
                 record_file_done(
                     env,
@@ -1241,15 +1245,21 @@ async fn restore_file_to_configured_storage(
     cancel: &CancellationToken,
 ) -> AppResult<RemoteRestoreOutcome> {
     let desired_key = remote_restore_key(user_id, &selection.file_path, source_directory)?;
+    let codec = ChunkCodec::new(dek)?;
 
     // "Keep both" resume: a copy the interrupted run already wrote (proven by size
     // and chunk hashes) is reported as skipped rather than written again under a
     // new `name (n).ext` key. See `already_restored`.
     if resuming
         && matches!(overwrite_behavior, OverwriteBehavior::KeepBoth)
-        && let Some(existing) =
-            find_restored_remote_copy(destination_storage, &desired_key, chunks, selection.size)
-                .await?
+        && let Some(existing) = find_restored_remote_copy(
+            destination_storage,
+            &desired_key,
+            chunks,
+            &codec,
+            selection.size,
+        )
+        .await?
     {
         return Ok(RemoteRestoreOutcome::Skipped {
             destination_key: existing,
@@ -1265,7 +1275,6 @@ async fn restore_file_to_configured_storage(
         });
     };
 
-    let encryptor = AesGcmEncryptor::new(dek)?;
     let compressor = ZstdCompressor::new(4);
     let file_size = selection.size as u64;
     let mut file_data = Vec::new();
@@ -1278,7 +1287,7 @@ async fn restore_file_to_configured_storage(
         let restored = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(RemoteRestoreOutcome::Cancelled),
-            restored = restore_single_chunk(source_storage, &encryptor, &compressor, chunk_info) => restored,
+            restored = restore_single_chunk(source_storage, &codec, &compressor, chunk_info) => restored,
         };
         let (decompressed_data, chunk_meta) = restored?;
         bytes_restored += chunk_meta.size as u64;
