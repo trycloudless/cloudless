@@ -1,3 +1,4 @@
+pub mod chunk_format_v2;
 pub mod dek;
 pub mod derived_keys;
 pub mod kek;
