@@ -1,21 +1,23 @@
 //! Per-chunk locks shared by every backup job in this process.
 //!
-//! Chunks are deduplicated per storage, under a key derived from the plaintext
-//! hash, and every upload is encrypted with a fresh random nonce. Two jobs that
-//! upload the same chunk to the same storage at once (two configs on one Drive,
-//! or a manual "Back up now" during a scheduled run) could both find the chunk
-//! missing, both upload, and both register it. Storage then keeps whichever
-//! upload finished last, while the database keeps the nonce of whichever
-//! registration came first. If those are different uploads, the chunk can never
-//! be decrypted, even though both backups reported success.
+//! Chunks are deduplicated per storage, under a name derived from the keyed
+//! chunk id. Two jobs that upload the same chunk to the same storage at once
+//! (two configs on one Drive, or a manual "Back up now" during a scheduled run)
+//! could both find the chunk missing, both upload, and both register it.
+//!
+//! Chunks written as v2 objects carry their nonce in the object header, so
+//! whichever upload storage keeps is readable through the single DB row. Legacy
+//! chunks kept the nonce only in the DB row, where the row and the stored object
+//! had to come from the same upload.
 //!
 //! Holding a lock per `(storage, chunk key)` from the existence check until the
 //! chunk is registered makes the second job wait. It then finds the chunk in
-//! storage and in the database and deduplicates it.
+//! storage and in the database and deduplicates it instead of uploading it again.
 //!
 //! This only covers jobs inside one app process. Two *devices* of the same user
 //! backing up the same chunk to the same storage at the same moment are not
-//! covered (see `known_issues.md`).
+//! serialised by it; for v2 chunks that costs one duplicate upload (see
+//! `known_issues.md`).
 
 use std::{
     collections::HashMap,

@@ -1,13 +1,15 @@
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 use api_types::{
     chunk::{
-        ChunkEncryptionMeta, ChunkObjectStoreMeta, ChunkStatus, ChunkStatusWithTime,
-        ChunkStorageMeta, CreateChunkRequest, CreateChunkResponse, UpdateChunkStorageMetaRequest,
+        ChunkObjectStoreMeta, ChunkStatus, ChunkStatusWithTime, ChunkStorageMeta,
+        CreateChunkRequest, CreateChunkResponse, UpdateChunkStorageMetaRequest,
     },
+    error::ApiError,
     remote_file_version::{
         CreateFileVersionRequest, FileVersionStatus, UpdateFileVersionStatusRequest,
     },
+    restore_file_info::GetFileVersionChunksRequest,
 };
 use chrono::Utc;
 use tokio::sync::mpsc;
@@ -15,10 +17,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::{
-    adapters::{
-        aes_gcm_encryptor::AesGcmEncryptor, fixed_size_chunker::FixedSizeChunker,
-        zstd_compressor::ZstdCompressor,
-    },
+    adapters::{fixed_size_chunker::FixedSizeChunker, zstd_compressor::ZstdCompressor},
     applications::backup::{
         chunk_lock::chunk_locks,
         env::BackupEnv,
@@ -27,14 +26,21 @@ use crate::{
             adopted_version_idempotency_key, classify_version_conflict, reported_latest_version,
         },
     },
-    domain::dek::Dek,
+    domain::{
+        chunk_codec::ChunkCodec,
+        chunk_format_v2::{CHUNK_ID_LEN, ChunkIdScheme, ChunkKeysV2, seal_chunk_v2},
+        dek::Dek,
+    },
     model::app_error::AppError,
     model::backup_candidate::ClientBackupCandidate,
-    model::base::{AppResult, BackupFileEvent, ChunkMeta},
+    model::base::{AppResult, BackupFileEvent, Chunk, ChunkMeta},
     model::file::ObjectKey,
     ports::{
-        AsyncChunker, Compressor, Encryptor, api::ApiResult, api::chunk_api_port::ChunkApiPort,
-        api::remote_file_version_api_port::RemoteFileVersionApiPort, storage::StoragePort,
+        AsyncChunker, Compressor,
+        api::chunk_api_port::ChunkApiPort,
+        api::remote_file_version_api_port::RemoteFileVersionApiPort,
+        api::{ApiClientError, ApiResult},
+        storage::StoragePort,
     },
 };
 
@@ -61,22 +67,31 @@ fn file_version_idempotency_key(
 
 /// Deterministically derives the idempotency key for a chunk registration request.
 /// See `file_version_idempotency_key` for why this must be deterministic, not random.
-fn chunk_idempotency_key(remote_file_version_id: Uuid, chunk_index: i32, hash: &[u8; 32]) -> Uuid {
+///
+/// `chunk_id` is the id the chunk is registered under: the keyed v2 id for chunks
+/// this app writes, the plaintext SHA-256 for legacy chunks.
+fn chunk_idempotency_key(
+    remote_file_version_id: Uuid,
+    chunk_index: i32,
+    chunk_id: &[u8; CHUNK_ID_LEN],
+) -> Uuid {
     let name = format!(
         "chunk:{}:{}:{}",
         remote_file_version_id,
         chunk_index,
-        hex::encode(hash)
+        hex::encode(chunk_id)
     );
     Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes())
 }
 
-/// The storage object name of a chunk: `{user_id}/{hex(hash)}`.
+/// The storage object name of a chunk: `{user_id}/{hex(chunk_id)}`.
 ///
-/// Flat on purpose (one level under the user id): OneDrive lists objects as
-/// `{user_id}/{name}`, and GC deletes by this exact key from `storage_meta.key`.
-fn chunk_object_key(user_id: Uuid, hash: &[u8; 32]) -> ObjectKey {
-    ObjectKey::new(format!("{}/{}", user_id, hex::encode(hash)))
+/// `chunk_id` is the keyed v2 id for chunks this app writes (legacy chunks were
+/// named by the plaintext SHA-256). Flat on purpose (one level under the user
+/// id): OneDrive lists objects as `{user_id}/{name}`, and GC deletes by this
+/// exact key from `storage_meta.key`.
+fn chunk_object_key(user_id: Uuid, chunk_id: &[u8; CHUNK_ID_LEN]) -> ObjectKey {
+    ObjectKey::new(format!("{}/{}", user_id, hex::encode(chunk_id)))
 }
 
 /// Creates a remote file version entry with `Uploading` status to track an in-progress backup.
@@ -227,120 +242,295 @@ async fn send_create_file_version<E: BackupEnv>(
     Ok((response.id, response.version))
 }
 
-/// Checks if a chunk with the same SHA-256 hash already exists in storage. If it does,
-/// the upload is skipped (deduplicated), saving bandwidth and storage costs. Otherwise,
-/// the chunk data is compressed with zstd, encrypted with AES-256-GCM, and uploaded.
+/// Uploads one chunk as a v2 object unless an object with its name already exists.
 ///
-/// Returns `(uploaded_size, deduplicated, encryption_meta)`:
-/// - `uploaded_size`: bytes written to storage (0 if deduplicated)
-/// - `deduplicated`: true if the chunk was already present in storage
-/// - `encryption_meta`: nonce + algorithm used to encrypt (None if deduplicated)
+/// The name is derived from the keyed chunk id, so an existing object is the same
+/// plaintext under the same DEK and the upload is skipped (deduplicated). Whether
+/// the existing object is actually readable is decided by the DB row, not by
+/// storage: see the stale-object handling in [`backup_file`].
+///
+/// Returns `(uploaded_size, deduplicated)`; `uploaded_size` is 0 when deduplicated.
 async fn upload_or_deduplicate_chunk(
     storage: &dyn StoragePort,
     compressor: &ZstdCompressor,
-    encryptor: &AesGcmEncryptor,
+    keys: &ChunkKeysV2,
+    chunk_id: &[u8; CHUNK_ID_LEN],
     key: &ObjectKey,
     data: &[u8],
-) -> AppResult<(u32, bool, Option<ChunkEncryptionMeta>)> {
+) -> AppResult<(u32, bool)> {
     if storage.exists(key).await? {
         debug!(key = %key.as_str(), "Chunk deduplicated (exists in storage)");
-        return Ok((0u32, true, None));
+        return Ok((0u32, true));
     }
-    let compressed_data = compressor.compress(data)?;
-    let encrypted_data = encryptor.encrypt(&compressed_data)?;
-    let size = encrypted_data.ciphertext.len() as u32;
-    storage.put(key, encrypted_data.ciphertext).await?;
+    let size = put_v2_object(storage, compressor, keys, chunk_id, key, data).await?;
     debug!(key = %key.as_str(), uploaded_size = size, original_size = data.len(), "Chunk uploaded");
-    Ok((
-        size,
-        false,
-        Some(ChunkEncryptionMeta {
-            nonce: encrypted_data.nonce,
-            algorithm: encrypted_data.algorithm,
-        }),
-    ))
+    Ok((size, false))
 }
 
-/// Re-encrypts and uploads a chunk that exists in storage but not in the DB.
+/// Compresses `data` with zstd, seals it as a complete v2 object and writes it in
+/// one put. Returns the object size.
 ///
-/// This handles the edge case where S3 has stale chunks from a previous DB lifetime
-/// (e.g. DB was reset but S3 was not cleaned). The chunk must be re-encrypted and
-/// re-uploaded so the nonce in the new DB row matches the ciphertext in storage.
-async fn reupload_chunk(
+/// A v2 object carries its own nonce in its header, so the object alone is
+/// enough to read it back: the DB row needs no encryption metadata, and a later
+/// write of the same chunk can never leave a row that points at the wrong nonce.
+async fn put_v2_object(
     storage: &dyn StoragePort,
     compressor: &ZstdCompressor,
-    encryptor: &AesGcmEncryptor,
+    keys: &ChunkKeysV2,
+    chunk_id: &[u8; CHUNK_ID_LEN],
     key: &ObjectKey,
     data: &[u8],
-) -> AppResult<Option<ChunkEncryptionMeta>> {
-    let compressed_data = compressor.compress(data)?;
-    let encrypted_data = encryptor.encrypt(&compressed_data)?;
-    storage.put(key, encrypted_data.ciphertext).await?;
-    Ok(Some(ChunkEncryptionMeta {
-        nonce: encrypted_data.nonce,
-        algorithm: encrypted_data.algorithm,
-    }))
+) -> AppResult<u32> {
+    let compressed = compressor.compress(data)?;
+    let object = seal_chunk_v2(keys, ChunkIdScheme::HmacSha256, chunk_id, &compressed)?;
+    let size = object.len() as u32;
+    storage.put(key, object).await?;
+    Ok(size)
 }
 
-/// Registers a processed chunk in the API server and returns the server response plus chunk metadata.
+/// The storage metadata registered for a v2 chunk: its object name and id, and
+/// no encryption metadata (the object's header holds the nonce).
+fn v2_storage_meta(storage_key: &ObjectKey, chunk_id: &[u8; CHUNK_ID_LEN]) -> ChunkStorageMeta {
+    ChunkStorageMeta::ObjectStore(ChunkObjectStoreMeta {
+        key: storage_key.as_str().to_string(),
+        hash: hex::encode(chunk_id),
+        encryption: None,
+    })
+}
+
+/// Registers a processed chunk in the API server under its keyed chunk id.
 ///
-/// After a chunk has been uploaded (or deduplicated), this function creates the chunk
-/// record on the server with its storage location (S3 key), hash, size, and status.
-/// Returns both the server response (which includes `existed_in_db`) and the `ChunkMeta`
-/// for progress tracking.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "existing signature; changing it is out of scope for a lint-only fix"
-)]
+/// After a chunk has been uploaded (or deduplicated), this creates the chunk row
+/// (keyed by `(chunk_id, user, storage)`) and claims slot `chunk_index` of the
+/// file version for it. Returns the raw API result so the caller can tell a
+/// conflict on that slot apart from other failures (see [`adopt_registered_slot`]).
 async fn register_chunk<E: BackupEnv>(
     env: &E,
-    chunk: &crate::model::base::Chunk,
+    chunk_id: &[u8; CHUNK_ID_LEN],
+    size: usize,
     storage_key: &ObjectKey,
     storage_id: Uuid,
     file_version_id: Uuid,
     chunk_index: i32,
-    uploaded_size: u32,
-    deduplicated: bool,
-    encryption: Option<ChunkEncryptionMeta>,
-) -> AppResult<(CreateChunkResponse, ChunkMeta)> {
-    let original_size = chunk.data.len() as u32;
-
+) -> ApiResult<CreateChunkResponse> {
     let create_chunk_request = CreateChunkRequest {
-        hash: chunk.hash.to_vec(),
-        size: chunk.data.len() as u64,
+        hash: chunk_id.to_vec(),
+        size: size as u64,
         storage_id,
         remote_file_version_id: file_version_id,
         chunk_index,
-        storage_meta: ChunkStorageMeta::ObjectStore(ChunkObjectStoreMeta {
-            key: storage_key.as_str().to_string(),
-            hash: chunk.hash_string(),
-            encryption,
-        }),
+        storage_meta: v2_storage_meta(storage_key, chunk_id),
         status_history: vec![ChunkStatusWithTime {
             timestamp: Utc::now(),
             status: ChunkStatus::Verified,
         }],
-        idempotency_key: chunk_idempotency_key(file_version_id, chunk_index, &chunk.hash),
+        idempotency_key: chunk_idempotency_key(file_version_id, chunk_index, chunk_id),
     };
     let response = env.chunk_api().create(create_chunk_request).await?;
-
     debug!(
         chunk_index,
         storage_key = %storage_key.as_str(),
-        deduplicated,
         existed_in_db = response.existed_in_db,
         "Chunk registered"
     );
+    Ok(response)
+}
 
-    let meta = ChunkMeta {
+/// Chunk ids already registered for one file version, by chunk index.
+///
+/// Read from the server at most once per file, the first time a chunk
+/// registration is refused with a conflict.
+type RegisteredSlots = HashMap<i32, Vec<u8>>;
+
+/// Decides whether a chunk index already registered for this file version holds
+/// exactly `chunk.data`, reading the version's chunks from the server once.
+///
+/// This is the resume path: a retried file version replays the same version id
+/// (its idempotency key is deterministic), and an earlier attempt may have
+/// registered some of its chunks already, possibly under a different chunk id
+/// for the same bytes (a legacy SHA-256 id written by an older app). The server
+/// refuses a different chunk id in a claimed slot, so the slot is kept as it is
+/// when its id matches this plaintext under either scheme. Returns the id held in
+/// the slot when it matches, `None` otherwise (including an empty slot).
+async fn adopt_registered_slot<E: BackupEnv>(
+    env: &E,
+    codec: &ChunkCodec,
+    slots: &mut Option<RegisteredSlots>,
+    file_version_id: Uuid,
+    chunk_index: i32,
+    data: &[u8],
+) -> AppResult<Option<[u8; CHUNK_ID_LEN]>> {
+    if slots.is_none() {
+        let response = env
+            .chunk_api()
+            .get_chunks_for_version(GetFileVersionChunksRequest {
+                version_id: file_version_id,
+            })
+            .await?;
+        *slots = Some(
+            response
+                .chunks
+                .into_iter()
+                .map(|c| (c.chunk_index, c.hash))
+                .collect(),
+        );
+    }
+    let registered = slots.as_ref().and_then(|s| s.get(&chunk_index));
+    Ok(registered
+        .filter(|id| codec.plaintext_matches_id(data, id))
+        .and_then(|id| <[u8; CHUNK_ID_LEN]>::try_from(id.as_slice()).ok()))
+}
+
+/// True when `error` is a 409 from the server (any conflict code).
+fn is_conflict(error: &ApiClientError) -> bool {
+    matches!(error, ApiClientError::Api(ApiError::Conflict { .. }))
+}
+
+/// Uploads (or deduplicates) and registers one chunk of a file version.
+///
+/// Every name for the chunk comes from one keyed id,
+/// `chunk_id = HMAC(chunk-id key, plaintext)`: the object name, `chunks.hash`,
+/// `storage_meta.hash`, the idempotency key and the in-process chunk lock. The
+/// object is sealed as v2 and registered with no encryption metadata.
+///
+/// When the server refuses the registration with a conflict, the version's
+/// registered chunks are checked (see [`adopt_registered_slot`]): a slot that
+/// already holds this plaintext is kept and the chunk counts as deduplicated;
+/// anything else fails the chunk with the server's error.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one call site; the arguments are the per-file context of the upload loop"
+)]
+async fn backup_chunk<E: BackupEnv>(
+    env: &E,
+    storage: &dyn StoragePort,
+    compressor: &ZstdCompressor,
+    codec: &ChunkCodec,
+    slots: &mut Option<RegisteredSlots>,
+    chunk: &Chunk,
+    user_id: Uuid,
+    storage_id: Uuid,
+    file_version_id: Uuid,
+    chunk_index: i32,
+) -> AppResult<ChunkMeta> {
+    let keys = codec.v2_keys();
+    let chunk_id = keys.chunk_id(&chunk.data);
+    let object_key = chunk_object_key(user_id, &chunk_id);
+    let original_size = chunk.data.len() as u32;
+
+    // A slot known (from an earlier conflict in this file) to hold this plaintext
+    // already: nothing to upload or register.
+    if let Some(registered) = slots.as_ref().and_then(|s| s.get(&chunk_index))
+        && let Ok(registered) = <[u8; CHUNK_ID_LEN]>::try_from(registered.as_slice())
+        && codec.plaintext_matches_id(&chunk.data, &registered)
+    {
+        debug!(chunk_index, "Chunk slot already registered with this data");
+        return Ok(ChunkMeta {
+            index: chunk.index,
+            hash: registered,
+            size: original_size,
+            uploaded_size: 0,
+            deduplicated: true,
+        });
+    }
+
+    // Another job in this app may be uploading the same chunk to the same storage
+    // right now. Hold the chunk's lock from the existence check until it is
+    // registered, so the same object is not uploaded twice (see `chunk_lock`).
+    let _chunk_guard = chunk_locks().lock(storage_id, object_key.as_str()).await;
+
+    let (mut uploaded_size, deduplicated) = upload_or_deduplicate_chunk(
+        storage,
+        compressor,
+        keys,
+        &chunk_id,
+        &object_key,
+        &chunk.data,
+    )
+    .await?;
+
+    let response = match register_chunk(
+        env,
+        &chunk_id,
+        chunk.data.len(),
+        &object_key,
+        storage_id,
+        file_version_id,
+        chunk_index,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) if is_conflict(&error) => {
+            match adopt_registered_slot(
+                env,
+                codec,
+                slots,
+                file_version_id,
+                chunk_index,
+                &chunk.data,
+            )
+            .await?
+            {
+                Some(registered) => {
+                    warn!(
+                        chunk_index,
+                        version_id = %file_version_id,
+                        "Chunk slot was registered by an earlier attempt with the same data; keeping it"
+                    );
+                    return Ok(ChunkMeta {
+                        index: chunk.index,
+                        hash: registered,
+                        size: original_size,
+                        uploaded_size,
+                        deduplicated: true,
+                    });
+                }
+                None => return Err(error.into()),
+            }
+        }
+        Err(error) => return Err(error.into()),
+    };
+
+    let mut meta = ChunkMeta {
         index: chunk.index,
-        hash: chunk.hash,
+        hash: chunk_id,
         size: original_size,
         uploaded_size,
         deduplicated,
     };
 
-    Ok((response, meta))
+    // The object existed in storage but the DB had no row for it (e.g. storage
+    // kept objects from an earlier DB lifetime). Storage is untrusted, so the
+    // object is replaced: write the whole v2 object first, then patch the row.
+    // The fresh row already says the same thing; the patch makes the order
+    // explicit and clears any metadata a stale row could carry.
+    if deduplicated && !response.existed_in_db {
+        warn!(
+            chunk_index,
+            key = %object_key.as_str(),
+            "Chunk object exists in storage but not in the DB. Re-uploading."
+        );
+        uploaded_size = put_v2_object(
+            storage,
+            compressor,
+            keys,
+            &chunk_id,
+            &object_key,
+            &chunk.data,
+        )
+        .await?;
+        env.chunk_api()
+            .update_storage_meta(UpdateChunkStorageMetaRequest {
+                chunk_id: response.id,
+                storage_meta: v2_storage_meta(&object_key, &chunk_id),
+            })
+            .await?;
+        meta.deduplicated = false;
+        meta.uploaded_size = uploaded_size;
+    }
+
+    Ok(meta)
 }
 
 /// Backs up a single file by chunking, compressing, encrypting, and uploading it to remote storage.
@@ -349,12 +539,13 @@ async fn register_chunk<E: BackupEnv>(
 ///
 /// 1. Creates a new `RemoteFileVersion` entry with status `Uploading` to track this upload.
 /// 2. Splits the file into fixed-size chunks (4 MiB each) using `FixedSizeChunker`.
-/// 3. For each chunk, checks if the chunk already exists in remote storage (content-addressable
-///    deduplication via SHA-256 hash). If the chunk exists, it is marked as deduplicated and
-///    the upload is skipped, saving bandwidth and storage costs.
-/// 4. For new chunks: compresses with zstd (level 4), encrypts with AES-256-GCM using the
-///    provided DEK, then uploads the ciphertext to remote storage.
-/// 5. Registers each chunk in the API server with its storage metadata and status.
+/// 3. For each chunk, computes its keyed chunk id (HMAC-SHA256 under a key derived from the
+///    DEK) and checks whether an object with that name already exists in remote storage. If
+///    it does, it is marked as deduplicated and the upload is skipped.
+/// 4. For new chunks: compresses with zstd (level 4), seals the result as a v2 object
+///    (header with the nonce, AES-256-GCM under the derived chunk key), and uploads it.
+/// 5. Registers each chunk in the API server under its chunk id, with no encryption metadata
+///    (see [`backup_chunk`]).
 /// 6. Streams `ChunkMeta` results back through an `mpsc` channel so the caller can track
 ///    progress in real time (bytes uploaded, deduplication stats, etc.).
 ///
@@ -423,79 +614,37 @@ where
         let mut chunk_rx = chunker.stream_chunks(path);
         let compressor = ZstdCompressor::new(4);
 
-        let encryptor = match AesGcmEncryptor::new(&dek) {
-            Ok(enc) => enc,
+        let codec = match ChunkCodec::new(&dek) {
+            Ok(codec) => codec,
             Err(e) => {
-                tracing::error!(error = %e, "Failed to create encryptor for backup");
+                tracing::error!(error = %e, "Failed to derive chunk keys for backup");
                 let _ = tx.send(Err(e)).await;
                 return;
             }
         };
 
+        let mut slots: Option<RegisteredSlots> = None;
         let mut chunk_index: i32 = 0;
         let mut chunk_error = false;
         while let Some(chunk_result) = chunk_rx.recv().await {
-            let result = async {
-                let chunk = chunk_result?;
-                let hash_key = chunk_object_key(user_id, &chunk.hash);
-
-                // Another job in this app may be uploading the same chunk to the same
-                // storage right now. Hold the chunk's lock from the existence check
-                // until it is registered, so the two never both upload it with
-                // different nonces (see `chunk_lock`).
-                let _chunk_guard = chunk_locks().lock(storage_id, hash_key.as_str()).await;
-
-                let (uploaded_size, deduplicated, encryption) = upload_or_deduplicate_chunk(
-                    &storage,
-                    &compressor,
-                    &encryptor,
-                    &hash_key,
-                    &chunk.data,
-                )
-                .await?;
-
-                let (response, mut meta) = register_chunk(
-                    &env,
-                    &chunk,
-                    &hash_key,
-                    storage_id,
-                    file_version_id,
-                    chunk_index,
-                    uploaded_size,
-                    deduplicated,
-                    encryption,
-                )
-                .await?;
-
-                // Edge case: S3 has a stale chunk (from a previous DB lifetime) but the DB
-                // didn't have it. The dedup path skipped encryption, but the DB row was freshly
-                // inserted with encryption: None. Re-encrypt, re-upload, and patch the DB row.
-                if deduplicated && !response.existed_in_db {
-                    tracing::warn!(
+            let result = match chunk_result {
+                Ok(chunk) => {
+                    backup_chunk(
+                        &env,
+                        &storage,
+                        &compressor,
+                        &codec,
+                        &mut slots,
+                        &chunk,
+                        user_id,
+                        storage_id,
+                        file_version_id,
                         chunk_index,
-                        hash = %hash_key.as_str(),
-                        "Stale S3 chunk detected (exists in S3 but not in DB). Re-uploading."
-                    );
-                    let fresh_encryption =
-                        reupload_chunk(&storage, &compressor, &encryptor, &hash_key, &chunk.data)
-                            .await?;
-                    let updated_meta = ChunkStorageMeta::ObjectStore(ChunkObjectStoreMeta {
-                        key: hash_key.as_str().to_string(),
-                        hash: chunk.hash_string(),
-                        encryption: fresh_encryption,
-                    });
-                    env.chunk_api()
-                        .update_storage_meta(UpdateChunkStorageMetaRequest {
-                            chunk_id: response.id,
-                            storage_meta: updated_meta,
-                        })
-                        .await?;
-                    meta.deduplicated = false;
+                    )
+                    .await
                 }
-
-                Ok(meta)
-            }
-            .await;
+                Err(e) => Err(e),
+            };
 
             if result.is_err() {
                 chunk_error = true;
@@ -557,7 +706,7 @@ mod tests {
         local_device::*,
         remote_file_version::*,
         remote_storage::*,
-        restore_file_info::{GetFileVersionChunksRequest, GetFileVersionChunksResponse},
+        restore_file_info::{GetFileVersionChunksResponse, RestoreChunkInfo},
         user::*,
     };
     use async_trait::async_trait;
@@ -579,35 +728,68 @@ mod tests {
     #[derive(Clone)]
     struct MockStorage {
         existing_keys: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        /// `put:{key}` per write; shared with a [`MockChunkApi`] to check order.
+        log: Arc<Mutex<Vec<String>>>,
+        /// When set, `exists` always answers false: models two writers that both
+        /// checked storage before either uploaded.
+        hide_existing: bool,
     }
     impl MockStorage {
         fn new() -> Self {
             Self {
                 existing_keys: Arc::new(Mutex::new(HashMap::new())),
+                log: Arc::new(Mutex::new(vec![])),
+                hide_existing: false,
             }
         }
         fn with_existing_key(key: &str) -> Self {
-            let mut map = HashMap::new();
-            map.insert(key.to_string(), vec![]);
-            Self {
-                existing_keys: Arc::new(Mutex::new(map)),
-            }
+            let storage = Self::new();
+            storage.insert(key, vec![]);
+            storage
         }
         fn stored_keys(&self) -> Vec<String> {
             self.existing_keys.lock().unwrap().keys().cloned().collect()
+        }
+        /// The bytes stored under `key`; panics when there are none.
+        fn object(&self, key: &str) -> Vec<u8> {
+            self.existing_keys
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .expect("object stored")
+        }
+        /// Stores `data` under `key` directly, as an earlier writer would have.
+        fn insert(&self, key: &str, data: Vec<u8>) {
+            self.existing_keys
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), data);
         }
     }
     #[async_trait]
     impl StoragePort for MockStorage {
         async fn put(&self, key: &ObjectKey, data: Vec<u8>) -> AppResult<()> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("put:{}", key.as_str()));
             self.existing_keys
                 .lock()
                 .unwrap()
                 .insert(key.as_str().to_string(), data);
             Ok(())
         }
-        async fn get(&self, _key: &ObjectKey) -> AppResult<Vec<u8>> {
-            Ok(vec![])
+        async fn get(&self, key: &ObjectKey) -> AppResult<Vec<u8>> {
+            self.existing_keys
+                .lock()
+                .unwrap()
+                .get(key.as_str())
+                .cloned()
+                .ok_or_else(|| AppError::NotFound {
+                    message: format!("no object {}", key.as_str()),
+                    source: None,
+                })
         }
         async fn delete(&self, _key: &ObjectKey) -> AppResult<()> {
             Ok(())
@@ -616,11 +798,12 @@ mod tests {
             Ok(vec![])
         }
         async fn exists(&self, key: &ObjectKey) -> AppResult<bool> {
-            Ok(self
-                .existing_keys
-                .lock()
-                .unwrap()
-                .contains_key(key.as_str()))
+            Ok(!self.hide_existing
+                && self
+                    .existing_keys
+                    .lock()
+                    .unwrap()
+                    .contains_key(key.as_str()))
         }
     }
 
@@ -922,40 +1105,158 @@ mod tests {
         }
     }
 
+    /// Fake `remote_file_version_chunks`: `(version, chunk_index)` -> chunk id.
+    type FakeSlots = HashMap<(Uuid, i32), Vec<u8>>;
+
+    /// One row of the fake `chunks` table.
+    #[derive(Clone)]
+    struct FakeChunkRow {
+        id: Uuid,
+        size: i64,
+        storage_meta: ChunkStorageMeta,
+    }
+
+    /// In-memory stand-in for the server's chunk endpoints, with the rules the
+    /// backup relies on (see `PgChunkRepo::create`):
+    /// - a stored idempotency key replays its stored response;
+    /// - one row per chunk id (`ON CONFLICT DO NOTHING`: an existing row keeps its
+    ///   storage metadata, and `existed_in_db` says so);
+    /// - one chunk per `(version, chunk_index)` slot: a different chunk id in a
+    ///   claimed slot is a 409 and nothing of the request is kept (the server's
+    ///   transaction rolls back);
+    /// - `update_storage_meta` overwrites the row's metadata.
     #[derive(Clone)]
     struct MockChunkApi {
+        /// Every accepted (not replayed, not refused) create request, in order.
         created: Arc<Mutex<Vec<CreateChunkRequest>>>,
-        known_hashes: Arc<Mutex<std::collections::HashSet<Vec<u8>>>>,
+        rows: Arc<Mutex<HashMap<Vec<u8>, FakeChunkRow>>>,
+        slots: Arc<Mutex<FakeSlots>>,
+        idempotency: Arc<Mutex<HashMap<Uuid, CreateChunkResponse>>>,
+        meta_updates: Arc<Mutex<Vec<UpdateChunkStorageMetaRequest>>>,
+        version_reads: Arc<Mutex<usize>>,
+        /// `patch:{key}` per storage-meta update; may be shared with a [`MockStorage`].
+        log: Arc<Mutex<Vec<String>>>,
     }
     impl MockChunkApi {
         fn new() -> Self {
             Self {
                 created: Arc::new(Mutex::new(vec![])),
-                known_hashes: Arc::new(Mutex::new(std::collections::HashSet::new())),
+                rows: Arc::new(Mutex::new(HashMap::new())),
+                slots: Arc::new(Mutex::new(HashMap::new())),
+                idempotency: Arc::new(Mutex::new(HashMap::new())),
+                meta_updates: Arc::new(Mutex::new(vec![])),
+                version_reads: Arc::new(Mutex::new(0)),
+                log: Arc::new(Mutex::new(vec![])),
             }
+        }
+        /// Puts a row in place directly, as an earlier writer (e.g. an older app
+        /// writing legacy chunks) would have; `slot` also claims a version slot.
+        fn seed_row(
+            &self,
+            hash: &[u8],
+            size: i64,
+            storage_meta: ChunkStorageMeta,
+            slot: Option<(Uuid, i32)>,
+        ) {
+            self.rows.lock().unwrap().insert(
+                hash.to_vec(),
+                FakeChunkRow {
+                    id: Uuid::now_v7(),
+                    size,
+                    storage_meta,
+                },
+            );
+            if let Some(slot) = slot {
+                self.slots.lock().unwrap().insert(slot, hash.to_vec());
+            }
+        }
+        /// The row for chunk id `hash`; panics when there is none.
+        fn row(&self, hash: &[u8]) -> FakeChunkRow {
+            self.rows
+                .lock()
+                .unwrap()
+                .get(hash)
+                .cloned()
+                .expect("chunk row")
         }
     }
     #[async_trait]
     impl ChunkApiPort for MockChunkApi {
         async fn create(&self, request: CreateChunkRequest) -> ApiResult<CreateChunkResponse> {
-            let existed_in_db = !self
-                .known_hashes
+            if let Some(stored) = self
+                .idempotency
                 .lock()
                 .unwrap()
-                .insert(request.hash.clone());
+                .get(&request.idempotency_key)
+            {
+                return Ok(stored.clone());
+            }
+            let mut rows = self.rows.lock().unwrap();
+            let mut slots = self.slots.lock().unwrap();
+            let slot = (request.remote_file_version_id, request.chunk_index);
+            if let Some(held) = slots.get(&slot)
+                && *held != request.hash
+            {
+                return Err(ApiClientError::Api(ApiError::conflict(
+                    "chunk_index already registered with a different chunk for this file version",
+                )));
+            }
+            let existed_in_db = rows.contains_key(&request.hash);
+            let id = rows
+                .entry(request.hash.clone())
+                .or_insert_with(|| FakeChunkRow {
+                    id: Uuid::now_v7(),
+                    size: request.size as i64,
+                    storage_meta: request.storage_meta.clone(),
+                })
+                .id;
+            slots.insert(slot, request.hash.clone());
+            let response = CreateChunkResponse { id, existed_in_db };
+            self.idempotency
+                .lock()
+                .unwrap()
+                .insert(request.idempotency_key, response.clone());
             self.created.lock().unwrap().push(request);
-            Ok(CreateChunkResponse {
-                id: Uuid::now_v7(),
-                existed_in_db,
-            })
+            Ok(response)
         }
         async fn get_chunks_for_version(
             &self,
-            _: GetFileVersionChunksRequest,
+            request: GetFileVersionChunksRequest,
         ) -> ApiResult<GetFileVersionChunksResponse> {
-            unimplemented!()
+            *self.version_reads.lock().unwrap() += 1;
+            let rows = self.rows.lock().unwrap();
+            let mut chunks: Vec<RestoreChunkInfo> = self
+                .slots
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|((version, _), _)| *version == request.version_id)
+                .map(|((_, index), hash)| {
+                    let row = rows.get(hash).expect("slot points at a row");
+                    RestoreChunkInfo {
+                        chunk_id: row.id,
+                        chunk_index: *index,
+                        hash: hash.clone(),
+                        size: row.size,
+                        storage_meta: row.storage_meta.clone(),
+                    }
+                })
+                .collect();
+            chunks.sort_by_key(|c| c.chunk_index);
+            Ok(GetFileVersionChunksResponse { chunks })
         }
-        async fn update_storage_meta(&self, _: UpdateChunkStorageMetaRequest) -> ApiResult<()> {
+        async fn update_storage_meta(
+            &self,
+            request: UpdateChunkStorageMetaRequest,
+        ) -> ApiResult<()> {
+            let ChunkStorageMeta::ObjectStore(meta) = &request.storage_meta;
+            self.log.lock().unwrap().push(format!("patch:{}", meta.key));
+            for row in self.rows.lock().unwrap().values_mut() {
+                if row.id == request.chunk_id {
+                    row.storage_meta = request.storage_meta.clone();
+                }
+            }
+            self.meta_updates.lock().unwrap().push(request);
             Ok(())
         }
     }
@@ -2457,5 +2758,509 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // Chunk format v2 on the write path
+    // ---------------------------------------------------------------------
+
+    use crate::{
+        adapters::aes_gcm_encryptor::AesGcmEncryptor,
+        applications::restore::restore_file::restore_single_chunk,
+        domain::chunk_format_v2::{ChunkHeaderV2, MAGIC},
+        ports::Encryptor,
+        test_fixtures::{legacy, v2},
+    };
+    use api_types::chunk::ChunkEncryptionMeta;
+    use sha2::{Digest, Sha256};
+
+    /// Runs `backup_file` for `candidate` to completion; returns the version id
+    /// and the chunk events. Panics on any error.
+    async fn run_backup(
+        env: &TestEnv,
+        storage: &MockStorage,
+        candidate: &ClientBackupCandidate,
+        storage_id: Uuid,
+        user_id: Uuid,
+        dek: &Dek,
+    ) -> (Uuid, Vec<ChunkMeta>) {
+        let mut rx = backup_file(
+            env.clone(),
+            storage.clone(),
+            candidate.clone(),
+            Uuid::from_u128(1),
+            Uuid::from_u128(2),
+            storage_id,
+            user_id,
+            dek.clone(),
+            ServerVersionCache::new(),
+        );
+        let (version_id, _, chunks) = drain_events(&mut rx).await;
+        (version_id, chunks)
+    }
+
+    /// Restores a version the way restore does: reads its registered chunks from
+    /// the server and opens each one with `restore_single_chunk`.
+    async fn restore_version(
+        env: &TestEnv,
+        storage: &MockStorage,
+        dek: &Dek,
+        version_id: Uuid,
+    ) -> Vec<u8> {
+        let codec = ChunkCodec::new(dek).expect("codec");
+        let compressor = ZstdCompressor::new(4);
+        let chunks = env
+            .chunk_api
+            .get_chunks_for_version(GetFileVersionChunksRequest { version_id })
+            .await
+            .expect("chunks")
+            .chunks;
+        let mut out = vec![];
+        for chunk in &chunks {
+            let (data, _) = restore_single_chunk(storage, &codec, &compressor, chunk)
+                .await
+                .expect("chunk restores");
+            out.extend_from_slice(&data);
+        }
+        out
+    }
+
+    /// The storage metadata an older app registered for a legacy chunk.
+    fn legacy_meta(key: &str, sha: &[u8; 32], nonce: Vec<u8>) -> ChunkStorageMeta {
+        ChunkStorageMeta::ObjectStore(ChunkObjectStoreMeta {
+            key: key.to_string(),
+            hash: hex::encode(sha),
+            encryption: Some(ChunkEncryptionMeta {
+                nonce,
+                algorithm: api_types::common::EncryptionAlgorithm::Aes256Gcm,
+            }),
+        })
+    }
+
+    /// Writes `data` as an older app did: a legacy object at the SHA-256 name in
+    /// `storage` and its row (with the nonce) in `chunks`; `slot` also claims a
+    /// slot of a file version. Returns the SHA-256 id.
+    fn seed_legacy_chunk(
+        storage: &MockStorage,
+        chunks: &MockChunkApi,
+        dek: &Dek,
+        user_id: Uuid,
+        data: &[u8],
+        slot: Option<(Uuid, i32)>,
+    ) -> [u8; 32] {
+        let sha: [u8; 32] = Sha256::digest(data).into();
+        let key = chunk_object_key(user_id, &sha);
+        let compressed = ZstdCompressor::new(4).compress(data).expect("compress");
+        let sealed = AesGcmEncryptor::new(dek)
+            .expect("encryptor")
+            .encrypt(&compressed)
+            .expect("encrypt");
+        storage.insert(key.as_str(), sealed.ciphertext);
+        chunks.seed_row(
+            &sha,
+            data.len() as i64,
+            legacy_meta(key.as_str(), &sha, sealed.nonce),
+            slot,
+        );
+        sha
+    }
+
+    /// Writes `data` to a temp file and returns (dir guard, candidate).
+    fn temp_candidate(data: &[u8]) -> (tempfile::TempDir, ClientBackupCandidate) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.bin");
+        std::fs::write(&path, data).unwrap();
+        let candidate = make_candidate(path.to_str().unwrap(), data.len() as i64);
+        (dir, candidate)
+    }
+
+    /// At least three chunks with different contents: 9 MiB of a repeating ramp
+    /// and a short tail (the chunker may cut it into reads smaller than 4 MiB).
+    fn multi_chunk_data() -> Vec<u8> {
+        let mut data: Vec<u8> = (0..9 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+        data.extend_from_slice(b"tail of the file, in its own chunk");
+        data
+    }
+
+    /// One chunk id, followed from the plaintext to every place it names the
+    /// chunk. With the fixture DEK and plaintext the id is the stage-1 golden
+    /// keyed id, and the same id is: the object name, `chunks.hash`,
+    /// `storage_meta.hash`, the input of the idempotency key, the `ChunkMeta`
+    /// hash, and what restore verifies against. The object is a v2 object with
+    /// the HMAC id scheme and the row carries no encryption metadata.
+    #[tokio::test]
+    async fn one_chunk_id_names_object_row_idempotency_key_and_restore() {
+        let (_dir, candidate) = temp_candidate(legacy::CHUNK_PLAINTEXT);
+        let env = make_env().await;
+        let storage = MockStorage::new();
+        let dek = legacy::dek();
+        let user_id = legacy::USER_ID;
+        let storage_id = Uuid::now_v7();
+
+        let (version_id, chunks) =
+            run_backup(&env, &storage, &candidate, storage_id, user_id, &dek).await;
+
+        let id: [u8; 32] = legacy::unhex(v2::CHUNK_ID_HEX).try_into().unwrap();
+        let expected_key = format!("{user_id}/{}", v2::CHUNK_ID_HEX);
+
+        // Object name: the keyed id, not the plaintext SHA-256.
+        assert_eq!(storage.stored_keys(), vec![expected_key.clone()]);
+        assert_ne!(expected_key, legacy::CHUNK_OBJECT_KEY);
+        // The object is a complete v2 object (magic, HMAC id scheme).
+        let object = storage.object(&expected_key);
+        assert_eq!(object[..4], MAGIC);
+        let (header, _) = ChunkHeaderV2::parse(&object).expect("v2 header");
+        assert_eq!(header.id_scheme, ChunkIdScheme::HmacSha256);
+
+        // Registration: hash, storage_meta.hash, key and idempotency key all use the id.
+        let created = env.chunk_api.created.lock().unwrap().clone();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].hash, id.to_vec());
+        let ChunkStorageMeta::ObjectStore(meta) = &created[0].storage_meta;
+        assert_eq!(meta.hash, v2::CHUNK_ID_HEX);
+        assert_eq!(meta.key, expected_key);
+        assert!(meta.encryption.is_none(), "v2 rows carry no nonce");
+        assert_eq!(
+            created[0].idempotency_key,
+            chunk_idempotency_key(version_id, 0, &id)
+        );
+        assert_eq!(chunks[0].hash, id);
+
+        // Restore reads the object back and verifies it against the same id.
+        assert_eq!(
+            restore_version(&env, &storage, &dek, version_id).await,
+            legacy::CHUNK_PLAINTEXT
+        );
+    }
+
+    /// An object already at the chunk's name but no DB row (storage kept objects
+    /// from an earlier DB lifetime): the whole v2 object is written first, then
+    /// the row is patched (no encryption metadata), and the chunk restores.
+    #[tokio::test]
+    async fn stale_object_is_rewritten_as_v2_before_the_row_is_patched() {
+        let data = b"stale object content";
+        let (_dir, candidate) = temp_candidate(data);
+        let env = make_env().await;
+        let dek = Dek::generate().unwrap();
+        let user_id = Uuid::now_v7();
+        let id = ChunkCodec::new(&dek).unwrap().v2_keys().chunk_id(data);
+        let key = chunk_object_key(user_id, &id);
+
+        // Unreadable bytes at the right name, sharing one log with the chunk API.
+        let storage = MockStorage::new();
+        storage.insert(key.as_str(), b"not a chunk".to_vec());
+        let env = TestEnv {
+            chunk_api: MockChunkApi {
+                log: storage.log.clone(),
+                ..env.chunk_api.clone()
+            },
+            ..env
+        };
+
+        let (version_id, chunks) =
+            run_backup(&env, &storage, &candidate, Uuid::now_v7(), user_id, &dek).await;
+
+        assert!(!chunks[0].deduplicated);
+        assert!(chunks[0].uploaded_size > 0);
+        // Order: the object write comes before the row patch.
+        assert_eq!(
+            *storage.log.lock().unwrap(),
+            vec![
+                format!("put:{}", key.as_str()),
+                format!("patch:{}", key.as_str())
+            ]
+        );
+        let updates = env.chunk_api.meta_updates.lock().unwrap().clone();
+        let ChunkStorageMeta::ObjectStore(meta) = &updates[0].storage_meta;
+        assert!(meta.encryption.is_none());
+        assert_eq!(meta.hash, hex::encode(id));
+        assert_eq!(
+            restore_version(&env, &storage, &dek, version_id).await,
+            data
+        );
+    }
+
+    /// The same plaintext was already stored by an older app as a legacy chunk
+    /// (SHA-256 name, row with a nonce). The new app names chunks by the keyed
+    /// id, so it writes a new v2 object and row; the legacy object and row are
+    /// left exactly as they were, and versions on either side still restore.
+    #[tokio::test]
+    async fn same_plaintext_already_stored_as_legacy_is_written_as_v2_alongside() {
+        let data = b"content an older app already backed up";
+        let (_dir, candidate) = temp_candidate(data);
+        let env = make_env().await;
+        let storage = MockStorage::new();
+        let dek = Dek::generate().unwrap();
+        let user_id = Uuid::now_v7();
+        let legacy_version = Uuid::now_v7();
+        let sha = seed_legacy_chunk(
+            &storage,
+            &env.chunk_api,
+            &dek,
+            user_id,
+            data,
+            Some((legacy_version, 0)),
+        );
+        let legacy_key = chunk_object_key(user_id, &sha);
+        let legacy_object = storage.object(legacy_key.as_str());
+
+        let (version_id, chunks) =
+            run_backup(&env, &storage, &candidate, Uuid::now_v7(), user_id, &dek).await;
+
+        let id = ChunkCodec::new(&dek).unwrap().v2_keys().chunk_id(data);
+        assert!(!chunks[0].deduplicated, "a legacy object is not reused");
+        assert_eq!(chunks[0].hash, id);
+        assert_eq!(storage.stored_keys().len(), 2);
+        assert_eq!(storage.object(legacy_key.as_str()), legacy_object);
+        let ChunkStorageMeta::ObjectStore(legacy_row) = env.chunk_api.row(&sha).storage_meta;
+        assert!(legacy_row.encryption.is_some(), "legacy row untouched");
+        let ChunkStorageMeta::ObjectStore(new_row) = env.chunk_api.row(&id).storage_meta;
+        assert!(new_row.encryption.is_none());
+
+        assert_eq!(
+            restore_version(&env, &storage, &dek, version_id).await,
+            data
+        );
+        assert_eq!(
+            restore_version(&env, &storage, &dek, legacy_version).await,
+            data
+        );
+    }
+
+    /// Two writers of the same chunk that both found no object (two apps, or no
+    /// shared lock): both upload, the second object replaces the first, and the
+    /// row keeps the first writer's metadata (`ON CONFLICT DO NOTHING`). With v2
+    /// that is harmless: each object carries its own nonce, so both versions
+    /// still restore from whichever object is in storage.
+    #[tokio::test]
+    async fn two_writers_of_the_same_chunk_both_stay_restorable() {
+        let data = b"chunk written by two writers";
+        let (_dir, first) = temp_candidate(data);
+        let mut second = first.clone();
+        second.blind_index = vec![9, 9, 9];
+        let env = make_env().await;
+        let storage = MockStorage {
+            hide_existing: true,
+            ..MockStorage::new()
+        };
+        let dek = Dek::generate().unwrap();
+        let user_id = Uuid::now_v7();
+        let storage_id = Uuid::now_v7();
+
+        let (version_a, _) = run_backup(&env, &storage, &first, storage_id, user_id, &dek).await;
+        let key = storage.stored_keys().remove(0);
+        let object_a = storage.object(&key);
+        let (version_b, chunks_b) =
+            run_backup(&env, &storage, &second, storage_id, user_id, &dek).await;
+
+        assert!(!chunks_b[0].deduplicated, "the second writer uploaded too");
+        assert_ne!(storage.object(&key), object_a, "fresh nonce, new bytes");
+        assert_eq!(storage.log.lock().unwrap().len(), 2);
+        assert_eq!(env.chunk_api.rows.lock().unwrap().len(), 1);
+        assert_eq!(restore_version(&env, &storage, &dek, version_a).await, data);
+        assert_eq!(restore_version(&env, &storage, &dek, version_b).await, data);
+    }
+
+    /// Resume of a version an older app started: it registered chunks 0 and 1 as
+    /// legacy chunks (SHA-256 ids) and stopped. The retry replays the same version
+    /// id (deterministic idempotency key); the server refuses a different id in
+    /// slot 0, so the client reads the version's chunks once, sees slot 0 holds
+    /// the same plaintext and keeps it. Slot 1 is answered from that same read
+    /// without uploading anything, and the later chunks are written as v2. The
+    /// version ends up with mixed legacy and v2 chunks and restores in full.
+    #[tokio::test]
+    async fn resumed_version_with_legacy_chunks_keeps_them_and_writes_the_rest_as_v2() {
+        let data = multi_chunk_data();
+        let (_dir, candidate) = temp_candidate(&data);
+        let dek = Dek::generate().unwrap();
+        let user_id = Uuid::now_v7();
+        let storage_id = Uuid::now_v7();
+        let versions = MockFileVersionApi::with_server(FakeVersionServer::default());
+
+        // Learn the version id the server hands out for this file (the older
+        // app's attempt), using a throwaway chunk API and storage.
+        let probe = TestEnv {
+            file_version_api: versions.clone(),
+            ..make_env().await
+        };
+        let (version_id, probe_chunks) = run_backup(
+            &probe,
+            &MockStorage::new(),
+            &candidate,
+            storage_id,
+            user_id,
+            &dek,
+        )
+        .await;
+        // Chunk boundaries as the chunker actually cuts them (one read per chunk).
+        let mut bounds = vec![0usize];
+        for chunk in &probe_chunks {
+            bounds.push(bounds.last().unwrap() + chunk.size as usize);
+        }
+        assert!(probe_chunks.len() >= 3);
+
+        // What the older app left behind: chunks 0 and 1 as legacy chunks.
+        let env = TestEnv {
+            file_version_api: versions,
+            ..make_env().await
+        };
+        let storage = MockStorage::new();
+        let chunk0 = &data[bounds[0]..bounds[1]];
+        let sha0 = seed_legacy_chunk(
+            &storage,
+            &env.chunk_api,
+            &dek,
+            user_id,
+            chunk0,
+            Some((version_id, 0)),
+        );
+        let chunk1 = &data[bounds[1]..bounds[2]];
+        let sha1 = seed_legacy_chunk(
+            &storage,
+            &env.chunk_api,
+            &dek,
+            user_id,
+            chunk1,
+            Some((version_id, 1)),
+        );
+        let codec = ChunkCodec::new(&dek).unwrap();
+        let v2_key1 = chunk_object_key(user_id, &codec.v2_keys().chunk_id(chunk1));
+
+        let (resumed_id, chunks) =
+            run_backup(&env, &storage, &candidate, storage_id, user_id, &dek).await;
+
+        assert_eq!(resumed_id, version_id, "the retry replays the same version");
+        assert_eq!(*env.chunk_api.version_reads.lock().unwrap(), 1);
+        assert_eq!(chunks.len(), probe_chunks.len());
+        assert!(chunks[0].deduplicated, "slot 0 kept as registered");
+        assert_eq!(chunks[0].hash, sha0);
+        // Slot 1 came from the cached read: no upload at all for it.
+        assert!(chunks[1].deduplicated);
+        assert_eq!(chunks[1].uploaded_size, 0);
+        assert_eq!(chunks[1].hash, sha1);
+        assert!(
+            !storage
+                .stored_keys()
+                .contains(&v2_key1.as_str().to_string())
+        );
+        for (i, chunk) in chunks.iter().enumerate().skip(2) {
+            let id = codec.v2_keys().chunk_id(&data[bounds[i]..bounds[i + 1]]);
+            assert_eq!(chunk.hash, id, "chunk {i} is written as v2");
+        }
+        // Only the later chunks were registered; the refused v2 request for
+        // slot 0 left no row (its uploaded object stays unreferenced).
+        let created = env.chunk_api.created.lock().unwrap().clone();
+        assert_eq!(created.len(), chunks.len() - 2);
+        assert!(created.iter().all(|c| c.chunk_index > 1));
+        assert_eq!(env.chunk_api.rows.lock().unwrap().len(), chunks.len());
+
+        assert_eq!(
+            restore_version(&env, &storage, &dek, version_id).await,
+            data
+        );
+    }
+
+    /// A slot already holding a *different* plaintext is a real conflict: the
+    /// chunk fails with the server's error and nothing is adopted.
+    #[tokio::test]
+    async fn slot_holding_different_data_still_fails_the_chunk() {
+        let data = b"what the file holds now";
+        let (_dir, candidate) = temp_candidate(data);
+        let dek = Dek::generate().unwrap();
+        let user_id = Uuid::now_v7();
+        let storage_id = Uuid::now_v7();
+        let versions = MockFileVersionApi::with_server(FakeVersionServer::default());
+        let probe = TestEnv {
+            file_version_api: versions.clone(),
+            ..make_env().await
+        };
+        let (version_id, _) = run_backup(
+            &probe,
+            &MockStorage::new(),
+            &candidate,
+            storage_id,
+            user_id,
+            &dek,
+        )
+        .await;
+
+        let env = TestEnv {
+            file_version_api: versions,
+            ..make_env().await
+        };
+        let storage = MockStorage::new();
+        seed_legacy_chunk(
+            &storage,
+            &env.chunk_api,
+            &dek,
+            user_id,
+            b"what the file held before",
+            Some((version_id, 0)),
+        );
+
+        let mut rx = backup_file(
+            env.clone(),
+            storage,
+            candidate,
+            Uuid::from_u128(1),
+            Uuid::from_u128(2),
+            storage_id,
+            user_id,
+            dek,
+            ServerVersionCache::new(),
+        );
+        assert!(matches!(
+            rx.recv().await,
+            Some(Ok(BackupFileEvent::VersionCreated { .. }))
+        ));
+        match rx.recv().await {
+            Some(Err(AppError::Conflict { message, .. })) => {
+                assert!(
+                    message.contains("chunk_index already registered"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+        assert!(env.chunk_api.created.lock().unwrap().is_empty());
+    }
+
+    /// A slot learned from an earlier conflict in the same file is reused without
+    /// another upload: `adopt_registered_slot` reads the version once and answers
+    /// for every index from that read, matching either id scheme.
+    #[tokio::test]
+    async fn adopt_registered_slot_reads_the_version_once() {
+        let env = make_env().await;
+        let dek = Dek::generate().unwrap();
+        let codec = ChunkCodec::new(&dek).unwrap();
+        let version_id = Uuid::now_v7();
+        let storage = MockStorage::new();
+        seed_legacy_chunk(
+            &storage,
+            &env.chunk_api,
+            &dek,
+            Uuid::now_v7(),
+            b"a",
+            Some((version_id, 0)),
+        );
+        let id_b = codec.v2_keys().chunk_id(b"b");
+        env.chunk_api.seed_row(
+            &id_b,
+            1,
+            v2_storage_meta(&ObjectKey::new("u/b".to_string()), &id_b),
+            Some((version_id, 1)),
+        );
+        let mut slots = None;
+
+        let a = adopt_registered_slot(&env, &codec, &mut slots, version_id, 0, b"a").await;
+        let b = adopt_registered_slot(&env, &codec, &mut slots, version_id, 1, b"b").await;
+        let wrong = adopt_registered_slot(&env, &codec, &mut slots, version_id, 1, b"x").await;
+        let empty = adopt_registered_slot(&env, &codec, &mut slots, version_id, 2, b"a").await;
+
+        assert_eq!(a.unwrap(), Some(Sha256::digest(b"a").into()));
+        assert_eq!(b.unwrap(), Some(id_b));
+        assert_eq!(wrong.unwrap(), None);
+        assert_eq!(empty.unwrap(), None);
+        assert_eq!(*env.chunk_api.version_reads.lock().unwrap(), 1);
     }
 }
