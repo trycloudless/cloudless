@@ -1,17 +1,19 @@
 use std::path::PathBuf;
 
 use api_types::{chunk::ChunkStorageMeta, restore_file_info::RestoreChunkInfo};
-use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
 
 use crate::{
-    adapters::{aes_gcm_encryptor::AesGcmEncryptor, zstd_compressor::ZstdCompressor},
-    domain::dek::Dek,
+    adapters::zstd_compressor::ZstdCompressor,
+    domain::{
+        chunk_codec::{ChunkCodec, ChunkReadError},
+        dek::Dek,
+    },
     model::file::ObjectKey,
     model::{app_error::AppError, base::AppResult},
-    ports::{Compressor, Encryptor, RestoreFileWriter, storage::StoragePort},
+    ports::{RestoreFileWriter, storage::StoragePort},
 };
 
 /// Metadata about a restored chunk, sent through the mpsc channel for progress tracking.
@@ -24,19 +26,19 @@ pub struct RestoreChunkMeta {
 /// Restores a single file by downloading, decrypting, decompressing, and reassembling its chunks.
 ///
 /// This is the reverse of `backup_file`. For each chunk (ordered by chunk_index):
-/// 1. Downloads the encrypted ciphertext from remote storage using the chunk's storage key.
-/// 2. Decrypts with AES-256-GCM using the provided DEK.
-/// 3. Decompresses with zstd.
-/// 4. Verifies the SHA-256 hash of the decompressed data matches the original chunk hash.
-///    If the hash doesn't match, the restore is aborted for this file.
-/// 5. Streams `RestoreChunkMeta` back through an mpsc channel for progress tracking.
+/// 1. Downloads the chunk object from remote storage using the chunk's storage key.
+/// 2. Decrypts it with the legacy or v2 reader (see the read rule in
+///    [`crate::domain::chunk_codec`]) and decompresses it with zstd.
+/// 3. Verifies the plaintext against the row's chunk id (SHA-256 for legacy
+///    chunks, the keyed id for v2). On a mismatch the restore of this file is aborted.
+/// 4. Streams `RestoreChunkMeta` back through an mpsc channel for progress tracking.
 ///
 /// Each verified chunk is appended to `<dest>.cloudless.tmp` as soon as it is ready, so
 /// memory stays at about one chunk even for multi-GB files. When every chunk is done the
 /// temp file is fsynced and renamed onto `dest`; on any failure it is deleted, so a
 /// partial file never appears at `dest`.
 ///
-/// Note: integrity is verified per-chunk (SHA-256). A full-file hash is not stored
+/// Note: integrity is verified per chunk. A full-file hash is not stored
 /// in the current metadata schema, so no file-level verification is performed.
 ///
 /// The function spawns a background tokio task and returns a receiver immediately.
@@ -62,9 +64,9 @@ where
     let (tx, rx) = mpsc::channel(16);
 
     tokio::spawn(async move {
-        let setup = AesGcmEncryptor::new(&dek)
-            .and_then(|enc| expected_file_len(&chunks_info).map(|len| (enc, len)));
-        let (encryptor, expected_len) = match setup {
+        let setup = ChunkCodec::new(&dek)
+            .and_then(|codec| expected_file_len(&chunks_info).map(|len| (codec, len)));
+        let (codec, expected_len) = match setup {
             Ok(v) => v,
             Err(e) => {
                 error!(error = %e, "Failed to prepare file restore");
@@ -96,7 +98,7 @@ where
                         let _ = data_tx.send(Err(cancelled_error())).await;
                         return;
                     }
-                    restored = restore_single_chunk(&storage, &encryptor, &compressor, chunk_info) => restored,
+                    restored = restore_single_chunk(&storage, &codec, &compressor, chunk_info) => restored,
                 };
                 match restored {
                     Ok((data, meta)) => {
@@ -159,86 +161,49 @@ fn expected_file_len(chunks: &[RestoreChunkInfo]) -> AppResult<u64> {
     })
 }
 
-/// Downloads, decrypts, decompresses, and hash-verifies a single chunk.
+/// Downloads one chunk and reads it with [`ChunkCodec::read`], which picks the
+/// legacy or v2 reader from the chunk's DB row and object header (see the read
+/// rule in [`crate::domain::chunk_codec`]) and checks the plaintext against the
+/// row's chunk id.
 ///
-/// Returns the decompressed data (for reassembly) and a RestoreChunkMeta for progress tracking.
-/// Errors if the download fails, decryption fails, decompression fails, or the hash doesn't match.
+/// Returns the plaintext (for reassembly) and a RestoreChunkMeta for progress
+/// tracking. A download failure keeps its own error; anything wrong with the
+/// bytes is an [`AppError::Integrity`] naming the chunk.
 pub(crate) async fn restore_single_chunk(
     storage: &dyn StoragePort,
-    encryptor: &AesGcmEncryptor,
+    codec: &ChunkCodec,
     compressor: &ZstdCompressor,
     chunk_info: &RestoreChunkInfo,
 ) -> AppResult<(Vec<u8>, RestoreChunkMeta)> {
-    // Get the storage key from the chunk's storage metadata
-    let storage_key = match &chunk_info.storage_meta {
-        ChunkStorageMeta::ObjectStore(s3_meta) => ObjectKey::new(s3_meta.key.clone()),
-    };
+    let ChunkStorageMeta::ObjectStore(object_meta) = &chunk_info.storage_meta;
+    let storage_key = ObjectKey::new(object_meta.key.clone());
 
-    // Download encrypted ciphertext from remote storage.
-    let ciphertext = storage.get(&storage_key).await?;
+    // Download the object from remote storage.
+    let object = storage.get(&storage_key).await?;
 
-    // Retrieve the nonce and algorithm from the chunk's stored encryption metadata.
-    let encryption_meta = match &chunk_info.storage_meta {
-        ChunkStorageMeta::ObjectStore(s3_meta) => s3_meta.encryption.as_ref().ok_or_else(|| {
-            crate::model::app_error::AppError::Integrity {
-                message: format!(
-                    "Chunk {} has no encryption metadata — cannot decrypt",
-                    chunk_info.chunk_index
-                ),
-                source: None,
-            }
-        })?,
-    };
-
-    let encrypted_data = crate::model::base::EncryptedData {
-        nonce: encryption_meta.nonce.clone(),
-        ciphertext,
-        algorithm: encryption_meta.algorithm.clone(),
-    };
-
-    // Decrypt. AES-GCM authenticates the ciphertext, so a failure here means the
-    // stored chunk is corrupt or was tampered with: an integrity failure, not a
-    // transport one, and retrying will not fix it.
-    let compressed_data = encryptor
-        .decrypt(&encrypted_data)
-        .map_err(|e| integrity_error(chunk_info.chunk_index, "could not be decrypted", e))?;
-
-    // Decompress (same reasoning: the bytes passed authentication but are not valid zstd).
-    let decompressed_data = compressor
-        .decompress(&compressed_data)
-        .map_err(|e| integrity_error(chunk_info.chunk_index, "could not be decompressed", e))?;
-
-    // Verify SHA-256 hash matches the original chunk hash.
-    // This ensures data integrity: the chunk we downloaded is exactly what was originally backed up.
-    let mut hasher = Sha256::new();
-    hasher.update(&decompressed_data);
-    let computed_hash: [u8; 32] = hasher.finalize().into();
-
-    if computed_hash[..] != chunk_info.hash[..] {
-        return Err(crate::model::app_error::AppError::Integrity {
-            message: format!(
-                "Chunk {} hash mismatch: expected {}, got {}",
-                chunk_info.chunk_index,
-                hex::encode(&chunk_info.hash),
-                hex::encode(computed_hash)
-            ),
-            source: None,
-        });
-    }
+    let read = codec
+        .read(
+            compressor,
+            &object,
+            &chunk_info.hash,
+            object_meta.encryption.as_ref(),
+        )
+        .map_err(|e| chunk_read_error(chunk_info.chunk_index, e))?;
+    debug!(chunk_index = chunk_info.chunk_index, format = ?read.format, "Chunk read and verified");
 
     let meta = RestoreChunkMeta {
         index: chunk_info.chunk_index,
-        size: decompressed_data.len() as u32,
+        size: read.plaintext.len() as u32,
     };
 
-    Ok((decompressed_data, meta))
+    Ok((read.plaintext, meta))
 }
 
-/// Wraps a decrypt/decompress failure of one chunk as [`AppError::Integrity`],
-/// keeping the original error as the source for logs.
-fn integrity_error(chunk_index: i32, what: &str, source: AppError) -> AppError {
+/// Wraps a failure to read one chunk as [`AppError::Integrity`] naming the
+/// chunk, keeping the original error as the source for logs.
+fn chunk_read_error(chunk_index: i32, source: ChunkReadError) -> AppError {
     AppError::Integrity {
-        message: format!("Chunk {chunk_index} {what}"),
+        message: format!("Chunk {chunk_index} {source}"),
         source: Some(Box::new(source)),
     }
 }
@@ -261,6 +226,7 @@ mod tests {
         restore_file_info::RestoreChunkInfo,
     };
     use async_trait::async_trait;
+    use sha2::{Digest, Sha256};
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -324,6 +290,45 @@ mod tests {
         let ciphertext = encrypted.ciphertext;
 
         (ciphertext, nonce, dek)
+    }
+
+    /// Golden: the restore path reads a legacy chunk object exactly as every
+    /// existing backup stores it. The object bytes, the nonce in the DB row, the
+    /// object name and the SHA-256 in `chunks.hash` are the fixed fixture values;
+    /// the chunk must come back as the fixed plaintext. This must keep passing
+    /// unchanged for as long as legacy backups exist.
+    #[tokio::test]
+    async fn legacy_chunk_object_golden_restores() {
+        use crate::test_fixtures::legacy::{
+            CHUNK_NONCE, CHUNK_OBJECT_HEX, CHUNK_OBJECT_KEY, CHUNK_PLAINTEXT, CHUNK_SHA256_HEX,
+            dek, unhex,
+        };
+
+        let storage = MockStorage::new();
+        storage.insert(CHUNK_OBJECT_KEY, unhex(CHUNK_OBJECT_HEX));
+        let chunk_info = RestoreChunkInfo {
+            chunk_id: uuid::Uuid::now_v7(),
+            chunk_index: 0,
+            hash: unhex(CHUNK_SHA256_HEX),
+            size: CHUNK_PLAINTEXT.len() as i64,
+            storage_meta: ChunkStorageMeta::ObjectStore(ChunkObjectStoreMeta {
+                key: CHUNK_OBJECT_KEY.into(),
+                hash: CHUNK_SHA256_HEX.into(),
+                encryption: Some(ChunkEncryptionMeta {
+                    nonce: CHUNK_NONCE.to_vec(),
+                    algorithm: EncryptionAlgorithm::Aes256Gcm,
+                }),
+            }),
+        };
+
+        let codec = ChunkCodec::new(&dek()).expect("codec");
+        let (plaintext, meta) =
+            restore_single_chunk(&storage, &codec, &ZstdCompressor::new(4), &chunk_info)
+                .await
+                .expect("legacy chunk restores");
+        assert_eq!(plaintext, CHUNK_PLAINTEXT);
+        assert_eq!(meta.index, 0);
+        assert_eq!(meta.size, CHUNK_PLAINTEXT.len() as u32);
     }
 
     /// Tests that restore_file successfully restores a single-chunk file.
@@ -760,5 +765,105 @@ mod tests {
         };
         assert_eq!(meta.index, 5);
         assert_eq!(meta.size, 4096);
+    }
+
+    /// Two MiB, the chunk size every backup made before chunks became exactly
+    /// 4 MiB (one tokio read per chunk).
+    const OLD_CHUNK: usize = 2 * 1024 * 1024;
+
+    /// Restores `chunks_info` from `storage` into a temp dir through the real
+    /// [`restore_file`] path and returns the chunk count and the file's bytes.
+    async fn restore_to_bytes(
+        storage: MockStorage,
+        chunks_info: Vec<RestoreChunkInfo>,
+        dek: Dek,
+    ) -> (usize, Vec<u8>) {
+        let dest_dir = tempfile::tempdir().expect("failed to create temp dir");
+        let dest_path = dest_dir.path().join("restored.bin");
+        let rx = restore_file(
+            storage,
+            LocalFsRestoreFileWriter,
+            chunks_info,
+            dest_path.clone(),
+            dek,
+            CancellationToken::new(),
+        );
+        let (count, err) = drain(rx).await;
+        assert!(err.is_none(), "restore failed: {err:?}");
+        let bytes = tokio::fs::read(&dest_path).await.expect("read restored");
+        (count, bytes)
+    }
+
+    /// Existing legacy backups hold 2 MiB chunks (SHA-256 ids, nonce in the row).
+    /// Restore takes each chunk's size from the server and assumes no chunk
+    /// size, so such a file (two full 2 MiB chunks and a short last one) still
+    /// restores byte for byte now that new backups use 4 MiB chunks.
+    #[tokio::test]
+    async fn legacy_2mib_chunks_restore_byte_identical() {
+        let data = crate::test_fixtures::short_reads::test_bytes(2 * OLD_CHUNK + 12_345);
+        let dek = Dek::generate().expect("DEK generation should succeed");
+        let storage = MockStorage::new();
+        let parts: Vec<&[u8]> = data.chunks(OLD_CHUNK).collect();
+        let chunks_info = build_chunks(&storage, &dek, "legacy-2mib", &parts);
+        assert_eq!(chunks_info.len(), 3);
+
+        let (count, restored) = restore_to_bytes(storage, chunks_info, dek).await;
+        assert_eq!(count, 3);
+        assert_eq!(restored, data);
+    }
+
+    /// The same for 2 MiB chunks written in the v2 object format (keyed chunk
+    /// id, written by this branch before chunks became 4 MiB), and for a file
+    /// whose chunks mix the two formats and both sizes.
+    #[tokio::test]
+    async fn v2_2mib_and_mixed_size_chunks_restore_byte_identical() {
+        use crate::domain::chunk_format_v2::{ChunkIdScheme, seal_chunk_v2};
+
+        let dek = Dek::generate().expect("DEK generation should succeed");
+        let codec = ChunkCodec::new(&dek).expect("codec");
+        let compressor = ZstdCompressor::new(4);
+        // Stores `part` as a v2 object and returns its manifest entry.
+        let v2_chunk = |storage: &MockStorage, index: i32, part: &[u8]| {
+            let id = codec.v2_keys().chunk_id(part);
+            let key = format!("chunks/v2-{index}");
+            let compressed = compressor.compress(part).expect("compress");
+            let object =
+                seal_chunk_v2(codec.v2_keys(), ChunkIdScheme::HmacSha256, &id, &compressed)
+                    .expect("seal");
+            storage.insert(&key, object);
+            RestoreChunkInfo {
+                chunk_id: uuid::Uuid::now_v7(),
+                chunk_index: index,
+                hash: id.to_vec(),
+                size: part.len() as i64,
+                storage_meta: ChunkStorageMeta::ObjectStore(ChunkObjectStoreMeta {
+                    key,
+                    hash: hex::encode(id),
+                    encryption: None,
+                }),
+            }
+        };
+
+        // All v2, 2 MiB chunks.
+        let data = crate::test_fixtures::short_reads::test_bytes(2 * OLD_CHUNK + 777);
+        let storage = MockStorage::new();
+        let chunks_info: Vec<_> = data
+            .chunks(OLD_CHUNK)
+            .enumerate()
+            .map(|(i, part)| v2_chunk(&storage, i as i32, part))
+            .collect();
+        let (count, restored) = restore_to_bytes(storage, chunks_info, dek.clone()).await;
+        assert_eq!(count, 3);
+        assert_eq!(restored, data);
+
+        // Mixed: a legacy 2 MiB chunk, then a v2 4 MiB chunk, then a v2 tail.
+        let data = crate::test_fixtures::short_reads::test_bytes(3 * OLD_CHUNK + 5);
+        let storage = MockStorage::new();
+        let mut chunks_info = build_chunks(&storage, &dek, "mixed", &[&data[..OLD_CHUNK]]);
+        chunks_info.push(v2_chunk(&storage, 1, &data[OLD_CHUNK..3 * OLD_CHUNK]));
+        chunks_info.push(v2_chunk(&storage, 2, &data[3 * OLD_CHUNK..]));
+        let (count, restored) = restore_to_bytes(storage, chunks_info, dek).await;
+        assert_eq!(count, 3);
+        assert_eq!(restored, data);
     }
 }

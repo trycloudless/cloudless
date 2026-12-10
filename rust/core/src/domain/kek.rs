@@ -2,6 +2,7 @@ use argon2::password_hash::SaltString;
 use argon2::{Algorithm, Argon2, Params, Version};
 use zeroize::Zeroizing;
 
+use crate::domain::kdf_settings::{KdfSettings, WrappedKeySalt};
 use crate::model::base::AppResult;
 
 pub struct Kek {
@@ -14,42 +15,67 @@ impl Kek {
     /// The salt input is the bytes of the base64 salt *text* (not the decoded
     /// bytes); every wrapped key stored so far was made that way, so it must
     /// not change.
+    ///
+    /// Uses the V1 settings ([`KdfSettings::V1`]). Unlocking a stored key goes
+    /// through [`Kek::derive_for`], which uses the settings stored with it.
     pub fn derive(password: &str, salt: &SaltString) -> AppResult<Self> {
-        let mut key = Zeroizing::new([0u8; 32]);
+        derive_with_settings(password, salt, KdfSettings::V1)
+    }
 
-        build_argon2()?.hash_password_into(
-            password.as_bytes(),
-            salt.as_str().as_bytes(),
-            &mut key[..],
-        )?;
-
-        Ok(Self { key })
+    /// Derives the key-encryption key for a parsed `salt` column: the salt
+    /// text and the settings recorded with the wrapped key (V1 for a legacy
+    /// bare salt).
+    pub fn derive_for(password: &str, salt: &WrappedKeySalt) -> AppResult<Self> {
+        derive_with_settings(password, salt.salt(), salt.settings())
     }
 }
 
-/// Argon2 memory cost in KiB (19 MiB) for key derivation.
+/// Runs Argon2id over the password and the bytes of the salt *text*.
 ///
-/// These settings are not stored with the wrapped key, so changing any of
-/// them makes every existing key unreadable. They are pinned here instead of
-/// taken from `Argon2::default()`, so a crate upgrade can't change them.
-pub const KEK_ARGON2_M_COST_KIB: u32 = 19_456;
-/// Argon2 iterations for key derivation (see [`KEK_ARGON2_M_COST_KIB`]).
-pub const KEK_ARGON2_T_COST: u32 = 2;
-/// Argon2 lanes for key derivation (see [`KEK_ARGON2_M_COST_KIB`]).
-pub const KEK_ARGON2_P_COST: u32 = 1;
+/// The settings are checked against the client bounds first, so a value that
+/// did not come through [`WrappedKeySalt::parse`] is still refused.
+fn derive_with_settings(
+    password: &str,
+    salt: &SaltString,
+    settings: KdfSettings,
+) -> AppResult<Kek> {
+    settings.validate()?;
+    let mut key = Zeroizing::new([0u8; 32]);
+
+    build_argon2(settings)?.hash_password_into(
+        password.as_bytes(),
+        salt.as_str().as_bytes(),
+        &mut key[..],
+    )?;
+
+    Ok(Kek { key })
+}
+
+/// Argon2 memory cost in KiB (19 MiB) of the V1 settings.
+///
+/// Legacy rows (bare salt) do not record their settings, so these values must
+/// never change: they are what such rows mean. They are pinned here instead
+/// of taken from `Argon2::default()`, so a crate upgrade can't change them.
+/// New rows record their settings in the PHC form (see `kdf_settings`).
+pub const KEK_ARGON2_M_COST_KIB: u32 = KdfSettings::V1.m_cost_kib;
+/// Argon2 iterations of the V1 settings (see [`KEK_ARGON2_M_COST_KIB`]).
+pub const KEK_ARGON2_T_COST: u32 = KdfSettings::V1.t_cost;
+/// Argon2 lanes of the V1 settings (see [`KEK_ARGON2_M_COST_KIB`]).
+pub const KEK_ARGON2_P_COST: u32 = KdfSettings::V1.p_cost;
 /// KEK length in bytes (AES-256 key).
 pub const KEK_LEN: usize = 32;
 
 /// Builds the Argon2 hasher used for key derivation.
 ///
-/// Normal builds use Argon2id, version 0x13, with the pinned settings above
-/// (the same values `Argon2::default()` had in argon2 0.5.3, which is what
-/// existing keys were derived with). e2e test builds use minimal settings so
+/// Normal builds use Argon2id, version 0x13, with `settings` (V1 equals what
+/// `Argon2::default()` had in argon2 0.5.3, which is what existing keys were
+/// derived with). e2e test builds ignore `settings` and use minimal ones so
 /// derivation is fast in unoptimised debug binaries; such builds must never
 /// ship.
-fn build_argon2() -> AppResult<Argon2<'static>> {
+fn build_argon2(settings: KdfSettings) -> AppResult<Argon2<'static>> {
     #[cfg(feature = "e2e")]
     {
+        let _ = settings;
         tracing::info!("Using lightweight argon2 params for e2e testing");
         let params = Params::new(
             Params::MIN_M_COST, // 8 KiB
@@ -63,9 +89,9 @@ fn build_argon2() -> AppResult<Argon2<'static>> {
     #[cfg(not(feature = "e2e"))]
     {
         let params = Params::new(
-            KEK_ARGON2_M_COST_KIB,
-            KEK_ARGON2_T_COST,
-            KEK_ARGON2_P_COST,
+            settings.m_cost_kib,
+            settings.t_cost,
+            settings.p_cost,
             Some(KEK_LEN),
         )?;
         Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
@@ -137,10 +163,51 @@ mod tests {
         let mut decoded = [0u8; 64];
         let decoded = salt.decode_b64(&mut decoded).expect("salt decodes");
         let mut from_bytes = [0u8; 32];
-        build_argon2()
+        build_argon2(KdfSettings::V1)
             .expect("valid settings")
             .hash_password_into(KAT_PASSWORD.as_bytes(), decoded, &mut from_bytes)
             .expect("derivation succeeds");
         assert_ne!(from_bytes, KAT_KEK);
+    }
+
+    /// Known answer for Argon2id m=32768 KiB, t=1, p=2 over the same password
+    /// and salt text, computed independently with `openssl kdf -keylen 32
+    /// -kdfopt pass:... -kdfopt salt:c2FsdHNhbHRzYWx0c2FsdA -kdfopt iter:1
+    /// -kdfopt memcost:32768 -kdfopt lanes:2 ARGON2ID` (OpenSSL 3.6). Proves
+    /// that settings read from a PHC row are the ones actually used.
+    const KAT_KEK_M32768_T1_P2: [u8; 32] = [
+        0x88, 0x03, 0xc2, 0x29, 0xf8, 0xf3, 0x8f, 0xc0, 0xd1, 0xdf, 0x97, 0xa3, 0x47, 0x20, 0x6f,
+        0x8f, 0x2d, 0xb8, 0x2f, 0xd1, 0xf2, 0x9f, 0x36, 0xa7, 0x2f, 0x61, 0xed, 0xc2, 0x35, 0x88,
+        0x2a, 0xdf,
+    ];
+
+    /// Golden, PHC form with V1 settings: derives exactly the legacy known
+    /// answer, because the salt input is the same text and the settings are
+    /// the same.
+    #[test]
+    fn phc_v1_derives_the_legacy_known_answer() {
+        let stored = format!("$argon2id$v=19$m=19456,t=2,p=1${KAT_SALT}");
+        let salt = WrappedKeySalt::parse(&stored).expect("phc parses");
+        let kek = Kek::derive_for(KAT_PASSWORD, &salt).expect("derivation succeeds");
+        assert_eq!(*kek.key, KAT_KEK);
+    }
+
+    /// Golden, legacy bare salt through the parser: the same known answer.
+    #[test]
+    fn legacy_bare_salt_derives_the_known_answer() {
+        let salt = WrappedKeySalt::parse(KAT_SALT).expect("legacy parses");
+        let kek = Kek::derive_for(KAT_PASSWORD, &salt).expect("derivation succeeds");
+        assert_eq!(*kek.key, KAT_KEK);
+    }
+
+    /// Golden, PHC form with non-V1 settings: the stored settings are used
+    /// (independent known answer), not the V1 ones.
+    #[test]
+    fn phc_settings_are_used_for_derivation() {
+        let stored = format!("$argon2id$v=19$m=32768,t=1,p=2${KAT_SALT}");
+        let salt = WrappedKeySalt::parse(&stored).expect("phc parses");
+        let kek = Kek::derive_for(KAT_PASSWORD, &salt).expect("derivation succeeds");
+        assert_eq!(*kek.key, KAT_KEK_M32768_T1_P2);
+        assert_ne!(*kek.key, KAT_KEK);
     }
 }

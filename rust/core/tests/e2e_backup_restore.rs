@@ -5984,13 +5984,13 @@ fn password_key_request(
     dek: &Dek,
     password: &str,
 ) -> api_types::encrypted_dek::StoreEncryptedDekRequest {
-    let salt =
-        argon2::password_hash::SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
-    let kek = cloudless_core::domain::kek::Kek::derive(password, &salt).expect("derive kek");
+    // PHC form with the derivation settings, as the app writes it.
+    let salt = cloudless_core::domain::kdf_settings::WrappedKeySalt::generate();
+    let kek = cloudless_core::domain::kek::Kek::derive_for(password, &salt).expect("derive kek");
     api_types::encrypted_dek::StoreEncryptedDekRequest {
         key_type: DekKeyType::Password,
         encrypted_key: dek.encrypt_dek(&kek).expect("wrap dek").into(),
-        salt: salt.to_string(),
+        salt: salt.to_stored_string(),
     }
 }
 

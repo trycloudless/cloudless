@@ -45,10 +45,22 @@ pub struct ChunkMeta {
 /// Events streamed out of `backup_file` as it progresses. `VersionCreated` is
 /// always sent first (before any chunk work starts) so the caller learns the
 /// server-assigned file version id/number to record in the local index.
+///
+/// It is sent a second time when the file is uploaded again into a new version
+/// (the replayed version held chunks that differ from the file): the last
+/// `VersionCreated` is the version to record, and only the `Chunk` events after
+/// it belong to that version.
 #[derive(Debug)]
 pub enum BackupFileEvent {
-    VersionCreated { file_version_id: Uuid, version: u32 },
+    VersionCreated {
+        file_version_id: Uuid,
+        version: u32,
+    },
     Chunk(ChunkMeta),
+    /// Sent last, only after every chunk of the recorded version is registered
+    /// and the version's registered chunks were checked. A stream that ends
+    /// without it (an error, a stopped task) is never a backed-up file.
+    Completed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

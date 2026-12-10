@@ -100,7 +100,7 @@ Rules:
 ## Key Invariants (Never Violate)
 
 - Encryption order: `read → hash → compress → encrypt → upload`
-- Chunk hash = SHA-256 of **plaintext** (before compression/encryption)
+- Chunk id = keyed hash (HMAC-SHA256 under a key derived from the DEK) of the **plaintext**, before compression/encryption; chunks written before format v2 keep their SHA-256 id
 - File identity = `(backup_config_id, blind_index)` — same path on two devices is NOT the same file
 - PostgreSQL is the only source of truth — never infer state from object storage
 - Idempotency keys required for file version creation and chunk completion

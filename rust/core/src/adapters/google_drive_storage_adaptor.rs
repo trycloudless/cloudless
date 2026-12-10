@@ -7,6 +7,7 @@ use serde::Deserialize;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+use crate::adapters::transfer_deadline::{download_deadline, transfer_deadline_for_len};
 use crate::adapters::transient_retry::retry_cloud_drive;
 use crate::model::app_error::AppError;
 use crate::model::base::AppResult;
@@ -138,6 +139,18 @@ struct FileResource {
     name: String,
     #[serde(default, rename = "webViewLink")]
     web_view_link: Option<String>,
+    /// File size in bytes, only present when requested via `fields`. The Drive
+    /// API encodes int64 values as JSON strings.
+    #[serde(default)]
+    size: Option<String>,
+}
+
+impl FileResource {
+    /// The reported size in bytes, if Drive returned a parseable one. Only used
+    /// to size the download deadline; never trusted for anything else.
+    fn reported_size(&self) -> Option<u64> {
+        self.size.as_deref().and_then(|s| s.parse().ok())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -478,6 +491,76 @@ impl GoogleDriveStorageAdaptor {
         Ok(list.files.and_then(|f| f.into_iter().next()))
     }
 
+    /// Builds the PATCH that replaces the content of an existing file.
+    ///
+    /// The request carries a size-aware deadline ([`transfer_deadline_for_len`])
+    /// instead of the client's short metadata timeout, so a slow link can finish
+    /// a full chunk.
+    fn media_update_request(
+        client: &reqwest::Client,
+        token: &str,
+        file_id: &str,
+        data: Vec<u8>,
+    ) -> reqwest::RequestBuilder {
+        let deadline = transfer_deadline_for_len(data.len());
+        client
+            .patch(format!("{}/{}?uploadType=media", DRIVE_UPLOAD_API, file_id))
+            .bearer_auth(token)
+            .header("Content-Type", "application/octet-stream")
+            .timeout(deadline)
+            .body(data)
+    }
+
+    /// Builds the multipart POST that creates a new file named `name` in
+    /// `folder_id`, with a size-aware deadline like [`Self::media_update_request`].
+    fn multipart_create_request(
+        client: &reqwest::Client,
+        token: &str,
+        folder_id: &str,
+        name: &str,
+        data: Vec<u8>,
+    ) -> Result<reqwest::RequestBuilder, GDriveBackendError> {
+        let deadline = transfer_deadline_for_len(data.len());
+        let metadata = serde_json::json!({
+            "name": name,
+            "parents": [folder_id],
+        });
+        let metadata_part = reqwest::multipart::Part::text(metadata.to_string())
+            .mime_str("application/json")
+            .map_err(|e| GDriveBackendError::Other {
+                source: Some(Box::new(e)),
+            })?;
+        let file_part = reqwest::multipart::Part::bytes(data)
+            .mime_str("application/octet-stream")
+            .map_err(|e| GDriveBackendError::Other {
+                source: Some(Box::new(e)),
+            })?;
+        let form = reqwest::multipart::Form::new()
+            .part("metadata", metadata_part)
+            .part("file", file_part);
+        Ok(client
+            .post(format!("{}?uploadType=multipart", DRIVE_UPLOAD_API))
+            .bearer_auth(token)
+            .timeout(deadline)
+            .multipart(form))
+    }
+
+    /// Builds the GET that downloads a file's content.
+    ///
+    /// The deadline covers the whole response body. It is sized from the size
+    /// Drive reported in the search, but never below the deadline for the
+    /// largest chunk object ([`download_deadline`]).
+    fn download_request(
+        client: &reqwest::Client,
+        token: &str,
+        file: &FileResource,
+    ) -> reqwest::RequestBuilder {
+        client
+            .get(format!("{}/{}?alt=media", DRIVE_API, file.id))
+            .bearer_auth(token)
+            .timeout(download_deadline(file.reported_size()))
+    }
+
     /// Executes an operation with refresh-on-401 plus exponential backoff for
     /// transient failures (429 rate limits, 5xx, dropped connections).
     async fn with_retry<F, Fut, T>(&self, f: F) -> Result<T, GDriveBackendError>
@@ -618,12 +701,7 @@ impl StoragePort for GoogleDriveStorageAdaptor {
                     Self::search_file(&client, &token, &folder_id, &hash_str, "files(id)").await?;
 
                 if let Some(file) = existing {
-                    let url = format!("{}/{}?uploadType=media", DRIVE_UPLOAD_API, file.id);
-                    let resp = client
-                        .patch(&url)
-                        .bearer_auth(&token)
-                        .header("Content-Type", "application/octet-stream")
-                        .body(data)
+                    let resp = Self::media_update_request(&client, &token, &file.id, data)
                         .send()
                         .await?;
                     let status = resp.status();
@@ -635,30 +713,11 @@ impl StoragePort for GoogleDriveStorageAdaptor {
                         return Err(google_drive_http_error(status, &body, "file update"));
                     }
                 } else {
-                    let metadata = serde_json::json!({
-                        "name": hash_str,
-                        "parents": [folder_id],
-                    });
-                    let metadata_part = reqwest::multipart::Part::text(metadata.to_string())
-                        .mime_str("application/json")
-                        .map_err(|e| GDriveBackendError::Other {
-                            source: Some(Box::new(e)),
-                        })?;
-                    let file_part = reqwest::multipart::Part::bytes(data)
-                        .mime_str("application/octet-stream")
-                        .map_err(|e| GDriveBackendError::Other {
-                            source: Some(Box::new(e)),
-                        })?;
-                    let form = reqwest::multipart::Form::new()
-                        .part("metadata", metadata_part)
-                        .part("file", file_part);
-                    let url = format!("{}?uploadType=multipart", DRIVE_UPLOAD_API);
-                    let resp = client
-                        .post(&url)
-                        .bearer_auth(&token)
-                        .multipart(form)
-                        .send()
-                        .await?;
+                    let resp = Self::multipart_create_request(
+                        &client, &token, &folder_id, &hash_str, data,
+                    )?
+                    .send()
+                    .await?;
                     let status = resp.status();
                     if status == reqwest::StatusCode::UNAUTHORIZED {
                         return Err(GDriveBackendError::Auth { source: None });
@@ -693,12 +752,15 @@ impl StoragePort for GoogleDriveStorageAdaptor {
             let hash_str = hash_str.clone();
 
             async move {
-                let file = Self::search_file(&client, &token, &folder_id, &hash_str, "files(id)")
-                    .await?
-                    .ok_or(GDriveBackendError::NotFound { source: None })?;
+                // `size` sizes the download deadline (see `download_request`).
+                let file =
+                    Self::search_file(&client, &token, &folder_id, &hash_str, "files(id,size)")
+                        .await?
+                        .ok_or(GDriveBackendError::NotFound { source: None })?;
 
-                let url = format!("{}/{}?alt=media", DRIVE_API, file.id);
-                let resp = client.get(&url).bearer_auth(&token).send().await?;
+                let resp = Self::download_request(&client, &token, &file)
+                    .send()
+                    .await?;
 
                 let status = resp.status();
                 if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -966,5 +1028,102 @@ mod tests {
 
         assert_eq!(detail.len(), 243);
         assert!(detail.ends_with("..."));
+    }
+
+    /// Helper: a file resource as Drive's search would return it.
+    fn file_resource(size: Option<&str>) -> FileResource {
+        FileResource {
+            id: "file-id".to_string(),
+            name: "chunk".to_string(),
+            web_view_link: None,
+            size: size.map(str::to_string),
+        }
+    }
+
+    /// Uploading new content into an existing file (PATCH) gets a deadline that
+    /// grows with the payload, not the client's 60-second metadata timeout: a
+    /// full 4 MiB chunk on a slow link must not be cut off. Built without
+    /// sending, so no network is needed.
+    #[test]
+    fn media_update_request_has_size_aware_deadline() {
+        use crate::adapters::fixed_size_chunker::BACKUP_CHUNK_SIZE;
+        let client = reqwest::Client::new();
+        let request = GoogleDriveStorageAdaptor::media_update_request(
+            &client,
+            "t",
+            "id",
+            vec![0u8; BACKUP_CHUNK_SIZE],
+        )
+        .build()
+        .expect("build request");
+        assert_eq!(request.method(), reqwest::Method::PATCH);
+        assert_eq!(
+            request.timeout().copied(),
+            Some(transfer_deadline_for_len(BACKUP_CHUNK_SIZE))
+        );
+        assert!(request.timeout().copied() > Some(std::time::Duration::from_secs(60)));
+    }
+
+    /// Creating a file (multipart POST) gets the same size-aware deadline as
+    /// the PATCH path.
+    #[test]
+    fn multipart_create_request_has_size_aware_deadline() {
+        let client = reqwest::Client::new();
+        let len = 3 * 1024 * 1024;
+        let request = GoogleDriveStorageAdaptor::multipart_create_request(
+            &client,
+            "t",
+            "folder",
+            "name",
+            vec![0u8; len],
+        )
+        .expect("multipart request")
+        .build()
+        .expect("build request");
+        assert_eq!(request.method(), reqwest::Method::POST);
+        assert_eq!(
+            request.timeout().copied(),
+            Some(transfer_deadline_for_len(len))
+        );
+    }
+
+    /// Downloads use the size Drive reported, but never less than the deadline
+    /// for the largest chunk object: a missing, unparseable or too-small
+    /// reported size falls back to that maximum.
+    #[test]
+    fn download_request_deadline_uses_reported_size_with_floor() {
+        use crate::adapters::transfer_deadline::{max_object_deadline, transfer_deadline};
+        let client = reqwest::Client::new();
+        let deadline_for = |size: Option<&str>| {
+            GoogleDriveStorageAdaptor::download_request(&client, "t", &file_resource(size))
+                .build()
+                .expect("build request")
+                .timeout()
+                .copied()
+        };
+        assert_eq!(deadline_for(None), Some(max_object_deadline()));
+        assert_eq!(
+            deadline_for(Some("not-a-number")),
+            Some(max_object_deadline())
+        );
+        assert_eq!(deadline_for(Some("10")), Some(max_object_deadline()));
+        // A whole restored file larger than any chunk gets a longer deadline.
+        let big = 50u64 * 1024 * 1024;
+        assert_eq!(
+            deadline_for(Some(&big.to_string())),
+            Some(transfer_deadline(big))
+        );
+    }
+
+    /// Drive returns `size` as a JSON string; it must deserialize, and a search
+    /// that did not ask for it still parses.
+    #[test]
+    fn file_resource_parses_string_size() {
+        let with: FileResource =
+            serde_json::from_str(r#"{"id":"a","size":"4210688"}"#).expect("parse with size");
+        assert_eq!(with.reported_size(), Some(4_210_688));
+        let without: FileResource =
+            serde_json::from_str(r#"{"id":"a"}"#).expect("parse without size");
+        assert_eq!(without.reported_size(), None);
     }
 }

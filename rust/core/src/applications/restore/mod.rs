@@ -1,4 +1,4 @@
-mod already_restored;
+pub(crate) mod already_restored;
 pub mod application;
 pub mod env;
 pub mod interrupted;

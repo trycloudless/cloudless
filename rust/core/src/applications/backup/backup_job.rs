@@ -44,6 +44,11 @@ use crate::{
 
 pub use api_types::backup::BackupResult;
 
+/// Job-file error for a file whose backup stream ended without `Completed`
+/// (and without an error): it is recorded as failed and retried on a later run.
+pub(crate) const FILE_BACKUP_INCOMPLETE_MESSAGE: &str =
+    "The file's backup stopped before it completed";
+
 /// Starts a backup job in a background task, returning a channel of progress events.
 ///
 /// The caller receives `BackupResult` events as the backup progresses through
@@ -379,6 +384,10 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
         // record the real server-assigned file version id/number below, instead of
         // a placeholder.
         let mut version_info: Option<(Uuid, u32)> = None;
+        // Set by `backup_file`'s final `Completed` event. A stream that ends
+        // without it (e.g. the file task stopped) is a failed file, never a
+        // backed-up one.
+        let mut file_completed = false;
 
         loop {
             // `biased`: an already-cancelled token wins over a ready chunk.
@@ -419,6 +428,16 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
                     file_version_id,
                     version,
                 }) => {
+                    // A second VersionCreated means the file is uploaded again
+                    // into a new version (see `backup_file`): the last one is
+                    // what gets recorded, and the file's counters start over.
+                    if version_info.is_some() {
+                        bytes_uploaded = 0;
+                        total_chunks = 0;
+                        file_uploaded_bytes = 0;
+                        file_deduplicated_bytes = 0;
+                        file_deduplicated_chunks = 0;
+                    }
                     version_info = Some((file_version_id, version));
                 }
                 Ok(BackupFileEvent::Chunk(chunk_meta)) => {
@@ -441,6 +460,9 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
                             file_size,
                         })
                         .await;
+                }
+                Ok(BackupFileEvent::Completed) => {
+                    file_completed = true;
                 }
                 Err(e) => {
                     error!(error = %e, "File backup failed");
@@ -474,6 +496,32 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
                     break;
                 }
             }
+        }
+
+        if !file_failed && !file_completed {
+            error!(path = %candidate.path, "File backup ended without completing");
+            if let Err(api_err) = env
+                .backup_job_api()
+                .complete_job_file(CompleteBackupJobFileRequest {
+                    id: job_file_id,
+                    uploaded_size: file_uploaded_bytes as i64,
+                    deduplicated_size: file_deduplicated_bytes as i64,
+                    total_chunks: total_chunks as i32,
+                    deduplicated_chunks: file_deduplicated_chunks,
+                    status: "failed".to_string(),
+                    error_message: Some(FILE_BACKUP_INCOMPLETE_MESSAGE.to_string()),
+                })
+                .await
+            {
+                error!(job_file_id = %job_file_id, error = %api_err, "Failed to mark job file as failed");
+            }
+            let _ = tx
+                .send(BackupResult::FileFailed {
+                    file_path: candidate.path.clone(),
+                    reason: FILE_BACKUP_INCOMPLETE_MESSAGE.to_string(),
+                })
+                .await;
+            file_failed = true;
         }
 
         if file_failed {
@@ -773,11 +821,38 @@ mod tests {
         }
     }
 
-    #[derive(Clone)]
-    struct MockChunkApi;
+    /// Accepts every chunk and remembers it, so `backup_file`'s check of a
+    /// version's registered chunks sees what was registered.
+    ///
+    /// `other_data_in_first_version` models a version left by an earlier attempt
+    /// with other chunks: slot 0 of the first version seen is refused and listed
+    /// with another chunk id. `panic_on_version_read` stops the file task
+    /// abruptly, without an error event.
+    #[derive(Clone, Default)]
+    struct MockChunkApi {
+        registered: Arc<Mutex<Vec<CreateChunkRequest>>>,
+        other_data_in_first_version: bool,
+        first_version: Arc<Mutex<Option<Uuid>>>,
+        panic_on_version_read: bool,
+    }
+    impl MockChunkApi {
+        /// Whether `version_id` is the version whose slot 0 holds other data.
+        fn holds_other_data(&self, version_id: Uuid) -> bool {
+            if !self.other_data_in_first_version {
+                return false;
+            }
+            *self.first_version.lock().unwrap().get_or_insert(version_id) == version_id
+        }
+    }
     #[async_trait]
     impl ChunkApiPort for MockChunkApi {
-        async fn create(&self, _request: CreateChunkRequest) -> ApiResult<CreateChunkResponse> {
+        async fn create(&self, request: CreateChunkRequest) -> ApiResult<CreateChunkResponse> {
+            if self.holds_other_data(request.remote_file_version_id) {
+                return Err(ApiClientError::Api(api_types::error::ApiError::conflict(
+                    "chunk_index already registered with a different chunk for this file version",
+                )));
+            }
+            self.registered.lock().unwrap().push(request);
             Ok(CreateChunkResponse {
                 id: Uuid::now_v7(),
                 existed_in_db: false,
@@ -785,9 +860,43 @@ mod tests {
         }
         async fn get_chunks_for_version(
             &self,
-            _: GetFileVersionChunksRequest,
+            request: GetFileVersionChunksRequest,
         ) -> ApiResult<GetFileVersionChunksResponse> {
-            unimplemented!()
+            if self.panic_on_version_read {
+                panic!("file task stopped abruptly");
+            }
+            if self.holds_other_data(request.version_id) {
+                return Ok(GetFileVersionChunksResponse {
+                    chunks: vec![api_types::restore_file_info::RestoreChunkInfo {
+                        chunk_id: Uuid::now_v7(),
+                        chunk_index: 0,
+                        hash: vec![0xEE; 32],
+                        size: 3,
+                        storage_meta: api_types::chunk::ChunkStorageMeta::ObjectStore(
+                            api_types::chunk::ChunkObjectStoreMeta {
+                                key: "earlier/attempt".to_string(),
+                                hash: hex::encode([0xEE; 32]),
+                                encryption: None,
+                            },
+                        ),
+                    }],
+                });
+            }
+            let chunks = self
+                .registered
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.remote_file_version_id == request.version_id)
+                .map(|c| api_types::restore_file_info::RestoreChunkInfo {
+                    chunk_id: Uuid::now_v7(),
+                    chunk_index: c.chunk_index,
+                    hash: c.hash.clone(),
+                    size: c.size as i64,
+                    storage_meta: c.storage_meta.clone(),
+                })
+                .collect();
+            Ok(GetFileVersionChunksResponse { chunks })
         }
         async fn update_storage_meta(&self, _: UpdateChunkStorageMetaRequest) -> ApiResult<()> {
             Ok(())
@@ -1107,7 +1216,7 @@ mod tests {
         let file_version_api = MockFileVersionApi::new();
         let env = TestEnv {
             file_version_api: file_version_api.clone(),
-            chunk_api: MockChunkApi,
+            chunk_api: MockChunkApi::default(),
             backup_job_api: MockBackupJobApi::new(),
             local_index,
         };
@@ -1247,7 +1356,7 @@ mod tests {
         let backup_job_api = MockBackupJobApi::new();
         let env = TestEnv {
             file_version_api: file_version_api.clone(),
-            chunk_api: MockChunkApi,
+            chunk_api: MockChunkApi::default(),
             backup_job_api: backup_job_api.clone(),
             local_index,
         };
@@ -1389,7 +1498,7 @@ mod tests {
         let backup_job_api = MockBackupJobApi::new();
         let env = TestEnv {
             file_version_api: MockFileVersionApi::new(),
-            chunk_api: MockChunkApi,
+            chunk_api: MockChunkApi::default(),
             backup_job_api: backup_job_api.clone(),
             local_index,
         };
@@ -1475,5 +1584,155 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(second.last_backed_up_version.is_none());
+    }
+
+    /// Runs a one-file job for `data` with `chunk_api`; returns the env, the
+    /// file's path and the job-file results.
+    async fn run_one_file_job(
+        data: &[u8],
+        chunk_api: MockChunkApi,
+    ) -> (
+        TestEnv,
+        String,
+        Vec<CompleteBackupJobFileRequest>,
+        tempfile::TempDir,
+    ) {
+        let storage_dir = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let file_path = source_dir.path().join("file.bin");
+        std::fs::write(&file_path, data).unwrap();
+        let path = file_path.to_str().unwrap().to_string();
+        let config_id = Uuid::from_u128(10);
+        let dek = Dek::generate().unwrap();
+        let derived_keys = DerivedKeys::derive(&dek).unwrap();
+        let local_index = SqliteLocalIndex::open_in_memory().await.unwrap();
+        let mtime = Utc::now();
+        local_index
+            .upsert_file(&LocalIndexEntry {
+                backup_config_id: config_id,
+                path: path.clone(),
+                size: data.len() as i64,
+                mtime,
+                content_hash: None,
+                encrypted_name: vec![1, 2, 3],
+                encrypted_name_nonce: vec![4, 5, 6],
+                blind_index: vec![7, 8, 9],
+                remote_file_id: None,
+                last_backed_up_version: None,
+                synced_at: None,
+            })
+            .await
+            .unwrap();
+        let env = TestEnv {
+            file_version_api: MockFileVersionApi::new(),
+            chunk_api,
+            backup_job_api: MockBackupJobApi::new(),
+            local_index,
+        };
+        let candidate = crate::model::backup_candidate::ClientBackupCandidate {
+            path: path.clone(),
+            size: data.len() as i64,
+            mtime,
+            base_version: None,
+            encrypted_name: vec![1, 2, 3],
+            encrypted_name_nonce: vec![4, 5, 6],
+            blind_index: vec![7, 8, 9],
+            remote_file_id: None,
+        };
+        let (tx, mut rx) = mpsc::channel(32);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        run_backup_job(
+            &tx,
+            &env,
+            &dek,
+            &derived_keys,
+            Uuid::now_v7(),
+            config_id,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            vec![candidate],
+            RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+                root_path: storage_dir.path().to_str().unwrap().to_string(),
+            }),
+            api_types::backup_config::CleanupType::NoCleanup,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("job runs");
+        drop(tx);
+        drain.await.unwrap();
+        let job_files = env
+            .backup_job_api
+            .completed_job_files
+            .lock()
+            .unwrap()
+            .clone();
+        (env, path, job_files, storage_dir)
+    }
+
+    /// The replayed version holds other chunks, so `backup_file` uploads the
+    /// file into a new version and sends a second `VersionCreated`. The job
+    /// records the second version in the local index, and the job file counts
+    /// only that version's chunks.
+    #[tokio::test]
+    async fn job_records_the_new_version_when_the_file_moves_to_one() {
+        let chunk_api = MockChunkApi {
+            other_data_in_first_version: true,
+            ..MockChunkApi::default()
+        };
+        let (env, path, job_files, _storage) =
+            run_one_file_job(b"file content", chunk_api.clone()).await;
+
+        let (second_id, second_version) = env
+            .file_version_api
+            .last_created
+            .lock()
+            .unwrap()
+            .expect("created");
+        let first = chunk_api
+            .first_version
+            .lock()
+            .unwrap()
+            .expect("first version");
+        assert_ne!(first, second_id);
+        let entry = env
+            .local_index
+            .get_by_path(Uuid::from_u128(10), &path)
+            .await
+            .unwrap()
+            .expect("entry");
+        assert_eq!(entry.remote_file_id, Some(second_id));
+        assert_eq!(entry.last_backed_up_version, Some(second_version as i32));
+        assert_eq!(job_files.len(), 1);
+        assert_eq!(job_files[0].status, "completed");
+        assert_eq!(job_files[0].total_chunks, 1, "only the new version's chunk");
+    }
+
+    /// A file task that stops without an error and without `Completed` (here a
+    /// panic) is a failed file: the job file is failed with a clear message and
+    /// the local index does not mark the file backed up.
+    #[tokio::test]
+    async fn file_stream_ending_without_completed_is_a_failed_file() {
+        let chunk_api = MockChunkApi {
+            panic_on_version_read: true,
+            ..MockChunkApi::default()
+        };
+        let (env, path, job_files, _storage) = run_one_file_job(b"file content", chunk_api).await;
+
+        assert_eq!(job_files.len(), 1);
+        assert_eq!(job_files[0].status, "failed");
+        assert_eq!(
+            job_files[0].error_message.as_deref(),
+            Some(FILE_BACKUP_INCOMPLETE_MESSAGE)
+        );
+        let entry = env
+            .local_index
+            .get_by_path(Uuid::from_u128(10), &path)
+            .await
+            .unwrap()
+            .expect("entry");
+        assert!(entry.last_backed_up_version.is_none());
+        assert!(entry.synced_at.is_none());
     }
 }

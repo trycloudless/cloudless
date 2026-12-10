@@ -1,0 +1,9 @@
+{
+  "key_type": "Password",
+  "encrypted_key": {
+    "nonce": "spfSBuREffnTPoMu",
+    "ciphertext": "o1JYlacZ6MJJikVcuUPdkX8ZU5+Xw2Rjcslv1YjKha104ZuRtHUdcnOloaRzaJe6",
+    "algorithm": "Aes256Gcm"
+  },
+  "salt": "iKuIh0xKVI0VDBNdG05cVg"
+}

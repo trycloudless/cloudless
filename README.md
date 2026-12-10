@@ -11,7 +11,7 @@ CloudLess is a backup engine, not a sync tool. Files are chunked, hashed, compre
 ## Features
 
 - **Zero-knowledge encryption**: AES-256-GCM with per-file data encryption keys (DEKs) wrapped by a user key-encryption key (KEK). The server stores only ciphertext.
-- **Content-addressed deduplication**: chunks deduplicated by SHA-256 of plaintext; duplicate content uploaded once per user.
+- **Content-addressed deduplication**: chunks deduplicated by a keyed hash (HMAC-SHA256 under a key derived from the DEK) of the plaintext; duplicate content uploaded once per user and storage.
 - **Multiple storage backends**: AWS S3, Google Drive, Microsoft OneDrive (all via user OAuth), SFTP, and local filesystem for dev/test.
 - **Per-device file versioning**: linear integer versions per `(backup_config_id, path)`. Each device is an independent namespace; files are never merged across devices.
 - **Self-hosted mode**: run your own server with Docker Compose. By default there are no limits: every account gets every backup feature (`LIMITS_MODE=unlimited`).
@@ -25,7 +25,7 @@ CloudLess follows **hexagonal architecture** (Ports & Adapters) with a strict pr
 
 ```
 Encryption pipeline (client-side):
-  read → hash (SHA-256) → compress (zstd) → encrypt (AES-256-GCM) → upload
+  read → hash (HMAC-SHA256 chunk id) → compress (zstd) → encrypt (AES-256-GCM, format v2 header) → upload
 
 Crate layout:
   api_types/          Shared request/response DTOs
