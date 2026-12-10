@@ -3837,46 +3837,119 @@ mod tests {
         assert_eq!(restore_version(&env, &storage, &dek, v2).await, data);
     }
 
+    /// Storage for [`dropped_receiver_never_marks_the_version_complete`] that
+    /// makes the interleaving of `backup_file` and the test deterministic.
+    ///
+    /// The second `put` (chunk index 1) tells the test it has arrived
+    /// (`reached`) and then waits for `release`, so the backup task cannot run
+    /// ahead of the test, whatever the event channel buffers or the scheduler
+    /// does. `backup_file` owns this value, so `_task_alive` is dropped exactly
+    /// when the spawned task ends: the test awaits that instead of sleeping.
+    struct GatedStorage {
+        inner: MockStorage,
+        puts: Arc<Mutex<usize>>,
+        reached: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        _task_alive: tokio::sync::oneshot::Sender<()>,
+    }
+    #[async_trait]
+    impl StoragePort for GatedStorage {
+        async fn put(&self, key: &ObjectKey, data: Vec<u8>) -> AppResult<()> {
+            let nth = {
+                let mut puts = self.puts.lock().unwrap();
+                *puts += 1;
+                *puts
+            };
+            if nth == 2 {
+                // `notify_one` keeps a permit if the test is not waiting yet,
+                // and so does `release`: no lost wake-up either way.
+                self.reached.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.put(key, data).await
+        }
+        async fn get(&self, key: &ObjectKey) -> AppResult<Vec<u8>> {
+            self.inner.get(key).await
+        }
+        async fn delete(&self, key: &ObjectKey) -> AppResult<()> {
+            self.inner.delete(key).await
+        }
+        async fn list(&self, prefix: &ObjectKey) -> AppResult<Vec<ObjectKey>> {
+            self.inner.list(prefix).await
+        }
+        async fn exists(&self, key: &ObjectKey) -> AppResult<bool> {
+            self.inner.exists(key).await
+        }
+    }
+
     /// A caller that stops listening mid-file (e.g. a cancelled job) leaves the
     /// version `Uploading`: it is never marked complete with missing chunks.
+    ///
+    /// Deterministic: the upload of chunk 1 is held (see [`GatedStorage`]) until
+    /// the test has dropped the receiver, and the test then waits for the
+    /// backup task itself to end. The chunk already in flight when the caller
+    /// stops is still uploaded and registered (its send then fails); nothing
+    /// after it is, and the version gets no status update.
     #[tokio::test]
     async fn dropped_receiver_never_marks_the_version_complete() {
+        // Three chunks: 4 MiB, 4 MiB, and the rest.
         let data = multi_chunk_data();
         let (_dir, candidate) = temp_candidate(&data);
         let env = make_env().await;
-        let storage = MockStorage::new();
+        let puts = Arc::new(Mutex::new(0));
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (task_alive, task_ended) = tokio::sync::oneshot::channel::<()>();
+        let storage = GatedStorage {
+            inner: MockStorage::new(),
+            puts: puts.clone(),
+            reached: reached.clone(),
+            release: release.clone(),
+            _task_alive: task_alive,
+        };
         let dek = Dek::generate().unwrap();
-        let mut rx = start_backup(
-            &env,
-            &storage,
-            &candidate,
+        let mut rx = backup_file(
+            env.clone(),
+            storage,
+            candidate.clone(),
+            Uuid::from_u128(1),
+            Uuid::from_u128(2),
             Uuid::now_v7(),
             Uuid::now_v7(),
-            &dek,
+            dek,
+            ServerVersionCache::new(),
         );
         assert!(matches!(
             rx.recv().await,
             Some(Ok(BackupFileEvent::VersionCreated { .. }))
         ));
-        // Read one chunk, then stop listening.
         assert!(matches!(
             rx.recv().await,
             Some(Ok(BackupFileEvent::Chunk(_)))
         ));
-        drop(rx);
 
-        // The task ends at its next send; wait until it registered that chunk.
-        for _ in 0..500 {
-            if env.chunk_api.created.lock().unwrap().len() >= 2 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert!(
-            env.chunk_api.created.lock().unwrap().len() < 3,
-            "stopped early"
+        // The task is now held inside the upload of chunk 1: only chunk 0 is
+        // registered and nothing can have run ahead.
+        reached.notified().await;
+        assert_eq!(env.chunk_api.created.lock().unwrap().len(), 1);
+
+        // Stop listening, then let the in-flight upload finish.
+        drop(rx);
+        release.notify_one();
+
+        // Wait for the backup task to end (it drops the storage, and with it
+        // the oneshot sender). An error here only means "sender dropped".
+        assert!(task_ended.await.is_err(), "nothing sends on this channel");
+
+        // Chunk 1 was in flight, so it was uploaded and registered; its send
+        // failed and the task stopped: chunk 2 was never uploaded.
+        assert_eq!(
+            *puts.lock().unwrap(),
+            2,
+            "no upload after the caller stopped"
         );
+        assert_eq!(env.chunk_api.created.lock().unwrap().len(), 2);
+        // The version is never marked UploadCompleted / Verified.
         assert!(env.file_version_api.statuses.lock().unwrap().is_empty());
     }
 
