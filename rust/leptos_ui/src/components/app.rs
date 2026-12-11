@@ -105,19 +105,7 @@ pub fn App() -> impl IntoView {
     });
 
     tauri_listen_event::<SchedulerEvent, _>("scheduler-event", move |event| {
-        set_scheduler_state.update(|ss| match event {
-            SchedulerEvent::NextBackupAt { timestamp } => {
-                ss.next_backup_at = Some(timestamp);
-            }
-            SchedulerEvent::StateChanged {
-                enabled,
-                interval_secs,
-            } => {
-                ss.enabled = enabled;
-                ss.interval_minutes = interval_secs / 60;
-            }
-            _ => {}
-        });
+        set_scheduler_state.update(|ss| apply_scheduler_event(ss, event));
     });
 
     // Navigate directly to a backup config's file browser when the user clicks

@@ -87,8 +87,14 @@ pub struct PendingRecoveryKey {
 
 /// Handle to control the running auto-backup scheduler.
 pub struct SchedulerHandle {
+    /// Identifies this run, so a scheduler that stops itself only removes its own
+    /// handle, never one a later start put in its place.
+    pub id: uuid::Uuid,
     pub config_tx: watch::Sender<SchedulerConfig>,
+    /// Hard stop (Lock, Sign out, restart): also cancels a scheduled backup in progress.
     pub cancel: CancellationToken,
+    /// Gentle stop: a scheduled backup in progress finishes, nothing more starts.
+    pub stop: CancellationToken,
     pub join_handle: tokio::task::JoinHandle<()>,
 }
 

@@ -160,6 +160,30 @@ pub fn save_auto_backup(
         .map_err(|e| TauriError::from(format!("Failed to save auto-backup store: {e}")))
 }
 
+/// Turns `user`'s saved auto-backup off because the account's capabilities no
+/// longer include scheduled backups. The chosen interval is kept, so turning it
+/// back on later (when allowed again) starts from the user's choice.
+///
+/// Returns the settings now saved, or `None` when nothing changed (no schedule
+/// saved, or already off). Other accounts' schedules are untouched.
+pub fn turn_off_auto_backup(
+    store: &impl KeyValueStore,
+    user: Uuid,
+) -> TauriResult<Option<AutoBackupSettings>> {
+    let Some(saved) = load_auto_backup(store, user) else {
+        return Ok(None);
+    };
+    if !saved.enabled {
+        return Ok(None);
+    }
+    let off = AutoBackupSettings {
+        enabled: false,
+        interval_minutes: saved.interval_minutes,
+    };
+    save_auto_backup(store, user, &off)?;
+    Ok(Some(off))
+}
+
 /// Parses a saved schedule; an unreadable one counts as not saved.
 fn parse_settings(value: Value) -> Option<AutoBackupSettings> {
     match serde_json::from_value(value) {
@@ -259,6 +283,51 @@ mod tests {
             enabled,
             interval_minutes,
         }
+    }
+
+    /// The account lost scheduled backups: its saved schedule is turned off, the
+    /// chosen interval is kept, and another account's schedule is not touched.
+    #[test]
+    fn turn_off_auto_backup_disables_only_that_account() {
+        let store = FakeStore::default();
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        save_auto_backup(&store, a, &settings(true, 240)).unwrap();
+        save_auto_backup(&store, b, &settings(true, 30)).unwrap();
+
+        let saved = turn_off_auto_backup(&store, a).unwrap().unwrap();
+        assert!(!saved.enabled);
+        assert_eq!(saved.interval_minutes, 240, "the user's interval is kept");
+
+        let a_now = load_auto_backup(&store, a).unwrap();
+        assert!(!a_now.enabled);
+        assert_eq!(a_now.interval_minutes, 240);
+        assert!(
+            load_auto_backup(&store, b).unwrap().enabled,
+            "B is untouched"
+        );
+    }
+
+    /// Nothing to turn off (no schedule saved, or already off): reports `None` so
+    /// the caller does not tell the UI about a change that did not happen.
+    #[test]
+    fn turn_off_auto_backup_without_an_enabled_schedule_changes_nothing() {
+        let store = FakeStore::default();
+        let user = Uuid::now_v7();
+        assert!(turn_off_auto_backup(&store, user).unwrap().is_none());
+        assert!(load_auto_backup(&store, user).is_none(), "nothing is saved");
+
+        save_auto_backup(&store, user, &settings(false, 60)).unwrap();
+        assert!(turn_off_auto_backup(&store, user).unwrap().is_none());
+    }
+
+    /// Saving fails (disk full): the error is returned, not swallowed.
+    #[test]
+    fn turn_off_auto_backup_reports_a_failed_save() {
+        let store = FakeStore::default();
+        let user = Uuid::now_v7();
+        save_auto_backup(&store, user, &settings(true, 60)).unwrap();
+        store.fail_save.set(true);
+        assert!(turn_off_auto_backup(&store, user).is_err());
     }
 
     /// A and B keep separate schedules: B turning auto-backup on doesn't turn it

@@ -386,6 +386,14 @@ fn SystemTab() -> impl IntoView {
 
 // ── Auto-Backup Section ────────────────────────────────────────────
 
+/// Whether the schedule details (frequency picker and the "Next backup in ..."
+/// line) are shown: only for a schedule that is on and not blocked by the plan.
+/// With scheduled backups not allowed the switch shows off, so a next backup
+/// time next to it would be wrong.
+fn shows_schedule_details(enabled: bool, gate: PlanGate) -> bool {
+    enabled && gate != PlanGate::UpgradeRequired
+}
+
 /// Loads whether the account's capabilities include scheduled backups, the
 /// shortest schedule interval allowed, and the server's upgrade page (if any).
 /// On failure the answer is unknown (`None`) and
@@ -485,6 +493,26 @@ fn AutoBackupSection() -> impl IntoView {
         let _ = set_loading.try_set(false);
     });
 
+    // The scheduler turned itself off while this view is open (the account no
+    // longer has scheduled backups; see `run_scheduler_loop`): show the switch
+    // off and reload the plan so the limit note explains why.
+    Effect::new(move |_| {
+        let scheduler_on = scheduler_state.with(|ss| ss.enabled);
+        if !scheduler_on
+            && !loading.get_untracked()
+            && !saving.get_untracked()
+            && enabled.get_untracked()
+        {
+            set_enabled.set(false);
+            spawn_local(load_auto_backup_plan(
+                set_auto_backup_allowed,
+                set_min_interval_secs,
+                set_upgrade_url,
+                set_plan_error,
+            ));
+        }
+    });
+
     let on_toggle = move |_| {
         let new_enabled = !enabled.get_untracked();
         set_saving.set(true);
@@ -578,6 +606,7 @@ fn AutoBackupSection() -> impl IntoView {
                 let gate = plan_gate(auto_backup_allowed.get());
                 // Only a plan we actually loaded can block the toggle (UX-PAY-02).
                 let is_allowed = gate != PlanGate::UpgradeRequired;
+                let show_details = shows_schedule_details(is_enabled, gate);
                 view! {
                     <div class="space-y-4">
                         {move || plan_error.get().map(|msg| view! {
@@ -654,8 +683,8 @@ fn AutoBackupSection() -> impl IntoView {
                             </div>
                         </div>
 
-                        // Frequency dropdown (visible when enabled)
-                        {is_enabled.then(|| {
+                        // Frequency dropdown (visible when enabled and allowed)
+                        {show_details.then(|| {
                             let current_interval = interval.get();
                             let options = interval_options.clone();
                             let min_secs = min_interval_secs.get();
@@ -683,8 +712,8 @@ fn AutoBackupSection() -> impl IntoView {
                             }
                         })}
 
-                        // Status line
-                        {is_enabled.then(|| {
+                        // Status line (never for a schedule the plan blocks)
+                        {show_details.then(|| {
                             let next = scheduler_state.get().next_backup_at.clone();
                             view! {
                                 <div class="flex items-center gap-2 py-2 px-3 bg-primary-tint border border-primary-tint rounded-xl">
@@ -5343,5 +5372,30 @@ mod plan_gate_tests {
                 assert!(!lower.contains(word), "{msg} mentions {word}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod auto_backup_tests {
+    use super::*;
+
+    /// The staging bug: the switch showed off ("Scheduled backups aren't
+    /// included") while "Next backup in 55 minutes" was still shown. With the
+    /// plan blocking the switch the details are hidden, even if the saved
+    /// setting still says on.
+    #[test]
+    fn schedule_details_hidden_when_the_plan_blocks_the_switch() {
+        assert!(!shows_schedule_details(true, PlanGate::UpgradeRequired));
+        assert!(!shows_schedule_details(false, PlanGate::UpgradeRequired));
+    }
+
+    /// An allowed or unknown plan (couldn't check: never treated as "not
+    /// allowed", UX-PAY-02) shows the details whenever the schedule is on.
+    #[test]
+    fn schedule_details_follow_the_switch_when_not_blocked() {
+        assert!(shows_schedule_details(true, PlanGate::Allowed));
+        assert!(shows_schedule_details(true, PlanGate::Unknown));
+        assert!(!shows_schedule_details(false, PlanGate::Allowed));
+        assert!(!shows_schedule_details(false, PlanGate::Unknown));
     }
 }
