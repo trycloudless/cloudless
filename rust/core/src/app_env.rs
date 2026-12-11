@@ -15,8 +15,12 @@ use crate::{
         sqlite_local_index::SqliteLocalIndex,
     },
     applications::{
-        backup::env::BackupEnv, config::env::ConfigEnv, dashboard::env::DashboardEnv,
-        gc::env::GcEnv, restore::env::RestoreEnv, user::env::UserEnv,
+        backup::env::{BackupEnv, SchedulerEnv},
+        config::env::ConfigEnv,
+        dashboard::env::DashboardEnv,
+        gc::env::GcEnv,
+        restore::env::RestoreEnv,
+        user::env::UserEnv,
     },
     model::base::AppResult,
 };
@@ -170,6 +174,14 @@ impl ConfigEnv for AppEnv {
 
     fn backup_config_api(&self) -> &Self::BackupConfigApi {
         &self.backup_config_api
+    }
+}
+
+impl SchedulerEnv for AppEnv {
+    type CapabilitiesApi = HttpCapabilitiesApi;
+
+    fn capabilities_api(&self) -> &Self::CapabilitiesApi {
+        &self.capabilities_api
     }
 }
 

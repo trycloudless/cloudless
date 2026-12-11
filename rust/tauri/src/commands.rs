@@ -1,6 +1,6 @@
 use crate::account_state::{
-    backup_env, close_account_index, load_auto_backup, save_auto_backup, PluginKeyValueStore,
-    AUTO_BACKUP_STORE,
+    backup_env, close_account_index, load_auto_backup, save_auto_backup, turn_off_auto_backup,
+    PluginKeyValueStore, AUTO_BACKUP_STORE,
 };
 use crate::error::{TauriError, TauriResult};
 use crate::models::*;
@@ -67,7 +67,7 @@ use cloudless_core::{
     },
     applications::backup::backup_job::start_backup,
     applications::backup::env::BackupEnv,
-    applications::backup::scheduler::{self, SchedulerConfig, SchedulerEvent},
+    applications::backup::scheduler::{self, SchedulerConfig, SchedulerEvent, SchedulerExit},
     applications::restore::application::{
         discard_interrupted_restore, find_interrupted_restore, resume_restore,
     },
@@ -416,13 +416,7 @@ pub(crate) async fn auto_start_scheduler_if_enabled(state: &AppState, app_handle
             tracing::info!(
                 "Scheduled backups not included in the account's capabilities; disabling saved setting"
             );
-            let disabled = AutoBackupSettings {
-                enabled: false,
-                interval_minutes: settings.interval_minutes,
-            };
-            if let Err(e) = save_auto_backup_settings(app_handle, user, &disabled) {
-                tracing::warn!("Failed to save disabled auto-backup setting: {}", e);
-            }
+            turn_off_auto_backup_not_allowed(app_handle, user, false);
         }
         AutoBackupDecision::KeepWithoutStarting => {}
     }
@@ -2125,10 +2119,23 @@ pub async fn get_dashboard_stats(
 /// What the signed-in account may do, plus optional plan display data (label,
 /// upgrade and manage URLs). The UI gates features on `capabilities` and never
 /// names a plan or price itself: any plan wording comes from the server.
+///
+/// When the answer says scheduled backups are not allowed, the running scheduler
+/// is stopped (a scheduled backup in progress finishes) and the saved
+/// auto-backup setting is turned off, so the UI never shows a next backup time
+/// for a schedule the account no longer has, even before the scheduler's own
+/// check at the next cycle.
 #[tauri::command]
-pub async fn get_capabilities(state: State<'_, AppState>) -> TauriResult<CapabilitiesResponse> {
+pub async fn get_capabilities(
+    state: State<'_, AppState>,
+    app_handle: AppHandle,
+) -> TauriResult<CapabilitiesResponse> {
     use cloudless_core::ports::api::capabilities_api_port::CapabilitiesApiPort;
-    Ok(state.env.capabilities_api().get_capabilities().await?)
+    let resp = state.env.capabilities_api().get_capabilities().await?;
+    if !resp.capabilities.scheduled_backups {
+        on_scheduled_backups_not_allowed(&state, &app_handle).await;
+    }
+    Ok(resp)
 }
 
 /// Which server-provided plan page the UI wants to open.
@@ -2630,9 +2637,18 @@ pub(crate) async fn start_scheduler_internal(
         .await
         .ok_or_else(|| TauriError::from("Device not registered for scheduler."))?;
 
+    // The schedule belongs to this account; if the account loses scheduled
+    // backups, this account's saved setting is the one turned off.
+    let user = KeySlots::of(state).current_user().await?;
+    let scheduler_id = uuid::Uuid::now_v7();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let stop_clone = stop.clone();
+    let handle_slot = state.scheduler_handle.clone();
+    let app_for_exit = app_handle.clone();
+
     let active_backups = state.active_backups.clone();
     let join_handle = tokio::spawn(async move {
-        scheduler::run_scheduler_loop(
+        let exit = scheduler::run_scheduler_loop(
             env_clone,
             dek,
             derived_keys,
@@ -2641,9 +2657,16 @@ pub(crate) async fn start_scheduler_internal(
             config_rx,
             event_tx,
             cancel_clone,
+            stop_clone,
             active_backups,
         )
         .await;
+        if exit == SchedulerExit::ScheduledBackupsNotAllowed {
+            // The loop already ended (no backup was running: it checks between
+            // cycles). Forget its handle without awaiting it: it is this task.
+            release_scheduler_handle(&handle_slot, scheduler_id).await;
+            turn_off_auto_backup_not_allowed(&app_for_exit, user, true);
+        }
     });
 
     // Forward scheduler events to the frontend
@@ -2658,8 +2681,10 @@ pub(crate) async fn start_scheduler_internal(
     });
 
     *state.scheduler_handle.write().await = Some(SchedulerHandle {
+        id: scheduler_id,
         config_tx,
         cancel,
+        stop,
         join_handle,
     });
 
@@ -2668,6 +2693,81 @@ pub(crate) async fn start_scheduler_internal(
         settings.interval_minutes
     );
     Ok(())
+}
+
+/// Removes the scheduler handle from `slot` if it is still the one with `id`,
+/// without awaiting it. Used by a scheduler task that ended on its own: awaiting
+/// its own handle would never finish, and a handle a later start put in the slot
+/// must stay. Returns whether the handle was removed.
+pub(crate) async fn release_scheduler_handle(
+    slot: &RwLock<Option<SchedulerHandle>>,
+    id: uuid::Uuid,
+) -> bool {
+    let mut slot = slot.write().await;
+    if slot.as_ref().is_some_and(|h| h.id == id) {
+        slot.take();
+        true
+    } else {
+        false
+    }
+}
+
+/// Stops the scheduler in `slot` gently: a scheduled backup in progress is left
+/// to finish (it is not cancelled) and no further backup starts; the loop then
+/// ends on its own. Does not wait for it, since that backup may take long.
+/// Lock and Sign out still cancel such a backup through the active-backup list.
+/// Returns whether a scheduler was running.
+pub(crate) async fn stop_scheduler_gently(slot: &RwLock<Option<SchedulerHandle>>) -> bool {
+    let Some(h) = slot.write().await.take() else {
+        return false;
+    };
+    h.stop.cancel();
+    // Dropping the join handle detaches the task; it ends after the current backup.
+    tracing::info!("Auto-backup scheduler stopping after the current backup, if any");
+    true
+}
+
+/// The app learned (from a capabilities answer) that scheduled backups are not
+/// allowed for the signed-in account: stop the scheduler without cancelling a
+/// backup in progress and turn the saved setting off.
+async fn on_scheduled_backups_not_allowed(state: &AppState, app_handle: &AppHandle) {
+    let stopped = stop_scheduler_gently(&state.scheduler_handle).await;
+    let Ok(user) = KeySlots::of(state).current_user().await else {
+        return;
+    };
+    turn_off_auto_backup_not_allowed(app_handle, user, stopped);
+}
+
+/// Turns `user`'s saved auto-backup off (scheduled backups are not allowed) and,
+/// if anything changed (`scheduler_stopped` or the setting was on), tells the UI
+/// with `StateChanged { enabled: false }` so it drops the "Next backup in ..." line.
+/// Failures are logged: the scheduler is already stopped either way.
+fn turn_off_auto_backup_not_allowed(app: &AppHandle, user: uuid::Uuid, scheduler_stopped: bool) {
+    let turned_off = PluginKeyValueStore::open(app, AUTO_BACKUP_STORE)
+        .and_then(|store| turn_off_auto_backup(&store, user));
+    let interval_minutes = match turned_off {
+        Ok(Some(saved)) => {
+            tracing::info!(
+                "Scheduled backups are not allowed; turned the saved auto-backup setting off"
+            );
+            Some(saved.interval_minutes)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!("Couldn't turn the saved auto-backup setting off: {e}");
+            None
+        }
+    };
+    if !scheduler_stopped && interval_minutes.is_none() {
+        return;
+    }
+    let event = SchedulerEvent::StateChanged {
+        enabled: false,
+        interval_secs: interval_minutes.unwrap_or(60).saturating_mul(60),
+    };
+    if let Err(e) = app.emit("scheduler-event", &event) {
+        tracing::error!("Failed to emit scheduler event: {}", e);
+    }
 }
 
 async fn stop_scheduler_internal(state: &AppState) {
@@ -2838,6 +2938,8 @@ pub async fn enable_auto_backup(
     use cloudless_core::ports::api::capabilities_api_port::CapabilitiesApiPort;
     let resp = state.env.capabilities_api().get_capabilities().await?;
     if !resp.capabilities.scheduled_backups {
+        // Also reached when the user changes the interval of a running schedule.
+        on_scheduled_backups_not_allowed(&state, &app_handle).await;
         return Err(scheduled_backups_not_included(&resp));
     }
     if let Some(refusal) = schedule_interval_refusal(&resp, interval_minutes) {
@@ -3664,6 +3766,76 @@ pub async fn is_start_at_login_enabled(app_handle: AppHandle) -> TauriResult<boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scheduler handle with `id` whose task just waits, plus its two tokens so
+    /// a test can see which one was fired.
+    fn test_scheduler_handle(
+        id: uuid::Uuid,
+    ) -> (
+        SchedulerHandle,
+        tokio_util::sync::CancellationToken,
+        tokio_util::sync::CancellationToken,
+    ) {
+        let (config_tx, _config_rx) = tokio::sync::watch::channel(SchedulerConfig {
+            interval: std::time::Duration::from_secs(3600),
+            enabled: true,
+        });
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let waiting = stop.clone();
+        let join_handle = tokio::spawn(async move { waiting.cancelled().await });
+        let handle = SchedulerHandle {
+            id,
+            config_tx,
+            cancel: cancel.clone(),
+            stop: stop.clone(),
+            join_handle,
+        };
+        (handle, cancel, stop)
+    }
+
+    /// Learning that scheduled backups are not allowed stops the scheduler
+    /// gently: the gentle `stop` fires but the hard `cancel` (which would cancel
+    /// a scheduled backup in progress) does not. The handle is removed, so the
+    /// scheduler counts as stopped. With no scheduler, nothing happens.
+    #[tokio::test]
+    async fn gentle_stop_never_cancels_a_running_backup() {
+        let slot = RwLock::new(None);
+        assert!(!stop_scheduler_gently(&slot).await, "no scheduler running");
+
+        let (handle, cancel, stop) = test_scheduler_handle(uuid::Uuid::now_v7());
+        *slot.write().await = Some(handle);
+        assert!(stop_scheduler_gently(&slot).await);
+        assert!(
+            stop.is_cancelled(),
+            "the loop is asked to stop after the current backup"
+        );
+        assert!(
+            !cancel.is_cancelled(),
+            "a scheduled backup in progress must not be cancelled"
+        );
+        assert!(slot.read().await.is_none());
+    }
+
+    /// A scheduler that stopped itself (capability lost) removes only its own
+    /// handle: if the user started a new scheduler meanwhile, that one stays.
+    #[tokio::test]
+    async fn release_scheduler_handle_only_removes_its_own() {
+        let (mine, other) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let slot = RwLock::new(None);
+        assert!(!release_scheduler_handle(&slot, mine).await, "empty slot");
+
+        let (handle, cancel, stop) = test_scheduler_handle(other);
+        *slot.write().await = Some(handle);
+        assert!(!release_scheduler_handle(&slot, mine).await);
+        assert!(slot.read().await.is_some(), "the newer scheduler stays");
+
+        assert!(release_scheduler_handle(&slot, other).await);
+        assert!(slot.read().await.is_none());
+        // Releasing never fires either token: the loop already ended on its own.
+        assert!(!cancel.is_cancelled() && !stop.is_cancelled());
+        stop.cancel();
+    }
 
     /// After a successful update install the app restarts itself on macOS and
     /// Linux, where the updater returns and the old process keeps running.

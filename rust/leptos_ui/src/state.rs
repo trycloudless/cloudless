@@ -1,5 +1,6 @@
 use api_types::backup::BackupResult;
 use api_types::restore::RestoreResult;
+use api_types::scheduler::SchedulerEvent;
 use leptos::prelude::*;
 use uuid::Uuid;
 
@@ -522,6 +523,31 @@ pub type AuthModeSignal = (ReadSignal<AuthMode>, WriteSignal<AuthMode>);
 pub type BackupProgressSignal = (ReadSignal<BackupProgress>, WriteSignal<BackupProgress>);
 pub type RestoreProgressSignal = (ReadSignal<RestoreProgress>, WriteSignal<RestoreProgress>);
 pub type SessionSignal = (ReadSignal<SessionInfo>, WriteSignal<SessionInfo>);
+/// Apply one auto-backup scheduler event to the shared scheduler state.
+///
+/// A scheduler that is turned off (by the user, or because the account's
+/// capabilities no longer include scheduled backups) has no next backup, so
+/// `StateChanged { enabled: false }` also clears `next_backup_at`; otherwise the
+/// "Next backup in ..." line would stay on screen for a schedule that is gone.
+pub fn apply_scheduler_event(ss: &mut SchedulerState, event: SchedulerEvent) {
+    match event {
+        SchedulerEvent::NextBackupAt { timestamp } => {
+            ss.next_backup_at = Some(timestamp);
+        }
+        SchedulerEvent::StateChanged {
+            enabled,
+            interval_secs,
+        } => {
+            ss.enabled = enabled;
+            ss.interval_minutes = interval_secs / 60;
+            if !enabled {
+                ss.next_backup_at = None;
+            }
+        }
+        _ => {}
+    }
+}
+
 pub type SchedulerSignal = (ReadSignal<SchedulerState>, WriteSignal<SchedulerState>);
 /// Active tab within the Settings view. Values: "system", "infrastructure", "security", "data", "preferences".
 pub type SettingsTabSignal = (ReadSignal<&'static str>, WriteSignal<&'static str>);
@@ -775,6 +801,50 @@ impl SessionControls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scheduler stopped because scheduled backups are no longer allowed: the
+    /// state says off and the next backup time is gone, so Settings can't show
+    /// "Next backup in ..." for it.
+    #[test]
+    fn scheduler_turned_off_clears_next_backup_time() {
+        let mut ss = SchedulerState {
+            enabled: true,
+            interval_minutes: 60,
+            next_backup_at: Some("2026-12-11T10:00:00Z".into()),
+        };
+        apply_scheduler_event(
+            &mut ss,
+            SchedulerEvent::StateChanged {
+                enabled: false,
+                interval_secs: 3600,
+            },
+        );
+        assert!(!ss.enabled);
+        assert_eq!(ss.next_backup_at, None);
+    }
+
+    /// A longer minimum interval keeps the schedule on with the new interval and
+    /// keeps the next backup time (a fresh one follows from the scheduler).
+    #[test]
+    fn scheduler_interval_change_keeps_it_on() {
+        let mut ss = SchedulerState::default();
+        apply_scheduler_event(
+            &mut ss,
+            SchedulerEvent::NextBackupAt {
+                timestamp: "2026-12-11T10:00:00Z".into(),
+            },
+        );
+        apply_scheduler_event(
+            &mut ss,
+            SchedulerEvent::StateChanged {
+                enabled: true,
+                interval_secs: 4 * 3600,
+            },
+        );
+        assert!(ss.enabled);
+        assert_eq!(ss.interval_minutes, 240);
+        assert_eq!(ss.next_backup_at.as_deref(), Some("2026-12-11T10:00:00Z"));
+    }
 
     /// DEV-1: picking a device closes the device step and sets restore-only
     /// exactly as asked, so a replaced computer's flag can't leak into the next

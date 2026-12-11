@@ -1,7 +1,8 @@
 use crate::ports::{
     api::{
         backup_config_api_port::BackupConfigApiPort, backup_job_api_port::BackupJobApiPort,
-        chunk_api_port::ChunkApiPort, local_device_api_port::LocalDeviceApiPort,
+        capabilities_api_port::CapabilitiesApiPort, chunk_api_port::ChunkApiPort,
+        local_device_api_port::LocalDeviceApiPort,
         remote_file_version_api_port::RemoteFileVersionApiPort,
         remote_storage_api_port::RemoteStorageApiPort, user_api_port::UserApiPort,
     },
@@ -30,6 +31,18 @@ pub trait BackupEnv {
     fn remote_file_version_api(&self) -> &Self::RemoteFileVersionApi;
     fn chunk_api(&self) -> &Self::ChunkApi;
     fn backup_job_api(&self) -> &Self::BackupJobApi;
+}
+
+/// Environment of the auto-backup scheduler: everything a backup needs, plus the
+/// account's capabilities, which the scheduler checks again before every cycle
+/// (see [`crate::applications::backup::scheduler::run_scheduler_loop`]).
+///
+/// Kept separate from [`BackupEnv`] so manual backups and their test doubles do
+/// not have to provide a capabilities client they never use.
+pub trait SchedulerEnv: BackupEnv {
+    type CapabilitiesApi: CapabilitiesApiPort;
+
+    fn capabilities_api(&self) -> &Self::CapabilitiesApi;
 }
 
 // pub struct SyncEnvImpl<S, E, Comp, Ch, UA> {
