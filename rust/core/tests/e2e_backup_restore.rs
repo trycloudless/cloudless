@@ -83,11 +83,7 @@ use cloudless_core::{
         },
         user::application as user_app,
     },
-    domain::{
-        dek::Dek,
-        derived_keys::DerivedKeys,
-        metadata_crypto::{EncryptedMetadata, decrypt_file_path},
-    },
+    domain::{dek::Dek, derived_keys::DerivedKeys},
     ports::{
         Encryptor,
         api::{
@@ -102,6 +98,9 @@ use tempfile::TempDir;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+mod common;
+use common::*;
 
 // ─── Helpers ──────────────────────────────────────────────────────
 
@@ -145,109 +144,6 @@ fn create_test_files(dir: &Path) -> HashMap<String, Vec<u8>> {
     files.insert("empty.txt".to_string(), vec![]);
 
     files
-}
-
-/// Writes `content` to `base_dir/relative_path`, creating parent directories as needed.
-fn write_file(base_dir: &Path, relative_path: &str, content: &[u8]) {
-    let full_path = base_dir.join(relative_path);
-    if let Some(parent) = full_path.parent() {
-        std::fs::create_dir_all(parent).expect("Failed to create parent directories");
-    }
-    let mut f = std::fs::File::create(&full_path).expect("Failed to create test file");
-    f.write_all(content).expect("Failed to write test file");
-}
-
-/// Generates `size` bytes of cryptographically random data.
-fn random_bytes(size: usize) -> Vec<u8> {
-    let mut buf = vec![0u8; size];
-    rand::rng().fill_bytes(&mut buf);
-    buf
-}
-
-/// Collects all events from a backup result channel until the sender closes.
-async fn drain_backup_results(mut rx: mpsc::Receiver<BackupResult>) -> Vec<BackupResult> {
-    let mut results = Vec::new();
-    while let Some(event) = rx.recv().await {
-        results.push(event);
-    }
-    results
-}
-
-/// Collects all events from a restore result channel until the sender closes.
-async fn drain_restore_results(mut rx: mpsc::Receiver<RestoreResult>) -> Vec<RestoreResult> {
-    let mut results = Vec::new();
-    while let Some(event) = rx.recv().await {
-        results.push(event);
-    }
-    results
-}
-
-/// Asserts that a backup produced no `Failed` or `FileFailed` events.
-fn assert_no_backup_failures(results: &[BackupResult]) {
-    let failures: Vec<_> = results
-        .iter()
-        .filter(|r| {
-            matches!(
-                r,
-                BackupResult::Failed { .. } | BackupResult::FileFailed { .. }
-            )
-        })
-        .collect();
-    assert!(
-        failures.is_empty(),
-        "Expected no failures, but got: {failures:?}"
-    );
-}
-
-/// Asserts that a restore produced no `Failed` or `Interrupted` events.
-fn assert_no_restore_failures(results: &[RestoreResult]) {
-    let failures: Vec<_> = results
-        .iter()
-        .filter(|r| {
-            matches!(
-                r,
-                RestoreResult::Failed { .. } | RestoreResult::Interrupted { .. }
-            )
-        })
-        .collect();
-    assert!(
-        failures.is_empty(),
-        "Expected no failures, but got: {failures:?}"
-    );
-}
-
-/// Reads a file from disk and asserts its content matches `expected` byte-for-byte.
-fn assert_file_content(path: &Path, expected: &[u8]) {
-    let actual =
-        std::fs::read(path).unwrap_or_else(|e| panic!("Failed to read {}: {e}", path.display()));
-    assert_eq!(
-        actual,
-        expected,
-        "File content mismatch for {}. Expected {} bytes, got {} bytes",
-        path.display(),
-        expected.len(),
-        actual.len(),
-    );
-}
-
-/// Decrypts the file path from a `BackedUpFile`'s encrypted metadata fields.
-fn decrypt_backed_up_path(
-    file: &api_types::remote_file_version::BackedUpFile,
-    derived_keys: &DerivedKeys,
-) -> String {
-    let encrypted = EncryptedMetadata {
-        encrypted_name: file.encrypted_name.clone(),
-        nonce: file.name_nonce.clone(),
-        blind_index: file.blind_index.clone(),
-    };
-    decrypt_file_path(&encrypted, &derived_keys.metadata_key).expect("Failed to decrypt file path")
-}
-
-/// Returns the API base URL from the `API_BASE_URL` env var, defaulting to localhost:9099.
-fn api_base_url() -> url::Url {
-    let base =
-        std::env::var("API_BASE_URL").unwrap_or_else(|_| "http://localhost:9099".to_string());
-    url::Url::parse(&base).expect("Invalid API_BASE_URL")
 }
 
 /// Reads S3 credentials from `TEST_S3_*` environment variables.
@@ -337,63 +233,6 @@ async fn register_storage_and_create_backup_config(
         &format!("{storage_name} Backup"),
     )
     .await
-}
-
-/// Registers a remote storage with its config encrypted under the DEK and returns
-/// the storage id.
-async fn register_storage(
-    env: &AppEnv,
-    dek: &Dek,
-    storage_name: &str,
-    storage_type: RemoteStorageType,
-    storage_config: RemoteStorageConfig,
-) -> Uuid {
-    let config_json =
-        serde_json::to_vec(&storage_config).expect("Failed to serialize storage config");
-    let encryptor = AesGcmEncryptor::new(dek).expect("Failed to create encryptor");
-    let encrypted_config = encryptor
-        .encrypt(&config_json)
-        .expect("Failed to encrypt storage config");
-
-    config_app::register_remote_storage(
-        env,
-        CreateRemoteStorageRequest {
-            name: storage_name.to_string(),
-            storage_type,
-            config: encrypted_config.into(),
-        },
-    )
-    .await
-    .expect("Storage registration failed")
-    .id
-}
-
-/// Creates a backup config for `source_path` on an already registered storage and
-/// returns its id. Several configs can share one storage this way, like a user who
-/// backs up two folders to the same Google Drive.
-async fn create_backup_config_on_storage(
-    env: &AppEnv,
-    derived_keys: &DerivedKeys,
-    device_id: Uuid,
-    source_path: &str,
-    storage_id: Uuid,
-    config_name: &str,
-) -> Uuid {
-    let backup_config_request = encrypt_create_config_request(
-        source_path,
-        storage_id,
-        config_name.to_string(),
-        device_id,
-        Default::default(),
-        &BackupExclusionConfig::default(),
-        derived_keys,
-    )
-    .expect("Encrypting backup config request failed");
-
-    config_app::create_backup_config(env, backup_config_request)
-        .await
-        .expect("Backup config creation failed")
-        .id
 }
 
 async fn assert_backup_config_initial_run(
@@ -2951,14 +2790,6 @@ fn started_files(results: &[BackupResult], source: &Path) -> Vec<String> {
         .collect();
     files.sort();
     files
-}
-
-/// `path` relative to `source`, with `/` separators, for readable assertions.
-fn relative_to(path: &str, source: &Path) -> String {
-    Path::new(path)
-        .strip_prefix(source)
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| path.to_string())
 }
 
 /// Every row the open index has for `config_id`, as relative path → last backed

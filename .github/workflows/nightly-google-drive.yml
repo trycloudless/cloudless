@@ -1,0 +1,124 @@
+name: Nightly Google Drive E2E
+
+# Backs up to and restores from a real Google Drive account (a dedicated test
+# account), against a local API server and Postgres: two backups, restore of both
+# versions, dedup checks, and a restore on a "new computer". About 20 MiB uploaded
+# per run, into a per-run `cloudless-ci-<run id>` folder that the test deletes.
+# See docs/engineering/google-drive-nightly-test.md.
+#
+# Never runs on push or pull_request: the credentials live in the `drive-test`
+# environment, which only `main` may use. The repository and its logs are public:
+# nothing here or in the test prints a token or secret, and HTTP debug logging
+# stays off (RUST_LOG=warn).
+
+on:
+  schedule:
+    - cron: "15 3 * * *" # 03:15 UTC daily
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Two runs would share the test Google account; never let them overlap.
+concurrency:
+  group: nightly-google-drive
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  google-drive:
+    name: Google Drive Backup/Restore
+    if: github.repository == 'trycloudless/cloudless'
+    runs-on: ubuntu-latest
+    environment: drive-test
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: cloudless
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: "postgres://postgres:postgres@localhost:5432/cloudless"
+      JWT_SECRET: "ci-test-secret"
+      PORT: "9099"
+      HOST: "0.0.0.0"
+      API_BASE_URL: "http://localhost:9099"
+      # The test signs in on a second computer, which fixed limits would refuse.
+      LIMITS_MODE: "unlimited"
+      # "log" auto-verifies new users, so the test can sign up and log in.
+      EMAIL_PROVIDER: "log"
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          key: nightly-google-drive
+
+      - name: Install sqlx-cli
+        run: cargo install sqlx-cli --no-default-features --features postgres
+
+      - name: Run database migrations
+        working-directory: rust/api_server
+        run: sqlx migrate run --source migrations
+
+      - name: Build API server and test binary
+        working-directory: rust
+        run: |
+          cargo build -p api_server
+          cargo test -p cloudless_core --test e2e_gdrive_restore --no-run
+
+      - name: Start API server
+        working-directory: rust
+        run: RUST_LOG=warn ./target/debug/api_server > "$RUNNER_TEMP/api_server.log" 2>&1 &
+
+      - name: Wait for API server
+        run: |
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:9099/health > /dev/null 2>&1; then
+              echo "API server is ready (took ${i}s)"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "API server failed to start within 30s"
+          tail -n 50 "$RUNNER_TEMP/api_server.log"
+          exit 1
+
+      # The secrets are passed to this step only, never to the build. The test
+      # fails (not skips) if any of them is empty.
+      - name: Run Google Drive E2E
+        working-directory: rust
+        env:
+          GDRIVE_TEST_CLIENT_ID: ${{ secrets.GDRIVE_TEST_CLIENT_ID }}
+          GDRIVE_TEST_CLIENT_SECRET: ${{ secrets.GDRIVE_TEST_CLIENT_SECRET }}
+          GDRIVE_TEST_REFRESH_TOKEN: ${{ secrets.GDRIVE_TEST_REFRESH_TOKEN }}
+          RUST_LOG: warn
+        run: >
+          cargo test -p cloudless_core --test e2e_gdrive_restore
+          -- --ignored e2e_gdrive --nocapture
+
+      # The server never sees Drive credentials (storage configs are encrypted on
+      # the client), so its log holds no secret.
+      - name: API server log (on failure)
+        if: failure()
+        run: tail -n 200 "$RUNNER_TEMP/api_server.log"
