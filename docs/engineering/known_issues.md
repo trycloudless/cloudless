@@ -165,8 +165,13 @@ The following scenarios are acknowledged gaps in the end-to-end test suite.
 
 ### Google Drive Storage
 
-**Reason:** Requires OAuth browser flow; cannot be automated in a headless test. S3 covers
-the storage adapter code path. Google Drive uses the same `StoragePort` trait.
+Partly covered. The nightly `e2e_gdrive_restore.rs` (`nightly-google-drive.yml`) backs up
+and restores through the real Google Drive adaptor, in a per-run folder of a dedicated test
+account, and restores on a new computer. See `docs/engineering/google-drive-nightly-test.md`.
+
+**Still not covered:** the desktop browser sign-in and reauth flow (it needs a person; the
+nightly test starts from a stored refresh token), revoked or expired tokens, Drive quota
+errors, and backups larger than about 20 MiB on Drive. It runs nightly, not on pull requests.
 
 ### Concurrent Backup Jobs
 
