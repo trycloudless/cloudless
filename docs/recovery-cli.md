@@ -7,6 +7,12 @@ an account login or the desktop app, and it never uses the network.
 Use it when the CloudLess service is not available, or to check that your
 backups can be recovered.
 
+The recovery data it reads is written to your storage by the desktop app when
+**Recovery without CloudLess** is on (Settings › Security; on by default for
+new accounts). Each storage is recoverable only once its status there is
+**Ready**. What is written, what it reveals and how to turn it off are in
+[recovery-without-cloudless.md](recovery-without-cloudless.md).
+
 What you need:
 
 1. A copy of the storage folder on your computer (see below).
@@ -138,7 +144,8 @@ and the total size.
 | Message | What to do |
 |---------|------------|
 | `no CloudLess recovery data was found` | `--from` points to the wrong folder, or the zip files were not unzipped. |
-| `the file recovery-key-v1 was not found` | Download the whole folder. If it was never written, the account had no recovery key: create one in the app and let it update the recovery data. |
+| `the file recovery-key-v1 was not found` | Download the whole folder. If it was never written, the account had no recovery key: create one in the app (Settings › Security shows "Needs a recovery key"), then wait for the status to show Ready or press **Update now**. |
+| `no CloudLess recovery data was found` although `--from` is right | Recovery without CloudLess was off, or its files were removed with "Remove recovery data from storage". Turn it on in Settings › Security while the app still works. |
 | `the recovery key does not open this backup` | Check the key for typos (the tool checks its checksum), and that it is the newest key for this account. |
 | `that is not a valid recovery key` | The text is not a `CLRK-...` key, or a group was mistyped. |
 | `no usable recovery index was found` | Each skipped slot is listed with its reason. Download the folder again, keeping files that the download renamed to `name (1)`. |

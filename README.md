@@ -299,6 +299,7 @@ To report a vulnerability, see [`SECURITY.md`](SECURITY.md); please do not open 
 | [`docs/architecture.md`](docs/architecture.md) | Full system architecture reference |
 | [`docs/contributing.md`](docs/contributing.md) | Deep-dive contribution guide and patterns |
 | [`docs/threat-model.md`](docs/threat-model.md) | Security threat model |
+| [`docs/recovery-without-cloudless.md`](docs/recovery-without-cloudless.md) | Recovery without CloudLess: what the app writes to your storage, what it reveals, how to turn it off, limits |
 | [`docs/recovery-cli.md`](docs/recovery-cli.md) | Recovering files without CloudLess using only the recovery key (`cloudless-recover`) |
 | [`docs/engineering/known_issues.md`](docs/engineering/known_issues.md) | Current known bugs |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | How to contribute: setup, PR process, coding conventions |

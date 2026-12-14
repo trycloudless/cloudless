@@ -49,6 +49,8 @@ pub fn App() -> impl IntoView {
     let toasts: ToastSignal = RwSignal::new(Vec::new());
     provide_context::<ToastSignal>(toasts);
     provide_context(OpenConfigWizardSignal(RwSignal::new(false)));
+    // Per-account "show the recovery notice?" answers for this app session.
+    provide_context(crate::components::recovery_export_notice::RecoveryNoticeCache::new());
     register_toasts(toasts);
 
     // ── Startup update check ────────────────────────────────────────

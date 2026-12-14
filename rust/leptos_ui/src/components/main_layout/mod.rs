@@ -8,6 +8,7 @@ pub mod interrupted_restore_banner;
     reason = "renaming the module would change import paths across leptos_ui"
 )]
 pub mod main_layout;
+pub mod recovery_export_card;
 pub mod restore_modal;
 pub mod security_summary;
 pub mod settings_view;

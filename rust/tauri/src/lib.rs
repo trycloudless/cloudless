@@ -14,6 +14,7 @@ pub mod models;
 pub mod oauth_flow;
 pub mod onedrive_auth;
 pub mod recovery_export;
+pub mod recovery_notice;
 pub mod session_keys;
 
 pub use commands::*;
@@ -173,6 +174,8 @@ pub fn run() {
             set_recovery_export_enabled,
             export_recovery_index_now,
             remove_recovery_data,
+            get_recovery_notice_seen,
+            mark_recovery_notice_seen,
             list_gc_runs,
             get_gc_run_detail,
             get_retention_settings,
