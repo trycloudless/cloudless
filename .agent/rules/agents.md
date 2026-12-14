@@ -46,6 +46,7 @@ Silent failure is strictly forbidden.
 - PostgreSQL is the **only source of truth**
 - Object storage (S3 / Google Drive) is dumb and untrusted
 - Never infer metadata from storage listings
+- The recovery index in storage is a derived, write-only copy for the offline recovery tool. The app and server never treat it as a source of truth. The writer reads slot roots only to choose which slot to overwrite.
 
 ### 2.3 Deduplication
 
