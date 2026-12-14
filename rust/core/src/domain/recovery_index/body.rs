@@ -1,7 +1,8 @@
 //! The decrypted index body: everything needed to restore a storage's files.
 //!
 //! Serialised as JSON (then zstd, then split into encrypted parts). Byte strings
-//! are standard base64 with padding. Unknown fields are ignored when reading, so
+//! are standard base64 with padding (`api_types::base64_bytes`, shared with the
+//! server's recovery export API). Unknown fields are ignored when reading, so
 //! a later writer can add optional fields without breaking v1 readers.
 //!
 //! Names and source folders stay encrypted with the metadata key exactly as the
@@ -48,9 +49,9 @@ pub struct IndexConfig {
     pub device_id: Uuid,
     pub display_name: String,
     /// Source folder path, encrypted with the metadata key.
-    #[serde(with = "b64")]
+    #[serde(with = "api_types::base64_bytes")]
     pub encrypted_source_dir: Vec<u8>,
-    #[serde(with = "b64")]
+    #[serde(with = "api_types::base64_bytes")]
     pub source_dir_nonce: Vec<u8>,
 }
 
@@ -60,7 +61,7 @@ pub struct IndexConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexChunk {
     /// Chunk id (plaintext SHA-256 for legacy chunks, keyed HMAC for v2).
-    #[serde(with = "b64")]
+    #[serde(with = "api_types::base64_bytes")]
     pub hash: Vec<u8>,
     /// Plaintext size in bytes.
     pub size: u64,
@@ -82,9 +83,9 @@ pub struct IndexVersion {
     pub config_id: Uuid,
     pub device_id: Uuid,
     /// File path relative to the source folder, encrypted with the metadata key.
-    #[serde(with = "b64")]
+    #[serde(with = "api_types::base64_bytes")]
     pub encrypted_name: Vec<u8>,
-    #[serde(with = "b64")]
+    #[serde(with = "api_types::base64_bytes")]
     pub name_nonce: Vec<u8>,
     /// Per-file version number, 1, 2, 3, ...
     pub version: u32,
@@ -132,24 +133,5 @@ impl RecoveryIndexBody {
             }
         }
         Ok(())
-    }
-}
-
-/// Serde helper: `Vec<u8>` as a standard base64 string with padding.
-pub(crate) mod b64 {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    use serde::{Deserialize, Deserializer, Serializer, de::Error};
-
-    /// Writes the bytes as base64.
-    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&STANDARD.encode(bytes))
-    }
-
-    /// Reads a base64 string. The error does not echo the input.
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        STANDARD
-            .decode(text.as_bytes())
-            .map_err(|_| D::Error::custom("invalid base64"))
     }
 }

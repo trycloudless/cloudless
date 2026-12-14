@@ -426,7 +426,9 @@ There are no snapshots or DAGs.
   unreadable `storage_meta` or an incomplete chunk list, and versions stuck `Uploading` for
   over 24 h (first page), are left out and counted in `skipped_versions`, never exported
   with a placeholder. Each page is read in one `REPEATABLE READ, READ ONLY` transaction
-  (`core/recovery_export/`, `infra/psql/pg_recovery_export_repo.rs`)
+  (`core/recovery_export/`, `infra/psql/pg_recovery_export_repo.rs`). Byte fields are
+  standard padded base64 through `api_types::base64_bytes`, the same helper the index body
+  uses, so the export maps 1:1 onto the body types
 - Setting: `users.recovery_export_enabled` (default on), read and changed with
   `POST /api/recovery_export/settings` and `/settings/update`. The server does not gate the
   export on it, nor on plan or capabilities; the app decides whether to write the index

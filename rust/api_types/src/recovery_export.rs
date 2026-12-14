@@ -13,9 +13,10 @@
 //! | [`RecoveryExportChunk`]        | `IndexChunk`                                |
 //! | [`RecoveryExportVersionState`] | `VersionState`                              |
 //!
-//! Byte strings travel as `Vec<u8>` like every other `api_types` DTO (a JSON array
-//! of numbers on the wire); the client converts them into the index body, which
-//! writes them as base64.
+//! Byte strings (hashes, nonces, encrypted names and source folders) are standard
+//! base64 with padding on the wire, through the shared [`crate::base64_bytes`]
+//! helper that the index body uses too, so the client copies them across without
+//! re-encoding. Invalid base64 is a deserialisation error.
 //!
 //! The settings types carry the account-wide on/off switch for writing the index.
 
@@ -84,7 +85,9 @@ pub struct RecoveryExportConfig {
     pub device_id: Uuid,
     pub display_name: String,
     /// Source folder path, encrypted with the metadata key (as stored).
+    #[serde(with = "crate::base64_bytes")]
     pub encrypted_source_dir: Vec<u8>,
+    #[serde(with = "crate::base64_bytes")]
     pub source_dir_nonce: Vec<u8>,
 }
 
@@ -105,7 +108,9 @@ pub struct RecoveryExportVersion {
     pub config_id: Uuid,
     pub device_id: Uuid,
     /// File path relative to the source folder, encrypted with the metadata key.
+    #[serde(with = "crate::base64_bytes")]
     pub encrypted_name: Vec<u8>,
+    #[serde(with = "crate::base64_bytes")]
     pub name_nonce: Vec<u8>,
     /// Per-file version number, 1, 2, 3, ...
     pub version: u32,
@@ -122,6 +127,7 @@ pub struct RecoveryExportVersion {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryExportChunk {
     /// Chunk id (plaintext SHA-256 for legacy chunks, keyed HMAC for v2).
+    #[serde(with = "crate::base64_bytes")]
     pub hash: Vec<u8>,
     /// Plaintext size in bytes.
     pub size: u64,
@@ -180,13 +186,11 @@ mod tests {
         );
     }
 
-    /// A full page survives a JSON round trip unchanged, including the verbatim
-    /// chunk storage metadata, so the client sees exactly what the server held.
-    #[test]
-    fn page_response_round_trips() {
+    /// A sample page with every kind of byte field set to distinct bytes.
+    fn sample_page() -> RecoveryExportPageResponse {
         let device_id = Uuid::now_v7();
         let config_id = Uuid::now_v7();
-        let page = RecoveryExportPageResponse {
+        RecoveryExportPageResponse {
             generated_at: Utc::now(),
             devices: vec![RecoveryExportDevice {
                 id: device_id,
@@ -204,7 +208,7 @@ mod tests {
                 id: Uuid::now_v7(),
                 config_id,
                 device_id,
-                encrypted_name: vec![9, 9],
+                encrypted_name: vec![0xFB, 0xFF],
                 name_nonce: vec![7; 12],
                 version: 3,
                 size: 10,
@@ -222,10 +226,68 @@ mod tests {
             }],
             skipped_versions: 2,
             next_cursor: Some(Uuid::now_v7()),
-        };
+        }
+    }
+
+    /// True if `value` contains, anywhere, a non-empty JSON array made only of
+    /// numbers (the old `Vec<u8>` wire shape).
+    fn has_number_array(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Array(items) => {
+                (!items.is_empty() && items.iter().all(serde_json::Value::is_number))
+                    || items.iter().any(has_number_array)
+            }
+            serde_json::Value::Object(map) => map.values().any(has_number_array),
+            _ => false,
+        }
+    }
+
+    /// A full page survives a JSON round trip unchanged, including the verbatim
+    /// chunk storage metadata, so the client sees exactly what the server held.
+    #[test]
+    fn page_response_round_trips() {
+        let page = sample_page();
         let json = serde_json::to_string(&page).expect("serialises");
         let back: RecoveryExportPageResponse = serde_json::from_str(&json).expect("parses");
         assert_eq!(back, page);
+    }
+
+    /// Every byte field is a standard, padded base64 string on the wire, the
+    /// same encoding as the recovery index body, and no number arrays remain.
+    #[test]
+    fn byte_fields_are_base64_strings_not_number_arrays() {
+        let json = serde_json::to_value(sample_page()).expect("serialises");
+        assert!(!has_number_array(&json), "number array in {json}");
+
+        let config = &json["configs"][0];
+        assert_eq!(config["encrypted_source_dir"], "AQID");
+        assert_eq!(config["source_dir_nonce"], "BAQEBAQEBAQEBAQE");
+        let version = &json["versions"][0];
+        // 0xFB 0xFF: standard alphabet ('+', '/') and padding.
+        assert_eq!(version["encrypted_name"], "+/8=");
+        assert_eq!(version["name_nonce"], "BwcHBwcHBwcHBwcH");
+        assert_eq!(
+            version["chunks"][0]["hash"],
+            "q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s="
+        );
+    }
+
+    /// A page whose byte field is not valid base64 (or still a number array) is
+    /// refused when parsed, with the shared helper's error.
+    #[test]
+    fn invalid_base64_in_a_page_is_refused() {
+        let mut json = serde_json::to_value(sample_page()).expect("serialises");
+        json["versions"][0]["chunks"][0]["hash"] = serde_json::json!("q6ur!!");
+        let err = serde_json::from_value::<RecoveryExportPageResponse>(json.clone())
+            .expect_err("invalid base64 refused");
+        assert!(
+            err.to_string()
+                .contains(crate::base64_bytes::INVALID_BASE64),
+            "{err}"
+        );
+
+        json["versions"][0]["chunks"][0]["hash"] = serde_json::json!([1, 2, 3]);
+        assert!(serde_json::from_value::<RecoveryExportPageResponse>(json).is_err());
     }
 
     /// The last page has no `next_cursor` field on the wire, and parsing a page

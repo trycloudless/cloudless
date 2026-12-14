@@ -2,6 +2,7 @@ pub mod auth;
 pub mod backup;
 pub mod backup_config;
 pub mod backup_job;
+pub mod base64_bytes;
 pub mod blog;
 pub mod capabilities;
 pub mod chunk;
