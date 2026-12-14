@@ -932,3 +932,84 @@ fn golden_index_key() {
         recovery_v1::INDEX_KEY_HEX
     );
 }
+
+// ------------------------------------------------- server export mapping
+
+/// The server's recovery export types (`api_types::recovery_export`) map 1:1 onto
+/// the index body: the JSON of an exported device, config and chunk parses as
+/// `IndexDevice`, `IndexConfig` and `IndexChunk`, and an exported version parses
+/// as `IndexVersion` once its inline `chunks` are swapped for `chunk_refs`. Byte
+/// fields keep the exact same base64 text both ways, so the writer copies them
+/// without re-encoding.
+#[test]
+fn server_export_page_maps_onto_the_index_body() {
+    use api_types::recovery_export::{
+        RecoveryExportChunk, RecoveryExportConfig, RecoveryExportDevice, RecoveryExportVersion,
+        RecoveryExportVersionState,
+    };
+
+    let device = RecoveryExportDevice {
+        id: Uuid::now_v7(),
+        display_name: None,
+        platform: "windows".into(),
+    };
+    let config = RecoveryExportConfig {
+        id: Uuid::now_v7(),
+        device_id: device.id,
+        display_name: "Photos".into(),
+        encrypted_source_dir: vec![0xFB, 0xFF, 0x00, 0x10],
+        source_dir_nonce: vec![3; 12],
+    };
+    let chunk = RecoveryExportChunk {
+        hash: vec![0xEE; 32],
+        size: 4_194_304,
+        storage_meta: ChunkStorageMeta::ObjectStore(ChunkObjectStoreMeta {
+            key: "u/obj".into(),
+            hash: "ee".into(),
+            encryption: None,
+        }),
+    };
+    let version = RecoveryExportVersion {
+        id: Uuid::now_v7(),
+        config_id: config.id,
+        device_id: device.id,
+        encrypted_name: vec![0x3E, 0x3F],
+        name_nonce: vec![5; 12],
+        version: 7,
+        size: 4_194_304,
+        modified_at: Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap(),
+        state: RecoveryExportVersionState::Bin,
+        chunks: vec![chunk.clone()],
+    };
+
+    // Device, config and chunk: the export JSON is a valid body JSON as is.
+    let device_json = serde_json::to_value(&device).unwrap();
+    let index_device: IndexDevice = serde_json::from_value(device_json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&index_device).unwrap(), device_json);
+
+    let config_json = serde_json::to_value(&config).unwrap();
+    let index_config: IndexConfig = serde_json::from_value(config_json.clone()).unwrap();
+    assert_eq!(
+        index_config.encrypted_source_dir,
+        config.encrypted_source_dir
+    );
+    assert_eq!(index_config.source_dir_nonce, config.source_dir_nonce);
+    assert_eq!(serde_json::to_value(&index_config).unwrap(), config_json);
+
+    let chunk_json = serde_json::to_value(&chunk).unwrap();
+    let index_chunk: IndexChunk = serde_json::from_value(chunk_json.clone()).unwrap();
+    assert_eq!(index_chunk.hash, chunk.hash);
+    assert_eq!(index_chunk.storage_meta, chunk.storage_meta);
+    assert_eq!(serde_json::to_value(&index_chunk).unwrap(), chunk_json);
+
+    // Version: same fields, with chunk_refs in place of the inline chunks.
+    let mut version_json = serde_json::to_value(&version).unwrap();
+    let object = version_json.as_object_mut().unwrap();
+    object.remove("chunks");
+    object.insert("chunk_refs".into(), serde_json::json!([0]));
+    let index_version: IndexVersion = serde_json::from_value(version_json.clone()).unwrap();
+    assert_eq!(index_version.encrypted_name, version.encrypted_name);
+    assert_eq!(index_version.name_nonce, version.name_nonce);
+    assert_eq!(index_version.state, VersionState::Bin);
+    assert_eq!(serde_json::to_value(&index_version).unwrap(), version_json);
+}

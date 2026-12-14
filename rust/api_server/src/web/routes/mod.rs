@@ -25,6 +25,7 @@ pub mod media_route;
 pub mod middlewares;
 pub mod password_reset_route;
 pub mod policy_route;
+pub mod recovery_export_route;
 pub mod remote_file_version_route;
 pub mod remote_storage_route;
 pub mod restore_job_route;
@@ -86,6 +87,7 @@ pub fn create_router_with_extra_routes(env: AppEnv, opts: RouterOptions, extra: 
         .nest("/security_event", security_event_route::create_router())
         .nest("/dashboard", dashboard_route::create_router())
         .nest("/gc", gc_route::create_router())
+        .nest("/recovery_export", recovery_export_route::create_router())
         .nest("/blog", blog_route::protected_router())
         .nest("/media", media_route::protected_router())
         .nest("/email_template", email_template_route::protected_router())

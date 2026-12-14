@@ -1,0 +1,79 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT rfv.id,\n                   rfv.backup_config_id AS config_id,\n                   rfv.device_id,\n                   rfv.encrypted_name,\n                   rfv.name_nonce,\n                   rfv.version,\n                   rfv.size,\n                   rfv.local_file_updated_at AS modified_at,\n                   (rfv.status = '\"MovedToBin\"'::jsonb) AS \"in_bin!\",\n                   (SELECT COUNT(*)\n                      FROM remote_file_version_chunks rvc\n                     WHERE rvc.remote_file_version_id = rfv.id) AS \"chunk_count!\"\n              FROM remote_file_versions rfv\n             WHERE rfv.user_id = $1\n               AND rfv.storage_id = $2\n               AND ($3::uuid IS NULL OR rfv.id > $3)\n               AND rfv.status IN ('\"UploadCompleted\"'::jsonb,\n                                  '\"VerifiedOnRemoteStorage\"'::jsonb,\n                                  '\"Restored\"'::jsonb,\n                                  '\"MovedToBin\"'::jsonb)\n             ORDER BY rfv.id\n             LIMIT $4\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "config_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "device_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "encrypted_name",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 4,
+        "name": "name_nonce",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 5,
+        "name": "version",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 6,
+        "name": "size",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 7,
+        "name": "modified_at",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 8,
+        "name": "in_bin!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 9,
+        "name": "chunk_count!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "265da6df8c3afb320238c227c2bd9d7c896d4fd213375a2e2d4d6caf07f19452"
+}

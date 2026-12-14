@@ -712,3 +712,4 @@ pub trait VerificationCodeRepo {
 }
 
 pub mod capabilities;
+pub mod recovery_export;

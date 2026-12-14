@@ -18,6 +18,7 @@ use crate::{
         password_reset::env::PasswordResetEnv,
         policy::env::PolicyEnv,
         ports::capabilities::CapabilityProvider,
+        recovery_export::env::RecoveryExportEnv,
         remote_file_version::env::RemoteFileVersionEnv,
         remote_storage::env::RemoteStorageEnv,
         restore_job::env::RestoreJobEnv,
@@ -32,6 +33,7 @@ use crate::{
             pg_email_template_repo::PgEmailTemplateRepo, pg_encrypted_dek_repo::PgEncryptedDekRepo,
             pg_gc_repo::PgGcRepo, pg_local_device_repo::PgLocalDeviceRepo,
             pg_password_reset_token_repo::PgPasswordResetTokenRepo, pg_policy_repo::PgPolicyRepo,
+            pg_recovery_export_repo::PgRecoveryExportRepo,
             pg_refresh_token_repo::PgRefreshTokenRepo,
             pg_remote_file_version::PgRemoteFileVersionRepo,
             pg_remote_storage_repo::PgRemoteStorageRepo, pg_restore_job_repo::PgRestoreJobRepo,
@@ -67,6 +69,7 @@ pub struct AppEnv {
     pub email_template_repo: PgEmailTemplateRepo,
     pub password_reset_token_repo: PgPasswordResetTokenRepo,
     pub policy_repo: PgPolicyRepo,
+    pub recovery_export_repo: PgRecoveryExportRepo,
     pub restore_job_repo: PgRestoreJobRepo,
     pub verification_code_repo: PgVerificationCodeRepo,
     pub email_adapter: EmailAdapter,
@@ -180,6 +183,14 @@ impl GcEnv for AppEnv {
 
     fn gc_repo(&self) -> &Self::GcRepo {
         &self.gc_repo
+    }
+}
+
+impl RecoveryExportEnv for AppEnv {
+    type Repo = PgRecoveryExportRepo;
+
+    fn recovery_export_repo(&self) -> &Self::Repo {
+        &self.recovery_export_repo
     }
 }
 

@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                SELECT bc.id,\n                       bc.local_device_id AS device_id,\n                       bc.display_name,\n                       bc.encrypted_source_dir,\n                       bc.source_dir_nonce\n                  FROM backup_config bc\n                 WHERE bc.user_id = $1\n                   AND (bc.storage_id = $2\n                        OR bc.id IN (SELECT rfv.backup_config_id\n                                       FROM remote_file_versions rfv\n                                      WHERE rfv.user_id = $1 AND rfv.storage_id = $2))\n                 ORDER BY bc.id\n                ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "device_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "display_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "encrypted_source_dir",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 4,
+        "name": "source_dir_nonce",
+        "type_info": "Bytea"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "07c00d407146c011eabbd461458acfee9ca21c519cba8c879ff9c019fa4c01ff"
+}

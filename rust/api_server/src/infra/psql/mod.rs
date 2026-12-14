@@ -14,6 +14,7 @@ pub mod pg_gc_repo;
 pub mod pg_local_device_repo;
 pub mod pg_password_reset_token_repo;
 pub mod pg_policy_repo;
+pub mod pg_recovery_export_repo;
 pub mod pg_refresh_token_repo;
 pub mod pg_remote_file_version;
 pub mod pg_remote_storage_repo;

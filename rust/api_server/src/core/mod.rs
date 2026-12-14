@@ -22,6 +22,7 @@ pub mod model;
 pub mod password_reset;
 pub mod policy;
 pub mod ports;
+pub mod recovery_export;
 pub mod remote_file_version;
 pub mod remote_storage;
 pub mod restore_job;
