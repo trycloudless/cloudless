@@ -123,23 +123,23 @@ fn save_device_id_to_store(app: &AppHandle, device_id: &str) -> TauriResult<()> 
 // ── Auth commands ──────────────────────────────────────────────────
 
 #[tauri::command]
-#[tracing::instrument(skip(state, request), fields(email = %request.email))]
+#[tracing::instrument(skip(state, request), fields(email = %crate::logging::mask_email(&request.email)))]
 pub async fn create_user(
     state: State<'_, AppState>,
     request: UserCreateRequest,
 ) -> TauriResult<UserCreateResponse> {
-    tracing::info!("Received create_user command for email: {}", request.email);
+    tracing::info!("Received create_user command");
     Ok(cloudless_core::applications::user::application::create_user(&*state.env, request).await?)
 }
 
 #[tauri::command]
-#[tracing::instrument(skip(state, request), fields(email = %request.email))]
+#[tracing::instrument(skip(state, request), fields(email = %crate::logging::mask_email(&request.email)))]
 pub async fn signup_and_login(
     state: State<'_, AppState>,
     app_handle: AppHandle,
     request: SignupAndLoginRequest,
 ) -> TauriResult<SignupAndLoginResponse> {
-    tracing::info!("Signup+login for email: {}", request.email);
+    tracing::info!("Signup and login");
 
     let create_req = UserCreateRequest {
         name: request.name,
@@ -172,13 +172,13 @@ pub async fn signup_and_login(
 }
 
 #[tauri::command]
-#[tracing::instrument(skip(state, request), fields(email = %request.email))]
+#[tracing::instrument(skip(state, request), fields(email = %crate::logging::mask_email(&request.email)))]
 pub async fn login(
     state: State<'_, AppState>,
     app_handle: AppHandle,
     request: LoginRequest,
 ) -> TauriResult<LoginResponse> {
-    tracing::info!("Login attempt for email: {}", request.email);
+    tracing::info!("Login attempt");
     // Every sign-in starts from a clean session (keys, device, scheduler,
     // recovery key, tokens), whatever the outcome.
     end_session(&state).await;
@@ -191,26 +191,26 @@ pub async fn login(
 // ── Email verification commands ───────────────────────────────────
 
 #[tauri::command]
-#[tracing::instrument(skip(state))]
+#[tracing::instrument(skip(state, request), fields(email = %crate::logging::mask_email(&request.email)))]
 pub async fn verify_email(
     state: State<'_, AppState>,
     request: VerifyEmailRequest,
 ) -> TauriResult<VerifyEmailResponse> {
     use cloudless_core::applications::user::env::UserEnv;
     use cloudless_core::ports::api::user_api_port::UserApiPort;
-    tracing::info!("Verifying email: {}", request.email);
+    tracing::info!("Verifying email");
     Ok(UserEnv::user_api(&*state.env).verify_email(request).await?)
 }
 
 #[tauri::command]
-#[tracing::instrument(skip(state))]
+#[tracing::instrument(skip(state, request), fields(email = %crate::logging::mask_email(&request.email)))]
 pub async fn resend_verification(
     state: State<'_, AppState>,
     request: ResendVerificationRequest,
 ) -> TauriResult<ResendVerificationResponse> {
     use cloudless_core::applications::user::env::UserEnv;
     use cloudless_core::ports::api::user_api_port::UserApiPort;
-    tracing::info!("Resending verification to: {}", request.email);
+    tracing::info!("Resending verification email");
     Ok(UserEnv::user_api(&*state.env)
         .resend_verification(request)
         .await?)
@@ -611,6 +611,7 @@ pub async fn list_backup_configs(
     state: State<'_, AppState>,
     physical_device_id: String,
 ) -> TauriResult<Vec<DecryptedBackupConfigWithRemoteStorage>> {
+    let _timer = crate::logging::CommandTimer::start("list_backup_configs");
     let (dek, derived_keys) = unlocked_keys(&state).await?;
 
     let response = cloudless_core::applications::config::application::list_backup_configs(
@@ -628,6 +629,7 @@ pub async fn list_backup_configs(
 pub async fn list_all_backup_configs(
     state: State<'_, AppState>,
 ) -> TauriResult<Vec<DecryptedBackupConfigWithRemoteStorage>> {
+    let _timer = crate::logging::CommandTimer::start("list_all_backup_configs");
     let (dek, derived_keys) = unlocked_keys(&state).await?;
 
     let response =
@@ -741,6 +743,7 @@ pub async fn update_backup_exclusions(
 
 #[tauri::command]
 pub async fn list_all_devices(state: State<'_, AppState>) -> TauriResult<ListAllDevicesResponse> {
+    let _timer = crate::logging::CommandTimer::start("list_all_devices");
     Ok(cloudless_core::applications::config::application::list_all_devices(&*state.env).await?)
 }
 
@@ -1038,6 +1041,7 @@ pub async fn get_platform() -> TauriResult<String> {
 pub async fn list_remote_storages(
     state: State<'_, AppState>,
 ) -> TauriResult<ListRemoteStoragesResponse> {
+    let _timer = crate::logging::CommandTimer::start("list_remote_storages");
     Ok(
         cloudless_core::applications::config::application::list_remote_storages(&*state.env)
             .await?,
@@ -1883,6 +1887,7 @@ pub async fn list_backed_up_files(
     cursor: Option<Vec<u8>>,
     limit: Option<i64>,
 ) -> TauriResult<ListBackedUpFilesResponse> {
+    let _timer = crate::logging::CommandTimer::start("list_backed_up_files");
     let derived_keys = state
         .derived_keys_cache
         .read()
@@ -1948,6 +1953,7 @@ pub async fn list_bin_versions(
     state: State<'_, AppState>,
     backup_config_id: uuid::Uuid,
 ) -> TauriResult<ListBinVersionsResponse> {
+    let _timer = crate::logging::CommandTimer::start("list_bin_versions");
     let derived_keys = state
         .derived_keys_cache
         .read()
@@ -2077,6 +2083,7 @@ pub async fn list_backup_jobs(
     state: State<'_, AppState>,
     request: ListBackupJobsRequest,
 ) -> TauriResult<ListBackupJobsResponse> {
+    let _timer = crate::logging::CommandTimer::start("list_backup_jobs");
     Ok(state.env.backup_job_api().list_jobs(request).await?)
 }
 
@@ -2085,6 +2092,7 @@ pub async fn get_backup_job_detail(
     state: State<'_, AppState>,
     request: GetBackupJobDetailRequest,
 ) -> TauriResult<DecryptedBackupJobDetailResponse> {
+    let _timer = crate::logging::CommandTimer::start("get_backup_job_detail");
     let encrypted_response = state.env.backup_job_api().get_job_detail(request).await?;
     let derived_keys = state
         .derived_keys_cache
@@ -2102,6 +2110,7 @@ pub async fn get_backup_job_detail(
 pub async fn get_latest_backup_job(
     state: State<'_, AppState>,
 ) -> TauriResult<GetLatestBackupJobResponse> {
+    let _timer = crate::logging::CommandTimer::start("get_latest_backup_job");
     Ok(state.env.backup_job_api().get_latest_job().await?)
 }
 
@@ -2123,6 +2132,7 @@ pub async fn get_resumable_job_for_config(
 pub async fn get_dashboard_stats(
     state: State<'_, AppState>,
 ) -> TauriResult<GetDashboardStatsResponse> {
+    let _timer = crate::logging::CommandTimer::start("get_dashboard_stats");
     Ok(
         cloudless_core::applications::dashboard::application::get_dashboard_stats(&*state.env)
             .await?,

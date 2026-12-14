@@ -60,7 +60,8 @@ pub enum BackupFileEvent {
     /// Sent last, only after every chunk of the recorded version is registered
     /// and the version's registered chunks were checked. A stream that ends
     /// without it (an error, a stopped task) is never a backed-up file.
-    Completed,
+    /// Carries the time spent per step, which the caller logs once per file.
+    Completed(crate::model::timing::FileBackupTimings),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

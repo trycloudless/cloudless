@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use tracing::{debug, instrument};
+use tracing::{debug, instrument, trace};
 
 use crate::model::app_error::AppError;
 use crate::model::base::AppResult;
@@ -92,7 +92,7 @@ async fn is_directory(path: &Path) -> bool {
 
 #[async_trait]
 impl StoragePort for LocalFsStorageAdaptor {
-    #[instrument(skip(self, data), fields(key = %key.as_str(), size = data.len()))]
+    #[instrument(level = "trace", skip(self, data), fields(key = %key.as_str(), size = data.len()))]
     async fn put(&self, key: &ObjectKey, data: Vec<u8>) -> AppResult<()> {
         let path = self.resolve_path(key);
         if let Some(parent) = path.parent() {
@@ -109,11 +109,11 @@ impl StoragePort for LocalFsStorageAdaptor {
                 message: format!("failed to write chunk to {}", path.display()),
                 source: Some(e.into()),
             })?;
-        debug!("stored {} bytes", data.len());
+        trace!("stored {} bytes", data.len());
         Ok(())
     }
 
-    #[instrument(skip(self), fields(key = %key.as_str()))]
+    #[instrument(level = "trace", skip(self), fields(key = %key.as_str()))]
     async fn get(&self, key: &ObjectKey) -> AppResult<Vec<u8>> {
         let path = self.resolve_path(key);
         tokio::fs::read(&path).await.map_err(|e| {
@@ -134,7 +134,7 @@ impl StoragePort for LocalFsStorageAdaptor {
     /// Deletes the object's file. Idempotent: an object that is already gone
     /// counts as deleted, but only while the storage folder is reachable (see
     /// [`LocalFsStorageAdaptor::missing_object_is_deleted`]).
-    #[instrument(skip(self), fields(key = %key.as_str()))]
+    #[instrument(level = "trace", skip(self), fields(key = %key.as_str()))]
     async fn delete(&self, key: &ObjectKey) -> AppResult<()> {
         let path = self.resolve_path(key);
         match tokio::fs::remove_file(&path).await {
@@ -149,7 +149,7 @@ impl StoragePort for LocalFsStorageAdaptor {
         }
     }
 
-    #[instrument(skip(self), fields(prefix = %prefix.as_str()))]
+    #[instrument(level = "trace", skip(self), fields(prefix = %prefix.as_str()))]
     async fn list(&self, prefix: &ObjectKey) -> AppResult<Vec<ObjectKey>> {
         let prefix_path = self.resolve_path(prefix);
         let search_dir = if prefix_path.is_dir() {
@@ -168,7 +168,7 @@ impl StoragePort for LocalFsStorageAdaptor {
         Ok(results)
     }
 
-    #[instrument(skip(self), fields(key = %key.as_str()))]
+    #[instrument(level = "trace", skip(self), fields(key = %key.as_str()))]
     async fn exists(&self, key: &ObjectKey) -> AppResult<bool> {
         let path = self.resolve_path(key);
         Ok(path.exists())

@@ -317,7 +317,7 @@ impl OneDriveStorageAdaptor {
         if let Some(next_refresh_token) = token_resp.refresh_token {
             *self.refresh_token.write().await = next_refresh_token;
         }
-        tracing::info!("Microsoft OneDrive OAuth access token refreshed successfully");
+        tracing::debug!("Microsoft OneDrive OAuth access token refreshed successfully");
         Ok(())
     }
 

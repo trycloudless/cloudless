@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use api_types::{
     backup::BACKUP_CANCELLED_MESSAGE,
     backup_config::GetBackupConfigRequest,
@@ -34,6 +36,7 @@ use crate::{
     domain::{dek::Dek, derived_keys::DerivedKeys},
     model::app_error::AppError,
     model::base::{AppResult, BackupFileEvent, EncryptedData},
+    model::timing::{FileBackupTimings, duration_millis},
     ports::local_index::LocalIndexPort,
     ports::{
         Encryptor, api::backup_config_api_port::BackupConfigApiPort,
@@ -299,6 +302,8 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
             return Ok(());
         }
         let file_size = candidate.size as u64;
+        // Wall time of the whole file, from the job file to the local index.
+        let file_started = Instant::now();
 
         let _ = tx
             .send(BackupResult::FileStarted {
@@ -309,6 +314,7 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
             .await;
 
         // Create backup job file entry (encrypted)
+        let job_file_started = Instant::now();
         let job_file_request =
             encrypt_create_job_file_request(job_id, &candidate.path, candidate.size, derived_keys)?;
         let job_file_response = env
@@ -316,9 +322,12 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
             .create_job_file(job_file_request)
             .await?;
         let job_file_id = job_file_response.id;
+        let job_file_elapsed = job_file_started.elapsed();
 
         // Build the storage adaptor. If this fails (e.g. OAuth token refresh 500),
         // mark the job file as failed before propagating so it doesn't stay in 'uploading'.
+        // Timed: for OAuth storages this includes the access token refresh.
+        let adapter_started = Instant::now();
         let storage_result: AppResult<Box<dyn StoragePort>> = match &storage_config {
             RemoteStorageConfig::Aws(s3_creds) => S3StorageAdaptor::new(s3_creds.clone())
                 .await
@@ -342,10 +351,16 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
             RemoteStorageConfig::Sftp(sftp_creds) => SftpStorageAdaptor::new(sftp_creds.clone())
                 .map(|a| Box::new(a) as Box<dyn StoragePort>),
         };
+        let adapter_elapsed = adapter_started.elapsed();
         let storage = match storage_result {
             Ok(s) => s,
             Err(e) => {
-                error!(error = %e, "Storage adaptor creation failed — marking job file as failed");
+                error!(
+                    job_file_id = %job_file_id,
+                    adapter_ms = duration_millis(adapter_elapsed),
+                    error = %e,
+                    "Storage adaptor creation failed — marking job file as failed"
+                );
                 let _ = env
                     .backup_job_api()
                     .complete_job_file(CompleteBackupJobFileRequest {
@@ -384,10 +399,10 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
         // record the real server-assigned file version id/number below, instead of
         // a placeholder.
         let mut version_info: Option<(Uuid, u32)> = None;
-        // Set by `backup_file`'s final `Completed` event. A stream that ends
-        // without it (e.g. the file task stopped) is a failed file, never a
-        // backed-up one.
-        let mut file_completed = false;
+        // Set by `backup_file`'s final `Completed` event, with its step timings.
+        // A stream that ends without it (e.g. the file task stopped) is a failed
+        // file, never a backed-up one.
+        let mut file_timings: Option<FileBackupTimings> = None;
 
         loop {
             // `biased`: an already-cancelled token wins over a ready chunk.
@@ -461,11 +476,16 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
                         })
                         .await;
                 }
-                Ok(BackupFileEvent::Completed) => {
-                    file_completed = true;
+                Ok(BackupFileEvent::Completed(timings)) => {
+                    file_timings = Some(timings);
                 }
                 Err(e) => {
-                    error!(error = %e, "File backup failed");
+                    error!(
+                        job_file_id = %job_file_id,
+                        elapsed_ms = duration_millis(file_started.elapsed()),
+                        error = %e,
+                        "File backup failed"
+                    );
 
                     // Complete the job file as failed
                     if let Err(api_err) = env
@@ -498,8 +518,12 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
             }
         }
 
-        if !file_failed && !file_completed {
-            error!(path = %candidate.path, "File backup ended without completing");
+        if !file_failed && file_timings.is_none() {
+            error!(
+                job_file_id = %job_file_id,
+                elapsed_ms = duration_millis(file_started.elapsed()),
+                "File backup ended without completing"
+            );
             if let Err(api_err) = env
                 .backup_job_api()
                 .complete_job_file(CompleteBackupJobFileRequest {
@@ -567,6 +591,19 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
             error!(error = %e, "Failed to mark file as backed up in local index");
         }
 
+        log_file_backed_up(&FileBackedUpLog {
+            job_file_id,
+            version,
+            file_size,
+            chunks: total_chunks,
+            uploaded_bytes: file_uploaded_bytes,
+            deduplicated_chunks: file_deduplicated_chunks,
+            elapsed: file_started.elapsed(),
+            adapter: adapter_elapsed,
+            job_file: job_file_elapsed,
+            steps: file_timings.unwrap_or_default(),
+        });
+
         completed_files += 1;
         completed_bytes += bytes_uploaded;
         total_uploaded_bytes += file_uploaded_bytes;
@@ -631,6 +668,49 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
         .await;
 
     Ok(())
+}
+
+/// Everything the one INFO line per backed-up file reports.
+struct FileBackedUpLog {
+    job_file_id: Uuid,
+    version: u32,
+    /// Plaintext size of the file.
+    file_size: u64,
+    chunks: u32,
+    /// Bytes written to storage (compressed and encrypted); 0 for deduplicated chunks.
+    uploaded_bytes: u64,
+    deduplicated_chunks: i32,
+    /// The whole file: job file, storage adapter, upload, completion, local index.
+    elapsed: Duration,
+    /// Building the storage adapter (includes an OAuth token refresh).
+    adapter: Duration,
+    /// Creating the (encrypted) job file entry on the server.
+    job_file: Duration,
+    /// The steps timed inside `backup_file`.
+    steps: FileBackupTimings,
+}
+
+/// Writes the single INFO line for a file that was backed up.
+///
+/// One line per file keeps a long backup session inside the rotated app log,
+/// and the step timings show which step is slow without a profiler. No path,
+/// file name or storage key: users send this log to support.
+fn log_file_backed_up(entry: &FileBackedUpLog) {
+    info!(
+        job_file_id = %entry.job_file_id,
+        version = entry.version,
+        file_size = entry.file_size,
+        chunks = entry.chunks,
+        uploaded_bytes = entry.uploaded_bytes,
+        deduplicated_chunks = entry.deduplicated_chunks,
+        elapsed_ms = duration_millis(entry.elapsed),
+        adapter_ms = duration_millis(entry.adapter),
+        job_file_ms = duration_millis(entry.job_file),
+        version_ms = duration_millis(entry.steps.version),
+        upload_ms = duration_millis(entry.steps.upload),
+        register_ms = duration_millis(entry.steps.register),
+        "File backed up"
+    );
 }
 
 /// Ends a backup job the user cancelled: stores it as `failed` with
@@ -1289,6 +1369,137 @@ mod tests {
             "local index must record the real server-assigned version"
         );
         assert!(entry.synced_at.is_some());
+    }
+
+    /// The app log keeps a long backup session only if each file writes few
+    /// lines. Backing up one file through `run_backup_job` must write exactly
+    /// one INFO-or-above line (event or span), `File backed up`, carrying the
+    /// file's counters and step timings, and no DEBUG-or-above `Chunk...` line.
+    /// No line may contain the file's path or name: users send this log to support.
+    #[tokio::test]
+    async fn one_backed_up_file_writes_exactly_one_info_line_with_timings() {
+        let capture = crate::test_log_capture::LogCapture::default();
+        let _guard = capture.install();
+
+        let storage_dir = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let file_path = source_dir.path().join("private-name.txt");
+        let data = b"one info line per file";
+        std::fs::write(&file_path, data).unwrap();
+        let path_str = file_path.to_str().unwrap().to_string();
+        let config_id = Uuid::now_v7();
+        let dek = Dek::generate().unwrap();
+        let derived_keys = DerivedKeys::derive(&dek).unwrap();
+        let local_index = SqliteLocalIndex::open_in_memory().await.unwrap();
+        local_index
+            .upsert_file(&LocalIndexEntry {
+                backup_config_id: config_id,
+                path: path_str.clone(),
+                size: data.len() as i64,
+                mtime: Utc::now(),
+                content_hash: None,
+                encrypted_name: vec![1, 2, 3],
+                encrypted_name_nonce: vec![4, 5, 6],
+                blind_index: vec![7, 8, 9],
+                remote_file_id: None,
+                last_backed_up_version: None,
+                synced_at: None,
+            })
+            .await
+            .unwrap();
+        let env = TestEnv {
+            file_version_api: MockFileVersionApi::new(),
+            chunk_api: MockChunkApi::default(),
+            backup_job_api: MockBackupJobApi::new(),
+            local_index,
+        };
+        let candidate = crate::model::backup_candidate::ClientBackupCandidate {
+            path: path_str.clone(),
+            size: data.len() as i64,
+            mtime: Utc::now(),
+            base_version: None,
+            encrypted_name: vec![1, 2, 3],
+            encrypted_name_nonce: vec![4, 5, 6],
+            blind_index: vec![7, 8, 9],
+            remote_file_id: None,
+        };
+        let storage_config = RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+            root_path: storage_dir.path().to_str().unwrap().to_string(),
+        });
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let result = run_backup_job(
+            &tx,
+            &env,
+            &dek,
+            &derived_keys,
+            Uuid::now_v7(),
+            config_id,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            vec![candidate],
+            storage_config,
+            api_types::backup_config::CleanupType::NoCleanup,
+            &CancellationToken::new(),
+        )
+        .await;
+        drop(tx);
+        drain.await.unwrap();
+        assert!(result.is_ok(), "run_backup_job failed: {result:?}");
+
+        let lines = capture.core_lines();
+        let info_or_above: Vec<_> = lines.iter().filter(|l| l.is_info_or_above()).collect();
+        assert_eq!(
+            info_or_above.len(),
+            1,
+            "exactly one INFO-or-above line per file, got {info_or_above:?}"
+        );
+        let line = info_or_above[0];
+        assert_eq!(line.level, tracing::Level::INFO);
+        assert_eq!(line.message, "File backed up");
+        for field in [
+            "version=1",
+            &format!("file_size={}", data.len()),
+            "chunks=1",
+            "uploaded_bytes=",
+            "deduplicated_chunks=0",
+            "elapsed_ms=",
+            "adapter_ms=",
+            "job_file_ms=",
+            "version_ms=",
+            "upload_ms=",
+            "register_ms=",
+        ] {
+            assert!(
+                line.fields.contains(field),
+                "missing `{field}` in {}",
+                line.fields
+            );
+        }
+
+        let chunk_at_debug: Vec<_> = lines
+            .iter()
+            .filter(|l| l.is_debug_or_above() && l.message.starts_with("Chunk"))
+            .collect();
+        assert!(
+            chunk_at_debug.is_empty(),
+            "chunk lines must be TRACE: {chunk_at_debug:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.level == tracing::Level::TRACE && l.message == "Chunk registered"),
+            "sanity: the capture saw the TRACE chunk lines"
+        );
+        assert!(
+            capture
+                .lines()
+                .iter()
+                .all(|l| !l.fields.contains("private-name") && !l.message.contains("private-name")),
+            "no line may contain the file name or path"
+        );
     }
 
     /// The local index is behind the server for two files in one job.

@@ -3,6 +3,8 @@ pub mod backup_candidate;
 pub mod base;
 pub mod file;
 pub mod local_index;
+pub mod log_redaction;
 pub mod recovery_export;
 pub mod storage;
+pub mod timing;
 pub mod user;
