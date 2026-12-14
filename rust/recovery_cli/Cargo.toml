@@ -28,6 +28,15 @@ uuid = { version = "1.19.0", features = ["v7"] }
 zeroize = "1.9.2"
 
 [dev-dependencies]
+# The server-free recovery tests (`tests/recover_without_server.rs`) run a real
+# api_server in-process on an isolated PostgreSQL database; the scale check
+# (`tests/recovery_scale.rs`) reads peak memory with getrusage. All of these
+# crates are already in Cargo.lock through other workspace members.
+api_server = { path = "../api_server" }
+axum = "0.8"
+libc = "0.2"
 serde_json = "1.0.149"
+sqlx = { version = "0.8.6", features = ["runtime-tokio", "postgres"] }
 tempfile = "3.23.0"
-tokio = { version = "1.50", features = ["rt-multi-thread", "fs", "macros"] }
+tokio = { version = "1.50", features = ["rt-multi-thread", "fs", "macros", "net", "sync", "time"] }
+url = "2"

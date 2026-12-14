@@ -330,3 +330,62 @@ the decoded body. The fixtures use a 240-byte part limit to force several parts.
 - derive the same index key,
 - open the keyfile with the fixture recovery key,
 - decode the root and the parts to the same body.
+
+## 12. Size and time
+
+Measured on 2026-12-14 on an Apple M4 Pro (24 GB, macOS 26.5.2), release build, with
+`rust/recovery_cli/tests/recovery_scale.rs` (one process per N) and
+`measure_export_paging_at_scale` in `rust/recovery_cli/tests/recover_without_server.rs`.
+These are measurements, not gates.
+
+The synthetic index has two devices, one folder each, and N versions. Each version has
+3 distinct chunks. Names are full paths of about 70 characters, encrypted with the real
+metadata key.
+
+| N versions | JSON body | Encoded (root + parts) | Encode | Decode root + parts | Assemble | Peak memory, test process | `cloudless-recover list` | Peak memory, CLI |
+|---|---|---|---|---|---|---|---|---|
+| 1,000 | 1.2 MiB | 0.36 MiB (1 + 1) | 9 ms | 3 ms | 7 ms | 16 MiB | 0.27–0.56 s | 14 MiB |
+| 10,000 | 12.5 MiB | 3.61 MiB (1 + 1) | 93 ms | 29 ms | 73 ms | 76–88 MiB | 0.43 s | 55 MiB |
+| 100,000 | ~125 MiB* | 36.1 MiB (1 + 10) | 950 ms | 293 ms | 746 ms | 478 MiB | 1.7 s | 415 MiB |
+
+\* The 100k run was made once, before the JSON size was added to the output. The JSON
+body is linear in N (about 1.28 KB per version with 3 chunks), so this value is
+extrapolated from 1k and 10k.
+
+- **Size.** The encoded index is about 370 bytes per version. Chunk ids and keys are
+  random, so they do not compress well.
+- **Time.** For small N, the CLI `list` time is mostly fixed cost: process start, key
+  derivation and the folder scan.
+
+**Server paging.** The test seeded 100,000 versions × 3 chunks with SQL in a database
+that held only this account. It then paged `POST /api/recovery_export/page` with the
+production limit of 500 versions per page:
+
+- 200 pages, 3.5 s in total.
+- Per page: median 14 ms, p95 25 ms, maximum 126 ms (the first page).
+- About 121 MiB of JSON over the wire.
+
+The version scan uses the primary key (`id`) and filters on `user_id` and `storage_id`.
+There is no `(user_id, storage_id, id)` index. That is cheap here, but with many
+accounts each page also walks past other accounts' rows that sort between this
+account's ids. An index on `(user_id, storage_id, id)` would bound a page to its own
+rows. This is not changed here.
+
+**Is a full snapshot OK at 100k versions?** Yes:
+
+- Each changed export writes about 36 MiB, which takes about 1 s of CPU.
+- The process that encodes and decodes the index peaks at about 0.5 GB of memory, and so does the CLI.
+- An unchanged export is skipped.
+
+The limits come later:
+
+- **Readers refuse a JSON body over 1 GiB.** At 3 chunks per version that is about
+  840k versions, or about 2.5M chunk entries in total.
+- **The writer does not check the 1 GiB limit today.** Only the 1000-part limit is
+  checked, which allows about 4 GiB compressed. A larger account would get an index
+  that readers refuse. A writer-side check is needed; the format does not change.
+- **Memory grows by about 4 KiB per version.** One million versions would need about
+  4 GB in both the encoding process and the CLI.
+
+Going well past 100k versions would need either a body that streams (parsed part by
+part) or an index split per device or per folder. Both are format changes.

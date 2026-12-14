@@ -201,6 +201,14 @@ jobs:
         working-directory: rust
         run: RUST_LOG=error cargo test -p cloudless_core --test e2e_backup_restore -- --nocapture
 
+      # Server-free recovery: starts its own api_server in-process on a fresh
+      # database, backs up and exports, drops that database, then restores with
+      # the cloudless-recover binary and the recovery key only.
+      - name: Run server-free recovery test
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' && steps.build.outcome == 'success' }}
+        working-directory: rust
+        run: RUST_LOG=error cargo test -p recovery_cli --test recover_without_server -- --ignored recover_after_server_database_is_dropped --exact --nocapture
+
       # A second API server with a 5 s access-token lifetime, so a backup and a
       # restore each span many token refreshes (e2e_token_expiry_*).
       - name: Start short-token API server
