@@ -6781,19 +6781,24 @@ dependencies = [
 name = "recovery_cli"
 version = "0.1.0"
 dependencies = [
+ "api_server",
  "api_types",
  "async-trait",
+ "axum",
  "chrono",
  "clap",
  "cloudless_core",
  "hex",
+ "libc",
  "rpassword",
  "serde_json",
  "sha2 0.10.9",
+ "sqlx",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
+ "url",
  "uuid",
  "zeroize",
 ]
