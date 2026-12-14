@@ -415,8 +415,21 @@ There are no snapshots or DAGs.
   will write an encrypted recovery index and a recovery-key keyfile next to the chunks in
   `{user_id}/`. It is a derived, write-only copy; PostgreSQL stays the source of truth
 - Format, keys and the restore steps: [`docs/recovery-format.md`](../../docs/recovery-format.md).
-  The pure encode/decode code is `core/src/domain/recovery_index/`; the writer, server
-  export and recovery tool are not built yet
+  The pure encode/decode code is `core/src/domain/recovery_index/`; the writer and the
+  recovery tool are not built yet
+- Server export: `POST /api/recovery_export/page` `{storage_id, cursor?}` returns the
+  devices, configs and exportable versions (with their chunk lists inline) of one storage the
+  caller owns; any other storage is a 404. Keyset pages by version id close at 500 versions or
+  5000 chunk refs and never split a version (a bigger version gets a page of its own). Devices
+  (retired ones too) and configs come on the first page only. Exported: UploadCompleted,
+  VerifiedOnRemoteStorage, Restored (`active`) and MovedToBin (`bin`). Versions with
+  unreadable `storage_meta` or an incomplete chunk list, and versions stuck `Uploading` for
+  over 24 h (first page), are left out and counted in `skipped_versions`, never exported
+  with a placeholder. Each page is read in one `REPEATABLE READ, READ ONLY` transaction
+  (`core/recovery_export/`, `infra/psql/pg_recovery_export_repo.rs`)
+- Setting: `users.recovery_export_enabled` (default on), read and changed with
+  `POST /api/recovery_export/settings` and `/settings/update`. The server does not gate the
+  export on it, nor on plan or capabilities; the app decides whether to write the index
 
 ---
 
@@ -481,6 +494,7 @@ There are no snapshots or DAGs.
 | `/api/local_device/*` | 5 | Device registration and lookup |
 | `/api/encrypted_dek/*` | 2 | DEK storage (password, biometric, recovery) |
 | `/api/gc/*` | 6 | Garbage collection lifecycle |
+| `/api/recovery_export/*` | 3 | Recovery index export pages and setting |
 | `/api/security_event/*` | 2 | Audit trail |
 | `/api/dashboard/*` | 1 | Stats |
 | `/api/policy/*` | 8 | Policy management and acceptance |

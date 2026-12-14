@@ -18,6 +18,7 @@ pub mod local_device;
 pub mod media;
 pub mod password_reset;
 pub mod policy;
+pub mod recovery_export;
 pub mod remote_file_version;
 pub mod remote_storage;
 pub mod restore;
