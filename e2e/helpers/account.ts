@@ -34,8 +34,8 @@ export function makeTempDir(prefix: string): string {
   return mkdtempSync(path.join(tmpdir(), prefix));
 }
 
-/** Writes `files` (relative path → content) under `dir`, creating subfolders. */
-export function writeFiles(dir: string, files: Record<string, string>): void {
+/** Writes `files` (relative path → text or bytes) under `dir`, creating subfolders. */
+export function writeFiles(dir: string, files: Record<string, string | Uint8Array>): void {
   for (const [rel, content] of Object.entries(files)) {
     const full = path.join(dir, rel);
     mkdirSync(path.dirname(full), { recursive: true });

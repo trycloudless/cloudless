@@ -77,6 +77,11 @@ usage() {
     echo "  $0 unit                   # Unit tests only"
     echo "  $0 integration functional # Integration + functional"
     echo ""
+    echo "Functional suite switches (environment):"
+    echo "  E2E_SPEC=name[,name]      Run only the specs whose file name contains a name"
+    echo "                            (also how opt-in specs such as backup-progress-views run)"
+    echo "  E2E_RECORD=1              Record each test as an MP4 in e2e/_results_/ (needs ffmpeg)"
+    echo ""
     echo "Logs (on failure): $LOG_DIR/"
     exit 1
 }
@@ -110,6 +115,7 @@ cleanup() {
         warn "  postgres:    $LOG_DIR/postgres.log"
         warn "  sftp:        $LOG_DIR/sftp.log"
         warn "  api server:  $LOG_DIR/api-server.log"
+        warn "  app stdout:  $LOG_DIR/app-stdout.log"
         warn "  wdio tests:  $LOG_DIR/wdio.log"
         warn "  screenshots: $E2E_DIR/screenshots/"
         warn "  videos:      $E2E_DIR/_results_/"
@@ -446,6 +452,7 @@ main() {
     fi
 
     mkdir -p "$LOG_DIR"
+    : > "$LOG_DIR/app-stdout.log"
 
     echo ""
     log "========================================="
