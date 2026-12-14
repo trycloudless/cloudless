@@ -364,12 +364,21 @@ pub fn format_local_datetime_compact(dt: &DateTime<Utc>) -> String {
 }
 
 /// Returns a human-readable relative time string, e.g. "just now", "5 minutes ago", "2 hours ago", "yesterday".
+/// Older than a week: the local date and time.
 pub fn format_relative_time(dt: &DateTime<Utc>) -> String {
-    let now = Utc::now();
+    relative_time_label(dt, Utc::now()).unwrap_or_else(|| format_local_datetime(dt))
+}
+
+/// The relative part of [`format_relative_time`], measured from `now`: "just
+/// now", "5 minutes ago", "2 hours ago", "yesterday" or "3 days ago". `None`
+/// when `dt` is a week or more before `now` (the caller shows the date then).
+/// A time in the future (clock skew) counts as "just now". Pure, so it is unit
+/// tested without a browser.
+pub fn relative_time_label(dt: &DateTime<Utc>, now: DateTime<Utc>) -> Option<String> {
     let duration = now.signed_duration_since(*dt);
     let secs = duration.num_seconds();
 
-    if secs < 60 {
+    let label = if secs < 60 {
         "just now".to_string()
     } else if secs < 3600 {
         let mins = duration.num_minutes();
@@ -390,8 +399,9 @@ pub fn format_relative_time(dt: &DateTime<Utc>) -> String {
     } else if secs < 604800 {
         format!("{} days ago", duration.num_days())
     } else {
-        format_local_datetime(dt)
-    }
+        return None;
+    };
+    Some(label)
 }
 
 /// Subscribe to a Tauri event and call `callback` with each decoded payload.
@@ -615,6 +625,26 @@ mod compact_datetime_tests {
         assert_eq!(compact_datetime_label(&dt, false), "Dec 04, 01:30 PM");
         // The old full format was "2026-12-04 01:30 PM" (19 chars) and overflowed.
         assert!(compact_datetime_label(&dt, false).chars().count() <= 16);
+    }
+
+    /// The relative label at each boundary: under a minute is "just now", then
+    /// minutes, hours, "yesterday", days, and nothing (show the date) from a
+    /// week on. Singulars are "1 minute" / "1 hour", and a time in the future
+    /// (clock skew) reads "just now" rather than a negative age.
+    #[test]
+    fn relative_time_label_boundaries() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 14, 12, 0, 0).unwrap();
+        let ago = |secs: i64| relative_time_label(&(now - chrono::Duration::seconds(secs)), now);
+        assert_eq!(ago(0).as_deref(), Some("just now"));
+        assert_eq!(ago(59).as_deref(), Some("just now"));
+        assert_eq!(ago(-300).as_deref(), Some("just now"));
+        assert_eq!(ago(60).as_deref(), Some("1 minute ago"));
+        assert_eq!(ago(5 * 60).as_deref(), Some("5 minutes ago"));
+        assert_eq!(ago(3600).as_deref(), Some("1 hour ago"));
+        assert_eq!(ago(3 * 3600).as_deref(), Some("3 hours ago"));
+        assert_eq!(ago(86400).as_deref(), Some("yesterday"));
+        assert_eq!(ago(3 * 86400).as_deref(), Some("3 days ago"));
+        assert_eq!(ago(7 * 86400), None);
     }
 }
 

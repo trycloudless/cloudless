@@ -297,6 +297,52 @@ describe("Settings", () => {
       expect(await $('[data-testid="plan-manage"]').isExisting()).toBe(false);
     });
 
+    // REC-6: "Recovery without CloudLess" card.
+    it("shows the Recovery without CloudLess card, on by default for a new account", async () => {
+      const card = await $('[data-testid="recovery-export-card"]');
+      await card.waitForExist({ timeout: 10000 });
+      const sw = await card.$('[data-testid="recovery-export-switch"]');
+      await sw.waitForExist({ timeout: 10000 });
+      expect(await sw.getAttribute("aria-checked")).toBe("true");
+      // This account went through setup, so the upgrade notice never shows.
+      expect(await $('[data-testid="recovery-notice"]').isExisting()).toBe(false);
+    });
+
+    it("lists each storage by name with a known status badge", async () => {
+      const row = await $('[data-testid="recovery-export-row"]');
+      await row.waitForExist({ timeout: 15000 });
+      const text = await row.getText();
+      // A storage is named, never shown as a bare id.
+      expect(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(text)).toBe(false);
+      const badge = await (await row.$('[data-testid="recovery-export-badge"]')).getText();
+      const known = ["Ready", "Out of date", "Failed", "Needs a recovery key", "Not supported", "Off", "Not written yet"];
+      expect(known).toContain(badge);
+    });
+
+    it("explains removal before deleting anything, and Cancel keeps the files", async () => {
+      const row = await $('[data-testid="recovery-export-row"]');
+      await (await row.$("button=Remove recovery data from storage")).click();
+      const body = await $('[data-testid="recovery-remove-body"]');
+      await body.waitForExist({ timeout: 10000 });
+      const text = await body.getText();
+      expect(text).toContain("Your backups are not touched");
+      expect(text).toContain("turn it off first");
+      expect(await hasText("Turn off and remove")).toBe(true);
+      await assertLayoutFits("Settings: Remove recovery data? dialog");
+      await clickButton("Cancel");
+      await body.waitForExist({ timeout: 10000, reverse: true });
+    });
+
+    it("opens the Learn more guide in the app", async () => {
+      const card = await $('[data-testid="recovery-export-card"]');
+      await (await card.$("button=Learn more")).click();
+      const guide = await $('[data-testid="recovery-guide"]');
+      await guide.waitForExist({ timeout: 10000 });
+      await assertLayoutFits("Settings: Recovery without CloudLess guide");
+      await clickButton("Close");
+      await guide.waitForExist({ timeout: 10000, reverse: true });
+    });
+
     // VIS-1: the tab, once loaded, fits inside its cards at the default and
     // minimum window size.
     it("lays out the Security tab at the default and minimum window size", async () => {

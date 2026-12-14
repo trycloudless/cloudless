@@ -16,6 +16,7 @@ pub fn MainLayout(active_view: MainView) -> impl IntoView {
             <main class="flex-1 overflow-y-auto p-4 md:p-8 pb-24 md:pb-8">
                 <div class="max-w-5xl mx-auto">
                     <RestoreOnlyBanner />
+                    <crate::components::recovery_export_notice::RecoveryNotice />
                     {match active_view {
                         MainView::Dashboard => view! { <Dashboard /> }.into_any(),
                         MainView::Files => view! { <FilesView /> }.into_any(),

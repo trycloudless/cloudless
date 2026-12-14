@@ -107,10 +107,14 @@ fn read_state(path: &Path) -> RecoveryExportState {
     }
 }
 
-/// Writes `bytes` to `path` through a flushed temporary file and a rename.
-/// Callers serialise saves (the writer's state lock), so one temp name is
-/// enough.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Writes `bytes` to `path` through a flushed temporary file and a rename, so
+/// a crash leaves either the old or the new file, never half of one. Also used
+/// by the desktop app for other small per-account JSON files.
+///
+/// The temporary file is `path` with the extension `json.tmp`. Callers must
+/// serialise saves of one path (the writer's state lock here), so one temp
+/// name is enough.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "state path has no parent")
     })?;

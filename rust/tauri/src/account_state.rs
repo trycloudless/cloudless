@@ -6,6 +6,8 @@
 //! |---|---|
 //! | Local file index (`accounts/<user id>/local_index.db`) | per account |
 //! | Auto-backup schedule (`auto-backup.json`, key `settings.<user id>`) | per account |
+//! | Recovery export state (`accounts/<user id>/recovery-export.json`, see [`crate::recovery_export`]) | per account |
+//! | "Recovery without CloudLess" notice seen (`accounts/<user id>/recovery-notice.json`, see [`crate::recovery_notice`]) | per account |
 //! | Biometric enrolment (`biometric.json` + keychain, see [`crate::biometric`]) | per account (and server, app) |
 //! | Tray config names and last-backup line (memory) | per session, cleared on lock / sign-out / sign-in |
 //! | Keys, device id, restore-only, running jobs, tokens (memory) | per session, cleared on lock / sign-out / sign-in |

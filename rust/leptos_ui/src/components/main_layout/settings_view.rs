@@ -3337,9 +3337,13 @@ fn StorageSection() -> impl IntoView {
 
 #[component]
 fn SecurityTab() -> impl IntoView {
+    // Bumped whenever a recovery key is saved, from the encryption section or the
+    // recovery card, so the other one re-reads its state.
+    let rk_saved_tick = RwSignal::new(0u32);
     view! {
         <div class="space-y-6">
-            <EncryptionSection />
+            <EncryptionSection rk_saved_tick=rk_saved_tick />
+            <super::recovery_export_card::RecoveryExportCard rk_saved_tick=rk_saved_tick />
             <BackupSecurityStats />
             <DeviceSecuritySection />
             <AccountSection />
@@ -3410,8 +3414,24 @@ fn rk_verified_storage_key(user_id: Option<Uuid>) -> Option<String> {
     user_id.map(|id| format!("cloudless_rk_verified_at.{id}"))
 }
 
+/// Remembers, per account, when a recovery key was last confirmed (shown as
+/// "verified on" in the encryption section).
+pub(super) fn record_rk_verified(user_id: Option<Uuid>) {
+    if let Some(key) = rk_verified_storage_key(user_id) {
+        write_local_storage(
+            &key,
+            &js_sys::Date::new_0()
+                .to_iso_string()
+                .as_string()
+                .unwrap_or_default(),
+        );
+    }
+}
+
+/// The encryption card. `rk_saved_tick` is shared with the recovery card: this
+/// section bumps it when it saves a key and re-checks the key when it changes.
 #[component]
-fn EncryptionSection() -> impl IntoView {
+fn EncryptionSection(rk_saved_tick: RwSignal<u32>) -> impl IntoView {
     // The account signed in now: the "verified on" date is kept per account.
     let session = use_context::<SessionSignal>().map(|(session, _)| session);
     let rk_verified_key =
@@ -3440,6 +3460,15 @@ fn EncryptionSection() -> impl IntoView {
         });
     };
     check_recovery_key();
+    // A key saved elsewhere on this tab (the recovery card): check again. The
+    // first run is the mount, already covered above.
+    Effect::new(move |prev: Option<u32>| {
+        let tick = rk_saved_tick.get();
+        if prev.is_some_and(|p| p != tick) {
+            check_recovery_key();
+        }
+        tick
+    });
 
     // Check biometric availability + enabled state on load
     spawn_local(async move {
@@ -3479,16 +3508,9 @@ fn EncryptionSection() -> impl IntoView {
     // A key was confirmed and stored: remember when, and show it as present.
     let rk_saved = Callback::new(move |_: ()| {
         set_active_modal.set(EncryptionModal::None);
-        if let Some(key) = rk_verified_key() {
-            write_local_storage(
-                &key,
-                &js_sys::Date::new_0()
-                    .to_iso_string()
-                    .as_string()
-                    .unwrap_or_default(),
-            );
-        }
+        record_rk_verified(session.and_then(|s| s.get_untracked().user_id));
         set_rk_status.set(RecoveryKeyStatus::Present);
+        rk_saved_tick.update(|t| *t = t.wrapping_add(1));
     });
 
     view! {
@@ -3742,7 +3764,7 @@ fn EncryptionSection() -> impl IntoView {
 /// [`Modal`]. Closing the modal (button, Escape, Cancel) drops the pending key in the
 /// desktop app; nothing was stored, so an existing key keeps working.
 #[component]
-fn RecoveryKeyModal(
+pub(super) fn RecoveryKeyModal(
     mode: RecoveryKeyMode,
     /// Closed without saving.
     on_close: Callback<()>,

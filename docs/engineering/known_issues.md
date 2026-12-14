@@ -147,6 +147,25 @@ removed at once. "Remove recovery data" deletes every slot for a storage.
 
 ---
 
+## Recovery Settings UI: Per-Computer Status and Notice (REC-6)
+
+**Files:** `rust/leptos_ui/src/components/main_layout/recovery_export_card.rs`, `rust/tauri/src/recovery_notice.rs`
+**Severity:** Low
+
+- The status in Settings › Security is what **this computer** recorded. A storage that only
+  another computer writes to shows "Not written yet" here even if it is Ready there.
+- The "notice seen" flag is kept per account **on each computer**
+  (`accounts/<user id>/recovery-notice.json`), not on the server. An existing account sees the
+  one-time notice once on every computer it uses after the upgrade. A new account is marked as
+  seen only on the computer where it ran the setup wizard.
+- "Remove recovery data from storage" with the setting still on: another computer of the same
+  account writes the files again at its next backup. "Turn off and remove" turns the account
+  setting off first, which stops every computer.
+- The card refreshes when the tab opens, after each action and on Refresh. A background export
+  (after a backup, a new recovery key or turning the setting on) is not followed live.
+
+---
+
 ## Capability Limits: Gaps (BOUND-1)
 
 **Files:** `rust/api_server/src/core/remote_file_version/application.rs`,

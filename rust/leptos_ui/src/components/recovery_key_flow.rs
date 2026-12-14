@@ -20,6 +20,7 @@ use shared_ui::forms::{aria_describedby, aria_invalid};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::components::common::{download_text_file, tauri_invoke, tauri_invoke_no_args};
+use crate::components::recovery_export_copy::KEY_LOCATION_ADVICE;
 use crate::state::show_error_toast;
 
 /// Id of the "typed key doesn't match" message, referenced by the textarea's
@@ -229,6 +230,9 @@ pub fn RecoveryKeyFlow(
                     <div class="space-y-4">
                         <p class="text-sm text-text-secondary">
                             "Your recovery key unlocks your backup if you forget your encryption password. Save it somewhere safe, away from this device. You will type it back in the next step."
+                        </p>
+                        <p class="text-sm text-text-secondary" data-testid="recovery-key-location-advice">
+                            {KEY_LOCATION_ADVICE}
                         </p>
                         <div class="bg-bg border border-border rounded-xl p-4">
                             <pre
