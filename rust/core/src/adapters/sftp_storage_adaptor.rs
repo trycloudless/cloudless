@@ -773,4 +773,13 @@ mod tests {
             "one {SFTP_MAX_PACKET_LEN}-byte packet takes {packet_secs}s at the minimum rate"
         );
     }
+
+    /// Every recovery object key passes the SFTP key rules (relative, no
+    /// traversal, no backslash).
+    #[test]
+    fn recovery_object_keys_are_valid_sftp_keys() {
+        for key in crate::domain::recovery_index::names::all_object_keys_for_tests() {
+            assert!(validate_object_key(&key).is_ok(), "{}", key.as_str());
+        }
+    }
 }

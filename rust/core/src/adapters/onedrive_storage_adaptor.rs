@@ -892,4 +892,17 @@ mod tests {
         assert_eq!(request.method(), reqwest::Method::GET);
         assert_eq!(request.timeout().copied(), Some(max_object_deadline()));
     }
+
+    /// Every recovery object key passes the OneDrive key rules and maps to
+    /// `cloudless/{user_id}/{name}` with the name unchanged by percent-encoding.
+    #[test]
+    fn recovery_object_keys_are_valid_onedrive_keys() {
+        for key in crate::domain::recovery_index::names::all_object_keys_for_tests() {
+            let (user, name) = parse_object_key(&key).expect("valid key");
+            assert_eq!(
+                graph_cloudless_path(&key).expect("path"),
+                format!("cloudless/{user}/{name}")
+            );
+        }
+    }
 }

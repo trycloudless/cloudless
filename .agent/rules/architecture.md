@@ -410,6 +410,14 @@ There are no snapshots or DAGs.
 - Client uploads directly to storage (never through API server)
 - Storage adapter implements `StoragePort` trait: `put`, `get`, `delete`, `list`, `exists`
 
+### Recovery index (server-free recovery)
+- So that files can be restored with only the storage folder and the recovery key, the app
+  will write an encrypted recovery index and a recovery-key keyfile next to the chunks in
+  `{user_id}/`. It is a derived, write-only copy; PostgreSQL stays the source of truth
+- Format, keys and the restore steps: [`docs/recovery-format.md`](../../docs/recovery-format.md).
+  The pure encode/decode code is `core/src/domain/recovery_index/`; the writer, server
+  export and recovery tool are not built yet
+
 ---
 
 ## 11. GARBAGE COLLECTION
