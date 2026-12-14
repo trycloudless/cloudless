@@ -1319,8 +1319,10 @@ fn FileListView(
                 // Bin view
                 if view_mode.get() == ViewMode::Bin {
                     let all_bin = bin_files.get();
+                    // Same side padding as the header (search box, filters) above it,
+                    // so the note lines up with the content instead of the panel edge.
                     let note = view! {
-                        <p class="text-xs text-text-secondary mb-3" data-testid="bin-retention-note">
+                        <p class="px-4 md:px-5 pt-3 pb-2 text-xs text-text-secondary" data-testid="bin-retention-note">
                             {bin_retention_note(bin_retention.and_then(|d| d.0.get()))}
                         </p>
                     };
@@ -1437,6 +1439,8 @@ fn FileListView(
 
         <PaginationFooter
             files=files
+            bin_files=bin_files
+            view_mode=view_mode
             loading_more=loading_more
             auto_fetching=auto_fetching
             has_more=has_more
@@ -2229,9 +2233,56 @@ fn FileListMobile(
 // PAGINATION FOOTER
 // ═══════════════════════════════════════════════════════════════════
 
+/// Status line under the List and Folder views: how many of the folder's
+/// backed-up files are loaded, out of the server's total when known.
+fn list_count_label(loaded: usize, total: Option<i64>, has_more: bool, fetching: bool) -> String {
+    match total {
+        Some(total) if has_more && fetching => {
+            format!("Loading files... {} of {} loaded", loaded, total)
+        }
+        Some(total) if has_more => format!("Showing {} of {} files", loaded, total),
+        Some(total) => format!("{} files", total),
+        None if fetching => format!("Loading files... {} loaded", loaded),
+        None => format!("{} files loaded", loaded),
+    }
+}
+
+/// Status line under the Bin view: the Bin's own file count, or nothing when
+/// the Bin is empty (the view already says "Bin is empty"). The main list's
+/// count must never show here, as it describes different files.
+fn bin_count_label(bin_count: usize) -> Option<String> {
+    match bin_count {
+        0 => None,
+        n => Some(format!("{} in the Bin", files_word(n))),
+    }
+}
+
+/// Footer status text for the current view. List and Folder views show the
+/// main list's count; the Bin view shows only the Bin's count.
+fn footer_status_label(
+    view_mode: ViewMode,
+    bin_count: usize,
+    loaded: usize,
+    total: Option<i64>,
+    has_more: bool,
+    fetching: bool,
+) -> Option<String> {
+    match view_mode {
+        ViewMode::Bin => bin_count_label(bin_count),
+        ViewMode::List | ViewMode::Folder => {
+            Some(list_count_label(loaded, total, has_more, fetching))
+        }
+    }
+}
+
+/// Footer under the file views: page load error with Retry, the status line
+/// from `footer_status_label`, and Load More for the main list (not shown in
+/// the Bin view, where it would load list pages the Bin does not display).
 #[component]
 fn PaginationFooter(
     files: RwSignal<Vec<BackedUpFile>>,
+    bin_files: RwSignal<Vec<BackedUpFile>>,
+    view_mode: RwSignal<ViewMode>,
     loading_more: RwSignal<bool>,
     auto_fetching: RwSignal<bool>,
     has_more: RwSignal<bool>,
@@ -2248,26 +2299,28 @@ fn PaginationFooter(
                     <LoadError message=message on_retry=on_retry_page />
                 </div>
             })}
-            // File count status
-            <div class="text-xs text-text-secondary" role="status">
-                {move || {
-                    let loaded = files.get().len();
-                    let fetching = auto_fetching.get();
-                    match total_files.get() {
-                        Some(total) if has_more.get() && fetching =>
-                            format!("Loading files... {} of {} loaded", loaded, total),
-                        Some(total) if has_more.get() =>
-                            format!("Showing {} of {} files", loaded, total),
-                        Some(total) => format!("{} files", total),
-                        None if fetching => format!("Loading files... {} loaded", loaded),
-                        None => format!("{} files loaded", loaded),
-                    }
-                }}
-            </div>
-
-            // Load more button (hidden during auto-fetch)
+            // File count status (the Bin's own count in the Bin view)
             {move || {
-                if has_more.get() && !auto_fetching.get() && page_error.get().is_none() {
+                footer_status_label(
+                    view_mode.get(),
+                    bin_files.with(|b| b.len()),
+                    files.with(|f| f.len()),
+                    total_files.get(),
+                    has_more.get(),
+                    auto_fetching.get(),
+                )
+                .map(|label| view! {
+                    <div class="text-xs text-text-secondary" role="status">{label}</div>
+                })
+            }}
+
+            // Load more button (hidden during auto-fetch and in the Bin view)
+            {move || {
+                if has_more.get()
+                    && !auto_fetching.get()
+                    && page_error.get().is_none()
+                    && view_mode.get() != ViewMode::Bin
+                {
                     view! {
                         <button
                             class="px-6 py-2.5 border border-border text-text-secondary rounded-xl text-sm font-medium hover:bg-surface hover:text-text-primary transition-all disabled:opacity-50"
@@ -3033,6 +3086,63 @@ mod tests {
             !unknown.chars().any(|c| c.is_ascii_digit() && c != '2'),
             "{unknown}"
         );
+    }
+
+    /// The Bin view never shows the main list's count: an empty Bin shows no
+    /// status at all (the view already says "Bin is empty"), even when the
+    /// main list has files — this was the "Bin is empty ... 6 files" bug.
+    #[test]
+    fn footer_in_empty_bin_shows_nothing() {
+        assert_eq!(
+            footer_status_label(ViewMode::Bin, 0, 6, Some(6), false, false),
+            None
+        );
+        assert_eq!(
+            footer_status_label(ViewMode::Bin, 0, 50, Some(900), true, true),
+            None
+        );
+    }
+
+    /// A non-empty Bin shows its own count, singular and plural, whatever
+    /// the main list's count or loading state is.
+    #[test]
+    fn footer_in_bin_shows_bin_count() {
+        assert_eq!(
+            footer_status_label(ViewMode::Bin, 1, 6, Some(6), false, false).as_deref(),
+            Some("1 file in the Bin")
+        );
+        assert_eq!(
+            footer_status_label(ViewMode::Bin, 3, 50, Some(900), true, true).as_deref(),
+            Some("3 files in the Bin")
+        );
+    }
+
+    /// List and Folder views keep the main list's status text unchanged,
+    /// whatever is in the Bin.
+    #[test]
+    fn footer_in_list_and_folder_shows_list_count() {
+        for mode in [ViewMode::List, ViewMode::Folder] {
+            let label = |loaded, total, more, fetching| {
+                footer_status_label(mode, 4, loaded, total, more, fetching)
+            };
+            assert_eq!(label(6, Some(6), false, false).as_deref(), Some("6 files"));
+            assert_eq!(
+                label(50, Some(900), true, false).as_deref(),
+                Some("Showing 50 of 900 files")
+            );
+            assert_eq!(
+                label(50, Some(900), true, true).as_deref(),
+                Some("Loading files... 50 of 900 loaded")
+            );
+            assert_eq!(
+                label(7, None, false, true).as_deref(),
+                Some("Loading files... 7 loaded")
+            );
+            assert_eq!(
+                label(7, None, false, false).as_deref(),
+                Some("7 files loaded")
+            );
+        }
     }
 
     /// UX-SAFE-11: the Bin view states how long items stay.
