@@ -36,6 +36,7 @@ Crate layout:
   website/            SSR Leptos marketing + account site
   shared_ui/          Shared presentational components
   cli/                CLI utility
+  recovery_cli/       cloudless-recover: offline restore with the recovery key
 ```
 
 See [`docs/`](docs/) for detailed architecture documentation:
@@ -298,6 +299,7 @@ To report a vulnerability, see [`SECURITY.md`](SECURITY.md); please do not open 
 | [`docs/architecture.md`](docs/architecture.md) | Full system architecture reference |
 | [`docs/contributing.md`](docs/contributing.md) | Deep-dive contribution guide and patterns |
 | [`docs/threat-model.md`](docs/threat-model.md) | Security threat model |
+| [`docs/recovery-cli.md`](docs/recovery-cli.md) | Recovering files without CloudLess using only the recovery key (`cloudless-recover`) |
 | [`docs/engineering/known_issues.md`](docs/engineering/known_issues.md) | Current known bugs |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | How to contribute: setup, PR process, coding conventions |
 | [`SECURITY.md`](SECURITY.md) | How to report a vulnerability |

@@ -152,6 +152,7 @@ rust/
 ├── shared_ui/        Shared presentational components (no CSR/SSR coupling)
 ├── website/          SSR Leptos website (admin portal, blog, policies)
 ├── cli/              CLI utility (placeholder)
+├── recovery_cli/     cloudless-recover: offline restore with the recovery key
 ├── scripts/          Build and deployment scripts
 └── playground/       Development sandbox
 ```

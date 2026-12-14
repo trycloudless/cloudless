@@ -35,7 +35,7 @@ use crate::{
     },
     domain::{
         chunk_codec::ChunkCodec, dek::Dek, derived_keys::DerivedKeys,
-        metadata_crypto::encrypt_file_path,
+        metadata_crypto::encrypt_file_path, restore_path::validate_relative_restore_path,
     },
     model::app_error::AppError,
     model::base::{AppResult, EncryptedData},
@@ -1330,25 +1330,6 @@ fn remote_restore_key(
     Ok(ObjectKey::new(format!(
         "cloudless-restored/{user_id}/{normalized}"
     )))
-}
-
-/// Rejects ambiguous or unsafe destination paths before they reach storage.
-fn validate_relative_restore_path(path: &str) -> AppResult<()> {
-    if path.is_empty() || path.starts_with('/') || path.starts_with('\\') {
-        return Err(AppError::Validation {
-            message: "restore destination path must be relative".to_string(),
-            source: None,
-        });
-    }
-    for segment in path.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." || segment.contains('\0') {
-            return Err(AppError::Validation {
-                message: format!("unsafe restore destination path segment: {segment}"),
-                source: None,
-            });
-        }
-    }
-    Ok(())
 }
 
 /// Applies remote overwrite behavior using the destination storage `exists`

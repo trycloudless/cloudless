@@ -1,0 +1,150 @@
+# Recovering files without CloudLess: `cloudless-recover`
+
+`cloudless-recover` restores your CloudLess backups from a copy of your storage
+folder with only your **recovery key**. It does not need the CloudLess service,
+an account login or the desktop app, and it never uses the network.
+
+Use it when the CloudLess service is not available, or to check that your
+backups can be recovered.
+
+What you need:
+
+1. A copy of the storage folder on your computer (see below).
+2. Your recovery key (`CLRK-....`), created in the CloudLess app under
+   Settings. Recovery only works if a recovery key existed when the app last
+   updated the recovery data.
+3. The `cloudless-recover` program for your system.
+
+The storage folder holds a file named `HOW-TO-RECOVER.txt`, the objects
+`recovery-key-v1` and `recovery-v1-...` (the encrypted index of your files) and
+the encrypted chunks (files with 64-character hex names).
+
+## 1. Get a copy of the storage folder
+
+Download the **whole** CloudLess folder. Missing chunks mean missing files.
+Leave the downloaded files encrypted and as they are; the tool reads them in
+place and never changes them.
+
+- **Google Drive (web)**: open the folder you chose for CloudLess, right-click
+  the `cloudless` folder and choose *Download*. For large folders Drive makes
+  several zip files. Download and unzip all of them. You can pass every
+  unzipped folder to `--from`. Names that Drive changed to `name (1)` are
+  handled.
+- **OneDrive (web)**: open *My files › Apps*, open the CloudLess app folder,
+  select the `cloudless` folder and choose *Download*. Unzip the file.
+- **Amazon S3**: with the AWS CLI and read access to the bucket:
+  `aws s3 sync s3://<bucket>/ ./cloudless-backup/`
+- **SFTP**: copy the remote folder you configured, for example
+  `scp -r user@host:/path/to/folder ./cloudless-backup` or
+  `sftp -r user@host:/path/to/folder`.
+- **Local folder or USB disk**: use the folder as it is, or copy it.
+
+## 2. Commands
+
+Every command takes `--from <folder>` one or more times (or several folders
+after one `--from`) and asks for the recovery key in a hidden prompt.
+
+To read the key from a file instead, use `--key-file <path>`. The file can hold
+only the key, or a note that contains it. The key is never accepted as a
+command-line argument or an environment variable, because those can end up in
+shell history and process lists.
+
+### `list`: see what is in the backup
+
+```
+cloudless-recover list --from ./cloudless-backup
+```
+
+Shows each device, its backed-up folders and the files in each, with the latest
+version, its size, when it was modified and its state. Add `--all-versions` to
+see older versions. Add `--include-bin` to also see files you deleted that are
+still in the CloudLess bin.
+
+### `verify`: check that everything can be restored
+
+```
+cloudless-recover verify --from ./cloudless-backup
+```
+
+Reads every chunk of the selected versions the way a restore does: it
+decrypts, decompresses and checks each one against its id. It reports how many
+chunks are ok, missing or corrupt, and lists the files affected. It writes
+nothing. It takes the same `--all-versions` and `--include-bin` options as
+`list`.
+
+### `restore`: write the files out
+
+```
+cloudless-recover restore --from ./cloudless-backup --out ./restored
+```
+
+Files are written to `<out>/<device>/<folder>/<path inside the folder>`.
+
+- By default the latest version of each file that is not in the bin is
+  restored.
+- `--include-bin` also restores files that are only in the bin.
+- `--all-versions` also restores older versions, named `report (v3).pdf`.
+- `--match <text>` restores only files whose original path contains the text,
+  ignoring case, for example `--match invoices/2025`.
+
+Existing files are never overwritten. If a name is taken, the file gets
+` (1)`, ` (2)` and so on before the extension. Nothing is written outside
+`--out`. Names that would leave the folder are refused and reported, and links
+inside `--out` are never followed.
+
+If any chunk of a file is missing or damaged, that file fails and is listed.
+The tool never falls back to an older version of it without telling you. Run
+again with `--all-versions` to get the older versions that are still complete.
+
+## 3. What the output tells you
+
+- `opened storage ...: index from <time>`: when the app last wrote the index.
+  Files backed up after that time are not in it.
+- `skipped slot N: <reason>`: the newest copy of the index was damaged or
+  incomplete, so an older copy was used. The time above tells you how old.
+- `N file version(s) were left out of this index`: the app could not include
+  them when it wrote the index (for example, a chunk record was unreadable).
+- `note: storage ...: its index does not open with this key`: the folder also
+  holds another account's backups. They are ignored.
+
+At the end, `restore` prints how many files were restored, failed and skipped,
+and the total size.
+
+## 4. Exit codes
+
+| Code | Meaning |
+|------|---------|
+| 0 | Everything that was asked for succeeded. |
+| 1 | The backup opened, but something failed: a file, a chunk, or a storage of this account whose index is damaged. The failures are listed. |
+| 2 | Nothing could be opened: no recovery data in the folders, `recovery-key-v1` missing, wrong recovery key, or no usable index. Usage errors also exit with 2. |
+
+## 5. Limits
+
+- File permissions, modification times, symbolic links and empty folders are
+  **not** restored. Files get the current time and default permissions.
+- Only what the index lists can be restored. Files backed up after the last
+  index update are not in it, and neither are versions the index reports as
+  left out.
+- The recovery key opens the backup only if it is the account's current key.
+  If you replaced the key, the index is rewritten with the new key at its next
+  update.
+- On Windows, names that are not allowed there (such as `CON` or names with
+  `:`) are changed so that they can be written.
+- The search follows folders down to 16 levels and never follows symbolic
+  links.
+
+## 6. Troubleshooting
+
+| Message | What to do |
+|---------|------------|
+| `no CloudLess recovery data was found` | `--from` points to the wrong folder, or the zip files were not unzipped. |
+| `the file recovery-key-v1 was not found` | Download the whole folder. If it was never written, the account had no recovery key: create one in the app and let it update the recovery data. |
+| `the recovery key does not open this backup` | Check the key for typos (the tool checks its checksum), and that it is the newest key for this account. |
+| `that is not a valid recovery key` | The text is not a `CLRK-...` key, or a group was mistyped. |
+| `no usable recovery index was found` | Each skipped slot is listed with its reason. Download the folder again, keeping files that the download renamed to `name (1)`. |
+| `N chunk(s) missing` for a file | Part of the download is missing. Download again, or pass the extra folders to `--from`. |
+| `written by a newer version of CloudLess; update the recovery tool` | The data was written by a newer CloudLess. Get the latest `cloudless-recover`. |
+
+The tool prints decrypted file names only in the lines you asked for (lists,
+results and failures). It never prints the recovery key or the backup key, and
+it writes no log files.

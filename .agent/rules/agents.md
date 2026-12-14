@@ -252,7 +252,8 @@ rust/
 ├── website/            # SSR Leptos website (trycloudless.io)
 ├── shared_ui/          # Shared presentational components (no csr/ssr feature flag)
 ├── bindings/           # Shared type bindings
-└── cli/                # CLI utility
+├── cli/                # CLI utility (placeholder for a future CloudLess CLI)
+└── recovery_cli/       # cloudless-recover: offline restore with the recovery key
 ```
 
 ### 13.2 Key Architectural Principles

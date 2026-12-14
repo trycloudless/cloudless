@@ -7,3 +7,4 @@ pub mod kek;
 pub mod metadata_crypto;
 pub mod recovery_index;
 pub mod recovery_key;
+pub mod restore_path;
