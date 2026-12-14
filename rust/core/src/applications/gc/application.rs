@@ -7,28 +7,15 @@ use api_types::{
         GcRunDetailResponse, GetGcRunDetailRequest, GetRetentionSettingsResponse,
         ListGcRunsRequest, ListGcRunsResponse, OrphanedChunkInfo, UpdateRetentionSettingsRequest,
     },
-    remote_storage::{GetRemoteStorageRequest, RemoteStorageConfig},
 };
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::{
-    adapters::aes_gcm_encryptor::AesGcmEncryptor,
-    applications::{
-        gc::env::GcEnv,
-        restore::storage_factory::{StorageLayout, create_storage_port},
-    },
+    applications::{gc::env::GcEnv, restore::storage_factory::open_backup_storage},
     domain::dek::Dek,
-    model::{
-        app_error::AppError,
-        base::{AppResult, EncryptedData},
-        file::ObjectKey,
-    },
-    ports::{
-        Encryptor,
-        api::{gc_api_port::GcApiPort, remote_storage_api_port::RemoteStorageApiPort},
-        storage::StoragePort,
-    },
+    model::{app_error::AppError, base::AppResult, file::ObjectKey},
+    ports::{api::gc_api_port::GcApiPort, storage::StoragePort},
 };
 
 /// Summary of a completed GC run, returned to the caller.
@@ -191,23 +178,14 @@ struct StorageFailure {
     error: AppError,
 }
 
-/// Fetch one storage's encrypted config from the server, decrypt it with the DEK
-/// and open a storage adapter for chunk deletes. Every step can fail (server
-/// unreachable, wrong key, missing or unmounted local folder, expired sign-in);
-/// the error is returned so `run_gc` can skip this storage and still close the run.
+/// Opens one storage for chunk deletes (see [`open_backup_storage`]). The error
+/// is returned so `run_gc` can skip this storage and still close the run.
 async fn open_gc_storage<E: GcEnv>(
     env: &E,
     dek: &Dek,
     storage_id: Uuid,
 ) -> AppResult<Box<dyn StoragePort>> {
-    let storage_response = env
-        .remote_storage_api()
-        .get_by_id(GetRemoteStorageRequest { id: storage_id })
-        .await?;
-    let encrypted_data: EncryptedData = storage_response.storage.config.try_into()?;
-    let decrypted_config = AesGcmEncryptor::new(dek)?.decrypt(&encrypted_data)?;
-    let storage_config: RemoteStorageConfig = serde_json::from_slice(&decrypted_config)?;
-    create_storage_port(&storage_config, storage_id, StorageLayout::BackupChunks).await
+    open_backup_storage(env.remote_storage_api(), dek, storage_id).await
 }
 
 /// Turn the storages GC could not open into one error, or `None` if there were
@@ -366,6 +344,11 @@ mod tests {
     use std::{
         collections::HashMap,
         sync::{Arc, Mutex},
+    };
+
+    use crate::{
+        adapters::aes_gcm_encryptor::AesGcmEncryptor,
+        ports::{Encryptor, api::remote_storage_api_port::RemoteStorageApiPort},
     };
 
     use api_types::{

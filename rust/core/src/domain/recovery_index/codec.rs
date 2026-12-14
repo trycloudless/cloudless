@@ -93,6 +93,26 @@ pub fn encode(
     encode_with(keys, body, slot, &mut random_nonce, MAX_OBJECT_LEN)
 }
 
+/// [`encode`] with random nonces and parts capped at `max_object_len` bytes.
+///
+/// For the app's writer, which passes [`MAX_OBJECT_LEN`] in production and a
+/// small limit in tests to force many parts. The format is unchanged: only the
+/// part size differs, and any reader accepts parts up to [`MAX_OBJECT_LEN`].
+pub(crate) fn encode_with_part_limit(
+    keys: &RecoveryIndexKeys,
+    body: &RecoveryIndexBody,
+    slot: Slot,
+    max_object_len: usize,
+) -> RecoveryIndexResult<EncodedIndex> {
+    encode_with(
+        keys,
+        body,
+        slot,
+        &mut random_nonce,
+        max_object_len.min(MAX_OBJECT_LEN),
+    )
+}
+
 /// [`encode`] with an injected nonce source and part size limit. Production
 /// always goes through [`encode`]; tests use this for deterministic golden
 /// fixtures and to force many small parts. `max_object_len` caps each part

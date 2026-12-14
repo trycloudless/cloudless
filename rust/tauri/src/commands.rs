@@ -522,6 +522,7 @@ pub async fn get_or_create_device(
     // The device is now known (registered or found): auto-backup may start. The gate
     // refuses a retired device, which is restore-only.
     auto_start_scheduler_if_enabled(&state, &app).await;
+    export_recovery_after_unlock(&state, &app).await;
 
     Ok(response)
 }
@@ -858,6 +859,7 @@ pub async fn resolve_desktop_device(
         set_restore_only(&state, restore_only).await;
         // Only reached with a resolved device; the gate also refuses restore-only.
         auto_start_scheduler_if_enabled(&state, &app_handle).await;
+        export_recovery_after_unlock(&state, &app_handle).await;
     }
     Ok(step)
 }
@@ -894,6 +896,7 @@ pub async fn replace_device(
     set_restore_only(&state, false).await;
     // This machine is now the active computer: auto-backup may start.
     auto_start_scheduler_if_enabled(&state, &app_handle).await;
+    export_recovery_after_unlock(&state, &app_handle).await;
     Ok(response)
 }
 
@@ -925,6 +928,7 @@ pub async fn resolve_mobile_device(
             close_stale_backup_jobs(&state, device.id).await;
             *state.device_id_cache.write().await = Some(device.id);
             auto_start_scheduler_if_enabled(&state, &app).await;
+            export_recovery_after_unlock(&state, &app).await;
             return Ok(DeviceResolutionResult::Resolved {
                 device: api_types::local_device::DeviceSummary {
                     id: device.id,
@@ -971,6 +975,7 @@ pub async fn resolve_mobile_device(
             save_device_id_to_store(&app, &device.physical_device_id)?;
 
             auto_start_scheduler_if_enabled(&state, &app).await;
+            export_recovery_after_unlock(&state, &app).await;
             Ok(DeviceResolutionResult::Resolved { device })
         }
         _ => Ok(DeviceResolutionResult::MultipleFound {
@@ -2018,6 +2023,10 @@ pub async fn start_backup_command(
             TauriError::from("Device not registered. Please complete setup first.")
         })?;
 
+    // Captured now (same account and key as the backup) for the recovery export
+    // that follows a backup which stored something.
+    let export = crate::recovery_export::ExportContext::capture(&state).await;
+
     let cancel = CancellationToken::new();
     let guard = state
         .active_backups
@@ -2034,11 +2043,17 @@ pub async fn start_backup_command(
     tokio::spawn(async move {
         // Held until the backup's event stream ends, so Cancel can reach it.
         let _guard = guard;
+        let mut tracker =
+            cloudless_core::applications::recovery_export::triggers::BackupExportTracker::new();
         while let Some(event) = rx.recv().await {
+            tracker.observe(&event);
             if let Err(e) = app_handle.emit("backup-progress", &event) {
                 tracing::error!("Failed to emit backup event: {}", e);
                 break;
             }
+        }
+        if let Some(export) = export {
+            export.spawn(tracker.changed_storages(), "manual backup");
         }
     });
 
@@ -2647,6 +2662,11 @@ pub(crate) async fn start_scheduler_internal(
     let app_for_exit = app_handle.clone();
 
     let active_backups = state.active_backups.clone();
+    // Storages a cycle stored new data in are exported to the recovery index.
+    let export_hook = match crate::recovery_export::ExportContext::capture(state).await {
+        Some(ctx) => ctx.backup_cycle_hook(),
+        None => cloudless_core::applications::recovery_export::triggers::no_backup_cycle_hook(),
+    };
     let join_handle = tokio::spawn(async move {
         let exit = scheduler::run_scheduler_loop(
             env_clone,
@@ -2659,6 +2679,7 @@ pub(crate) async fn start_scheduler_internal(
             cancel_clone,
             stop_clone,
             active_backups,
+            export_hook,
         )
         .await;
         if exit == SchedulerExit::ScheduledBackupsNotAllowed {
@@ -3052,9 +3073,10 @@ pub async fn begin_recovery_key(
 /// The pending key is kept after a failure (so the user can correct a typo or retry
 /// after a network error) and cleared only after a successful store.
 #[tauri::command]
-#[tracing::instrument(skip(state, request))]
+#[tracing::instrument(skip(state, app_handle, request))]
 pub async fn confirm_recovery_key(
     state: State<'_, AppState>,
+    app_handle: AppHandle,
     request: api_types::encryption::ConfirmRecoveryKeyRequest,
 ) -> TauriResult<()> {
     use cloudless_core::applications::user::application::store_recovery_key;
@@ -3072,6 +3094,9 @@ pub async fn confirm_recovery_key(
     let mode = entry.mode;
     *pending = None;
     tracing::info!(mode = ?mode, "Recovery key confirmed and stored");
+    drop(pending);
+    // The keyfile in storage must now be the new key's: re-export in the background.
+    spawn_device_export(&state, &app_handle, "recovery key confirmed").await;
     Ok(())
 }
 
@@ -3391,9 +3416,10 @@ pub async fn disable_biometric_unlock(
 // ── Garbage Collection commands ────────────────────────────────────
 
 #[tauri::command]
-#[tracing::instrument(skip(state))]
+#[tracing::instrument(skip(state, app_handle))]
 pub async fn run_garbage_collection(
     state: State<'_, AppState>,
+    app_handle: AppHandle,
 ) -> TauriResult<cloudless_core::applications::gc::application::GcSummary> {
     let dek = state
         .dek_cache
@@ -3402,7 +3428,11 @@ pub async fn run_garbage_collection(
         .clone()
         .ok_or_else(TauriError::not_unlocked)?;
 
-    Ok(cloudless_core::applications::gc::application::run_gc(&*state.env, &dek).await?)
+    let result = cloudless_core::applications::gc::application::run_gc(&*state.env, &dek).await;
+    // GC may have deleted versions (whether or not it finished): refresh the
+    // recovery index in the background. Never changes GC's result.
+    spawn_device_export(&state, &app_handle, "garbage collection").await;
+    Ok(result?)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -3447,6 +3477,143 @@ pub async fn update_retention_settings(
         cloudless_core::applications::gc::application::update_retention_settings(
             &*state.env,
             api_types::gc::UpdateRetentionSettingsRequest { bin_retention_days },
+        )
+        .await?,
+    )
+}
+
+// ── Recovery export ───────────────────────────────────────────────
+
+/// Spawns a recovery export of every storage this device backs up to (after
+/// GC, after a new recovery key). Returns at once and never fails: without an
+/// unlocked key or a device id there is nothing to export.
+async fn spawn_device_export(state: &AppState, app_handle: &AppHandle, reason: &'static str) {
+    let Some(ctx) = crate::recovery_export::ExportContext::capture(state).await else {
+        return;
+    };
+    match resolve_physical_device_id(app_handle).await {
+        Ok(physical_device_id) => ctx.spawn_for_device(
+            physical_device_id,
+            reason,
+            crate::recovery_export::all_storages,
+        ),
+        Err(e) => tracing::warn!(reason, "Recovery export skipped: no device id: {e}"),
+    }
+}
+
+/// After the device is resolved on unlock, exports this device's storages
+/// that have no successful export yet, in the background.
+async fn export_recovery_after_unlock(state: &AppState, app_handle: &AppHandle) {
+    let physical_device_id = resolve_physical_device_id(app_handle).await;
+    crate::recovery_export::export_missing_after_unlock(state, physical_device_id).await;
+}
+
+/// This device's storages, for the status and the explicit export.
+async fn recovery_export_device_storages(
+    state: &AppState,
+    app_handle: &AppHandle,
+) -> TauriResult<Vec<uuid::Uuid>> {
+    let physical_device_id = resolve_physical_device_id(app_handle).await?;
+    Ok(crate::recovery_export::device_storages(&state.env, physical_device_id).await?)
+}
+
+/// The recovery export setting and, per storage of this device (plus any
+/// with recorded state), the last export's status. No UI yet.
+#[tauri::command]
+#[tracing::instrument(skip(state, app_handle))]
+pub async fn get_recovery_export_status(
+    state: State<'_, AppState>,
+    app_handle: AppHandle,
+) -> TauriResult<api_types::recovery_export::RecoveryExportStatusResponse> {
+    let user = KeySlots::of(&state).current_user().await?;
+    let storages = recovery_export_device_storages(&state, &app_handle).await?;
+    let env = crate::recovery_export::DesktopRecoveryExportEnv::of(&state);
+    Ok(
+        cloudless_core::applications::recovery_export::application::export_status(
+            &env, user, &storages,
+        )
+        .await?,
+    )
+}
+
+/// Turns the account's recovery export on or off on the server. Turning it on
+/// exports this device's storages in the background.
+#[tauri::command]
+#[tracing::instrument(skip(state, app_handle))]
+pub async fn set_recovery_export_enabled(
+    state: State<'_, AppState>,
+    app_handle: AppHandle,
+    enabled: bool,
+) -> TauriResult<()> {
+    let env = crate::recovery_export::DesktopRecoveryExportEnv::of(&state);
+    cloudless_core::applications::recovery_export::application::set_export_enabled(&env, enabled)
+        .await?;
+    if enabled {
+        spawn_device_export(&state, &app_handle, "export turned on").await;
+    }
+    Ok(())
+}
+
+/// Exports the recovery index now, for one storage or (no id) every storage of
+/// this device, and waits for the outcome. A storage that is exporting already
+/// reports `already_running` and gets one more run when the current one ends.
+#[tauri::command(rename_all = "snake_case")]
+#[tracing::instrument(skip(state, app_handle))]
+pub async fn export_recovery_index_now(
+    state: State<'_, AppState>,
+    app_handle: AppHandle,
+    storage_id: Option<uuid::Uuid>,
+) -> TauriResult<Vec<(uuid::Uuid, String)>> {
+    let (user, dek) = KeySlots::of(&state).owned_dek().await?;
+    let storages = match storage_id {
+        Some(id) => vec![id],
+        None => recovery_export_device_storages(&state, &app_handle).await?,
+    };
+    let env = crate::recovery_export::DesktopRecoveryExportEnv::of(&state);
+    let outcomes = cloudless_core::applications::recovery_export::application::export_storages(
+        &env, &dek, user, &storages,
+    )
+    .await;
+    Ok(outcomes
+        .into_iter()
+        .map(|(id, outcome)| (id, recovery_export_outcome_label(&outcome)))
+        .collect())
+}
+
+/// Short, stable label of an export outcome for the UI.
+fn recovery_export_outcome_label(
+    outcome: &cloudless_core::applications::recovery_export::application::ExportOutcome,
+) -> String {
+    use cloudless_core::applications::recovery_export::application::ExportOutcome;
+    match outcome {
+        ExportOutcome::Written { status, .. } => match status {
+            api_types::recovery_export::RecoveryExportStatus::NeedsRecoveryKey => {
+                "needs_recovery_key".to_string()
+            }
+            _ => "written".to_string(),
+        },
+        ExportOutcome::Skipped => "unchanged".to_string(),
+        ExportOutcome::Disabled => "disabled".to_string(),
+        ExportOutcome::NotSupported => "not_supported".to_string(),
+        ExportOutcome::Failed { message } => format!("failed: {message}"),
+        ExportOutcome::AlreadyRunning => "already_running".to_string(),
+    }
+}
+
+/// Deletes the recovery index, keyfile and HOW-TO from one storage (best
+/// effort: reports what was removed and what could not be) and forgets its
+/// export state. Backup chunks are never touched.
+#[tauri::command(rename_all = "snake_case")]
+#[tracing::instrument(skip(state))]
+pub async fn remove_recovery_data(
+    state: State<'_, AppState>,
+    storage_id: uuid::Uuid,
+) -> TauriResult<api_types::recovery_export::RemoveRecoveryDataResponse> {
+    let (user, dek) = KeySlots::of(&state).owned_dek().await?;
+    let env = crate::recovery_export::DesktopRecoveryExportEnv::of(&state);
+    Ok(
+        cloudless_core::applications::recovery_export::application::remove_recovery_data(
+            &env, &dek, user, storage_id,
         )
         .await?,
     )

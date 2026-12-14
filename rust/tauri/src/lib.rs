@@ -13,6 +13,7 @@ pub mod machine_id;
 pub mod models;
 pub mod oauth_flow;
 pub mod onedrive_auth;
+pub mod recovery_export;
 pub mod session_keys;
 
 pub use commands::*;
@@ -168,6 +169,10 @@ pub fn run() {
             biometric_unlock,
             disable_biometric_unlock,
             run_garbage_collection,
+            get_recovery_export_status,
+            set_recovery_export_enabled,
+            export_recovery_index_now,
+            remove_recovery_data,
             list_gc_runs,
             get_gc_run_detail,
             get_retention_settings,
@@ -223,6 +228,7 @@ pub fn run() {
                 active_backups: Default::default(),
                 active_restores: Default::default(),
                 oauth: Default::default(),
+                recovery_export_flights: Default::default(),
             });
 
             // System tray: full menu built at startup with current autostart state.
@@ -296,6 +302,12 @@ pub fn run() {
                                             let _ = app2.emit("scheduler-event", &ev);
                                         }
                                     });
+                                    // Storages that got new data are exported to
+                                    // the recovery index in the background.
+                                    let export_hook = match crate::recovery_export::ExportContext::capture(&state).await {
+                                        Some(ctx) => ctx.backup_cycle_hook(),
+                                        None => cloudless_core::applications::recovery_export::triggers::no_backup_cycle_hook(),
+                                    };
                                     cloudless_core::applications::backup::scheduler::run_backup_cycle(
                                         &env,
                                         &dek,
@@ -305,6 +317,7 @@ pub fn run() {
                                         &event_tx,
                                         &tokio_util::sync::CancellationToken::new(),
                                         &state.active_backups,
+                                        &export_hook,
                                     )
                                     .await;
                                 });

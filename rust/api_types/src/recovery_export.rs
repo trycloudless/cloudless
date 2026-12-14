@@ -19,6 +19,8 @@
 //! re-encoding. Invalid base64 is a deserialisation error.
 //!
 //! The settings types carry the account-wide on/off switch for writing the index.
+//! The status types at the end are client-side only: the desktop app records
+//! what it wrote to each storage and shows it to the user.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -147,6 +149,68 @@ pub struct GetRecoveryExportSettingsResponse {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateRecoveryExportSettingsRequest {
     pub enabled: bool,
+}
+
+/// What the desktop app last did with one storage's recovery index. Client-side
+/// only (kept in a per-account file on the device, never sent to the server); it
+/// lives here so the app and its UI share one type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryExportStatus {
+    /// The index root and the recovery keyfile were both written: the storage
+    /// can be restored without CloudLess.
+    Ready,
+    /// An earlier export is in storage, but the latest attempt failed, so the
+    /// index may miss recent backups.
+    OutOfDate,
+    /// No usable export was written yet and the latest attempt failed.
+    Failed,
+    /// The index was written but the account has no recovery key, so nothing in
+    /// storage can open it yet.
+    NeedsRecoveryKey,
+    /// The server predates the recovery export route.
+    NotSupported,
+    /// The account's recovery export setting is off.
+    Disabled,
+}
+
+/// The recovery export state of one storage, as shown to the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryExportStorageStatus {
+    pub storage_id: Uuid,
+    /// `None` until the first export attempt for this storage on this device.
+    pub status: Option<RecoveryExportStatus>,
+    /// Device time of the last export that wrote an index root.
+    pub last_success_at: Option<DateTime<Utc>>,
+    /// Server time of the snapshot that was last written.
+    pub generated_at: Option<DateTime<Utc>>,
+    /// Versions the server could not export in the last written snapshot.
+    pub skipped_versions: u64,
+    /// Message of the last failure (no secrets, no file names).
+    pub last_error: Option<String>,
+}
+
+/// Answer of the desktop `get_recovery_export_status` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryExportStatusResponse {
+    /// The account setting. `true` also when the server predates the setting
+    /// route (old servers count as on).
+    pub enabled: bool,
+    /// `false` when the server predates the setting route.
+    pub setting_supported: bool,
+    /// Storages this device has backup configs on, plus any with recorded state.
+    pub storages: Vec<RecoveryExportStorageStatus>,
+}
+
+/// Answer of the desktop `remove_recovery_data` command: which recovery objects
+/// were deleted from the storage and which could not be. Names only (they hold
+/// the storage id and slot, never file names).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveRecoveryDataResponse {
+    pub storage_id: Uuid,
+    pub removed: Vec<String>,
+    /// `(object name, error message)` for every object that could not be removed.
+    pub failed: Vec<(String, String)>,
 }
 
 #[cfg(test)]
@@ -319,5 +383,44 @@ mod tests {
         let update: UpdateRecoveryExportSettingsRequest =
             serde_json::from_value(serde_json::json!({ "enabled": false })).expect("parses");
         assert!(!update.enabled);
+    }
+    /// The client-only status types use snake_case statuses and keep every
+    /// field when sent to the UI and read back.
+    #[test]
+    fn status_types_round_trip() {
+        assert_eq!(
+            serde_json::to_value(RecoveryExportStatus::NeedsRecoveryKey).expect("ser"),
+            serde_json::json!("needs_recovery_key")
+        );
+        assert_eq!(
+            serde_json::to_value(RecoveryExportStatus::OutOfDate).expect("ser"),
+            serde_json::json!("out_of_date")
+        );
+        let response = RecoveryExportStatusResponse {
+            enabled: true,
+            setting_supported: false,
+            storages: vec![RecoveryExportStorageStatus {
+                storage_id: Uuid::now_v7(),
+                status: None,
+                last_success_at: None,
+                generated_at: None,
+                skipped_versions: 2,
+                last_error: Some("boom".to_string()),
+            }],
+        };
+        let json = serde_json::to_string(&response).expect("ser");
+        let back: RecoveryExportStatusResponse = serde_json::from_str(&json).expect("de");
+        assert_eq!(back, response);
+
+        let removed = RemoveRecoveryDataResponse {
+            storage_id: Uuid::now_v7(),
+            removed: vec!["HOW-TO-RECOVER.txt".to_string()],
+            failed: vec![("recovery-key-v1".to_string(), "denied".to_string())],
+        };
+        let json = serde_json::to_string(&removed).expect("ser");
+        assert_eq!(
+            serde_json::from_str::<RemoveRecoveryDataResponse>(&json).expect("de"),
+            removed
+        );
     }
 }

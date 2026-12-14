@@ -22,6 +22,7 @@ use crate::{
             backup_job::start_backup,
             env::{BackupEnv, SchedulerEnv},
         },
+        recovery_export::triggers::{BackupCycleHook, BackupExportTracker},
     },
     domain::{dek::Dek, derived_keys::DerivedKeys},
     ports::api::{
@@ -131,6 +132,9 @@ fn cycle_check_from(caps: &Capabilities) -> CycleCheck {
 /// UI also stops a scheduled backup that is mid-run. `stop` is the gentle stop:
 /// a backup in progress finishes, no further backup of the cycle starts, and the
 /// loop then returns.
+///
+/// `cycle_hook` is called after each cycle with the storages that got new data
+/// (see [`run_backup_cycle`]); it never changes a cycle's result.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_scheduler_loop<E: SchedulerEnv + Send + Sync + 'static>(
     env: E,
@@ -143,6 +147,7 @@ pub async fn run_scheduler_loop<E: SchedulerEnv + Send + Sync + 'static>(
     cancel: CancellationToken,
     stop: CancellationToken,
     active_backups: ActiveJobs,
+    cycle_hook: BackupCycleHook,
 ) -> SchedulerExit {
     info!("Auto-backup scheduler started");
     let exit = scheduler_loop(
@@ -162,6 +167,7 @@ pub async fn run_scheduler_loop<E: SchedulerEnv + Send + Sync + 'static>(
                 &cancel,
                 &stop,
                 &active_backups,
+                &cycle_hook,
             )
         },
     )
@@ -304,6 +310,10 @@ where
 /// Every backup gets a child token of `cancel` and is registered in `active`
 /// while it runs. Once `cancel` fires, the backup in progress stops and the
 /// remaining configs are not started.
+///
+/// After the cycle, `cycle_hook` gets the storages where at least one file was
+/// stored or moved to the bin (the recovery export trigger). It is not called
+/// when nothing changed, and it never changes the cycle's outcome.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_backup_cycle<E: BackupEnv + Send + Sync + 'static>(
     env: &E,
@@ -314,6 +324,7 @@ pub async fn run_backup_cycle<E: BackupEnv + Send + Sync + 'static>(
     event_tx: &mpsc::Sender<SchedulerEvent>,
     cancel: &CancellationToken,
     active: &ActiveJobs,
+    cycle_hook: &BackupCycleHook,
 ) {
     run_backup_cycle_until(
         env,
@@ -326,6 +337,7 @@ pub async fn run_backup_cycle<E: BackupEnv + Send + Sync + 'static>(
         // Nothing asks a one-off cycle to stop gently; `cancel` still stops it.
         &CancellationToken::new(),
         active,
+        cycle_hook,
     )
     .await;
 }
@@ -344,6 +356,7 @@ async fn run_backup_cycle_until<E: BackupEnv + Send + Sync + 'static>(
     cancel: &CancellationToken,
     stop: &CancellationToken,
     active: &ActiveJobs,
+    cycle_hook: &BackupCycleHook,
 ) {
     info!("Scheduler: starting backup cycle");
 
@@ -384,6 +397,8 @@ async fn run_backup_cycle_until<E: BackupEnv + Send + Sync + 'static>(
         active_configs.len()
     );
 
+    // Storages that got new data, for the recovery export hook.
+    let mut tracker = BackupExportTracker::new();
     for config in active_configs {
         if cancel.is_cancelled() || stop.is_cancelled() {
             info!("Scheduler: cycle stopped, not starting remaining backups");
@@ -449,6 +464,7 @@ async fn run_backup_cycle_until<E: BackupEnv + Send + Sync + 'static>(
         // Drain all events to completion
         let mut failure: Option<String> = None;
         while let Some(event) = rx.recv().await {
+            tracker.observe(&event);
             match &event {
                 BackupResult::Failed { reason, .. } => {
                     warn!(
@@ -480,6 +496,10 @@ async fn run_backup_cycle_until<E: BackupEnv + Send + Sync + 'static>(
     }
 
     info!("Scheduler: backup cycle finished");
+    let changed = tracker.changed_storages();
+    if !changed.is_empty() {
+        cycle_hook(changed);
+    }
 }
 
 /// Splits a cycle's configs into the ones to back up and the ids of active ones

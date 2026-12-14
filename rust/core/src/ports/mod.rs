@@ -10,7 +10,9 @@ use crate::{
     model::base::{AppResult, Chunk, ChunkMeta, EncryptedData},
 };
 
+pub mod recovery_export_state;
 pub mod storage;
+pub mod storage_opener;
 
 pub trait AsyncChunker {
     fn stream_chunks(&self, path: PathBuf) -> mpsc::Receiver<AppResult<Chunk>>;
