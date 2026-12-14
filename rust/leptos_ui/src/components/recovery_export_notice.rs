@@ -19,8 +19,8 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::components::common::{tauri_invoke_no_args, tauri_invoke_with_args};
 use crate::components::recovery_export_copy::{
-    FEATURE_TITLE, WHAT_IS_WRITTEN, WHAT_IT_REVEALS, WHEN_IT_STARTS, WHY_IT_IS_WRITTEN,
-    should_show_notice,
+    FEATURE_TITLE, WHAT_IS_WRITTEN, WHAT_IT_REVEALS, WHEN_IT_STARTS, WHERE_TO_SEE_STATUS,
+    WHY_IT_IS_WRITTEN, should_show_notice,
 };
 use crate::components::recovery_export_widgets::RecoveryGuideModal;
 use crate::state::{IsUnlockedSignal, SessionSignal, show_error_toast};
@@ -255,7 +255,7 @@ pub fn RecoveryNotice() -> impl IntoView {
                         <p>{WHAT_IS_WRITTEN}</p>
                         <p>{WHY_IT_IS_WRITTEN}</p>
                         <p>{WHAT_IT_REVEALS}</p>
-                        <p>{WHEN_IT_STARTS}</p>
+                        <p>{WHEN_IT_STARTS}" "{WHERE_TO_SEE_STATUS}</p>
                     </div>
                     {move || error.get().map(|m| view! { <ErrorAlert message=m class="mt-2" /> })}
                     <div class="flex flex-wrap gap-2 mt-3">

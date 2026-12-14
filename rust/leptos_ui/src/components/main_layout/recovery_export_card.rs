@@ -407,7 +407,9 @@ pub fn RecoveryExportCard(rk_saved_tick: RwSignal<u32>) -> impl IntoView {
                 let t_off = target;
                 view! {
                     <Modal on_close=close_remove title="Remove recovery data from storage?" max_width="max-w-md">
-                        <p class="text-sm text-text-secondary" data-testid="recovery-remove-body">{body}</p>
+                        <div class="text-sm text-text-secondary space-y-2" data-testid="recovery-remove-body">
+                            {body.into_iter().map(|p| view! { <p>{p}</p> }).collect_view()}
+                        </div>
                         {move || remove_error.get().map(|m| view! { <ErrorAlert message=m class="mt-3" /> })}
                         <div class="flex flex-col gap-2 pt-5">
                             {setting_on.then(|| view! {

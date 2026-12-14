@@ -26,7 +26,12 @@ pub const WHY_IT_IS_WRITTEN: &str = "With them, you can restore your files using
 pub const WHAT_IT_REVEALS: &str = "The index and the key copy are encrypted. Your storage provider can still see their size and when they change, which shows roughly how many file versions you have and when backups run.";
 
 /// When protection starts; the app never claims it before the status is Ready.
-pub const WHEN_IT_STARTS: &str = "It protects a storage only after its first successful update. Settings \u{203a} Security shows the status of each storage.";
+pub const WHEN_IT_STARTS: &str = "It protects a storage only after its first successful update.";
+
+/// Where the per-storage status is shown. Only used outside Settings ›
+/// Security (the notice): on that page the sentence would point at itself.
+pub const WHERE_TO_SEE_STATUS: &str =
+    "Settings \u{203a} Security shows the status of each storage.";
 
 /// The setup wizard's info line next to the recovery key (two sentences).
 pub const SETUP_INFO: &str = "CloudLess also writes an encrypted index of your backups and a copy of your encryption key, locked with this recovery key, to your own storage, so you can restore with this key even if CloudLess is gone. Your storage provider can see the size of these files and when they change, which shows roughly how many file versions you have and when backups run.";
@@ -221,15 +226,19 @@ pub fn export_result_message(label: &str) -> (BadgeTone, String) {
 }
 
 /// Body of the "Remove recovery data from storage?" confirmation for the
-/// storage named `storage_name`. `enabled` is the account setting: while it is
-/// on, the files would be written again, so the text says to turn it off
-/// first (the dialog then offers "Turn off and remove").
-pub fn remove_confirm_body(storage_name: &str, enabled: bool) -> String {
-    let mut body = format!(
-        "This deletes only CloudLess's recovery files from \u{201c}{storage_name}\u{201d}: the encrypted index, the copy of your key and HOW-TO-RECOVER.txt. Your backups are not touched. Recovery without CloudLess stops working for this storage. Google Drive and OneDrive may keep old versions of these files for a while."
-    );
+/// storage named `storage_name`, as separate short paragraphs (one dense
+/// block was hard to read in the dialog). `enabled` is the account setting:
+/// while it is on, the files would be written again, so a last paragraph says
+/// to turn it off first (the dialog then offers "Turn off and remove").
+pub fn remove_confirm_body(storage_name: &str, enabled: bool) -> Vec<String> {
+    let mut body = vec![
+        format!(
+            "This deletes only CloudLess's recovery files from \u{201c}{storage_name}\u{201d}: the encrypted index, the copy of your key and HOW-TO-RECOVER.txt. Your backups are not touched."
+        ),
+        "Recovery without CloudLess stops working for this storage. Google Drive and OneDrive may keep old versions of these files for a while.".to_string(),
+    ];
     if enabled {
-        body.push_str(" Recovery without CloudLess is still on, so CloudLess will write these files again, for example after the next backup. To keep them removed, turn it off first.");
+        body.push("Recovery without CloudLess is still on, so CloudLess will write these files again, for example after the next backup. To keep them removed, turn it off first.".to_string());
     }
     body
 }
@@ -445,10 +454,15 @@ mod tests {
     /// The remove confirmation says what it deletes, that backups stay, that
     /// Drive/OneDrive may keep revisions and that recovery stops working; and,
     /// only while the setting is on, that the files come back unless it is
-    /// turned off first.
+    /// turned off first. It is split into short paragraphs: the visual review
+    /// found the single block too dense to read in the dialog.
     #[test]
     fn remove_confirm_copy() {
         let off = remove_confirm_body("My Drive", false);
+        // Two paragraphs while the setting is off, none of them empty.
+        assert_eq!(off.len(), 2);
+        assert!(off.iter().all(|p| !p.trim().is_empty()));
+        let off_text = off.join(" ");
         for needle in [
             "only CloudLess's recovery files",
             "\u{201c}My Drive\u{201d}",
@@ -456,14 +470,19 @@ mod tests {
             "Google Drive and OneDrive may keep old versions",
             "stops working for this storage",
         ] {
-            assert!(off.contains(needle), "missing {needle:?} in {off}");
+            assert!(
+                off_text.contains(needle),
+                "missing {needle:?} in {off_text}"
+            );
         }
-        assert!(!off.contains("turn it off first"));
+        assert!(!off_text.contains("turn it off first"));
 
+        // Setting on: the same paragraphs plus one about turning it off.
         let on = remove_confirm_body("My Drive", true);
-        assert!(on.starts_with(&off));
-        assert!(on.contains("write these files again"));
-        assert!(on.contains("turn it off first"));
+        assert_eq!(on.len(), 3);
+        assert_eq!(&on[..2], &off[..]);
+        assert!(on[2].contains("write these files again"));
+        assert!(on[2].contains("turn it off first"));
     }
 
     /// Removal results: all removed is a success that says backups stayed;
@@ -555,6 +574,7 @@ mod tests {
             WHY_IT_IS_WRITTEN,
             WHAT_IT_REVEALS,
             WHEN_IT_STARTS,
+            WHERE_TO_SEE_STATUS,
             SETUP_INFO,
             KEY_LOCATION_ADVICE,
             HOW_TO_TURN_OFF,
