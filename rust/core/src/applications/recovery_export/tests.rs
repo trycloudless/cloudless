@@ -184,6 +184,78 @@ fn single_page(
 }
 
 // ---------------------------------------------------------------------------
+// Signed-in account (switchable mid-export)
+// ---------------------------------------------------------------------------
+
+/// Where a planned account switch happens. The fakes call
+/// [`AccountSwitch::hit`] at these points, so a test can switch the signed-in
+/// account at an exact step of the export.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SwitchPoint {
+    /// While the server answers the settings call (before the first page).
+    Settings,
+    /// While the server answers the recovery-key read (after all pages).
+    KeyRow,
+    /// On the first `exists` call (after the storage was opened, before the
+    /// first part put).
+    Exists,
+    /// Right after a successful put whose object name ends with the suffix.
+    AfterPut(String),
+    /// Right after the first successful delete.
+    AfterDelete,
+}
+
+/// The signed-in account as the env reports it, plus one planned switch.
+#[derive(Default)]
+struct AccountSwitch {
+    current: Mutex<Option<Uuid>>,
+    plan: Mutex<Option<(SwitchPoint, Option<Uuid>)>>,
+}
+
+impl AccountSwitch {
+    fn signed_in(user: Uuid) -> Arc<Self> {
+        Arc::new(Self {
+            current: Mutex::new(Some(user)),
+            plan: Mutex::new(None),
+        })
+    }
+
+    /// Switches to `to` (`None` = signed out) when the export reaches `at`.
+    fn plan(&self, at: SwitchPoint, to: Option<Uuid>) {
+        *self.plan.lock().expect("test lock") = Some((at, to));
+    }
+
+    /// Switches to `to` now.
+    fn set(&self, to: Option<Uuid>) {
+        *self.current.lock().expect("test lock") = to;
+    }
+
+    fn current(&self) -> Option<Uuid> {
+        *self.current.lock().expect("test lock")
+    }
+
+    /// Carries out the planned switch if the export just reached `point`.
+    fn hit(&self, point: &SwitchPoint) {
+        let mut plan = self.plan.lock().expect("test lock");
+        if plan.as_ref().is_some_and(|(at, _)| at == point)
+            && let Some((_, to)) = plan.take()
+        {
+            self.set(to);
+        }
+    }
+
+    /// Like [`Self::hit`] for "after a put of `name`".
+    fn hit_put(&self, name: &str) {
+        let planned = self.plan.lock().expect("test lock").clone();
+        if let Some((SwitchPoint::AfterPut(suffix), _)) = planned
+            && name.ends_with(&suffix)
+        {
+            self.hit(&SwitchPoint::AfterPut(suffix));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Fake server
 // ---------------------------------------------------------------------------
 
@@ -216,7 +288,10 @@ struct FakeExportApi {
     pages: Mutex<Vec<RecoveryExportPageResponse>>,
     settings: Mutex<Option<SettingsAnswer>>,
     page_calls: AtomicUsize,
+    settings_calls: AtomicUsize,
     updates: Mutex<Vec<bool>>,
+    /// The test's account switch (set by `World::new`).
+    account: Mutex<Option<Arc<AccountSwitch>>>,
     /// When set, every page call waits for a permit (single-flight test).
     gate: Mutex<Option<Arc<Semaphore>>>,
 }
@@ -236,6 +311,10 @@ impl FakeExportApi {
 
     fn page_calls(&self) -> usize {
         self.page_calls.load(Ordering::SeqCst)
+    }
+
+    fn settings_calls(&self) -> usize {
+        self.settings_calls.load(Ordering::SeqCst)
     }
 
     /// Serves the page after `cursor` from `pages`.
@@ -275,6 +354,10 @@ impl RecoveryExportApiPort for FakeExportApi {
     }
 
     async fn get_settings(&self) -> ApiResult<GetRecoveryExportSettingsResponse> {
+        self.settings_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(account) = self.account.lock().expect("test lock").as_ref() {
+            account.hit(&SwitchPoint::Settings);
+        }
         match self
             .settings
             .lock()
@@ -306,6 +389,8 @@ impl RecoveryExportApiPort for FakeExportApi {
 #[derive(Default)]
 struct FakeDekApi {
     recovery_row: Mutex<Option<EncryptedData>>,
+    /// The test's account switch (set by `World::new`).
+    account: Mutex<Option<Arc<AccountSwitch>>>,
 }
 
 #[async_trait]
@@ -323,6 +408,9 @@ impl EncryptedDekApiPort for FakeDekApi {
     }
 
     async fn get(&self, _: GetEncryptedDekRequest) -> ApiResult<GetEncryptedDekResponse> {
+        if let Some(account) = self.account.lock().expect("test lock").as_ref() {
+            account.hit(&SwitchPoint::KeyRow);
+        }
         match self.recovery_row.lock().expect("test lock").clone() {
             Some(row) => Ok(GetEncryptedDekResponse {
                 encrypted_key: row.into(),
@@ -354,6 +442,10 @@ struct MemInner {
     fail_put_suffix: Option<String>,
     /// Every `exists` call fails.
     fail_exists: bool,
+    /// Object names (without the user prefix) in delete order.
+    deletes: Vec<String>,
+    /// The test's account switch (set by `World::new`).
+    account: Option<Arc<AccountSwitch>>,
 }
 
 impl MemStorage {
@@ -366,6 +458,10 @@ impl MemStorage {
 
     fn puts(&self) -> Vec<String> {
         self.inner.lock().expect("test lock").puts.clone()
+    }
+
+    fn deletes(&self) -> Vec<String> {
+        self.inner.lock().expect("test lock").deletes.clone()
     }
 
     fn clear_puts(&self) {
@@ -409,8 +505,11 @@ impl StoragePort for MemStorage {
         {
             return Err(storage_error("put"));
         }
-        inner.puts.push(name);
         inner.objects.insert(key.as_str().to_string(), data);
+        if let Some(account) = &inner.account {
+            account.hit_put(&name);
+        }
+        inner.puts.push(name);
         Ok(())
     }
 
@@ -428,11 +527,12 @@ impl StoragePort for MemStorage {
     }
 
     async fn delete(&self, key: &ObjectKey) -> AppResult<()> {
-        self.inner
-            .lock()
-            .expect("test lock")
-            .objects
-            .remove(key.as_str());
+        let mut inner = self.inner.lock().expect("test lock");
+        inner.objects.remove(key.as_str());
+        inner.deletes.push(Self::name_of(key));
+        if let Some(account) = &inner.account {
+            account.hit(&SwitchPoint::AfterDelete);
+        }
         Ok(())
     }
 
@@ -442,6 +542,9 @@ impl StoragePort for MemStorage {
 
     async fn exists(&self, key: &ObjectKey) -> AppResult<bool> {
         let inner = self.inner.lock().expect("test lock");
+        if let Some(account) = &inner.account {
+            account.hit(&SwitchPoint::Exists);
+        }
         if inner.fail_exists {
             return Err(storage_error("exists"));
         }
@@ -493,6 +596,7 @@ struct TestEnv {
     opener: FakeOpener,
     flights: ExportFlights,
     object_limit: usize,
+    account: Arc<AccountSwitch>,
 }
 
 impl RecoveryExportEnv for TestEnv {
@@ -519,6 +623,9 @@ impl RecoveryExportEnv for TestEnv {
     fn index_object_limit(&self) -> usize {
         self.object_limit
     }
+    async fn current_user(&self) -> Option<Uuid> {
+        self.account.current()
+    }
 }
 
 /// A test world: env, DEK, recovery key and the in-memory storage.
@@ -537,11 +644,17 @@ impl World {
         let recovery_key = RecoveryKey::derive(&RecoverySecret::generate().expect("secret"))
             .expect("recovery key");
         let row = recovery_key.encrypt_dek(&dek).expect("wrap");
+        let ids = Ids::new();
+        let account = AccountSwitch::signed_in(ids.user);
         let storage = MemStorage::default();
+        storage.inner.lock().expect("test lock").account = Some(account.clone());
+        let api = FakeExportApi::default();
+        *api.account.lock().expect("test lock") = Some(account.clone());
         let env = TestEnv {
-            api: FakeExportApi::default(),
+            api,
             dek_api: FakeDekApi {
                 recovery_row: Mutex::new(Some(row)),
+                account: Mutex::new(Some(account.clone())),
             },
             store: InMemoryStateStore::default(),
             opener: FakeOpener {
@@ -550,10 +663,11 @@ impl World {
             },
             flights: ExportFlights::new(),
             object_limit: MAX_OBJECT_LEN,
+            account,
         };
         Self {
             env,
-            ids: Ids::new(),
+            ids,
             dek,
             recovery_key,
             storage,
@@ -1254,6 +1368,11 @@ fn export_errors_map_to_app_errors() {
         AppError::from(RecoveryExportError::Busy),
         AppError::Conflict { .. }
     ));
+    // An account switch is a conflict with the session, not an internal fault.
+    assert!(matches!(
+        AppError::from(RecoveryExportError::AccountChanged),
+        AppError::Conflict { .. }
+    ));
     assert!(matches!(
         AppError::from(RecoveryExportError::CursorRepeated),
         AppError::Integrity { .. }
@@ -1451,4 +1570,264 @@ async fn remove_refuses_while_export_runs() {
         .await
         .expect_err("busy");
     assert!(matches!(error, AppError::Conflict { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// Account switch while an export or removal runs
+// ---------------------------------------------------------------------------
+//
+// The trigger captures the account (and its DEK) when it fires. If the user
+// signs out or another account signs in while the export runs, nothing more
+// may be read or written for the old account, and nothing may be recorded in
+// the new account's state. Each test below switches at one exact step.
+
+/// Checks the promises of an export stopped by an account switch: outcome
+/// `AccountChanged`, exactly `expected_puts` reached the storage (nothing
+/// after the switch), no keyfile, and no state recorded for either account.
+fn assert_stopped_by_switch(
+    world: &World,
+    outcome: ExportOutcome,
+    new_user: Uuid,
+    expected_puts: Vec<String>,
+) {
+    assert_eq!(outcome, ExportOutcome::AccountChanged);
+    assert_eq!(
+        world.storage.puts(),
+        expected_puts,
+        "no put after the switch"
+    );
+    assert!(world.storage.object(world.ids.user, KEYFILE_NAME).is_none());
+    assert!(world.storage.object(new_user, KEYFILE_NAME).is_none());
+    assert_eq!(
+        world.env.store.get(new_user),
+        RecoveryExportState::default(),
+        "the new account's state is untouched"
+    );
+    assert_eq!(
+        world.env.store.get(world.ids.user),
+        RecoveryExportState::default(),
+        "nothing is recorded for the old account either"
+    );
+    assert!(
+        !world
+            .env
+            .flights
+            .is_running(world.ids.user, world.ids.storage),
+        "the flight is released"
+    );
+}
+
+/// (a) Another account signs in before the first page: no page is fetched,
+/// the storage is never opened, nothing is written.
+#[tokio::test]
+async fn switch_before_first_page_stops_without_server_or_storage_calls() {
+    let world = World::new();
+    world.env.api.set_pages(single_page(&world.ids, at(100), 3));
+    let new_user = Uuid::now_v7();
+    world
+        .env
+        .account
+        .plan(SwitchPoint::Settings, Some(new_user));
+
+    let outcome = world.export().await;
+
+    assert_eq!(world.env.api.page_calls(), 0);
+    assert_eq!(world.env.opener.opens(), 0);
+    assert_stopped_by_switch(&world, outcome, new_user, vec![]);
+}
+
+/// (b) The user signs out after paging (while the recovery key is read): the
+/// storage is never opened.
+#[tokio::test]
+async fn sign_out_after_paging_stops_before_opening_the_storage() {
+    let world = World::new();
+    world.env.api.set_pages(single_page(&world.ids, at(100), 3));
+    world.env.account.plan(SwitchPoint::KeyRow, None);
+
+    let outcome = world.export().await;
+
+    assert_eq!(world.env.api.page_calls(), 1, "paging had finished");
+    assert_eq!(world.env.opener.opens(), 0);
+    assert_stopped_by_switch(&world, outcome, Uuid::now_v7(), vec![]);
+}
+
+/// (b) Another account signs in after paging and after the storage was
+/// opened (while the slots are read), before the first part put: no part is
+/// written.
+#[tokio::test]
+async fn switch_before_first_part_put_writes_nothing() {
+    let world = World::new();
+    world.env.api.set_pages(single_page(&world.ids, at(100), 3));
+    let new_user = Uuid::now_v7();
+    world.env.account.plan(SwitchPoint::Exists, Some(new_user));
+
+    let outcome = world.export().await;
+
+    assert_eq!(world.env.opener.opens(), 1, "the storage had been opened");
+    assert_stopped_by_switch(&world, outcome, new_user, vec![]);
+}
+
+/// (c) Another account signs in between the last part and the root: the
+/// root is not written, so slot 0 never becomes valid.
+#[tokio::test]
+async fn switch_between_last_part_and_root_skips_the_root() {
+    let world = World::new();
+    let ids = world.ids;
+    world.env.api.set_pages(single_page(&ids, at(100), 3));
+    let last_part = part_name(ids.storage, slot(0), 0).expect("name");
+    let new_user = Uuid::now_v7();
+    world
+        .env
+        .account
+        .plan(SwitchPoint::AfterPut(last_part.clone()), Some(new_user));
+
+    let outcome = world.export().await;
+
+    assert!(world.root(slot(0)).is_none(), "no root after the switch");
+    assert_stopped_by_switch(&world, outcome, new_user, vec![last_part]);
+}
+
+/// (d) Another account signs in between the root and the keyfile: neither
+/// the keyfile nor the HOW-TO is written.
+#[tokio::test]
+async fn switch_between_root_and_keyfile_skips_keyfile_and_how_to() {
+    let world = World::new();
+    let ids = world.ids;
+    world.env.api.set_pages(single_page(&ids, at(100), 3));
+    let root = root_name(ids.storage, slot(0));
+    let new_user = Uuid::now_v7();
+    world
+        .env
+        .account
+        .plan(SwitchPoint::AfterPut(root.clone()), Some(new_user));
+
+    let outcome = world.export().await;
+
+    assert!(world.storage.object(ids.user, HOW_TO_NAME).is_none());
+    assert_stopped_by_switch(
+        &world,
+        outcome,
+        new_user,
+        vec![part_name(ids.storage, slot(0), 0).expect("name"), root],
+    );
+}
+
+/// A trigger fired for account A but started only after account B signed in
+/// (queued): it makes no server call and no storage call.
+#[tokio::test]
+async fn queued_export_does_not_start_for_a_signed_out_account() {
+    let world = World::new();
+    world.env.api.set_pages(single_page(&world.ids, at(100), 3));
+    let new_user = Uuid::now_v7();
+    world.env.account.set(Some(new_user));
+
+    let outcome = world.export().await;
+
+    assert_eq!(world.env.api.settings_calls(), 0);
+    assert_eq!(world.env.api.page_calls(), 0);
+    assert_eq!(world.env.opener.opens(), 0);
+    assert_stopped_by_switch(&world, outcome, new_user, vec![]);
+}
+
+/// A trigger that exports several storages stops at the first switch: the
+/// storages after it are not started and report `AccountChanged`; only the
+/// storage finished before the switch is recorded, in the old account's state.
+#[tokio::test]
+async fn export_storages_stops_after_a_switch() {
+    let world = World::new();
+    world.env.api.set_pages(single_page(&world.ids, at(100), 1));
+    let (second, third) = (Uuid::now_v7(), Uuid::now_v7());
+    let new_user = Uuid::now_v7();
+    // The switch happens on the last write of the first storage's export.
+    world.env.account.plan(
+        SwitchPoint::AfterPut(HOW_TO_NAME.to_string()),
+        Some(new_user),
+    );
+
+    let outcomes = export_storages(
+        &world.env,
+        &world.dek,
+        world.ids.user,
+        &[world.ids.storage, second, third],
+    )
+    .await;
+
+    assert_eq!(
+        outcomes,
+        vec![
+            (world.ids.storage, ready(0)),
+            (second, ExportOutcome::AccountChanged),
+            (third, ExportOutcome::AccountChanged),
+        ]
+    );
+    assert_eq!(
+        world.env.api.settings_calls(),
+        1,
+        "later storages not started"
+    );
+    assert_eq!(world.env.opener.opens(), 1);
+    let old_state = world.env.store.get(world.ids.user);
+    assert!(old_state.storages.contains_key(&world.ids.storage));
+    assert!(!old_state.storages.contains_key(&second));
+    assert_eq!(
+        world.env.store.get(new_user),
+        RecoveryExportState::default()
+    );
+}
+
+/// Removal stops deleting at the first delete after a switch, fails with a
+/// conflict and keeps the state record (the old account's data stays as it
+/// is apart from the object already deleted).
+#[tokio::test]
+async fn remove_stops_deleting_after_a_switch() {
+    let world = World::new();
+    world.env.api.set_pages(single_page(&world.ids, at(100), 3));
+    assert_eq!(world.export().await, ready(0));
+    let new_user = Uuid::now_v7();
+    world
+        .env
+        .account
+        .plan(SwitchPoint::AfterDelete, Some(new_user));
+
+    let error = remove_recovery_data(&world.env, &world.dek, world.ids.user, world.ids.storage)
+        .await
+        .expect_err("stopped by the switch");
+
+    assert!(matches!(error, AppError::Conflict { .. }), "{error:?}");
+    assert_eq!(
+        world.storage.deletes().len(),
+        1,
+        "no delete after the switch"
+    );
+    assert!(world.storage.object(world.ids.user, KEYFILE_NAME).is_some());
+    assert!(world.storage.object(world.ids.user, HOW_TO_NAME).is_some());
+    assert!(
+        world
+            .env
+            .store
+            .get(world.ids.user)
+            .storages
+            .contains_key(&world.ids.storage),
+        "the record is kept"
+    );
+    assert_eq!(
+        world.env.store.get(new_user),
+        RecoveryExportState::default()
+    );
+}
+
+/// Removal for an account that is no longer signed in never opens the
+/// storage.
+#[tokio::test]
+async fn remove_does_not_start_for_a_signed_out_account() {
+    let world = World::new();
+    world.env.account.set(None);
+
+    let error = remove_recovery_data(&world.env, &world.dek, world.ids.user, world.ids.storage)
+        .await
+        .expect_err("signed out");
+
+    assert!(matches!(error, AppError::Conflict { .. }), "{error:?}");
+    assert_eq!(world.env.opener.opens(), 0);
+    assert!(world.storage.deletes().is_empty());
 }

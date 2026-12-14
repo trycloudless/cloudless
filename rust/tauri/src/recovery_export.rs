@@ -38,6 +38,7 @@ use cloudless_core::{
         recovery_export_state::RecoveryExportStateStore,
     },
 };
+use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::{error::TauriResult, models::AppState, session_keys::KeySlots};
@@ -50,18 +51,29 @@ pub struct DesktopRecoveryExportEnv {
     store: JsonFileRecoveryExportState,
     opener: RemoteStorageOpener<HttpRemoteStorageApi>,
     flights: ExportFlights,
+    /// The app's signed-in account (`AppState::signed_in_user`), read before
+    /// every server call group and storage write of an export.
+    signed_in_user: Arc<RwLock<Option<Uuid>>>,
 }
 
 impl DesktopRecoveryExportEnv {
     /// The export env for this app. `flights` must be the app's one registry
-    /// (cloned from [`AppState`]) so two exports of a storage never overlap.
-    pub fn new(env: Arc<AppEnv>, data_dir: &std::path::Path, flights: ExportFlights) -> Self {
+    /// (cloned from [`AppState`]) so two exports of a storage never overlap;
+    /// `signed_in_user` must be the app's signed-in account cell, so an export
+    /// sees a sign-out or account switch at once.
+    pub fn new(
+        env: Arc<AppEnv>,
+        data_dir: &std::path::Path,
+        flights: ExportFlights,
+        signed_in_user: Arc<RwLock<Option<Uuid>>>,
+    ) -> Self {
         let opener = RemoteStorageOpener::new(env.remote_storage_client().clone());
         Self {
             env,
             store: JsonFileRecoveryExportState::new(data_dir),
             opener,
             flights,
+            signed_in_user,
         }
     }
 
@@ -71,7 +83,13 @@ impl DesktopRecoveryExportEnv {
             state.env.clone(),
             &state.data_dir,
             state.recovery_export_flights.clone(),
+            state.signed_in_user.clone(),
         )
+    }
+
+    /// True while `user_id` is still the signed-in account.
+    async fn is_signed_in(&self, user_id: Uuid) -> bool {
+        self.current_user().await == Some(user_id)
     }
 }
 
@@ -96,11 +114,17 @@ impl RecoveryExportEnv for DesktopRecoveryExportEnv {
     fn export_flights(&self) -> &ExportFlights {
         &self.flights
     }
+    /// A local read of the app's signed-in account; no server call.
+    async fn current_user(&self) -> Option<Uuid> {
+        *self.signed_in_user.read().await
+    }
 }
 
 /// What a background export needs from the session: the env, the account and
 /// its key. Captured when the trigger fires, so a later lock does not matter
-/// to an export already started (its API calls fail once tokens are cleared).
+/// to an export already started. A sign-out or switch to another account does:
+/// the spawned task checks the account before it starts, and the core writer
+/// checks it again before every server call group and storage write.
 #[derive(Clone)]
 pub struct ExportContext {
     pub env: DesktopRecoveryExportEnv,
@@ -128,9 +152,26 @@ impl ExportContext {
         }
         let ctx = self.clone();
         tokio::spawn(async move {
+            if !ctx.still_signed_in(reason).await {
+                return;
+            }
             let outcomes = export_storages(&ctx.env, &ctx.dek, ctx.user_id, &storages).await;
             log_outcomes(&outcomes, reason);
         });
+    }
+
+    /// True while the captured account is still signed in. A trigger queued
+    /// for one account must not start (or even list storages) after a
+    /// sign-out or another account's sign-in; logs the trigger only.
+    async fn still_signed_in(&self, reason: &'static str) -> bool {
+        let signed_in = self.env.is_signed_in(self.user_id).await;
+        if !signed_in {
+            tracing::info!(
+                reason,
+                "Recovery export not started: the signed-in account changed"
+            );
+        }
+        signed_in
     }
 
     /// A scheduler hook that exports the storages each cycle changed.
@@ -152,6 +193,9 @@ impl ExportContext {
     ) {
         let ctx = self.clone();
         tokio::spawn(async move {
+            if !ctx.still_signed_in(reason).await {
+                return;
+            }
             let storages = match device_storages(&ctx.env.env, physical_device_id).await {
                 Ok(storages) => storages,
                 Err(e) => {
@@ -276,5 +320,52 @@ mod tests {
         expected.sort();
         assert_eq!(missing, expected);
         assert_eq!(all_storages(device.clone(), &state), device);
+    }
+
+    /// A trigger captured for account A that only runs after account B signed
+    /// in (or after sign-out) does not start: the spawned task's check says
+    /// no, and the core writer, run anyway, returns `AccountChanged` for every
+    /// storage before any server or storage call and writes no state file.
+    /// The env points at a closed localhost port, so any HTTP call would fail
+    /// rather than reach a server; none is made.
+    #[tokio::test]
+    async fn queued_trigger_does_not_run_for_a_signed_out_account() {
+        let data_dir = std::env::temp_dir().join(format!("rec-export-{}", Uuid::now_v7()));
+        let index =
+            cloudless_core::adapters::sqlite_local_index::SqliteLocalIndex::open_in_memory()
+                .await
+                .expect("in-memory index");
+        let app_env = Arc::new(AppEnv::new(
+            url::Url::parse("http://127.0.0.1:9/").expect("url"),
+            index,
+        ));
+        let (account_a, account_b) = (Uuid::now_v7(), Uuid::now_v7());
+        let signed_in = Arc::new(RwLock::new(Some(account_a)));
+        let ctx = ExportContext {
+            env: DesktopRecoveryExportEnv::new(
+                app_env,
+                &data_dir,
+                ExportFlights::new(),
+                signed_in.clone(),
+            ),
+            user_id: account_a,
+            dek: Dek::generate().expect("dek"),
+        };
+        assert!(ctx.still_signed_in("test").await, "A is signed in");
+
+        // B signs in before the queued trigger for A runs.
+        *signed_in.write().await = Some(account_b);
+        assert!(!ctx.still_signed_in("test").await);
+        let storages = [Uuid::now_v7(), Uuid::now_v7()];
+        let outcomes = export_storages(&ctx.env, &ctx.dek, ctx.user_id, &storages).await;
+        assert!(outcomes
+            .iter()
+            .all(|(_, outcome)| *outcome == ExportOutcome::AccountChanged));
+
+        // Signed out entirely: same answer.
+        *signed_in.write().await = None;
+        assert!(!ctx.still_signed_in("test").await);
+
+        assert!(!data_dir.exists(), "no state file for either account");
     }
 }

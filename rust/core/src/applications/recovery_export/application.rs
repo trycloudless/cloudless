@@ -136,6 +136,11 @@ pub enum RecoveryExportError {
     /// An export or removal of this storage is already running.
     #[error("a recovery export of this storage is running, try again shortly")]
     Busy,
+    /// The signed-in account is no longer the one the export or removal
+    /// started for (sign-out or a switch to another account). Nothing more is
+    /// read or written for the old account and nothing is recorded.
+    #[error("the signed-in account changed; the recovery export stopped")]
+    AccountChanged,
 }
 
 impl From<RecoveryExportError> for AppError {
@@ -148,7 +153,7 @@ impl From<RecoveryExportError> for AppError {
                 message,
                 source: None,
             },
-            RecoveryExportError::Busy => AppError::Conflict {
+            RecoveryExportError::Busy | RecoveryExportError::AccountChanged => AppError::Conflict {
                 message,
                 source: None,
             },
@@ -176,7 +181,7 @@ impl From<RecoveryExportError> for AppError {
 }
 
 /// Result of one [`export_storage`] call. Every outcome except
-/// `AlreadyRunning` is also recorded in the account state.
+/// `AlreadyRunning` and `AccountChanged` is also recorded in the account state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExportOutcome {
     /// A new index was written to `slot`. `status` is `Ready` when the keyfile
@@ -196,6 +201,10 @@ pub enum ExportOutcome {
     /// Another export of this storage was running. It runs once more when it
     /// finishes, so this trigger is not lost.
     AlreadyRunning,
+    /// The signed-in account changed before or during the export. It stopped
+    /// before its next server call or storage write; nothing was recorded for
+    /// either account. The next trigger of the old account exports again.
+    AccountChanged,
 }
 
 /// How far an attempt got.
@@ -238,19 +247,31 @@ impl From<RecoveryExportError> for Failure {
 /// [`ExportOutcome::AlreadyRunning`] at once and the running export runs once
 /// more afterwards. Never panics; every failure becomes
 /// [`ExportOutcome::Failed`] and is recorded.
+///
+/// Account guard: `user_id` is the account the trigger captured. The export
+/// checks the signed-in account (via [`RecoveryExportEnv::current_user`])
+/// before each server call group, before opening the storage and before every
+/// storage write, and returns [`ExportOutcome::AccountChanged`] at the first
+/// mismatch without recording anything, so nothing is ever written on behalf
+/// of an account that is no longer signed in.
 pub async fn export_storage<E: RecoveryExportEnv>(
     env: &E,
     dek: &Dek,
     user_id: Uuid,
     storage_id: Uuid,
 ) -> ExportOutcome {
+    // A trigger queued for one account must not start after another signed in.
+    if ensure_account(env, user_id, storage_id).await.is_err() {
+        return ExportOutcome::AccountChanged;
+    }
     let Some(flight) = env.export_flights().try_begin(user_id, storage_id) else {
         info!(%storage_id, "Recovery export already running; it will run again");
         return ExportOutcome::AlreadyRunning;
     };
     loop {
         let outcome = export_once(env, dek, user_id, storage_id).await;
-        if !flight.take_rerun() {
+        // A rerun after an account change would only stop again at once.
+        if outcome == ExportOutcome::AccountChanged || !flight.take_rerun() {
             return outcome;
         }
         info!(%storage_id, "Recovery export requested again while running; rerunning");
@@ -258,7 +279,9 @@ pub async fn export_storage<E: RecoveryExportEnv>(
 }
 
 /// Exports each storage in turn (one at a time, so a device never uploads
-/// several indexes at once) and returns the outcomes in the same order.
+/// several indexes at once) and returns the outcomes in the same order. Once
+/// one storage reports [`ExportOutcome::AccountChanged`], the remaining ones
+/// are not started and report it too.
 pub async fn export_storages<E: RecoveryExportEnv>(
     env: &E,
     dek: &Dek,
@@ -266,11 +289,33 @@ pub async fn export_storages<E: RecoveryExportEnv>(
     storage_ids: &[Uuid],
 ) -> Vec<(Uuid, ExportOutcome)> {
     let mut outcomes = Vec::with_capacity(storage_ids.len());
+    let mut account_changed = false;
     for storage_id in storage_ids {
-        let outcome = export_storage(env, dek, user_id, *storage_id).await;
+        let outcome = if account_changed {
+            ExportOutcome::AccountChanged
+        } else {
+            export_storage(env, dek, user_id, *storage_id).await
+        };
+        account_changed = outcome == ExportOutcome::AccountChanged;
         outcomes.push((*storage_id, outcome));
     }
     outcomes
+}
+
+/// `Ok` while `user_id` is still the signed-in account; otherwise
+/// [`RecoveryExportError::AccountChanged`]. Logs the storage id only (never
+/// an account id next to a name or a secret).
+async fn ensure_account<E: RecoveryExportEnv>(
+    env: &E,
+    user_id: Uuid,
+    storage_id: Uuid,
+) -> Result<(), RecoveryExportError> {
+    if env.current_user().await == Some(user_id) {
+        Ok(())
+    } else {
+        info!(%storage_id, "Signed-in account changed; recovery export stopped");
+        Err(RecoveryExportError::AccountChanged)
+    }
 }
 
 /// One attempt, then the record of its outcome.
@@ -281,6 +326,18 @@ async fn export_once<E: RecoveryExportEnv>(
     storage_id: Uuid,
 ) -> ExportOutcome {
     let result = attempt_export(env, dek, user_id, storage_id).await;
+    if matches!(
+        result,
+        Err(Failure {
+            error: RecoveryExportError::AccountChanged,
+            ..
+        })
+    ) {
+        // Nothing is recorded: not for the new account (its state is not this
+        // export's), and not for the old one (its session ended; its next
+        // export compares against the last recorded success and redoes this).
+        return ExportOutcome::AccountChanged;
+    }
     let now = Utc::now();
     let outcome = match &result {
         Ok(Done::Disabled) => ExportOutcome::Disabled,
@@ -369,12 +426,15 @@ async fn attempt_export<E: RecoveryExportEnv>(
     storage_id: Uuid,
 ) -> Result<Done, Failure> {
     // (a) The account setting. Checked before every export; off = no storage call.
+    ensure_account(env, user_id, storage_id).await?;
     if !export_enabled(env.recovery_export_api()).await? {
         return Ok(Done::Disabled);
     }
 
-    // (b, c) The server snapshot, mapped to the index body.
-    let body = fetch_body(env.recovery_export_api(), user_id, storage_id).await?;
+    // (b, c) The server snapshot, mapped to the index body. Each page and the
+    // recovery-key read are preceded by an account check.
+    let body = fetch_body(env, user_id, storage_id).await?;
+    ensure_account(env, user_id, storage_id).await?;
     let keyfile = load_keyfile(env.encrypted_dek_api(), user_id).await?;
 
     // (d) Unchanged since the last written index: nothing to write.
@@ -392,12 +452,14 @@ async fn attempt_export<E: RecoveryExportEnv>(
     }
 
     // (e) Write to the storage.
+    ensure_account(env, user_id, storage_id).await?;
     let storage = env
         .storage_opener()
         .open(dek, storage_id)
         .await
         .map_err(RecoveryExportError::OpenStorage)?;
     let slot = write_index(
+        env,
         &storage,
         dek,
         user_id,
@@ -445,14 +507,14 @@ async fn export_enabled<A: RecoveryExportApiPort + ?Sized>(
 /// together (a version whose config or device is not in the first page) is
 /// fetched once more from the start; a second inconsistency fails the export,
 /// so a partial index is never written.
-async fn fetch_body<A: RecoveryExportApiPort + ?Sized>(
-    api: &A,
+async fn fetch_body<E: RecoveryExportEnv>(
+    env: &E,
     user_id: Uuid,
     storage_id: Uuid,
 ) -> Result<RecoveryIndexBody, RecoveryExportError> {
     let mut last_reason = String::new();
     for attempt in 1..=2u8 {
-        match fetch_body_once(api, user_id, storage_id).await {
+        match fetch_body_once(env, user_id, storage_id).await {
             Ok(body) => return Ok(body),
             Err(RecoveryExportError::Inconsistent(reason)) => {
                 warn!(%storage_id, attempt, %reason, "Recovery export pages were inconsistent");
@@ -473,12 +535,15 @@ fn page_error(error: ApiClientError) -> RecoveryExportError {
     }
 }
 
-/// One pass over the pages, from the first to the last.
-async fn fetch_body_once<A: RecoveryExportApiPort + ?Sized>(
-    api: &A,
+/// One pass over the pages, from the first to the last. The account is
+/// checked before every page.
+async fn fetch_body_once<E: RecoveryExportEnv>(
+    env: &E,
     user_id: Uuid,
     storage_id: Uuid,
 ) -> Result<RecoveryIndexBody, RecoveryExportError> {
+    let api = env.recovery_export_api();
+    ensure_account(env, user_id, storage_id).await?;
     let first = api
         .page(RecoveryExportPageRequest {
             storage_id,
@@ -500,6 +565,7 @@ async fn fetch_body_once<A: RecoveryExportApiPort + ?Sized>(
         if !seen_cursors.insert(next) {
             return Err(RecoveryExportError::CursorRepeated);
         }
+        ensure_account(env, user_id, storage_id).await?;
         let page = api
             .page(RecoveryExportPageRequest {
                 storage_id,
@@ -709,8 +775,10 @@ async fn read_slot_states<S: StoragePort + ?Sized>(
 }
 
 /// Writes the index into the chosen slot: parts, root, keyfile (when the
-/// account has one), HOW-TO. Returns the slot written.
-async fn write_index<S: StoragePort + ?Sized>(
+/// account has one), HOW-TO. Returns the slot written. The account is checked
+/// immediately before every put; a mismatch stops the writes at once.
+async fn write_index<E: RecoveryExportEnv, S: StoragePort + ?Sized>(
+    env: &E,
     storage: &S,
     dek: &Dek,
     user_id: Uuid,
@@ -731,7 +799,9 @@ async fn write_index<S: StoragePort + ?Sized>(
         "Writing recovery index"
     );
 
+    let storage_id = body.storage_id;
     for part in encoded.parts {
+        ensure_account(env, user_id, storage_id).await?;
         storage
             .put(&object_key(user_id, &part.name), part.bytes)
             .await
@@ -741,6 +811,7 @@ async fn write_index<S: StoragePort + ?Sized>(
             })?;
     }
     // The root makes the slot valid; until here the other slots are untouched.
+    ensure_account(env, user_id, storage_id).await?;
     storage
         .put(&object_key(user_id, &encoded.root.name), encoded.root.bytes)
         .await
@@ -756,11 +827,13 @@ async fn write_index<S: StoragePort + ?Sized>(
         }
     };
     if let Some(keyfile) = keyfile {
+        ensure_account(env, user_id, storage_id).await?;
         storage
             .put(&object_key(user_id, KEYFILE_NAME), keyfile.to_vec())
             .await
             .map_err(after_root("the recovery keyfile"))?;
     }
+    ensure_account(env, user_id, storage_id).await?;
     storage
         .put(
             &object_key(user_id, HOW_TO_NAME),
@@ -862,6 +935,11 @@ pub(super) fn status_rows(
 /// earlier index are found too). Fails with `Busy` while an export of the
 /// storage runs. Providers that keep revisions may keep old copies; the UI
 /// must say so.
+///
+/// Account guard: checked before opening the storage and before every delete.
+/// On a mismatch the removal stops at once, keeps the state record and fails
+/// with [`RecoveryExportError::AccountChanged`] (what was already deleted
+/// belonged to the account that asked for it).
 pub async fn remove_recovery_data<E: RecoveryExportEnv>(
     env: &E,
     dek: &Dek,
@@ -874,6 +952,7 @@ pub async fn remove_recovery_data<E: RecoveryExportEnv>(
     else {
         return Err(RecoveryExportError::Busy.into());
     };
+    ensure_account(env, user_id, storage_id).await?;
     let storage = env
         .storage_opener()
         .open(dek, storage_id)
@@ -911,6 +990,7 @@ pub async fn remove_recovery_data<E: RecoveryExportEnv>(
                 continue;
             }
         }
+        ensure_account(env, user_id, storage_id).await?;
         match storage.delete(&key).await {
             Ok(()) => removed.push(name),
             Err(error) => {

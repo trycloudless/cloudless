@@ -1,5 +1,9 @@
 //! Environment of the recovery export writer.
 
+use std::future::Future;
+
+use uuid::Uuid;
+
 use crate::{
     applications::recovery_export::state::ExportFlights,
     domain::recovery_index::MAX_OBJECT_LEN,
@@ -36,6 +40,12 @@ pub trait RecoveryExportEnv: Send + Sync {
     /// return the same registry (clones share it), or two exports of one
     /// storage could run at once.
     fn export_flights(&self) -> &ExportFlights;
+
+    /// The account signed in right now, or `None` when signed out. Must be a
+    /// local read (no server call): the writer asks before every server call
+    /// group, before opening the storage and before every storage write or
+    /// delete, and stops when it is no longer the account it started for.
+    fn current_user(&self) -> impl Future<Output = Option<Uuid>> + Send;
 
     /// Largest part object the writer produces. Production keeps the format's
     /// 4 MiB; tests lower it to exercise many parts.

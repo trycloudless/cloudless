@@ -3597,6 +3597,7 @@ fn recovery_export_outcome_label(
         ExportOutcome::NotSupported => "not_supported".to_string(),
         ExportOutcome::Failed { message } => format!("failed: {message}"),
         ExportOutcome::AlreadyRunning => "already_running".to_string(),
+        ExportOutcome::AccountChanged => "account_changed".to_string(),
     }
 }
 
