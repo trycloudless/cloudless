@@ -1,0 +1,7 @@
+{
+  "format": 1,
+  "user_id": "0193a5b0-7c00-7000-8000-000000000070",
+  "algorithm": "Aes256Gcm",
+  "nonce": "4OHi4+Tl5ufo6err",
+  "wrapped_dek": "iBbu2ur3DkdcX6piAK40BlLmLMwSZ4983QSk9CAUiCPNxG5AEleYnnbO/stCYH4O"
+}

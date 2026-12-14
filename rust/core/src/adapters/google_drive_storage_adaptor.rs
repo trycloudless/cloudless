@@ -1126,4 +1126,17 @@ mod tests {
             serde_json::from_str(r#"{"id":"a"}"#).expect("parse without size");
         assert_eq!(without.reported_size(), None);
     }
+
+    /// Every recovery object key (keyfile, HOW-TO, roots, parts) splits into the
+    /// user folder and a single file name, and the file name is safe to put in
+    /// the unescaped `name = '...'` Drive query (no quote or backslash).
+    #[test]
+    fn recovery_object_keys_are_valid_drive_keys() {
+        for key in crate::domain::recovery_index::names::all_object_keys_for_tests() {
+            let (user, name) = GoogleDriveStorageAdaptor::parse_key(&key).expect("valid key");
+            assert_eq!(user, "0193a5b0-7c00-7000-8000-000000000070");
+            assert!(!name.contains('/') && !name.contains('\\') && !name.contains('\''));
+            assert!(crate::domain::recovery_index::RecoveryObjectName::parse(name).is_some());
+        }
+    }
 }

@@ -5,4 +5,5 @@ pub mod derived_keys;
 pub mod kdf_settings;
 pub mod kek;
 pub mod metadata_crypto;
+pub mod recovery_index;
 pub mod recovery_key;

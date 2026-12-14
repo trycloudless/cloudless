@@ -1,0 +1,118 @@
+{
+  "user_id": "0193a5b0-7c00-7000-8000-000000000070",
+  "storage_id": "0193a5b0-7c00-7000-8000-0000000000a1",
+  "generated_at": "2025-12-11T05:48:20Z",
+  "skipped_versions": 1,
+  "devices": [
+    {
+      "id": "0193a5b0-7c00-7000-8000-0000000000d1",
+      "display_name": "Work laptop",
+      "platform": "macos"
+    },
+    {
+      "id": "0193a5b0-7c00-7000-8000-0000000000d2",
+      "display_name": null,
+      "platform": "windows"
+    }
+  ],
+  "configs": [
+    {
+      "id": "0193a5b0-7c00-7000-8000-0000000000c1",
+      "device_id": "0193a5b0-7c00-7000-8000-0000000000d1",
+      "display_name": "Documents",
+      "encrypted_source_dir": "AQIDBAU=",
+      "source_dir_nonce": "ERERERERERERERER"
+    },
+    {
+      "id": "0193a5b0-7c00-7000-8000-0000000000c2",
+      "device_id": "0193a5b0-7c00-7000-8000-0000000000d2",
+      "display_name": "Photos",
+      "encrypted_source_dir": "BgcI",
+      "source_dir_nonce": "IiIiIiIiIiIiIiIi"
+    }
+  ],
+  "chunks": [
+    {
+      "hash": "ct8pO1q1DbEAk3epSCzWP5cyTFzPNQNhCz9zzWK4gSo=",
+      "size": 122,
+      "storage_meta": {
+        "ObjectStore": {
+          "key": "0193a5b0-7c00-7000-8000-000000000070/72df293b5ab50db1009377a9482cd63f97324c5ccf3503610b3f73cd62b8812a",
+          "hash": "72df293b5ab50db1009377a9482cd63f97324c5ccf3503610b3f73cd62b8812a",
+          "encryption": {
+            "nonce": [
+              160,
+              161,
+              162,
+              163,
+              164,
+              165,
+              166,
+              167,
+              168,
+              169,
+              170,
+              171
+            ],
+            "algorithm": "Aes256Gcm"
+          }
+        }
+      }
+    },
+    {
+      "hash": "DQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0=",
+      "size": 4096,
+      "storage_meta": {
+        "ObjectStore": {
+          "key": "0193a5b0-7c00-7000-8000-000000000070/0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
+          "hash": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d"
+        }
+      }
+    }
+  ],
+  "versions": [
+    {
+      "id": "0193a5b0-7c00-7000-8000-0000000000e1",
+      "config_id": "0193a5b0-7c00-7000-8000-0000000000c1",
+      "device_id": "0193a5b0-7c00-7000-8000-0000000000d1",
+      "encrypted_name": "qqqqqqqqqqqqqqqqqqqqqqqqqqo=",
+      "name_nonce": "MzMzMzMzMzMzMzMz",
+      "version": 1,
+      "size": 4218,
+      "modified_at": "2025-12-06T05:46:40Z",
+      "state": "active",
+      "chunk_refs": [
+        0,
+        1
+      ]
+    },
+    {
+      "id": "0193a5b0-7c00-7000-8000-0000000000e2",
+      "config_id": "0193a5b0-7c00-7000-8000-0000000000c1",
+      "device_id": "0193a5b0-7c00-7000-8000-0000000000d1",
+      "encrypted_name": "qqqqqqqqqqqqqqqqqqqqqqqqqqo=",
+      "name_nonce": "NDQ0NDQ0NDQ0NDQ0",
+      "version": 2,
+      "size": 4096,
+      "modified_at": "2025-12-07T09:33:20Z",
+      "state": "active",
+      "chunk_refs": [
+        1
+      ]
+    },
+    {
+      "id": "0193a5b0-7c00-7000-8000-0000000000e3",
+      "config_id": "0193a5b0-7c00-7000-8000-0000000000c2",
+      "device_id": "0193a5b0-7c00-7000-8000-0000000000d2",
+      "encrypted_name": "u7u7u7u7u7u7",
+      "name_nonce": "NTU1NTU1NTU1NTU1",
+      "version": 1,
+      "size": 122,
+      "modified_at": "2025-12-08T13:20:00Z",
+      "state": "bin",
+      "chunk_refs": [
+        0
+      ]
+    }
+  ]
+}
