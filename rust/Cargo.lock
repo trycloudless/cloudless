@@ -1675,23 +1675,6 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cli"
 version = "0.1.0"
-dependencies = [
- "api_types",
- "async-trait",
- "chrono",
- "clap",
- "cloudless_core",
- "hex",
- "rpassword",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.18",
- "tokio",
- "tokio-util",
- "uuid",
- "zeroize",
-]
 
 [[package]]
 name = "cloudless_core"
@@ -6792,6 +6775,27 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "recovery_cli"
+version = "0.1.0"
+dependencies = [
+ "api_types",
+ "async-trait",
+ "chrono",
+ "clap",
+ "cloudless_core",
+ "hex",
+ "rpassword",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

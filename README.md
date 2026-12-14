@@ -36,6 +36,7 @@ Crate layout:
   website/            SSR Leptos marketing + account site
   shared_ui/          Shared presentational components
   cli/                CLI utility
+  recovery_cli/       cloudless-recover: offline restore with the recovery key
 ```
 
 See [`docs/`](docs/) for detailed architecture documentation:

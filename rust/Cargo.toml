@@ -5,6 +5,7 @@ members = [
     "tauri",
     "tauri-plugin-folder-picker",
     "cli",
+    "recovery_cli",
     "api_server",
     "api_types",
     "playground",
