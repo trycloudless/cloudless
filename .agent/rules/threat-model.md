@@ -18,7 +18,7 @@ This document defines trust boundaries, threats, and mitigations for the CloudLe
 | **Device (client)** | Untrusted but authenticated | Runs encryption/decryption, holds DEK in memory |
 | **API Server (control plane)** | Trusted, must be hardened | Stateless, never sees plaintext data |
 | **PostgreSQL** | Trusted, single source of truth | Stores all metadata, encrypted DEKs, audit trail |
-| **Object Storage (S3/Google Drive)** | Untrusted, eventually consistent | Stores only encrypted chunks, no metadata authority |
+| **Object Storage (S3/Google Drive/OneDrive/SFTP)** | Untrusted, eventually consistent | Stores encrypted chunks and, for server-free recovery, an encrypted recovery index and the recovery-key-wrapped DEK. No metadata authority: the index is a derived, write-only copy for the offline recovery tool |
 | **Network** | Untrusted | All communication over TLS, JWT-authenticated |
 
 ---
@@ -50,6 +50,12 @@ This document defines trust boundaries, threats, and mitigations for the CloudLe
   is authenticated together with the chunk id as AES-GCM associated data, so an object
   cannot be moved to another chunk id or have a header field changed without decryption
   failing. Chunks written before format v2 stay encrypted with the DEK and are read as before
+- The recovery index in storage (see `docs/recovery-format.md`) is encrypted with
+  `HKDF-SHA256(DEK, "cloudless-recovery-index-v1")`. Each object has a 24-byte header
+  (magic `CLRX`, format, algorithm, kind, compression, key version, nonce); the header and
+  the object name are the AES-GCM associated data, so an object cannot be moved to another
+  storage, slot or part position. The keyfile next to it holds only the recovery-key wrap
+  of the DEK, never the password wrap
 - All sensitive keys wrapped in `Zeroizing<T>` (zeroed on drop)
 
 ---
@@ -161,6 +167,40 @@ This document defines trust boundaries, threats, and mitigations for the CloudLe
 - A refusal is HTTP 409 `limit_reached`; nothing is written
 - Limits the server cannot see (scheduled backups, schedule interval) are app-side conveniences, not security boundaries: they cost the user nothing to bypass but grant no access to anyone else's data
 
+### 13. Server-free recovery data in storage
+**Context**: So that files can be restored without a CloudLess server, the app writes an
+encrypted recovery index and a keyfile (the DEK wrapped by the recovery key) into the
+user's storage (see `docs/recovery-format.md`). The server still never sees plaintext,
+paths, the DEK or the recovery key, the password wrap stays out of storage, and no new
+OAuth scope is needed.
+**What changes**:
+1. **Size and timing leak.** The storage provider can see the index size and write times,
+   which reveal roughly how many file versions exist and when backups run. Optional
+   mitigation: pad the index to size buckets.
+2. **Storage access plus the recovery key is enough to decrypt**, with no CloudLess
+   account. Before, the wrapped DEK was only on our server. Brute force on the keyfile is
+   infeasible (256-bit random secret), so the risk is where users keep the recovery key.
+   The recovery kit text and the UI must tell users not to keep it in the same storage
+   account.
+3. **Rotating the recovery key does not revoke old copies.** Google Drive and OneDrive keep
+   file revisions, and the DEK itself does not rotate (rotation is not implemented). A
+   leaked recovery key stays dangerous for that backup. This was already true with server
+   access; it now also holds with storage access.
+4. **Rollback and deletion.** A storage attacker can delete the index or replace it with an
+   older valid copy (availability, freshness). They cannot forge or change it: AES-GCM with
+   a DEK-derived key, with the header and object name as associated data, and the root
+   pins the SHA-256 of every part. The recovery tool prints the snapshot's `generated_at`
+   so a rollback is visible.
+5. **The recovery tool is security-critical last-resort software**: signed binaries,
+   published checksums, no network code, a hidden key prompt (never an argument or
+   environment variable), and path-traversal checks on decrypted file names.
+
+**Mitigation**:
+- The index is never read as a source of truth by the app or server; the writer reads
+  slot roots only to choose which slot to overwrite
+- Readers refuse unknown header values and any object that fails authentication; three
+  slots keep older good copies after a torn write
+
 ---
 
 ## SECURITY INVARIANTS (MUST BE PRESERVED)
@@ -174,6 +214,7 @@ This document defines trust boundaries, threats, and mitigations for the CloudLe
 7. Idempotency enforced at database level for all mutating operations
 8. System fails loudly on integrity issues: never silently corrupts or drops data
 9. The client only caches a DEK shown to belong to the signed-in account
+10. Storage never holds a password-wrapped DEK; the only wrapped DEK in storage is the recovery-key wrap
 
 ---
 
