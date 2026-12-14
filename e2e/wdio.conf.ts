@@ -1,9 +1,11 @@
 /// <reference path="./node_modules/webdriverio/build/@types/async.d.ts" />
 import type { Options } from "@wdio/types";
 import { spawn, ChildProcess } from "child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "fs";
+import { closeSync, mkdirSync, mkdtempSync, openSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import path from "path";
+import { FrameRecorder, recordingEnabled, safeName } from "./helpers/recorder";
+import { selectSpecs } from "./helpers/spec-select";
 
 // E2E_WEBDRIVER_PORT lets a second checkout run the suite without clashing
 // with one already using the default port.
@@ -45,8 +47,15 @@ function machineIdFor(specs: string[]): string | undefined {
 async function startApp(extraEnv: Record<string, string> = {}): Promise<void> {
   testDataDir = mkdtempSync(path.join(tmpdir(), "cloudless-e2e-"));
 
+  // The app's stdout goes to a log file, not to a pipe. Nothing read the pipe,
+  // so once about 64 KB of log lines filled it the app blocked inside write()
+  // while holding the stdout lock, and every thread that logged (including the
+  // IPC command handlers) waited on that lock: the UI froze mid-backup.
+  const logDir = path.resolve(__dirname, "_logs");
+  mkdirSync(logDir, { recursive: true });
+  const stdoutFd = openSync(path.join(logDir, "app-stdout.log"), "a");
   appProcess = spawn(appPath, [], {
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["ignore", stdoutFd, "pipe"],
     env: {
       ...process.env,
       TAURI_WEBDRIVER_PORT: String(WEBDRIVER_PORT),
@@ -55,6 +64,9 @@ async function startApp(extraEnv: Record<string, string> = {}): Promise<void> {
       ...extraEnv,
     },
   });
+
+  // The child has its own copy of the descriptor; the launcher's is not needed.
+  closeSync(stdoutFd);
 
   appProcess.on("error", (err) => {
     console.error("Failed to start Tauri app:", err.message);
@@ -113,6 +125,44 @@ function stopApp(): void {
   }
 }
 
+/** Spec groups of the default suite. A nested array shares one app session. */
+const DEFAULT_SPECS: (string | string[])[] = [
+  // Auth form tests (each gets its own fresh app)
+  "./specs/login.e2e.ts",
+  "./specs/signup.e2e.ts",
+  // S3 wizard + all post-setup tests share one app session
+  [
+    "./specs/signup-wizard.e2e.ts",
+    "./specs/dashboard.e2e.ts",
+    "./specs/backup.e2e.ts",
+    "./specs/files.e2e.ts",
+    "./specs/restore.e2e.ts",
+    "./specs/settings.e2e.ts",
+    "./specs/backup-config-management.e2e.ts",
+    "./specs/a11y-modals.e2e.ts",
+    "./specs/navigation.e2e.ts",
+  ],
+  // Local filesystem wizard — gets its own fresh app (no S3 credentials needed)
+  "./specs/local-storage-wizard.e2e.ts",
+  // Two accounts taking turns on one computer: its own fresh app
+  "./specs/account-switch.e2e.ts",
+  // Replacing a computer: two apps with their own data dirs and machine ids,
+  // in this order (A hands its account to B through a file)
+  "./specs/replace-computer-a.e2e.ts",
+  "./specs/replace-computer-b.e2e.ts",
+];
+
+/**
+ * Specs that run only when asked for with E2E_SPEC (each in its own app
+ * session). backup-progress-views records a known UI inconsistency (see its
+ * header and docs/engineering/functional-tests-list.md), so it stays out of
+ * the default run until that is fixed.
+ */
+const OPT_IN_SPECS: string[] = ["./specs/backup-progress-views.e2e.ts"];
+
+/** The recorder of the test that is running (E2E_RECORD=1 only). */
+let recorder: FrameRecorder | undefined;
+
 export const config: Options.Testrunner = {
   runner: "local",
   // @ts-expect-error autoCompileOpts is not in the type def but is required by wdio
@@ -121,31 +171,7 @@ export const config: Options.Testrunner = {
       project: "./tsconfig.json",
     },
   },
-  specs: [
-    // Auth form tests (each gets its own fresh app)
-    "./specs/login.e2e.ts",
-    "./specs/signup.e2e.ts",
-    // S3 wizard + all post-setup tests share one app session
-    [
-      "./specs/signup-wizard.e2e.ts",
-      "./specs/dashboard.e2e.ts",
-      "./specs/backup.e2e.ts",
-      "./specs/files.e2e.ts",
-      "./specs/restore.e2e.ts",
-      "./specs/settings.e2e.ts",
-      "./specs/backup-config-management.e2e.ts",
-      "./specs/a11y-modals.e2e.ts",
-      "./specs/navigation.e2e.ts",
-    ],
-    // Local filesystem wizard — gets its own fresh app (no S3 credentials needed)
-    "./specs/local-storage-wizard.e2e.ts",
-    // Two accounts taking turns on one computer: its own fresh app
-    "./specs/account-switch.e2e.ts",
-    // Replacing a computer: two apps with their own data dirs and machine ids,
-    // in this order (A hands its account to B through a file)
-    "./specs/replace-computer-a.e2e.ts",
-    "./specs/replace-computer-b.e2e.ts",
-  ],
+  specs: selectSpecs(DEFAULT_SPECS, OPT_IN_SPECS, process.env.E2E_SPEC),
   maxInstances: 1,
   capabilities: [
     {
@@ -171,11 +197,35 @@ export const config: Options.Testrunner = {
     ui: "bdd",
     timeout: 120000,
   },
+  // E2E_RECORD=1: record each test as frames and an MP4 (helpers/recorder.ts).
+  // With recording off this hook returns at once.
+  beforeTest: function (test: { title: string; fullTitle: string; parent?: string }) {
+    if (!recordingEnabled()) return;
+    const title = test.fullTitle || `${test.parent ?? ""} ${test.title}`;
+    recorder = new FrameRecorder(browser, `${safeName(title)}-${E2E_RUN_ID}`);
+    recorder.start();
+  },
   afterTest: async function (
     test: { title: string; fullTitle: string },
     _context: unknown,
     { error }: { error?: Error; passed: boolean },
   ) {
+    if (recorder) {
+      const r = recorder;
+      recorder = undefined;
+      try {
+        const out = await r.stop();
+        if (out) {
+          console.log(
+            `[recorder] ${out.mp4}: ${out.stats.frames} frames, ${out.stats.fps.toFixed(2)} fps, ` +
+              `PNG ${out.stats.minPngBytes}-${out.stats.maxPngBytes} bytes, ${out.stats.failedShots} failed shots`,
+          );
+        }
+      } catch (e) {
+        // A missing ffmpeg must not hide the test result; say so loudly.
+        console.error(`[recorder] could not make the video: ${(e as Error).message}`);
+      }
+    }
     const screenshotDir = path.resolve(__dirname, "screenshots");
     mkdirSync(screenshotDir, { recursive: true });
     const status = error ? "fail" : "pass";
