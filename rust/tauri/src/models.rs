@@ -77,6 +77,10 @@ pub struct AppState {
     /// The one browser OAuth flow (Google Drive / OneDrive) waiting for its
     /// redirect, so the UI can reopen its URL or cancel it (UX-SETUP-05).
     pub oauth: crate::oauth_flow::OAuthFlows,
+    /// Recovery exports running right now, so one storage is never exported
+    /// twice at once (see [`crate::recovery_export`]).
+    pub recovery_export_flights:
+        cloudless_core::applications::recovery_export::state::ExportFlights,
 }
 
 /// A generated recovery secret waiting for the user to confirm they saved it.

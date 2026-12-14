@@ -130,6 +130,23 @@ device's 'running' backup jobs, including one the other account's app is running
 
 ---
 
+## Recovery Index Can Lag and Keeps Old Names (REC-3)
+
+**File:** `rust/core/src/applications/recovery_export/application.rs`
+**Severity:** Low
+
+The recovery index in storage is written by the desktop app after a backup, GC, a new
+recovery key or unlock. It is a snapshot: a backup that finishes while an export runs is
+picked up by the next export (one rerun is queued), so the index can lag a backup by one
+export. An export that fails leaves the previous index in place (status OutOfDate).
+
+The writer keeps three slots and overwrites the oldest. Encrypted names of files deleted
+since (by GC or retention) stay in the two older slots until those are overwritten by later
+exports. They are encrypted with the account key, as in the database, but they are not
+removed at once. "Remove recovery data" deletes every slot for a storage.
+
+---
+
 ## Capability Limits: Gaps (BOUND-1)
 
 **Files:** `rust/api_server/src/core/remote_file_version/application.rs`,

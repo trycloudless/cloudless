@@ -7,6 +7,7 @@ use crate::{
             http_chunk_api::HttpChunkApi, http_dashboard_api::HttpDashboardApi,
             http_encrypted_dek_api::HttpEncryptedDekApi, http_gc_api::HttpGcApi,
             http_local_device_api::HttpLocalDeviceApi, http_policy_api::HttpPolicyApi,
+            http_recovery_export_api::HttpRecoveryExportApi,
             http_remote_file_version_api::HttpRemoteFileVersionApi,
             http_remote_storage_api::HttpRemoteStorageApi, http_restore_job_api::HttpRestoreJobApi,
             http_security_event_api::HttpSecurityEventApi, http_user_api::HttpUserApi,
@@ -44,6 +45,7 @@ pub struct AppEnv {
     capabilities_api: HttpCapabilitiesApi,
     policy_api: HttpPolicyApi,
     gc_api: HttpGcApi,
+    recovery_export_api: HttpRecoveryExportApi,
     file_writer: LocalFsRestoreFileWriter,
     /// The shared HTTP client every adapter above was built from; kept so sign-out
     /// can clear the tokens they all share.
@@ -75,6 +77,7 @@ impl AppEnv {
         let capabilities_api = HttpCapabilitiesApi::new(http_api.clone());
         let policy_api = HttpPolicyApi::new(http_api.clone());
         let gc_api = HttpGcApi::new(http_api.clone());
+        let recovery_export_api = HttpRecoveryExportApi::new(http_api.clone());
         AppEnv {
             user_api,
             backup_config_api,
@@ -91,6 +94,7 @@ impl AppEnv {
             capabilities_api,
             policy_api,
             gc_api,
+            recovery_export_api,
             file_writer: LocalFsRestoreFileWriter,
             http_api,
         }
@@ -127,6 +131,16 @@ impl AppEnv {
     /// Client for `GET api/account/capabilities`.
     pub fn capabilities_api(&self) -> &HttpCapabilitiesApi {
         &self.capabilities_api
+    }
+
+    /// Client for the recovery export routes (`api/recovery_export/*`).
+    pub fn recovery_export_api(&self) -> &HttpRecoveryExportApi {
+        &self.recovery_export_api
+    }
+
+    /// Client for the account's storages (used to open them for the recovery export).
+    pub fn remote_storage_client(&self) -> &HttpRemoteStorageApi {
+        &self.remote_storage_api
     }
 
     pub fn encrypted_dek_api(&self) -> &HttpEncryptedDekApi {

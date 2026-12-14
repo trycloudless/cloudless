@@ -11,6 +11,7 @@ pub mod encrypted_dek_api_port;
 pub mod gc_api_port;
 pub mod local_device_api_port;
 pub mod policy_api_port;
+pub mod recovery_export_api_port;
 pub mod remote_file_version_api_port;
 pub mod remote_storage_api_port;
 pub mod restore_job_api_port;
