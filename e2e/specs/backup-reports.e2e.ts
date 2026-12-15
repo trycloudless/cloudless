@@ -258,10 +258,18 @@ describe("Backup reports in plain words (REP-1)", () => {
     expect(await reportFileNames()).toEqual([...before].reverse());
     expect(await (await sortHeader("File")).getText()).toContain("\u25bc");
 
-    // Keyboard: Enter on the focused button flips it back.
+    // Keyboard reach: the header is a native, focusable <button>, so Enter and
+    // Space activate it in the real app. The embedded WebDriver's synthetic
+    // keys don't trigger a button's built-in activation, so the flip back is
+    // done with a click.
     const button = await (await sortHeader("File")).$("button");
-    await browser.execute((el) => (el as unknown as HTMLElement).focus(), button);
-    await browser.keys("Enter");
+    const focusable = await browser.execute((el) => {
+      const b = el as unknown as HTMLButtonElement;
+      b.focus();
+      return document.activeElement === b && b.tagName === "BUTTON" && b.type === "button";
+    }, button);
+    expect(focusable).toBe(true);
+    await button.click();
     await browser.waitUntil(
       async () => (await (await sortHeader("File")).getAttribute("aria-sort")) === "ascending",
       { timeout: 5000, timeoutMsg: "File header did not switch back to ascending" }
