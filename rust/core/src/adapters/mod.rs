@@ -1,11 +1,14 @@
 pub mod account_local_index;
 pub mod aes_gcm_encryptor;
 pub mod api;
+#[cfg(test)]
+pub(crate) mod fake_google_drive;
 pub mod fixed_size_chunker;
 pub mod google_drive_storage_adaptor;
 pub mod json_file_recovery_export_state;
 pub mod local_fs_restore_file_writer;
 pub mod local_fs_storage_adaptor;
+pub(crate) mod oauth_access_token;
 pub mod onedrive_storage_adaptor;
 pub mod s3_storage_adaptor;
 pub mod sftp_storage_adaptor;

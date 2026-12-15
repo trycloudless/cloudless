@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use api_types::{
@@ -10,6 +11,7 @@ use api_types::{
     },
 };
 use chrono::Utc;
+use futures::future::BoxFuture;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -269,6 +271,41 @@ async fn run_backup<E: BackupEnv + Send + Sync + 'static>(
     Ok(())
 }
 
+/// Storage adapter shared by the files of a job.
+type SharedStorage = Arc<dyn StoragePort>;
+
+/// Builds the storage adapter of a job (see [`build_storage_adapter`]); tests pass
+/// a builder pointed at a fake provider or one that fails.
+type StorageBuilder<'a> = dyn Fn() -> BoxFuture<'a, AppResult<SharedStorage>> + Send + Sync + 'a;
+
+/// Builds the storage adapter for the decrypted storage config. For OAuth storages
+/// (Google Drive, OneDrive) this exchanges the refresh token for an access token,
+/// and a revoked refresh token comes back as `AppError::AuthTokenExpired`.
+async fn build_storage_adapter(
+    storage_config: &RemoteStorageConfig,
+    storage_id: Uuid,
+) -> AppResult<SharedStorage> {
+    Ok(match storage_config {
+        RemoteStorageConfig::Aws(s3_creds) => {
+            Arc::new(S3StorageAdaptor::new(s3_creds.clone()).await?)
+        }
+        RemoteStorageConfig::GoogleDrive(gdrive_creds) => {
+            Arc::new(GoogleDriveStorageAdaptor::new(gdrive_creds.clone(), storage_id).await?)
+        }
+        RemoteStorageConfig::OneDrive(onedrive_creds) => {
+            Arc::new(OneDriveStorageAdaptor::new(onedrive_creds.clone(), storage_id).await?)
+        }
+        RemoteStorageConfig::LocalFilesystem(cfg) => Arc::new(
+            crate::adapters::local_fs_storage_adaptor::LocalFsStorageAdaptor::new(&cfg.root_path)?,
+        ),
+        RemoteStorageConfig::Sftp(sftp_creds) => {
+            Arc::new(SftpStorageAdaptor::new(sftp_creds.clone())?)
+        }
+    })
+}
+
+/// Runs the file loop of a created job against the storage described by
+/// `storage_config` (see [`run_backup_job_with_storage`]).
 #[allow(clippy::too_many_arguments)]
 async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
     tx: &mpsc::Sender<BackupResult>,
@@ -285,6 +322,94 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
     cleanup_type: api_types::backup_config::CleanupType,
     cancel: &CancellationToken,
 ) -> AppResult<()> {
+    let build_storage = || -> BoxFuture<'_, AppResult<SharedStorage>> {
+        Box::pin(build_storage_adapter(&storage_config, storage_id))
+    };
+    run_backup_job_with_storage(
+        tx,
+        env,
+        dek,
+        derived_keys,
+        device_id,
+        config_id,
+        job_id,
+        storage_id,
+        user_id,
+        candidates,
+        &build_storage,
+        &START_BUILD_BACKOFF,
+        cleanup_type,
+        cancel,
+    )
+    .await
+}
+
+/// Waits between the attempts to build the storage adapter at job start:
+/// 3 attempts, about 7 s in total. Enough to ride out a brief provider or
+/// network hiccup (e.g. a token endpoint 500); a real outage still fails the
+/// job promptly with the provider's error.
+const START_BUILD_BACKOFF: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];
+
+/// Builds the job's storage adapter, retrying after each wait in `backoff`.
+///
+/// Returns `Ok(None)` when `cancel` fires during a wait (the caller ends the job
+/// as cancelled). A revoked refresh token (`AuthTokenExpired`) or an invalid
+/// config (`Validation`) is returned at once: retrying cannot fix either, and
+/// `AuthTokenExpired` must reach `start_backup` to mark the storage for reauth.
+async fn build_storage_at_job_start(
+    build_storage: &StorageBuilder<'_>,
+    cancel: &CancellationToken,
+    backoff: &[Duration],
+) -> AppResult<Option<SharedStorage>> {
+    let mut waits = backoff.iter();
+    let mut attempt: u32 = 1;
+    loop {
+        let error = match build_storage().await {
+            Ok(storage) => return Ok(Some(storage)),
+            Err(e @ (AppError::AuthTokenExpired { .. } | AppError::Validation { .. })) => {
+                return Err(e);
+            }
+            Err(e) => e,
+        };
+        let Some(wait) = waits.next() else {
+            error!(attempt, error = %error, "Storage adaptor creation failed at job start");
+            return Err(error);
+        };
+        warn!(
+            attempt,
+            retry_in_ms = duration_millis(*wait),
+            error = %error,
+            "Storage adaptor creation failed at job start, retrying"
+        );
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(None),
+            _ = tokio::time::sleep(*wait) => {}
+        }
+        attempt += 1;
+    }
+}
+
+/// The file loop of a created job: one job file per candidate, all files
+/// uploaded through one storage adapter from `build_storage` (rebuilt only
+/// after a failed file).
+#[allow(clippy::too_many_arguments)]
+async fn run_backup_job_with_storage<E: BackupEnv + Send + Sync + 'static>(
+    tx: &mpsc::Sender<BackupResult>,
+    env: &E,
+    dek: &Dek,
+    derived_keys: &DerivedKeys,
+    device_id: Uuid,
+    config_id: Uuid,
+    job_id: Uuid,
+    storage_id: Uuid,
+    user_id: Uuid,
+    candidates: Vec<crate::model::backup_candidate::ClientBackupCandidate>,
+    build_storage: &StorageBuilder<'_>,
+    start_backoff: &[Duration],
+    cleanup_type: api_types::backup_config::CleanupType,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
     // Backup each candidate file, skipping already completed ones
     let mut completed_files: usize = 0;
     let mut failed_files: usize = 0;
@@ -294,6 +419,20 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
     // Shared by every file of this job: the server's version list is read at most
     // once, and only if some file's local version turns out to be behind the server.
     let server_versions = ServerVersionCache::new();
+
+    // One storage adapter for the whole job: one HTTP connection pool, one OAuth
+    // access token (refreshed only when it is about to expire) and one folder
+    // cache, instead of a new client, token refresh and folder lookups per file.
+    // No job file exists yet, so a failed build leaves nothing in 'uploading'.
+    let start_build_started = Instant::now();
+    let Some(storage) = build_storage_at_job_start(build_storage, cancel, start_backoff).await?
+    else {
+        finish_cancelled_backup(tx, env, job_id, 0).await;
+        return Ok(());
+    };
+    let mut shared_storage: Option<SharedStorage> = Some(storage);
+    // Reported as the first file's `adapter_ms`; later files report ~0.
+    let mut start_build_elapsed = Some(start_build_started.elapsed());
 
     for candidate in &candidates {
         // Between files: stop before creating the next job file.
@@ -324,36 +463,23 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
         let job_file_id = job_file_response.id;
         let job_file_elapsed = job_file_started.elapsed();
 
-        // Build the storage adaptor. If this fails (e.g. OAuth token refresh 500),
-        // mark the job file as failed before propagating so it doesn't stay in 'uploading'.
-        // Timed: for OAuth storages this includes the access token refresh.
+        // The job's shared adapter, or (only after a failed file, see below) a
+        // fresh one. If a fresh build fails (e.g. OAuth token refresh 500, or the
+        // refresh token was revoked), mark the job file as failed before
+        // propagating so it doesn't stay in 'uploading'.
+        // Timed: the first file also carries the job-start build (token refresh).
         let adapter_started = Instant::now();
-        let storage_result: AppResult<Box<dyn StoragePort>> = match &storage_config {
-            RemoteStorageConfig::Aws(s3_creds) => S3StorageAdaptor::new(s3_creds.clone())
-                .await
-                .map(|a| Box::new(a) as Box<dyn StoragePort>),
-            RemoteStorageConfig::GoogleDrive(gdrive_creds) => {
-                GoogleDriveStorageAdaptor::new(gdrive_creds.clone(), storage_id)
-                    .await
-                    .map(|a| Box::new(a) as Box<dyn StoragePort>)
-            }
-            RemoteStorageConfig::OneDrive(onedrive_creds) => {
-                OneDriveStorageAdaptor::new(onedrive_creds.clone(), storage_id)
-                    .await
-                    .map(|a| Box::new(a) as Box<dyn StoragePort>)
-            }
-            RemoteStorageConfig::LocalFilesystem(cfg) => {
-                crate::adapters::local_fs_storage_adaptor::LocalFsStorageAdaptor::new(
-                    &cfg.root_path,
-                )
-                .map(|a| Box::new(a) as Box<dyn StoragePort>)
-            }
-            RemoteStorageConfig::Sftp(sftp_creds) => SftpStorageAdaptor::new(sftp_creds.clone())
-                .map(|a| Box::new(a) as Box<dyn StoragePort>),
+        let storage_result = match &shared_storage {
+            Some(storage) => Ok(storage.clone()),
+            None => build_storage().await,
         };
-        let adapter_elapsed = adapter_started.elapsed();
+        let adapter_elapsed =
+            start_build_elapsed.take().unwrap_or_default() + adapter_started.elapsed();
         let storage = match storage_result {
-            Ok(s) => s,
+            Ok(s) => {
+                shared_storage = Some(s.clone());
+                s
+            }
             Err(e) => {
                 error!(
                     job_file_id = %job_file_id,
@@ -550,6 +676,11 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
 
         if file_failed {
             failed_files += 1;
+            // The next file gets a freshly built adapter, as every file did
+            // before adapters were shared: a revoked refresh token then still
+            // surfaces as `AuthTokenExpired` (job fails, storage marked for
+            // reauth), and a broken connection or token is not reused.
+            shared_storage = None;
             continue;
         }
 
@@ -1945,5 +2076,466 @@ mod tests {
             .expect("entry");
         assert!(entry.last_backed_up_version.is_none());
         assert!(entry.synced_at.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // One storage adapter per job, measured against a fake Google Drive.
+    // -----------------------------------------------------------------------
+
+    use crate::adapters::fake_google_drive::FakeGoogleDrive;
+    use crate::adapters::oauth_access_token::{Clock, system_clock};
+    use api_types::remote_storage::GoogleDriveCredentials;
+
+    /// `n` small source files with distinct content (no dedup between them),
+    /// each with the local index row a scan would have created.
+    struct JobFixture {
+        env: TestEnv,
+        candidates: Vec<crate::model::backup_candidate::ClientBackupCandidate>,
+        paths: Vec<String>,
+        config_id: Uuid,
+        _source_dir: tempfile::TempDir,
+    }
+
+    async fn job_fixture(n: usize) -> JobFixture {
+        let source_dir = tempfile::tempdir().unwrap();
+        let config_id = Uuid::now_v7();
+        let local_index = SqliteLocalIndex::open_in_memory().await.unwrap();
+        let mut candidates = Vec::new();
+        let mut paths = Vec::new();
+        for i in 0..n {
+            let path = source_dir.path().join(format!("file-{i}.txt"));
+            let data = format!("distinct content of file number {i}");
+            std::fs::write(&path, &data).unwrap();
+            let path_str = path.to_str().unwrap().to_string();
+            local_index
+                .upsert_file(&LocalIndexEntry {
+                    backup_config_id: config_id,
+                    path: path_str.clone(),
+                    size: data.len() as i64,
+                    mtime: Utc::now(),
+                    content_hash: None,
+                    encrypted_name: vec![1],
+                    encrypted_name_nonce: vec![2],
+                    blind_index: vec![3],
+                    remote_file_id: None,
+                    last_backed_up_version: None,
+                    synced_at: None,
+                })
+                .await
+                .unwrap();
+            candidates.push(crate::model::backup_candidate::ClientBackupCandidate {
+                path: path_str.clone(),
+                size: data.len() as i64,
+                mtime: Utc::now(),
+                base_version: None,
+                encrypted_name: vec![1],
+                encrypted_name_nonce: vec![2],
+                blind_index: vec![3],
+                remote_file_id: None,
+            });
+            paths.push(path_str);
+        }
+        JobFixture {
+            env: TestEnv {
+                file_version_api: MockFileVersionApi::new(),
+                chunk_api: MockChunkApi::default(),
+                backup_job_api: MockBackupJobApi::new(),
+                local_index,
+            },
+            candidates,
+            paths,
+            config_id,
+            _source_dir: source_dir,
+        }
+    }
+
+    /// Fake Google Drive credentials (no real secret: the fake accepts anything).
+    fn fake_drive_creds() -> GoogleDriveCredentials {
+        GoogleDriveCredentials {
+            client_id: "fake-client".to_string(),
+            client_secret: None,
+            refresh_token: "fake-refresh".to_string(),
+            root_folder_id: "root".to_string(),
+            google_user_id: None,
+            google_user_email: None,
+        }
+    }
+
+    /// Runs the real job loop over `fixture`'s files, uploading to `fake` through
+    /// real `GoogleDriveStorageAdaptor`s. Returns the job result and all events.
+    async fn run_drive_job(
+        fixture: &JobFixture,
+        fake: &FakeGoogleDrive,
+        cancel: &CancellationToken,
+    ) -> (AppResult<()>, Vec<BackupResult>) {
+        run_drive_job_with_clock(fixture, fake, cancel, system_clock()).await
+    }
+
+    /// [`run_drive_job`] with the clock the adaptor uses for token expiry.
+    async fn run_drive_job_with_clock(
+        fixture: &JobFixture,
+        fake: &FakeGoogleDrive,
+        cancel: &CancellationToken,
+        clock: Clock,
+    ) -> (AppResult<()>, Vec<BackupResult>) {
+        let endpoints = fake.endpoints();
+        let storage_id = Uuid::now_v7();
+        let build = || -> BoxFuture<'_, AppResult<SharedStorage>> {
+            let endpoints = endpoints.clone();
+            let clock = clock.clone();
+            Box::pin(async move {
+                let adaptor = GoogleDriveStorageAdaptor::new_with_clock(
+                    fake_drive_creds(),
+                    storage_id,
+                    endpoints,
+                    clock,
+                )
+                .await?;
+                Ok(Arc::new(adaptor) as SharedStorage)
+            })
+        };
+        let dek = Dek::generate().unwrap();
+        let derived_keys = DerivedKeys::derive(&dek).unwrap();
+        let (tx, mut rx) = mpsc::channel(32);
+        let drain = tokio::spawn(async move {
+            let mut events = Vec::new();
+            while let Some(event) = rx.recv().await {
+                events.push(event);
+            }
+            events
+        });
+        let result = run_backup_job_with_storage(
+            &tx,
+            &fixture.env,
+            &dek,
+            &derived_keys,
+            Uuid::now_v7(),
+            fixture.config_id,
+            Uuid::now_v7(),
+            storage_id,
+            Uuid::now_v7(),
+            fixture.candidates.clone(),
+            &build,
+            &[Duration::from_millis(10), Duration::from_millis(10)],
+            api_types::backup_config::CleanupType::NoCleanup,
+            cancel,
+        )
+        .await;
+        drop(tx);
+        (result, drain.await.unwrap())
+    }
+
+    /// Prints what the fake provider saw (read with `--nocapture`).
+    fn print_counts(label: &str, files: usize, fake: &FakeGoogleDrive) {
+        fake.with_state(|s| {
+            eprintln!(
+                "{label}: files={files} connections={} token_requests={} folder_searches={} folder_creates={} file_searches={} uploads={} unauthorized={}",
+                s.connections,
+                s.token_requests,
+                s.folder_searches,
+                s.folder_creates,
+                s.file_searches,
+                s.uploads,
+                s.unauthorized
+            );
+        });
+    }
+
+    /// Job files the fake job API was told about, by status.
+    fn job_file_statuses(env: &TestEnv) -> Vec<String> {
+        env.backup_job_api
+            .completed_job_files
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|f| f.status.clone())
+            .collect()
+    }
+
+    /// PERF-1 measurement and regression test. Backs up 20 small files to the fake
+    /// Drive through the real job loop. Before adapters were shared per job the
+    /// provider saw, for 20 files: 20 connections, 20 token requests, 40 folder
+    /// searches (2 per file). Now: one connection, one token request and one
+    /// lookup per folder for the whole job. The per-file requests that remain
+    /// are the real work: an `exists` search and an upload (search + create).
+    #[tokio::test]
+    async fn drive_job_builds_one_adapter_and_refreshes_the_token_once() {
+        const FILES: usize = 20;
+        let fake = FakeGoogleDrive::start().await;
+        let fixture = job_fixture(FILES).await;
+        let (result, events) = run_drive_job(&fixture, &fake, &CancellationToken::new()).await;
+        assert!(result.is_ok(), "job failed: {result:?}");
+        print_counts("drive job", FILES, &fake);
+        fake.with_state(|s| {
+            assert_eq!(
+                s.token_requests, 1,
+                "one token refresh per job, not per file"
+            );
+            assert_eq!(
+                s.connections, 1,
+                "one HTTP connection pool reused for the job"
+            );
+            assert_eq!(
+                s.folder_searches, 2,
+                "app folder and user folder, once each"
+            );
+            assert_eq!(
+                s.folder_creates, 2,
+                "the fake starts empty: both are created"
+            );
+            assert_eq!(
+                s.file_searches,
+                2 * FILES,
+                "exists check + pre-upload search"
+            );
+            assert_eq!(s.uploads, FILES);
+            assert_eq!(s.unauthorized, 0);
+        });
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BackupResult::Completed { total_files, .. } if *total_files == FILES
+        )));
+        assert_eq!(job_file_statuses(&fixture.env), vec!["completed"; FILES]);
+        for path in &fixture.paths {
+            let entry = fixture
+                .env
+                .local_index
+                .get_by_path(fixture.config_id, path)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(entry.last_backed_up_version.is_some());
+        }
+    }
+
+    /// The token endpoint answers 500 twice when the job starts: the adapter build
+    /// is retried after a short wait and the job then completes normally.
+    #[tokio::test]
+    async fn job_start_retries_a_failed_adapter_build() {
+        let fake = FakeGoogleDrive::start().await;
+        fake.with_state(|s| s.fail_token_requests = 2);
+        let fixture = job_fixture(3).await;
+        let (result, _) = run_drive_job(&fixture, &fake, &CancellationToken::new()).await;
+        assert!(result.is_ok(), "job failed: {result:?}");
+        fake.with_state(|s| assert_eq!(s.token_requests, 3, "2 failures, then success"));
+        assert_eq!(job_file_statuses(&fixture.env), vec!["completed"; 3]);
+    }
+
+    /// The token endpoint keeps answering 500: after the retries the job fails
+    /// with Google's readable error, and no job file was ever created, so none is
+    /// left in 'uploading' (the job itself is marked failed by `run_backup`).
+    #[tokio::test]
+    async fn job_start_fails_cleanly_when_the_adapter_never_builds() {
+        let fake = FakeGoogleDrive::start().await;
+        fake.with_state(|s| s.fail_token_requests = usize::MAX);
+        let fixture = job_fixture(3).await;
+        let (result, events) = run_drive_job(&fixture, &fake, &CancellationToken::new()).await;
+        let err = result.expect_err("job must fail");
+        assert!(
+            err.to_string()
+                .contains("Google Drive is temporarily unavailable"),
+            "unexpected error: {err}"
+        );
+        fake.with_state(|s| assert_eq!(s.token_requests, 3, "3 attempts in total"));
+        assert!(job_file_statuses(&fixture.env).is_empty());
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, BackupResult::FileStarted { .. })),
+            "no file is started without a storage adapter"
+        );
+    }
+
+    /// A revoked refresh token at job start is not retried: it fails at once with
+    /// `AuthTokenExpired` so `start_backup` marks the storage for reauth.
+    #[tokio::test]
+    async fn job_start_with_a_revoked_refresh_token_fails_with_auth_token_expired() {
+        let fake = FakeGoogleDrive::start().await;
+        fake.with_state(|s| s.reject_refresh_token = true);
+        let fixture = job_fixture(2).await;
+        let (result, _) = run_drive_job(&fixture, &fake, &CancellationToken::new()).await;
+        assert!(matches!(result, Err(AppError::AuthTokenExpired { .. })));
+        fake.with_state(|s| assert_eq!(s.token_requests, 1, "no retry for a revoked token"));
+        assert!(job_file_statuses(&fixture.env).is_empty());
+    }
+
+    /// Cancel pressed while the job waits to retry the adapter build: the wait
+    /// stops at once (the production wait is seconds; this one is a minute, so a
+    /// slow stop would time the test out), the job ends as cancelled.
+    #[tokio::test]
+    async fn cancel_during_the_adapter_build_backoff_stops_promptly() {
+        let fake = FakeGoogleDrive::start().await;
+        fake.with_state(|s| s.fail_token_requests = usize::MAX);
+        let fixture = job_fixture(2).await;
+        let endpoints = fake.endpoints();
+        let build = || -> BoxFuture<'_, AppResult<SharedStorage>> {
+            let endpoints = endpoints.clone();
+            Box::pin(async move {
+                let adaptor = GoogleDriveStorageAdaptor::new_with_endpoints(
+                    fake_drive_creds(),
+                    Uuid::now_v7(),
+                    endpoints,
+                )
+                .await?;
+                Ok(Arc::new(adaptor) as SharedStorage)
+            })
+        };
+        let cancel = CancellationToken::new();
+        let canceller = cancel.clone();
+        let state = fake.state.clone();
+        // Cancel as soon as the first build attempt has failed.
+        tokio::spawn(async move {
+            while state.lock().unwrap().token_requests == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            canceller.cancel();
+        });
+        let dek = Dek::generate().unwrap();
+        let derived_keys = DerivedKeys::derive(&dek).unwrap();
+        let (tx, mut rx) = mpsc::channel(32);
+        let drain = tokio::spawn(async move {
+            let mut events = Vec::new();
+            while let Some(event) = rx.recv().await {
+                events.push(event);
+            }
+            events
+        });
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_backup_job_with_storage(
+                &tx,
+                &fixture.env,
+                &dek,
+                &derived_keys,
+                Uuid::now_v7(),
+                fixture.config_id,
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                fixture.candidates.clone(),
+                &build,
+                &[Duration::from_secs(60), Duration::from_secs(60)],
+                api_types::backup_config::CleanupType::NoCleanup,
+                &cancel,
+            ),
+        )
+        .await
+        .expect("cancel must stop the backoff wait promptly");
+        drop(tx);
+        let events = drain.await.unwrap();
+        assert!(result.is_ok(), "a cancel is not an error: {result:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(matches!(
+            events.last(),
+            Some(BackupResult::Cancelled { files_completed: 0 })
+        ));
+        let jobs = fixture
+            .env
+            .backup_job_api
+            .completed_jobs
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].status, "failed");
+        assert_eq!(
+            jobs[0].error_message.as_deref(),
+            Some(BACKUP_CANCELLED_MESSAGE)
+        );
+        assert!(job_file_statuses(&fixture.env).is_empty());
+        fake.with_state(|s| assert_eq!(s.token_requests, 1, "no attempt after the cancel"));
+    }
+
+    /// The user revokes CloudLess's Google access in the middle of a job. The
+    /// current access token stops working (401) and the refresh is refused: that
+    /// file fails, the next file gets a fresh adapter (as before adapters were
+    /// shared), whose build reports `AuthTokenExpired`, so the job fails and the
+    /// storage gets marked for reauth exactly as before. Every job file created
+    /// is completed (none left in 'uploading').
+    #[tokio::test]
+    async fn access_revoked_mid_job_still_fails_the_job_with_auth_token_expired() {
+        let fake = FakeGoogleDrive::start().await;
+        let fixture = job_fixture(4).await;
+        // File 1 takes 2 folder searches + 2 folder creates + 2 file searches +
+        // 1 upload = 7 Drive requests; request 8 (file 2's first) gets a 401.
+        // Every refresh after the job's first token is refused (access revoked).
+        fake.with_state(|s| {
+            s.revoke_tokens_after_drive_requests = Some(7);
+            s.max_tokens_issued = Some(1);
+        });
+        let (result, events) = run_drive_job(&fixture, &fake, &CancellationToken::new()).await;
+        assert!(
+            matches!(result, Err(AppError::AuthTokenExpired { .. })),
+            "expected AuthTokenExpired, got {result:?}"
+        );
+        // File 1 completed; file 2 failed on the refused refresh; file 3's fresh
+        // adapter build failed -> its job file is failed and the job stops.
+        assert_eq!(
+            job_file_statuses(&fixture.env),
+            vec!["completed", "failed", "failed"]
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, BackupResult::FileFailed { .. }))
+        );
+    }
+
+    /// A job that runs longer than the access token lives (about one hour). The
+    /// clock jumps one hour ahead after the 10th upload: the next request finds
+    /// the token about to expire, refreshes it once, and the job completes.
+    /// No 401 is needed: the refresh happens before the token runs out.
+    #[tokio::test]
+    async fn token_expiring_mid_job_is_refreshed_once_and_the_job_completes() {
+        const FILES: usize = 20;
+        let fake = FakeGoogleDrive::start().await;
+        let fixture = job_fixture(FILES).await;
+        let base = Instant::now();
+        let state = fake.state.clone();
+        let clock: Clock = Arc::new(move || {
+            if state.lock().unwrap().uploads >= 10 {
+                base + Duration::from_secs(3600)
+            } else {
+                base
+            }
+        });
+        let (result, _) =
+            run_drive_job_with_clock(&fixture, &fake, &CancellationToken::new(), clock).await;
+        assert!(result.is_ok(), "job failed: {result:?}");
+        print_counts("token expiry mid-job", FILES, &fake);
+        fake.with_state(|s| {
+            assert_eq!(
+                s.token_requests, 2,
+                "the job's token plus one refresh at expiry"
+            );
+            assert_eq!(s.unauthorized, 0, "refreshed before it expired");
+            assert_eq!(s.uploads, FILES);
+        });
+        assert_eq!(job_file_statuses(&fixture.env), vec!["completed"; FILES]);
+    }
+
+    /// Google rejects the access token in the middle of the job (401, e.g. the
+    /// token was invalidated early). The request that got the 401 refreshes the
+    /// token once and is retried; no file fails and the job completes.
+    #[tokio::test]
+    async fn a_401_mid_job_refreshes_once_and_retries_the_request() {
+        const FILES: usize = 10;
+        let fake = FakeGoogleDrive::start().await;
+        let fixture = job_fixture(FILES).await;
+        // Well into the job (file 1 uses 7 Drive requests, later files 3 each).
+        fake.with_state(|s| s.revoke_tokens_after_drive_requests = Some(20));
+        let (result, _) = run_drive_job(&fixture, &fake, &CancellationToken::new()).await;
+        assert!(result.is_ok(), "job failed: {result:?}");
+        print_counts("401 mid-job", FILES, &fake);
+        fake.with_state(|s| {
+            assert_eq!(s.unauthorized, 1);
+            assert_eq!(
+                s.token_requests, 2,
+                "the job's token plus one refresh on the 401"
+            );
+            assert_eq!(s.uploads, FILES);
+        });
+        assert_eq!(job_file_statuses(&fixture.env), vec!["completed"; FILES]);
     }
 }
