@@ -282,9 +282,9 @@ pub async fn google_drive_oauth_flow(
     // ── 6. Fetch Google user identity ─────────────────────────────────
     // Capture user ID and email for identity verification during reauth.
     let user_info = fetch_google_userinfo(&http, &access_token).await?;
+    // Masked: the log is sent to support. The account id is not logged at all.
     tracing::info!(
-        google_user_id = %user_info.id,
-        google_user_email = %user_info.email,
+        google_user_email = %crate::logging::mask_email(&user_info.email),
         "Captured Google account identity"
     );
 

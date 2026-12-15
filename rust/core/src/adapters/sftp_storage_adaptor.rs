@@ -12,7 +12,7 @@ use russh_sftp::protocol::OpenFlags;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::time::timeout;
-use tracing::{debug, instrument};
+use tracing::{debug, instrument, trace};
 
 use crate::model::app_error::AppError;
 use crate::model::base::AppResult;
@@ -160,7 +160,7 @@ impl SftpStorageAdaptor {
 
 #[async_trait]
 impl StoragePort for SftpStorageAdaptor {
-    #[instrument(skip(self, data), fields(key = %key.as_str(), size = data.len()))]
+    #[instrument(level = "trace", skip(self, data), fields(key = %key.as_str(), size = data.len()))]
     async fn put(&self, key: &ObjectKey, data: Vec<u8>) -> AppResult<()> {
         let connection = self.connect().await?;
         let path = self.resolve_path(key)?;
@@ -193,11 +193,11 @@ impl StoragePort for SftpStorageAdaptor {
             ));
         }
 
-        debug!("stored {} bytes", data.len());
+        trace!("stored {} bytes", data.len());
         Ok(())
     }
 
-    #[instrument(skip(self), fields(key = %key.as_str()))]
+    #[instrument(level = "trace", skip(self), fields(key = %key.as_str()))]
     async fn get(&self, key: &ObjectKey) -> AppResult<Vec<u8>> {
         let connection = self.connect().await?;
         let path = self.resolve_path(key)?;
@@ -208,7 +208,7 @@ impl StoragePort for SftpStorageAdaptor {
             .map_err(|e| map_sftp_error(e, "SFTP object not found"))
     }
 
-    #[instrument(skip(self), fields(key = %key.as_str()))]
+    #[instrument(level = "trace", skip(self), fields(key = %key.as_str()))]
     async fn delete(&self, key: &ObjectKey) -> AppResult<()> {
         let connection = self.connect().await?;
         let path = self.resolve_path(key)?;
@@ -219,7 +219,7 @@ impl StoragePort for SftpStorageAdaptor {
         }
     }
 
-    #[instrument(skip(self), fields(prefix = %prefix.as_str()))]
+    #[instrument(level = "trace", skip(self), fields(prefix = %prefix.as_str()))]
     async fn list(&self, prefix: &ObjectKey) -> AppResult<Vec<ObjectKey>> {
         validate_object_key(prefix)?;
         let connection = self.connect().await?;
@@ -255,7 +255,7 @@ impl StoragePort for SftpStorageAdaptor {
         Ok(results)
     }
 
-    #[instrument(skip(self), fields(key = %key.as_str()))]
+    #[instrument(level = "trace", skip(self), fields(key = %key.as_str()))]
     async fn exists(&self, key: &ObjectKey) -> AppResult<bool> {
         let connection = self.connect().await?;
         let path = self.resolve_path(key)?;

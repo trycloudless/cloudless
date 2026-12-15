@@ -18,6 +18,7 @@ use crate::{
     model::{
         app_error::AppError,
         base::{AppResult, EncryptedData},
+        log_redaction::mask_email,
     },
     ports::api::{
         ApiClientError,
@@ -32,14 +33,14 @@ pub async fn create_user<E: UserEnv>(
 ) -> AppResult<UserCreateResponse> {
     let user_api = env.user_api();
     let response = user_api.create_user(request).await?;
-    info!(user_id = %response.id, email = %response.email, "User created");
+    info!(user_id = %response.id, email = %mask_email(&response.email), "User created");
     Ok(response)
 }
 
 pub async fn login<E: UserEnv>(env: &E, request: LoginRequest) -> AppResult<LoginResponse> {
     let user_api = env.user_api();
     let response = user_api.login(request).await?;
-    info!(user_id = %response.user_id, email = %response.email, "User logged in");
+    info!(user_id = %response.user_id, email = %mask_email(&response.email), "User logged in");
     Ok(response)
 }
 

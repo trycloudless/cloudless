@@ -146,7 +146,8 @@ where
         }
         .await;
         if let Err(e) = result {
-            error!(path = %path.display(), error = %e, "Failed to read file for chunking");
+            // No path: the app log is sent to support. The caller logs the failed file by job file id.
+            error!(error = %e, "Failed to read file for chunking");
             let _ = tx.send(Err(e.into())).await;
         }
     });

@@ -317,7 +317,7 @@ impl GoogleDriveStorageAdaptor {
                 source: Some(Box::new(e)),
             })?;
 
-        tracing::info!("Google Drive OAuth access token refreshed successfully");
+        tracing::debug!("Google Drive OAuth access token refreshed successfully");
         *self.access_token.write().await = token_resp.access_token;
         Ok(())
     }

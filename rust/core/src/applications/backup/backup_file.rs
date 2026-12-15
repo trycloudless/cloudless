@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, path::PathBuf, time::Instant};
 
 use api_types::{
     chunk::{
@@ -13,7 +13,7 @@ use api_types::{
 };
 use chrono::Utc;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
 use crate::{
@@ -38,6 +38,7 @@ use crate::{
     model::backup_candidate::ClientBackupCandidate,
     model::base::{AppResult, BackupFileEvent, Chunk, ChunkMeta},
     model::file::ObjectKey,
+    model::timing::FileBackupTimings,
     ports::{
         AsyncChunker, Compressor,
         api::chunk_api_port::ChunkApiPort,
@@ -237,7 +238,7 @@ async fn send_create_file_version<E: BackupEnv>(
         name_blind_index: candidate.blind_index.clone(),
     };
     let response = env.remote_file_version_api().create(create_request).await?;
-    debug!(
+    trace!(
         version = response.version,
         version_id = %response.id,
         "File version created"
@@ -262,11 +263,11 @@ async fn upload_or_deduplicate_chunk(
     data: &[u8],
 ) -> AppResult<(u32, bool)> {
     if storage.exists(key).await? {
-        debug!(key = %key.as_str(), "Chunk deduplicated (exists in storage)");
+        trace!(key = %key.as_str(), "Chunk deduplicated (exists in storage)");
         return Ok((0u32, true));
     }
     let size = put_v2_object(storage, compressor, keys, chunk_id, key, data).await?;
-    debug!(key = %key.as_str(), uploaded_size = size, original_size = data.len(), "Chunk uploaded");
+    trace!(key = %key.as_str(), uploaded_size = size, original_size = data.len(), "Chunk uploaded");
     Ok((size, false))
 }
 
@@ -330,7 +331,7 @@ async fn register_chunk<E: BackupEnv>(
         idempotency_key: chunk_idempotency_key(file_version_id, chunk_index, chunk_id),
     };
     let response = env.chunk_api().create(create_chunk_request).await?;
-    debug!(
+    trace!(
         chunk_index,
         storage_key = %storage_key.as_str(),
         existed_in_db = response.existed_in_db,
@@ -428,6 +429,10 @@ fn is_conflict(error: &ApiClientError) -> bool {
 /// already holds this plaintext is kept and the chunk counts as deduplicated; a
 /// slot holding other bytes is reported as [`ChunkOutcome::SlotHoldsOtherData`];
 /// a conflict on an empty slot fails the chunk with the server's error.
+///
+/// Storage time (existence check, compress, encrypt, put) is added to
+/// `timings.upload` and server time (registration, slot read, metadata patch) to
+/// `timings.register`.
 #[allow(
     clippy::too_many_arguments,
     reason = "one call site; the arguments are the per-file context of the upload loop"
@@ -443,6 +448,7 @@ async fn backup_chunk<E: BackupEnv>(
     storage_id: Uuid,
     file_version_id: Uuid,
     chunk_index: i32,
+    timings: &mut FileBackupTimings,
 ) -> AppResult<ChunkOutcome> {
     let keys = codec.v2_keys();
     let chunk_id = keys.chunk_id(&chunk.data);
@@ -455,7 +461,7 @@ async fn backup_chunk<E: BackupEnv>(
         && let Ok(registered) = <[u8; CHUNK_ID_LEN]>::try_from(registered.as_slice())
         && codec.plaintext_matches_id(&chunk.data, &registered)
     {
-        debug!(chunk_index, "Chunk slot already registered with this data");
+        trace!(chunk_index, "Chunk slot already registered with this data");
         return Ok(ChunkOutcome::Registered(ChunkMeta {
             index: chunk.index,
             hash: registered,
@@ -470,6 +476,7 @@ async fn backup_chunk<E: BackupEnv>(
     // registered, so the same object is not uploaded twice (see `chunk_lock`).
     let _chunk_guard = chunk_locks().lock(storage_id, object_key.as_str()).await;
 
+    let upload_started = Instant::now();
     let (mut uploaded_size, deduplicated) = upload_or_deduplicate_chunk(
         storage,
         compressor,
@@ -479,8 +486,10 @@ async fn backup_chunk<E: BackupEnv>(
         &chunk.data,
     )
     .await?;
+    timings.upload += upload_started.elapsed();
 
-    let response = match register_chunk(
+    let register_started = Instant::now();
+    let registered = register_chunk(
         env,
         &chunk_id,
         chunk.data.len(),
@@ -489,20 +498,18 @@ async fn backup_chunk<E: BackupEnv>(
         file_version_id,
         chunk_index,
     )
-    .await
-    {
-        Ok(response) => response,
+    .await;
+    let response = match registered {
+        Ok(response) => {
+            timings.register += register_started.elapsed();
+            response
+        }
         Err(error) if is_conflict(&error) => {
-            match adopt_registered_slot(
-                env,
-                codec,
-                slots,
-                file_version_id,
-                chunk_index,
-                &chunk.data,
-            )
-            .await?
-            {
+            let slot =
+                adopt_registered_slot(env, codec, slots, file_version_id, chunk_index, &chunk.data)
+                    .await;
+            timings.register += register_started.elapsed();
+            match slot? {
                 SlotState::Same(registered) => {
                     warn!(
                         chunk_index,
@@ -547,9 +554,9 @@ async fn backup_chunk<E: BackupEnv>(
     if deduplicated && !response.existed_in_db {
         warn!(
             chunk_index,
-            key = %object_key.as_str(),
             "Chunk object exists in storage but not in the DB. Re-uploading."
         );
+        let reupload_started = Instant::now();
         uploaded_size = put_v2_object(
             storage,
             compressor,
@@ -559,12 +566,15 @@ async fn backup_chunk<E: BackupEnv>(
             &chunk.data,
         )
         .await?;
+        timings.upload += reupload_started.elapsed();
+        let patch_started = Instant::now();
         env.chunk_api()
             .update_storage_meta(UpdateChunkStorageMetaRequest {
                 chunk_id: response.id,
                 storage_meta: v2_storage_meta(&object_key, &chunk_id),
             })
             .await?;
+        timings.register += patch_started.elapsed();
         meta.deduplicated = false;
         meta.uploaded_size = uploaded_size;
     }
@@ -639,10 +649,14 @@ struct FileUploadContext<'a, E, S> {
 /// other data ([`VersionUpload::NeedsNewVersion`]). After the last chunk, the
 /// version's registered chunks are compared with what was produced (see
 /// [`version_chunks_match`]); a mismatch also asks for a new version.
+///
+/// Time spent per step is added to `timings` (the final check counts as
+/// registration).
 async fn upload_version_chunks<E: BackupEnv, S: StoragePort>(
     ctx: &FileUploadContext<'_, E, S>,
     file_version_id: Uuid,
     tx: &mpsc::Sender<AppResult<BackupFileEvent>>,
+    timings: &mut FileBackupTimings,
 ) -> VersionUpload {
     let mut chunk_rx = FixedSizeChunker::new(BACKUP_CHUNK_SIZE).stream_chunks(ctx.path.clone());
     let mut slots: Option<RegisteredSlots> = None;
@@ -662,6 +676,7 @@ async fn upload_version_chunks<E: BackupEnv, S: StoragePort>(
                         ctx.storage_id,
                         file_version_id,
                         chunk_index,
+                        timings,
                     )
                     .await
                 }
@@ -689,7 +704,10 @@ async fn upload_version_chunks<E: BackupEnv, S: StoragePort>(
             }
         }
     }
-    match version_chunks_match(ctx.env, file_version_id, &produced).await {
+    let check_started = Instant::now();
+    let chunks_match = version_chunks_match(ctx.env, file_version_id, &produced).await;
+    timings.register += check_started.elapsed();
+    match chunks_match {
         Ok(true) => VersionUpload::Complete,
         Ok(false) => {
             warn!(version_id = %file_version_id, chunks = produced.len(), "Registered chunks do not match the file");
@@ -735,7 +753,11 @@ async fn upload_version_chunks<E: BackupEnv, S: StoragePort>(
     clippy::too_many_arguments,
     reason = "existing signature; changing it is out of scope for a lint-only fix"
 )]
-#[tracing::instrument(skip(env, storage, dek, candidate, server_versions), fields(base_version = ?candidate.base_version, size = candidate.size))]
+///
+/// Logging: this function writes no INFO line on success; the backup job writes
+/// one line per file with the [`FileBackupTimings`] sent in `Completed`. The span
+/// is DEBUG so it does not add an INFO line per file to the app log.
+#[tracing::instrument(level = "debug", skip(env, storage, dek, candidate, server_versions), fields(base_version = ?candidate.base_version, size = candidate.size))]
 pub fn backup_file<E, S>(
     env: E,
     storage: S,
@@ -754,7 +776,9 @@ where
     let (tx, rx) = mpsc::channel(16);
 
     tokio::spawn(async move {
-        let (mut file_version_id, mut version) = match create_file_version(
+        let mut timings = FileBackupTimings::default();
+        let version_started = Instant::now();
+        let created = create_file_version(
             &env,
             &candidate,
             backup_config_id,
@@ -762,8 +786,9 @@ where
             storage_id,
             &server_versions,
         )
-        .await
-        {
+        .await;
+        timings.version += version_started.elapsed();
+        let (mut file_version_id, mut version) = match created {
             Ok(result) => result,
             Err(e) => {
                 tracing::error!(error = %e, "Failed to create file version");
@@ -784,7 +809,7 @@ where
             return;
         }
 
-        info!(file_size = candidate.size, version, "Backing up file");
+        debug!(file_size = candidate.size, version, "Backing up file");
 
         let path = PathBuf::from(&candidate.path);
         let compressor = ZstdCompressor::new(4);
@@ -810,7 +835,7 @@ where
         // At most one move to a new version per call, so a file can never loop.
         let mut moved_to_new_version = false;
         loop {
-            match upload_version_chunks(&ctx, file_version_id, &tx).await {
+            match upload_version_chunks(&ctx, file_version_id, &tx, &mut timings).await {
                 VersionUpload::Complete => break,
                 VersionUpload::Stopped => return,
                 VersionUpload::NeedsNewVersion if moved_to_new_version => {
@@ -840,7 +865,8 @@ where
                         base_version: Some(version),
                         ..candidate.clone()
                     };
-                    match create_file_version(
+                    let version_started = Instant::now();
+                    let created = create_file_version(
                         &env,
                         &on_top,
                         backup_config_id,
@@ -848,8 +874,9 @@ where
                         storage_id,
                         &server_versions,
                     )
-                    .await
-                    {
+                    .await;
+                    timings.version += version_started.elapsed();
+                    match created {
                         Ok((id, number)) => {
                             file_version_id = id;
                             version = number;
@@ -876,9 +903,8 @@ where
             }
         }
 
-        info!(version, "File backup completed");
-
         // Mark the file version as UploadCompleted, then VerifiedOnRemoteStorage.
+        let version_started = Instant::now();
         if let Err(e) = env
             .remote_file_version_api()
             .update_status(UpdateFileVersionStatusRequest {
@@ -901,7 +927,9 @@ where
             tracing::error!(version_id = %file_version_id, error = %e, "Failed to mark file version as VerifiedOnRemoteStorage");
         }
 
-        let _ = tx.send(Ok(BackupFileEvent::Completed)).await;
+        timings.version += version_started.elapsed();
+
+        let _ = tx.send(Ok(BackupFileEvent::Completed(timings))).await;
     });
 
     rx
@@ -1788,7 +1816,7 @@ mod tests {
                     panic!("VersionCreated must only be sent once")
                 }
                 BackupFileEvent::Chunk(meta) => chunks.push(meta),
-                BackupFileEvent::Completed => completed = true,
+                BackupFileEvent::Completed(_) => completed = true,
             }
         }
         assert!(completed, "a finished backup ends with Completed");
@@ -1836,6 +1864,84 @@ mod tests {
         assert!(
             key.starts_with(&format!("{}/", user_id)),
             "storage key should be namespaced under user_id"
+        );
+    }
+
+    /// Log volume per file (the app log rotates at a fixed size, so every line
+    /// per file shortens the history a support log can show).
+    ///
+    /// `backup_file` itself must write no INFO-or-above line on success (the
+    /// backup job writes the one line per file, see `backup_job`), its span
+    /// must not be INFO, and the per-chunk lines (`Chunk uploaded`, `Chunk
+    /// registered`, ...) must be TRACE so the app's DEBUG filter drops them.
+    /// The test also checks the capture saw the TRACE chunk lines, so it can
+    /// not pass because nothing was captured. `Completed` carries the timings.
+    #[tokio::test]
+    async fn backup_file_logs_no_info_line_and_chunk_lines_only_at_trace() {
+        let capture = crate::test_log_capture::LogCapture::default();
+        let _guard = capture.install();
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("private-name.txt");
+        std::fs::write(&file_path, b"log volume test content").unwrap();
+        let env = make_env().await;
+        let candidate = make_candidate(file_path.to_str().unwrap(), 23);
+
+        let mut rx = backup_file(
+            env.clone(),
+            MockStorage::new(),
+            candidate,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Dek::generate().unwrap(),
+            ServerVersionCache::new(),
+        );
+        let mut completed = None;
+        while let Some(event) = rx.recv().await {
+            if let BackupFileEvent::Completed(timings) = event.expect("backup should succeed") {
+                completed = Some(timings);
+            }
+        }
+        assert!(
+            completed.is_some(),
+            "the stream ends with Completed(timings)"
+        );
+
+        let lines = capture.core_lines();
+        let info_or_above: Vec<_> = lines.iter().filter(|l| l.is_info_or_above()).collect();
+        assert!(
+            info_or_above.is_empty(),
+            "backup_file must not write INFO lines on success: {info_or_above:?}"
+        );
+        let chunk_at_debug: Vec<_> = lines
+            .iter()
+            .filter(|l| l.is_debug_or_above() && l.message.starts_with("Chunk"))
+            .collect();
+        assert!(
+            chunk_at_debug.is_empty(),
+            "chunk lines must be TRACE: {chunk_at_debug:?}"
+        );
+        // The span is written at its own level: DEBUG, so it is no INFO line.
+        assert!(
+            lines.iter().any(|l| l.is_span
+                && l.message == "backup_file"
+                && l.level == tracing::Level::DEBUG),
+            "expected the backup_file span at DEBUG, got {lines:?}"
+        );
+        // Sanity: the capture works and saw the per-chunk lines at TRACE.
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.level == tracing::Level::TRACE && l.message == "Chunk uploaded"),
+            "expected a TRACE `Chunk uploaded` line, got {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|l| !l.fields.contains("private-name") && !l.message.contains("private-name")),
+            "no line may contain the file name"
         );
     }
 
@@ -3448,7 +3554,7 @@ mod tests {
                     let (current, _) = *events.versions.last().expect("chunk before any version");
                     events.chunks.push((current, meta));
                 }
-                Ok(BackupFileEvent::Completed) => events.completed = true,
+                Ok(BackupFileEvent::Completed(_)) => events.completed = true,
                 Err(e) => events.error = Some(e),
             }
         }

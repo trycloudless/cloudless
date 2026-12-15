@@ -8,6 +8,7 @@ mod command_args_lint;
 pub mod commands;
 pub mod error;
 pub mod google_auth;
+pub mod logging;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod machine_id;
 pub mod models;
@@ -60,7 +61,11 @@ pub fn run() {
 
     builder
         .plugin(
+            // Explicit size and rotation: the plugin defaults (40 KB, KeepOne)
+            // delete the whole log on rotation. See `logging`.
             tauri_plugin_log::Builder::new()
+                .max_file_size(logging::LOG_MAX_FILE_SIZE_BYTES)
+                .rotation_strategy(logging::log_rotation_strategy())
                 .level(log::LevelFilter::Debug)
                 .level_for("tauri_lib", log::LevelFilter::Debug)
                 .level_for("cloudless_core", log::LevelFilter::Debug)
