@@ -9,6 +9,10 @@ use crate::components::device_card::{
 use crate::components::main_layout::unreadable_folders::UnreadableFolders;
 use crate::components::recovery_key_flow::RecoveryKeyFlow;
 use crate::components::storage::connection_probe::ConnectionProbeResult;
+use crate::components::storage::google_drive_consent::{
+    ConnectFailure, GoogleDriveConsentHint, PermissionNeededNotice, PermissionRetry,
+    connect_failure,
+};
 use crate::components::storage::s3_reconnect_form::S3ReconnectForm;
 use crate::components::storage::sftp_storage_form::{
     CreateRemoteStorageResponse as SftpCreateRemoteStorageResponse, SftpStorageForm,
@@ -2611,6 +2615,9 @@ fn StorageSection() -> impl IntoView {
 
     // Google Drive form fields
     let (gdrive_name, set_gdrive_name) = signal(String::new());
+    // Google answered without the Drive permission (ONB-1): retry notice with
+    // the name of that attempt, instead of the red form error.
+    let gdrive_permission = RwSignal::new(Option::<PermissionRetry<String>>::None);
     let (onedrive_name, set_onedrive_name) = signal(String::new());
 
     // Local filesystem form fields
@@ -2682,16 +2689,22 @@ fn StorageSection() -> impl IntoView {
         });
     };
 
-    let on_add_gdrive = move |ev: leptos::ev::SubmitEvent| {
-        ev.prevent_default();
+    // Runs one Google Drive connect with `name`. `form_loading` is the
+    // one-attempt guard: set before the command starts, cleared when it ends, so
+    // a double click (on Connect or Try again) can't start a second flow.
+    let start_gdrive_add = move |name: String| {
+        if form_loading.get_untracked() {
+            return;
+        }
         set_form_loading.set(true);
         set_form_error.set(None);
+        gdrive_permission.set(None);
 
         spawn_local(async move {
             match tauri_invoke::<_, CreateRemoteStorageResponse>(
                 "add_google_drive_storage",
                 "storage_name",
-                gdrive_name.get_untracked(),
+                name.clone(),
             )
             .await
             {
@@ -2701,13 +2714,31 @@ fn StorageSection() -> impl IntoView {
                     // Shows LoadError with Retry if the refresh fails (UX-FAIL-01).
                     refresh_storages();
                 }
-                Err(e) => {
-                    let _ = set_form_error.try_set(Some(e.user_message().to_string()));
-                }
+                Err(e) => match connect_failure(&e, "", name) {
+                    ConnectFailure::PermissionNeeded(retry) => {
+                        let _ = gdrive_permission.try_set(Some(retry));
+                    }
+                    ConnectFailure::Alert(text) => {
+                        let _ = set_form_error.try_set(Some(text));
+                    }
+                },
             }
             let _ = set_form_loading.try_set(false);
         });
     };
+
+    let on_add_gdrive = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        start_gdrive_add(gdrive_name.get_untracked());
+    };
+
+    // "Try again" on the permission notice: same name, no form reset.
+    let retry_gdrive = Callback::new(move |_: ()| {
+        if let Some(retry) = gdrive_permission.get_untracked() {
+            start_gdrive_add(retry.input);
+        }
+    });
+    let dismiss_gdrive_permission = Callback::new(move |_: ()| gdrive_permission.set(None));
 
     let on_add_onedrive = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
@@ -2856,7 +2887,10 @@ fn StorageSection() -> impl IntoView {
                 </div>
                 <button
                     class="text-sm font-medium text-primary-light hover:text-primary transition-colors"
-                    on:click=move |_| set_show_form.update(|v| *v = !*v)
+                    on:click=move |_| {
+                        set_show_form.update(|v| *v = !*v);
+                        gdrive_permission.set(None);
+                    }
                 >
                     {move || if show_form.get() { "Cancel" } else { "+ Add Storage" }}
                 </button>
@@ -2882,6 +2916,7 @@ fn StorageSection() -> impl IntoView {
                                     on:click=move |_| {
                                         set_provider.set("s3".to_string());
                                         set_form_error.set(None);
+                                        gdrive_permission.set(None);
                                         set_test_status.set(None);
                                         set_s3_probe.set(None);
                                     }
@@ -2898,6 +2933,7 @@ fn StorageSection() -> impl IntoView {
                                     on:click=move |_| {
                                         set_provider.set("gdrive".to_string());
                                         set_form_error.set(None);
+                                        gdrive_permission.set(None);
                                         set_test_status.set(None);
                                     }
                                 >
@@ -2913,6 +2949,7 @@ fn StorageSection() -> impl IntoView {
                                     on:click=move |_| {
                                         set_provider.set("onedrive".to_string());
                                         set_form_error.set(None);
+                                        gdrive_permission.set(None);
                                         set_test_status.set(None);
                                     }
                                 >
@@ -2928,6 +2965,7 @@ fn StorageSection() -> impl IntoView {
                                     on:click=move |_| {
                                         set_provider.set("sftp".to_string());
                                         set_form_error.set(None);
+                                        gdrive_permission.set(None);
                                         set_test_status.set(None);
                                     }
                                 >
@@ -2943,6 +2981,7 @@ fn StorageSection() -> impl IntoView {
                                     on:click=move |_| {
                                         set_provider.set("local".to_string());
                                         set_form_error.set(None);
+                                        gdrive_permission.set(None);
                                         set_test_status.set(None);
                                     }
                                 >
@@ -3032,13 +3071,20 @@ fn StorageSection() -> impl IntoView {
                                 <div>
                                     <label class=label_class for="settings-gdrive-name">"Storage Name"</label>
                                     <input type="text" id="settings-gdrive-name" class=input_class placeholder="My Google Drive"
+                                        prop:value=move || gdrive_name.try_get().unwrap_or_default()
                                         on:input=move |ev| set_gdrive_name.set(event_target_value(&ev)) required />
                                 </div>
 
-                                <p class="text-xs text-text-secondary">
-                                    "Clicking Connect will open Google's consent screen in your browser. "
-                                    "CloudLess will only request access to files it creates (drive.file scope)."
-                                </p>
+                                <GoogleDriveConsentHint button="Connect" />
+
+                                {move || gdrive_permission.try_get().flatten().map(|retry| view! {
+                                    <PermissionNeededNotice
+                                        message=retry.message
+                                        busy=form_loading
+                                        on_retry=retry_gdrive
+                                        on_dismiss=dismiss_gdrive_permission
+                                    />
+                                })}
 
                                 {move || form_error.try_get().flatten().map(|e| view! {
                                     <ErrorAlert message=e class="mb-0" />
@@ -3245,6 +3291,8 @@ fn StorageSection() -> impl IntoView {
                                             {(is_expired && is_oauth_storage).then(|| {
                                                 let (reauth_loading, set_reauth_loading) = signal(false);
                                                 let (reauth_error, set_reauth_error) = signal(Option::<String>::None);
+                                                // Google answered without the Drive permission (ONB-1).
+                                                let reauth_permission = RwSignal::new(Option::<PermissionRetry<Uuid>>::None);
                                                 let command_name = if is_onedrive {
                                                     "reauth_onedrive_storage"
                                                 } else {
@@ -3256,11 +3304,69 @@ fn StorageSection() -> impl IntoView {
                                                     "Google Drive"
                                                 };
 
+                                                // Runs one Reconnect for `id`. `reauth_loading` is the
+                                                // one-attempt guard (set first, cleared at the end), so a
+                                                // double click can't start a second flow.
+                                                let start_reauth = move |id: Uuid| {
+                                                    if reauth_loading.get_untracked() {
+                                                        return;
+                                                    }
+                                                    set_reauth_loading.set(true);
+                                                    set_reauth_error.set(None);
+                                                    reauth_permission.set(None);
+                                                    spawn_local(async move {
+                                                        match tauri_invoke::<_, ReauthRemoteStorageResponse>(
+                                                            command_name,
+                                                            "storage_id",
+                                                            id.to_string(),
+                                                        ).await {
+                                                            Ok(_) => {
+                                                                // Refresh the storage list to show updated status
+                                                                match tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await {
+                                                                    Ok(resp) => {
+                                                                        let _ = set_storages.try_set(resp.list);
+                                                                    }
+                                                                    Err(e) => report_refresh_failure("your storage locations", &e),
+                                                                }
+                                                            }
+                                                            Err(e) => match connect_failure(&e, "", id) {
+                                                                ConnectFailure::PermissionNeeded(retry) => {
+                                                                    let _ = reauth_permission.try_set(Some(retry));
+                                                                }
+                                                                ConnectFailure::Alert(text) => {
+                                                                    let _ = set_reauth_error.try_set(Some(text));
+                                                                }
+                                                            },
+                                                        }
+                                                        let _ = set_reauth_loading.try_set(false);
+                                                    });
+                                                };
+                                                let retry_reauth = Callback::new(move |_: ()| {
+                                                    if let Some(retry) = reauth_permission.get_untracked() {
+                                                        start_reauth(retry.input);
+                                                    }
+                                                });
+                                                let dismiss_reauth_permission =
+                                                    Callback::new(move |_: ()| reauth_permission.set(None));
+
                                                 view! {
                                                     <div class="pl-11 space-y-2">
                                                         <p class="text-xs text-warning">
                                                             {format!("Your {} authorization has expired. Please reconnect using the same account to prevent restore failures.", provider_label)}
                                                         </p>
+
+                                                        {is_google_drive.then(|| view! {
+                                                            <GoogleDriveConsentHint button="Reconnect" />
+                                                        })}
+
+                                                        {move || reauth_permission.get().map(|retry| view! {
+                                                            <PermissionNeededNotice
+                                                                message=retry.message
+                                                                busy=reauth_loading
+                                                                on_retry=retry_reauth
+                                                                on_dismiss=dismiss_reauth_permission
+                                                            />
+                                                        })}
 
                                                         {move || reauth_error.get().map(|e| view! {
                                                             <ErrorAlert message=e class="mb-0" />
@@ -3269,31 +3375,7 @@ fn StorageSection() -> impl IntoView {
                                                         <button
                                                             class="text-sm font-medium text-primary-light hover:text-primary bg-primary-tint px-4 py-1.5 rounded-lg transition-colors disabled:opacity-50"
                                                             disabled=move || reauth_loading.get()
-                                                            on:click=move |_| {
-                                                                set_reauth_loading.set(true);
-                                                                set_reauth_error.set(None);
-                                                                spawn_local(async move {
-                                                                    match tauri_invoke::<_, ReauthRemoteStorageResponse>(
-                                                                        command_name,
-                                                                        "storage_id",
-                                                                        storage_id.to_string(),
-                                                                    ).await {
-                                                                        Ok(_) => {
-                                                                            // Refresh the storage list to show updated status
-                                                                            match tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await {
-                                                                                Ok(resp) => {
-                                                                                    let _ = set_storages.try_set(resp.list);
-                                                                                }
-                                                                                Err(e) => report_refresh_failure("your storage locations", &e),
-                                                                            }
-                                                                        }
-                                                                        Err(e) => {
-                                                                            let _ = set_reauth_error.try_set(Some(e.user_message().to_string()));
-                                                                        }
-                                                                    }
-                                                                    let _ = set_reauth_loading.try_set(false);
-                                                                });
-                                                            }
+                                                            on:click=move |_| start_reauth(storage_id)
                                                         >
                                                             {move || if reauth_loading.get() { "Reconnecting...".to_string() } else { format!("Reconnect {}", provider_label) }}
                                                         </button>

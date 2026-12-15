@@ -8,10 +8,12 @@ use wasm_bindgen_futures::spawn_local;
 
 /// Typed error returned by all `tauri_invoke*` helpers.
 /// Mirrors `TauriError` from the Tauri crate. On the wire it is
-/// `{"code", "message", "user_facing"?, "network"?, "limit"?, "upgrade_url"?}`;
+/// `{"code", "message", "user_facing"?, "network"?, "limit"?, "upgrade_url"?, "reason"?}`;
 /// the two flags turn an `internal` code into [`TauriClientError::UserFacing`]
-/// or [`TauriClientError::Network`] (UX-COPY-01), and code `limit_reached`
-/// becomes [`TauriClientError::LimitReached`].
+/// or [`TauriClientError::Network`] (UX-COPY-01), code `limit_reached`
+/// becomes [`TauriClientError::LimitReached`], and `user_facing` with
+/// `reason: "permission_not_granted"` becomes
+/// [`TauriClientError::PermissionNotGranted`].
 #[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "RawTauriError")]
 pub enum TauriClientError {
@@ -50,7 +52,17 @@ pub enum TauriClientError {
         message: String,
         upgrade_url: Option<String>,
     },
+    /// The user signed in with the provider but left a needed permission
+    /// unticked (Google Drive). Nothing was saved; `message` is curated and
+    /// shown as-is, and the UI offers "Try again" instead of a red error.
+    PermissionNotGranted {
+        message: String,
+    },
 }
+
+/// Wire value of `reason` for [`TauriClientError::PermissionNotGranted`]
+/// (mirrors `PERMISSION_NOT_GRANTED_REASON` in the Tauri crate).
+pub const PERMISSION_NOT_GRANTED_REASON: &str = "permission_not_granted";
 
 /// The flat object the Tauri side sends; see [`TauriClientError`].
 #[derive(Deserialize)]
@@ -65,6 +77,10 @@ struct RawTauriError {
     limit: Option<api_types::capabilities::LimitKind>,
     #[serde(default)]
     upgrade_url: Option<String>,
+    /// Finer reason for a `user_facing` error; unknown values are ignored so a
+    /// newer Tauri build never breaks this UI.
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 impl TryFrom<RawTauriError> for TauriClientError {
@@ -84,6 +100,12 @@ impl TryFrom<RawTauriError> for TauriClientError {
                 message,
                 upgrade_url: raw.upgrade_url,
             },
+            "internal"
+                if raw.user_facing
+                    && raw.reason.as_deref() == Some(PERMISSION_NOT_GRANTED_REASON) =>
+            {
+                Self::PermissionNotGranted { message }
+            }
             "internal" if raw.user_facing => Self::UserFacing { message },
             "internal" if raw.network => Self::Network { message },
             "internal" => Self::Internal { message },
@@ -109,7 +131,8 @@ impl fmt::Display for TauriClientError {
             | Self::Conflict { message }
             | Self::UserFacing { message }
             | Self::Network { message }
-            | Self::LimitReached { message, .. } => message,
+            | Self::LimitReached { message, .. }
+            | Self::PermissionNotGranted { message } => message,
         };
         write!(f, "{}", msg)
     }
@@ -128,7 +151,8 @@ impl TauriClientError {
             | Self::Validation { message }
             | Self::Conflict { message }
             | Self::UserFacing { message }
-            | Self::LimitReached { message, .. } => message,
+            | Self::LimitReached { message, .. }
+            | Self::PermissionNotGranted { message } => message,
         }
     }
 
@@ -715,8 +739,65 @@ mod tauri_client_error_tests {
             network,
             limit: None,
             upgrade_url: None,
+            reason: None,
         })
         .expect("known code")
+    }
+
+    /// Map a `user_facing` wire object with a `reason` through the same
+    /// `TryFrom` serde uses.
+    fn parse_reason(reason: Option<&str>) -> TauriClientError {
+        TauriClientError::try_from(RawTauriError {
+            code: "internal".to_string(),
+            message: "Tick the box.".to_string(),
+            user_facing: true,
+            network: false,
+            limit: None,
+            upgrade_url: None,
+            reason: reason.map(str::to_string),
+        })
+        .expect("known code")
+    }
+
+    /// `reason: "permission_not_granted"` becomes its own variant, still shown
+    /// with the curated message as-is (never the generic text).
+    #[test]
+    fn permission_not_granted_reason_parses() {
+        let e = parse_reason(Some(PERMISSION_NOT_GRANTED_REASON));
+        assert!(matches!(e, TauriClientError::PermissionNotGranted { .. }));
+        assert_eq!(e.user_message(), "Tick the box.");
+        assert_eq!(e.to_string(), "Tick the box.");
+    }
+
+    /// An unknown reason (from a newer Tauri build) or none at all stays a plain
+    /// user-facing message, so nothing breaks.
+    #[test]
+    fn unknown_or_missing_reason_stays_user_facing() {
+        assert!(matches!(
+            parse_reason(Some("something_new")),
+            TauriClientError::UserFacing { .. }
+        ));
+        assert!(matches!(
+            parse_reason(None),
+            TauriClientError::UserFacing { .. }
+        ));
+    }
+
+    /// The reason only counts with `user_facing`: a bare internal error with a
+    /// reason still hides its text behind the generic message.
+    #[test]
+    fn reason_without_user_facing_is_internal() {
+        let e = TauriClientError::try_from(RawTauriError {
+            code: "internal".to_string(),
+            message: "raw".to_string(),
+            user_facing: false,
+            network: false,
+            limit: None,
+            upgrade_url: None,
+            reason: Some(PERMISSION_NOT_GRANTED_REASON.to_string()),
+        })
+        .expect("known code");
+        assert!(matches!(e, TauriClientError::Internal { .. }));
     }
 
     /// `limit_reached` keeps the server's message (shown as-is), the limit kind
@@ -730,6 +811,7 @@ mod tauri_client_error_tests {
             network: false,
             limit: Some(api_types::capabilities::LimitKind::MaxDevices),
             upgrade_url: Some("https://example.com/up".to_string()),
+            reason: None,
         })
         .expect("known code");
         assert!(matches!(
