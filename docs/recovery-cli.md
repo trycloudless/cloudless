@@ -155,3 +155,54 @@ and the total size.
 The tool prints decrypted file names only in the lines you asked for (lists,
 results and failures). It never prints the recovery key or the backup key, and
 it writes no log files.
+
+## 7. Release builds
+
+The workflow `.github/workflows/recovery-cli-build.yml` builds the program
+from this repository for each supported system:
+
+| Archive | Runs on |
+|---------|---------|
+| `cloudless-recover-<version>-linux-x86_64.tar.gz` | Linux on 64-bit Intel/AMD. A static binary (musl), so it needs no system libraries and runs on any distribution. |
+| `cloudless-recover-<version>-linux-aarch64.tar.gz` | Linux on 64-bit Arm (for example a Raspberry Pi 4 or 5 with a 64-bit system). Also static. |
+| `cloudless-recover-<version>-macos-universal.tar.gz` | macOS 11 or newer, Apple silicon and Intel (one universal binary). |
+
+Each archive holds one folder with `cloudless-recover`, `LICENSE` and a short
+`README.txt`. `<version>` is the version in `rust/recovery_cli/Cargo.toml`.
+`SHA256SUMS` lists the SHA-256 of every archive.
+
+Before every archive is accepted, the workflow runs it against a test backup
+made by the real app code (`scripts/verify-recovery-cli-artifact.sh`):
+`list`, `verify`, `restore` compared byte for byte, a wrong key and a deleted
+chunk. The Linux x86_64 binary is also run inside plain Debian and Alpine
+containers to show that it does not depend on the build machine's libraries.
+
+To check a download, put `SHA256SUMS` next to the archive and run:
+
+```
+sha256sum -c --ignore-missing SHA256SUMS        # Linux
+shasum -a 256 -c --ignore-missing SHA256SUMS    # macOS
+```
+
+The line for your archive must say `OK`. Then unpack it:
+
+```
+tar -xzf cloudless-recover-<version>-linux-x86_64.tar.gz
+./cloudless-recover-<version>-linux-x86_64/cloudless-recover --help
+```
+
+These builds are **not signed yet**. A checksum only shows that the file
+was not damaged in transfer; it does not prove where it came from, because
+whoever can change the download can also change `SHA256SUMS`. Signed releases
+(macOS: signed and notarised by Apple; signed checksums and build provenance)
+come with the release workflow, and this section will say how to check them.
+Until then, the safest way to get the tool is to build it from source with
+Rust installed:
+
+```
+cargo install --locked --git https://github.com/trycloudless/cloudless recovery_cli
+```
+
+On macOS, Gatekeeper blocks an unsigned program downloaded with a browser.
+After the first refusal, allow it under System Settings › Privacy & Security,
+or remove the download flag with `xattr -d com.apple.quarantine cloudless-recover`.
