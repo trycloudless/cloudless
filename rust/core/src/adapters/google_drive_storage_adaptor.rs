@@ -7,6 +7,7 @@ use serde::Deserialize;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+use crate::adapters::oauth_access_token::{Clock, OAuthAccessToken, system_clock};
 use crate::adapters::transfer_deadline::{download_deadline, transfer_deadline_for_len};
 use crate::adapters::transient_retry::retry_cloud_drive;
 use crate::model::app_error::AppError;
@@ -151,6 +152,9 @@ impl From<reqwest::Error> for GDriveBackendError {
 #[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
+    /// Lifetime of the access token in seconds (Google: about 3600).
+    #[serde(default)]
+    expires_in: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -193,12 +197,14 @@ enum GoogleDriveStorageLayout {
 /// user's configured root Drive folder. The `user_id` comes from the first
 /// segment of the `ObjectKey` (format: `{user_id}/{hash}`). Folder IDs for
 /// `cloudless` and each `{user_id}` subfolder are cached to avoid repeated
-/// Drive API lookups. Token refresh is handled transparently on 401 responses.
+/// Drive API lookups. One adaptor serves a whole backup job: the access token is
+/// refreshed when it is about to expire and on 401 responses, one refresh at a
+/// time (see [`OAuthAccessToken`]).
 pub struct GoogleDriveStorageAdaptor {
     client: reqwest::Client,
     /// Google endpoints; always the real ones outside in-crate tests.
     endpoints: GoogleDriveEndpoints,
-    access_token: RwLock<String>,
+    access_token: OAuthAccessToken,
     client_id: String,
     /// Present only for credentials created before the Desktop-app migration.
     ///
@@ -231,6 +237,17 @@ impl GoogleDriveStorageAdaptor {
         storage_id: Uuid,
         endpoints: GoogleDriveEndpoints,
     ) -> AppResult<Self> {
+        Self::new_with_clock(creds, storage_id, endpoints, system_clock()).await
+    }
+
+    /// Same as [`Self::new_with_endpoints`] with the clock that decides when the
+    /// access token is about to expire (tests move it to simulate a long job).
+    pub(crate) async fn new_with_clock(
+        creds: GoogleDriveCredentials,
+        storage_id: Uuid,
+        endpoints: GoogleDriveEndpoints,
+        clock: Clock,
+    ) -> AppResult<Self> {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(60))
             .build()
@@ -242,7 +259,7 @@ impl GoogleDriveStorageAdaptor {
         let adaptor = Self {
             client,
             endpoints,
-            access_token: RwLock::new(String::new()),
+            access_token: OAuthAccessToken::new(clock),
             client_id: creds.client_id,
             client_secret: creds.client_secret,
             refresh_token: creds.refresh_token,
@@ -365,13 +382,31 @@ impl GoogleDriveStorageAdaptor {
             })?;
 
         tracing::debug!("Google Drive OAuth access token refreshed successfully");
-        *self.access_token.write().await = token_resp.access_token;
+        self.access_token
+            .store(token_resp.access_token, token_resp.expires_in)
+            .await;
         Ok(())
     }
 
-    /// Returns the current access token.
-    async fn get_token(&self) -> String {
-        self.access_token.read().await.clone()
+    /// Returns the access token, refreshing it first if it is about to expire.
+    async fn fresh_token(&self) -> Result<String, GDriveBackendError> {
+        self.access_token
+            .fresh(|| self.do_refresh_access_token())
+            .await
+    }
+
+    /// [`Self::fresh_token`] with the transient-error backoff, for callers that
+    /// are not already inside [`Self::with_retry`].
+    async fn fresh_token_with_retry(&self) -> Result<String, GDriveBackendError> {
+        retry_cloud_drive(GDriveBackendError::is_transient, || self.fresh_token()).await
+    }
+
+    /// After a 401 for `rejected`: refreshes the token unless a concurrent
+    /// request already did, and returns the token to retry with.
+    async fn refresh_rejected_token(&self, rejected: &str) -> Result<String, GDriveBackendError> {
+        self.access_token
+            .refresh_rejected(rejected, || self.do_refresh_access_token())
+            .await
     }
 
     /// Parses `{user_id}/{hash}` into `(user_id_str, hash_str)`.
@@ -658,13 +693,14 @@ impl GoogleDriveStorageAdaptor {
         F: Fn(String) -> Fut,
         Fut: std::future::Future<Output = Result<T, GDriveBackendError>>,
     {
-        let token = self.get_token().await;
-        match f(token).await {
+        // At most one refresh and one retry per attempt: a second 401 is
+        // returned as `Auth`, which the backoff loop does not retry.
+        let token = self.fresh_token().await?;
+        match f(token.clone()).await {
             Ok(val) => Ok(val),
             Err(GDriveBackendError::Auth { .. }) => {
                 tracing::warn!("Google Drive 401 — refreshing access token");
-                self.do_refresh_access_token().await?;
-                let new_token = self.get_token().await;
+                let new_token = self.refresh_rejected_token(&token).await?;
                 f(new_token).await
             }
             Err(e) => Err(e),
@@ -680,13 +716,12 @@ impl GoogleDriveStorageAdaptor {
         let (user_id_str, hash_str) = Self::parse_key(key)?;
         let (user_id_str, hash_str) = (user_id_str.to_owned(), hash_str.to_owned());
 
-        let token = self.get_token().await;
+        let token = self.fresh_token_with_retry().await?;
         let folder_id = match self.resolve_user_folder(&token, &user_id_str).await {
             Ok(id) => id,
             Err(GDriveBackendError::Auth { .. }) => {
                 tracing::warn!("Google Drive 401 resolving user folder — refreshing token");
-                self.do_refresh_access_token().await?;
-                let new_token = self.get_token().await;
+                let new_token = self.refresh_rejected_token(&token).await?;
                 self.resolve_user_folder(&new_token, &user_id_str).await?
             }
             Err(e) => return Err(e),
@@ -714,7 +749,7 @@ impl GoogleDriveStorageAdaptor {
 
         let file_name = parts.last().unwrap().to_string();
         let folder_parts = &parts[..parts.len() - 1];
-        let token = self.get_token().await;
+        let token = self.fresh_token_with_retry().await?;
 
         let folder_id = match self
             .resolve_restored_parent_folder(&token, folder_parts)
@@ -723,8 +758,7 @@ impl GoogleDriveStorageAdaptor {
             Ok(id) => id,
             Err(GDriveBackendError::Auth { .. }) => {
                 tracing::warn!("Google Drive 401 resolving restored folder — refreshing token");
-                self.do_refresh_access_token().await?;
-                let new_token = self.get_token().await;
+                let new_token = self.refresh_rejected_token(&token).await?;
                 self.resolve_restored_parent_folder(&new_token, folder_parts)
                     .await?
             }

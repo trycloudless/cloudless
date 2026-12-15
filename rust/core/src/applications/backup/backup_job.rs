@@ -2083,6 +2083,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     use crate::adapters::fake_google_drive::FakeGoogleDrive;
+    use crate::adapters::oauth_access_token::{Clock, system_clock};
     use api_types::remote_storage::GoogleDriveCredentials;
 
     /// `n` small source files with distinct content (no dedup between them),
@@ -2167,15 +2168,27 @@ mod tests {
         fake: &FakeGoogleDrive,
         cancel: &CancellationToken,
     ) -> (AppResult<()>, Vec<BackupResult>) {
+        run_drive_job_with_clock(fixture, fake, cancel, system_clock()).await
+    }
+
+    /// [`run_drive_job`] with the clock the adaptor uses for token expiry.
+    async fn run_drive_job_with_clock(
+        fixture: &JobFixture,
+        fake: &FakeGoogleDrive,
+        cancel: &CancellationToken,
+        clock: Clock,
+    ) -> (AppResult<()>, Vec<BackupResult>) {
         let endpoints = fake.endpoints();
         let storage_id = Uuid::now_v7();
         let build = || -> BoxFuture<'_, AppResult<SharedStorage>> {
             let endpoints = endpoints.clone();
+            let clock = clock.clone();
             Box::pin(async move {
-                let adaptor = GoogleDriveStorageAdaptor::new_with_endpoints(
+                let adaptor = GoogleDriveStorageAdaptor::new_with_clock(
                     fake_drive_creds(),
                     storage_id,
                     endpoints,
+                    clock,
                 )
                 .await?;
                 Ok(Arc::new(adaptor) as SharedStorage)
@@ -2467,5 +2480,62 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, BackupResult::FileFailed { .. }))
         );
+    }
+
+    /// A job that runs longer than the access token lives (about one hour). The
+    /// clock jumps one hour ahead after the 10th upload: the next request finds
+    /// the token about to expire, refreshes it once, and the job completes.
+    /// No 401 is needed: the refresh happens before the token runs out.
+    #[tokio::test]
+    async fn token_expiring_mid_job_is_refreshed_once_and_the_job_completes() {
+        const FILES: usize = 20;
+        let fake = FakeGoogleDrive::start().await;
+        let fixture = job_fixture(FILES).await;
+        let base = Instant::now();
+        let state = fake.state.clone();
+        let clock: Clock = Arc::new(move || {
+            if state.lock().unwrap().uploads >= 10 {
+                base + Duration::from_secs(3600)
+            } else {
+                base
+            }
+        });
+        let (result, _) =
+            run_drive_job_with_clock(&fixture, &fake, &CancellationToken::new(), clock).await;
+        assert!(result.is_ok(), "job failed: {result:?}");
+        print_counts("token expiry mid-job", FILES, &fake);
+        fake.with_state(|s| {
+            assert_eq!(
+                s.token_requests, 2,
+                "the job's token plus one refresh at expiry"
+            );
+            assert_eq!(s.unauthorized, 0, "refreshed before it expired");
+            assert_eq!(s.uploads, FILES);
+        });
+        assert_eq!(job_file_statuses(&fixture.env), vec!["completed"; FILES]);
+    }
+
+    /// Google rejects the access token in the middle of the job (401, e.g. the
+    /// token was invalidated early). The request that got the 401 refreshes the
+    /// token once and is retried; no file fails and the job completes.
+    #[tokio::test]
+    async fn a_401_mid_job_refreshes_once_and_retries_the_request() {
+        const FILES: usize = 10;
+        let fake = FakeGoogleDrive::start().await;
+        let fixture = job_fixture(FILES).await;
+        // Well into the job (file 1 uses 7 Drive requests, later files 3 each).
+        fake.with_state(|s| s.revoke_tokens_after_drive_requests = Some(20));
+        let (result, _) = run_drive_job(&fixture, &fake, &CancellationToken::new()).await;
+        assert!(result.is_ok(), "job failed: {result:?}");
+        print_counts("401 mid-job", FILES, &fake);
+        fake.with_state(|s| {
+            assert_eq!(s.unauthorized, 1);
+            assert_eq!(
+                s.token_requests, 2,
+                "the job's token plus one refresh on the 401"
+            );
+            assert_eq!(s.uploads, FILES);
+        });
+        assert_eq!(job_file_statuses(&fixture.env), vec!["completed"; FILES]);
     }
 }

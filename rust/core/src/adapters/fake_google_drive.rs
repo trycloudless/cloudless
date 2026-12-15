@@ -110,6 +110,12 @@ impl FakeGoogleDrive {
         }
     }
 
+    /// Base URL of the fake (`http://127.0.0.1:port`), for adaptors that build
+    /// their own paths (the token endpoint answers any `POST .../token`).
+    pub(crate) fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
     /// Runs `f` with the locked state (read counters or turn knobs).
     pub(crate) fn with_state<T>(&self, f: impl FnOnce(&mut FakeDriveState) -> T) -> T {
         f(&mut self.state.lock().expect("state"))

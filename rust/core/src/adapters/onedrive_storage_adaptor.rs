@@ -7,6 +7,7 @@ use serde::Deserialize;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+use crate::adapters::oauth_access_token::{OAuthAccessToken, system_clock};
 use crate::adapters::transfer_deadline::{max_object_deadline, transfer_deadline_for_len};
 use crate::adapters::transient_retry::retry_cloud_drive;
 use crate::model::app_error::AppError;
@@ -113,6 +114,9 @@ impl From<reqwest::Error> for OneDriveBackendError {
 #[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
+    /// Lifetime of the access token in seconds (Microsoft: about 3600).
+    #[serde(default)]
+    expires_in: Option<u64>,
     #[serde(default)]
     refresh_token: Option<String>,
 }
@@ -140,7 +144,9 @@ struct DriveItem {
 /// receives app-folder access, never full-drive access.
 pub struct OneDriveStorageAdaptor {
     client: reqwest::Client,
-    access_token: RwLock<String>,
+    /// Refreshed when about to expire and on 401, one refresh at a time: one
+    /// adaptor serves a whole backup job.
+    access_token: OAuthAccessToken,
     refresh_token: RwLock<String>,
     client_id: String,
     tenant: String,
@@ -187,7 +193,7 @@ impl OneDriveStorageAdaptor {
 
         let adaptor = Self {
             client,
-            access_token: RwLock::new(String::new()),
+            access_token: OAuthAccessToken::new(system_clock()),
             refresh_token: RwLock::new(creds.refresh_token),
             client_id: creds.client_id,
             tenant: normalize_tenant(&creds.tenant),
@@ -313,7 +319,9 @@ impl OneDriveStorageAdaptor {
                 source: Some(Box::new(e)),
             })?;
 
-        *self.access_token.write().await = token_resp.access_token;
+        self.access_token
+            .store(token_resp.access_token, token_resp.expires_in)
+            .await;
         if let Some(next_refresh_token) = token_resp.refresh_token {
             *self.refresh_token.write().await = next_refresh_token;
         }
@@ -321,9 +329,11 @@ impl OneDriveStorageAdaptor {
         Ok(())
     }
 
-    /// Returns the current bearer token.
-    async fn get_token(&self) -> String {
-        self.access_token.read().await.clone()
+    /// Returns the bearer token, refreshing it first if it is about to expire.
+    async fn fresh_token(&self) -> Result<String, OneDriveBackendError> {
+        self.access_token
+            .fresh(|| self.do_refresh_access_token())
+            .await
     }
 
     /// Executes an operation with refresh-on-401 plus exponential backoff for
@@ -347,13 +357,17 @@ impl OneDriveStorageAdaptor {
         F: Fn(String) -> Fut,
         Fut: std::future::Future<Output = Result<T, OneDriveBackendError>>,
     {
-        let token = self.get_token().await;
-        match f(token).await {
+        // At most one refresh and one retry per attempt: a second 401 is
+        // returned as `Auth`, which the backoff loop does not retry.
+        let token = self.fresh_token().await?;
+        match f(token.clone()).await {
             Ok(value) => Ok(value),
             Err(OneDriveBackendError::Auth { .. }) => {
                 tracing::warn!("Microsoft OneDrive 401 — refreshing access token");
-                self.do_refresh_access_token().await?;
-                let new_token = self.get_token().await;
+                let new_token = self
+                    .access_token
+                    .refresh_rejected(&token, || self.do_refresh_access_token())
+                    .await?;
                 f(new_token).await
             }
             Err(e) => Err(e),
@@ -752,7 +766,7 @@ mod tests {
     fn test_adaptor() -> OneDriveStorageAdaptor {
         OneDriveStorageAdaptor {
             client: reqwest::Client::new(),
-            access_token: RwLock::new("token".to_string()),
+            access_token: OAuthAccessToken::preset("token"),
             refresh_token: RwLock::new("refresh".to_string()),
             client_id: "client-id".to_string(),
             tenant: "common".to_string(),
@@ -904,5 +918,51 @@ mod tests {
                 format!("cloudless/{user}/{name}")
             );
         }
+    }
+
+    /// The OneDrive adaptor keeps its access token for its whole life (a backup
+    /// job): building it makes one token request, later requests reuse the token
+    /// while it is fresh, and a 401 refreshes it exactly once even when two
+    /// requests hit the 401 together.
+    #[tokio::test]
+    async fn access_token_is_reused_and_refreshed_once_per_401() {
+        use crate::adapters::fake_google_drive::FakeGoogleDrive;
+        // The fake's token endpoint answers any `POST .../token`, which is the
+        // shape of the Microsoft identity endpoint as well.
+        let fake = FakeGoogleDrive::start().await;
+        let creds = OneDriveCredentials {
+            client_id: "fake-client".to_string(),
+            refresh_token: "fake-refresh".to_string(),
+            tenant: "common".to_string(),
+            microsoft_user_id: None,
+            microsoft_user_email: None,
+        };
+        let adaptor = OneDriveStorageAdaptor::new_with_base_urls(
+            creds,
+            Uuid::now_v7(),
+            fake.base_url(),
+            fake.base_url(),
+        )
+        .await
+        .expect("adaptor builds");
+        fake.with_state(|s| assert_eq!(s.token_requests, 1));
+
+        let first = adaptor.fresh_token().await.expect("token");
+        let again = adaptor.fresh_token().await.expect("token");
+        assert_eq!(first, again);
+        fake.with_state(|s| assert_eq!(s.token_requests, 1, "fresh token reused"));
+
+        let (a, b) = tokio::join!(
+            adaptor
+                .access_token
+                .refresh_rejected(&first, || adaptor.do_refresh_access_token()),
+            adaptor
+                .access_token
+                .refresh_rejected(&first, || adaptor.do_refresh_access_token()),
+        );
+        let (a, b) = (a.expect("refresh"), b.expect("refresh"));
+        assert_eq!(a, b);
+        assert_ne!(a, first);
+        fake.with_state(|s| assert_eq!(s.token_requests, 2, "one refresh for two 401s"));
     }
 }
