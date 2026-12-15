@@ -292,6 +292,24 @@ impl LocalIndexPort for SqliteLocalIndex {
         Ok(removed)
     }
 
+    /// `COUNT(*)` of the config's rows with a backed-up version.
+    async fn count_backed_up(&self, config_id: Uuid) -> AppResult<u64> {
+        let config_id_str = config_id.to_string();
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM files WHERE backup_config_id = ?1 AND last_backed_up_version IS NOT NULL",
+        )
+        .bind(&config_id_str)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(Self::map_sqlx_error)?;
+        // COUNT(*) is never negative; a failed conversion would mean a broken
+        // driver, so report it instead of guessing.
+        u64::try_from(count).map_err(|e| AppError::Internal {
+            message: format!("Negative file count from the local index: {count}"),
+            source: Some(Box::new(e)),
+        })
+    }
+
     async fn mark_backed_up(
         &self,
         config_id: Uuid,
@@ -390,6 +408,44 @@ mod tests {
             last_backed_up_version: None,
             synced_at: None,
         }
+    }
+
+    /// count_backed_up counts only rows with a backed-up version, only for the
+    /// asked config: new files (never backed up) and other configs don't count.
+    #[tokio::test]
+    async fn count_backed_up_counts_only_backed_up_rows_of_the_config() {
+        let index = SqliteLocalIndex::open_in_memory().await.unwrap();
+        let keys = test_keys();
+        let cid = test_config_id();
+        // Empty index: zero.
+        assert_eq!(index.count_backed_up(cid).await.unwrap(), 0);
+
+        for path in ["/a.txt", "/b.txt", "/c.txt"] {
+            index.upsert_file(&make_entry(path, &keys)).await.unwrap();
+        }
+        // Tracked but not backed up yet: still zero.
+        assert_eq!(index.count_backed_up(cid).await.unwrap(), 0);
+
+        index
+            .mark_backed_up(cid, "/a.txt", 1, Uuid::now_v7())
+            .await
+            .unwrap();
+        index
+            .mark_backed_up(cid, "/b.txt", 2, Uuid::now_v7())
+            .await
+            .unwrap();
+        assert_eq!(index.count_backed_up(cid).await.unwrap(), 2);
+
+        // A row of another config with a version is not counted for this one.
+        let mut other = make_entry("/a.txt", &keys);
+        other.backup_config_id = Uuid::now_v7();
+        other.last_backed_up_version = Some(1);
+        index.upsert_file(&other).await.unwrap();
+        assert_eq!(index.count_backed_up(cid).await.unwrap(), 2);
+        assert_eq!(
+            index.count_backed_up(other.backup_config_id).await.unwrap(),
+            1
+        );
     }
 
     #[tokio::test]

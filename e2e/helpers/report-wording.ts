@@ -36,3 +36,21 @@ export const CANCELLED_SUMMARY =
 /** Tooltip of a completed file that was already in the backup. */
 export const ALREADY_STORED_TITLE =
   "An identical copy was already in your backup, so nothing new was uploaded";
+
+/** Tooltip of a finished run's Files cell in Backup > Reports (HIST-1). */
+export const REPORT_FILES_TITLE =
+  "Files this run handled. Files already backed up and unchanged are skipped.";
+
+/** "484 files protected" / "1 file protected" on a folder card (HIST-1). */
+export function protectedCount(text: string): number | null {
+  const m = /^(\d+) files? protected$/.exec(text.trim());
+  return m ? Number(m[1]) : null;
+}
+
+/** "Stopped after 170 files. ..." or "Stopped before any file ..." on a stopped run (HIST-1). */
+export function isStoppedRunSentence(text: string): boolean {
+  return (
+    /^Stopped after \d+ files?\. The next run continues with the rest\.$/.test(text) ||
+    text === "Stopped before any file was backed up. The next run starts again."
+  );
+}

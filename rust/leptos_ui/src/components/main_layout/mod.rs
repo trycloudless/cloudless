@@ -10,6 +10,7 @@ pub mod interrupted_restore_banner;
 )]
 pub mod main_layout;
 pub mod recovery_export_card;
+pub mod report_history;
 pub mod restore_modal;
 pub mod security_summary;
 pub mod settings_view;

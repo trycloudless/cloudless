@@ -142,6 +142,7 @@ pub fn run() {
             move_all_versions_to_bin,
             restore_version_from_bin,
             list_bin_versions,
+            count_protected_files,
             list_backup_jobs,
             get_backup_job_detail,
             get_latest_backup_job,

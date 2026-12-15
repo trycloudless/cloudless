@@ -9,8 +9,23 @@ use crate::{
     applications::backup::env::BackupEnv,
     domain::{derived_keys::DerivedKeys, metadata_crypto},
     model::base::AppResult,
-    ports::api::remote_file_version_api_port::RemoteFileVersionApiPort,
+    ports::{
+        api::remote_file_version_api_port::RemoteFileVersionApiPort, local_index::LocalIndexPort,
+    },
 };
+
+/// How many files of a backup config are protected: tracked in this device's
+/// local index with a backed-up version.
+///
+/// Read-only and local (no server call). The UI shows it on the folder card
+/// ("484 files protected") and uses it to explain resumed runs, which skip
+/// files that are already backed up and unchanged. Only a count, never names.
+pub async fn count_protected_files<E: BackupEnv>(
+    env: &E,
+    backup_config_id: Uuid,
+) -> AppResult<u64> {
+    env.local_index().count_backed_up(backup_config_id).await
+}
 
 /// Lists backed-up files for a given backup config with cursor-based pagination.
 ///
@@ -551,5 +566,37 @@ mod tests {
         );
         // Second file has no versions
         assert!(response.files[1].versions.is_empty());
+    }
+
+    /// count_protected_files reads the local index: zero for an unknown config,
+    /// and only files with a backed-up version once they are tracked.
+    #[tokio::test]
+    async fn test_count_protected_files_reads_local_index() {
+        let keys = test_derived_keys();
+        let env = make_browse_env(false, &keys).await;
+        let config_id = Uuid::now_v7();
+        assert_eq!(count_protected_files(&env, config_id).await.unwrap(), 0);
+
+        let encrypted = crate::domain::metadata_crypto::encrypt_file_path(
+            "/docs/a.txt",
+            &keys.metadata_key,
+            &keys.index_key,
+        )
+        .unwrap();
+        let entry = crate::model::local_index::LocalIndexEntry {
+            backup_config_id: config_id,
+            path: "/docs/a.txt".to_string(),
+            size: 10,
+            mtime: chrono::Utc::now(),
+            content_hash: None,
+            encrypted_name: encrypted.encrypted_name,
+            encrypted_name_nonce: encrypted.nonce,
+            blind_index: encrypted.blind_index,
+            remote_file_id: None,
+            last_backed_up_version: Some(1),
+            synced_at: None,
+        };
+        env.local_index().upsert_file(&entry).await.unwrap();
+        assert_eq!(count_protected_files(&env, config_id).await.unwrap(), 1);
     }
 }

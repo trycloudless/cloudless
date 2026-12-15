@@ -11,6 +11,11 @@
  *    "Cancelled" in a neutral pill, with the plain sentence and no
  *    "Technical details".
  *
+ * HIST-1 on the way: the folder card says "3 files protected" after backup 1,
+ * report 2 says it backed up 1 new file and 3 others were already backed up,
+ * the Files cell explains itself in a tooltip, and the stopped report says
+ * how far it got.
+ *
  * Checked on the way: the Saved cell is "-" or a bare percentage (never
  * "See report"), there is no Job column, the report says "Finished" (not
  * "Completed") with the compact date and the seconds only in the tooltip,
@@ -36,8 +41,11 @@ import {
   CANCELLED_SUMMARY,
   COMPACT_DATE,
   DATE_WITH_SECONDS,
+  REPORT_FILES_TITLE,
   isReusedCellValue,
   isSavedCellValue,
+  isStoppedRunSentence,
+  protectedCount,
 } from "../helpers/report-wording";
 
 const MIB = 1024 * 1024;
@@ -93,6 +101,19 @@ async function kpi(label: string): Promise<WebdriverIO.Element> {
   return el;
 }
 
+/** The folder card's "N files protected" count, waiting until it shows `expected`. */
+async function waitForProtectedCount(expected: number): Promise<void> {
+  await navigateTo("Dashboard");
+  await navigateTo("Backup");
+  await waitForHeading(Headings.backup);
+  const line = await $('[data-testid="backup-card-protected"]');
+  await line.waitForExist({ timeout: 20000, timeoutMsg: "Folder card has no protected count" });
+  await browser.waitUntil(async () => protectedCount(await line.getText()) === expected, {
+    timeout: 20000,
+    timeoutMsg: `Folder card never said ${expected} files protected`,
+  });
+}
+
 /** Opens the newest report of the list. */
 async function openNewestReport(): Promise<void> {
   const row = await $('[data-testid="backup-report-row"]');
@@ -137,6 +158,12 @@ describe("Backup reports in plain words (REP-1)", () => {
       expect(isSavedCellValue(value)).toBe(true);
     }
     expect(await listStatuses()).toContain("Completed");
+
+    // HIST-1: a finished row's Files cell says what the number is.
+    const files = await $('[data-testid="backup-report-files"]');
+    expect(await files.getAttribute("title")).toBe(REPORT_FILES_TITLE);
+    // HIST-1: the folder card counts the protected files.
+    await waitForProtectedCount(3);
   });
 
   it("reports an identical copy as Already stored, with Finished and one date format", async () => {
@@ -177,6 +204,14 @@ describe("Backup reports in plain words (REP-1)", () => {
     );
     expect(reused.length).toBeGreaterThan(0);
     for (const value of reused) expect(isReusedCellValue(value)).toBe(true);
+
+    // HIST-1: this run handled the one new file; the other three were skipped.
+    const history = await $('[data-testid="report-run-history"]');
+    await history.waitForExist({ timeout: 15000, timeoutMsg: "No resumed-run sentence" });
+    expect(await history.getText()).toBe(
+      "This run backed up 1 new or changed file. 3 other files were already backed up and unchanged."
+    );
+    await waitForProtectedCount(4);
   });
 
   it("cancels a running backup from its report and calls it Cancelled", async () => {
@@ -221,6 +256,10 @@ describe("Backup reports in plain words (REP-1)", () => {
     expect(await note.getText()).toBe(CANCELLED_SUMMARY);
     expect(await hasText("Technical details")).toBe(false);
     expect(await $('[data-testid="report-error-note"]').isExisting()).toBe(false);
+    // HIST-1: the stopped report says how far it got.
+    const stopped = await $('[data-testid="report-run-history"]');
+    await stopped.waitForExist({ timeout: 10000, timeoutMsg: "No stopped-run sentence" });
+    expect(isStoppedRunSentence(await stopped.getText())).toBe(true);
 
     // The list says "Cancelled" too (after its lazy check of failed rows),
     // with "-" in the Saved cell.

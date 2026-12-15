@@ -3,6 +3,10 @@ use std::collections::{HashMap, HashSet};
 
 use super::backup_outcome_panel::start_backup;
 use super::backup_progress_card::{LiveBackupProgressCard, LiveBackupProgressStrip};
+use super::report_history::{
+    REPORT_FILES_TITLE, RunHistoryInput, is_newest_job_of_config, protected_files_label,
+    run_history_sentence,
+};
 use crate::components::common::{
     file_basename, format_local_date, format_local_datetime, format_local_datetime_compact,
     format_local_datetime_sec, tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args,
@@ -945,7 +949,7 @@ fn BackupJobsList(
                                         <th class="text-left p-2 w-[132px]">"Status"</th>
                                         <th class="text-left p-2">"Backup"</th>
                                         <th class="text-left p-2 w-[132px]">"Started"</th>
-                                        <th class="text-right p-2 w-[88px]">"Files"</th>
+                                        <th class="text-right p-2 w-[88px]" title=REPORT_FILES_TITLE>"Files"</th>
                                         <th class="text-right p-2 w-[84px]">"Stored"</th>
                                         <th class="text-right p-2 w-[112px]">"Saved"</th>
                                         <th class="hidden lg:table-cell text-right p-2 w-[78px]">"Duration"</th>
@@ -966,6 +970,7 @@ fn BackupJobsList(
                                             "p-2 text-right whitespace-nowrap text-text-secondary"
                                         };
                                         let duration = report_duration_label(job.started_at, job.completed_at);
+                                        let finished = !matches!(job.status.as_str(), "running" | "in_progress" | "queued");
                                         view! {
                                             <tr class="border-b border-border-alpha hover:bg-bg/30 transition-colors">
                                                 <td class="p-2">
@@ -989,7 +994,13 @@ fn BackupJobsList(
                                                     </div>
                                                 </td>
                                                 <td class="p-2 whitespace-nowrap" title=started_full>{started}</td>
-                                                <td class="p-2 text-right whitespace-nowrap">{display_files}</td>
+                                                <td
+                                                    class="p-2 text-right whitespace-nowrap"
+                                                    data-testid="backup-report-files"
+                                                    title=finished.then_some(REPORT_FILES_TITLE)
+                                                >
+                                                    {display_files}
+                                                </td>
                                                 <td class="p-2 text-right whitespace-nowrap">{format_bytes(display_uploaded_bytes)}</td>
                                                 <td class=savings_class data-testid="backup-report-saved">{savings}</td>
                                                 <td class="hidden lg:table-cell p-2 text-right whitespace-nowrap">{duration}</td>
@@ -1260,6 +1271,47 @@ fn BackupJobDetailView<F: Fn() + 'static>(
             && bp.is_running
     });
 
+    // HIST-1: what the report can say about files this run skipped. Needs the
+    // folder's protected count now and whether this is the folder's newest job
+    // (first page of the reports list), asked once when the job is finished.
+    // A stopped run needs neither (its sentence uses its own count only).
+    let history_protected = RwSignal::new(Option::<u64>::None);
+    let history_newest = RwSignal::new(Option::<bool>::None);
+    let history_requested = StoredValue::new(false);
+    Effect::new(move || {
+        let Some(job) = detail.get() else {
+            return;
+        };
+        if history_requested.get_value()
+            || !matches!(job.status.as_str(), "completed" | "completed_with_errors")
+        {
+            return;
+        }
+        history_requested.set_value(true);
+        let config_id = job.backup_config_id;
+        spawn_local(async move {
+            let req = ListBackupJobsRequest {
+                page: 1,
+                page_size: 20,
+            };
+            match tauri_invoke::<_, ListBackupJobsResponse>("list_backup_jobs", "request", req)
+                .await
+            {
+                Ok(resp) => {
+                    let _ = history_newest
+                        .try_set(is_newest_job_of_config(&resp.jobs, config_id, job_id));
+                }
+                // No sentence then; the rest of the report is unaffected.
+                Err(e) => leptos::logging::warn!(
+                    "backup report: couldn't check whether this is the newest run: {}",
+                    e.user_message()
+                ),
+            }
+            let count = fetch_protected_count(config_id).await;
+            let _ = history_protected.try_set(count);
+        });
+    });
+
     // REP-1: keep the file table in step with the live "Files completed"
     // counter. When the live counts move, refresh the table once, at most
     // every REPORT_LIVE_REFRESH_MS, instead of waiting for the 5 s poll.
@@ -1400,6 +1452,26 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                         </span>
                                     </div>
                                     {error_note}
+                                    // HIST-1: how this run relates to the folder's history.
+                                    {
+                                        let status = job.status.clone();
+                                        let files_backed_up = total_files_succeeded.max(0) as u64;
+                                        move || {
+                                            if is_live.get() {
+                                                return None;
+                                            }
+                                            run_history_sentence(RunHistoryInput {
+                                                status: &status,
+                                                cancelled,
+                                                files_backed_up,
+                                                protected_now: history_protected.get(),
+                                                is_newest_of_config: history_newest.get() == Some(true),
+                                            })
+                                            .map(|text| view! {
+                                                <p class="mb-4 text-sm text-text-secondary" data-testid="report-run-history">{text}</p>
+                                            })
+                                        }
+                                    }
                                     // The backup running here: same progress bar and Cancel
                                     // button as the Dashboard card.
                                     {move || is_live.get().then(|| view! { <LiveBackupProgressStrip /> })}
@@ -1734,6 +1806,22 @@ fn backup_card_action(
 /// is in the restore-only banner).
 const REPLACED_FOLDER_REASON: &str = "Computer replaced \u{2014} restore only";
 
+/// Asks the app how many files of a folder are protected on this device (the
+/// local index, no server call). `None` when the lookup fails; the failure is
+/// logged and the caller shows nothing rather than a wrong count.
+async fn fetch_protected_count(config_id: Uuid) -> Option<u64> {
+    match tauri_invoke::<_, u64>("count_protected_files", "backup_config_id", config_id).await {
+        Ok(count) => Some(count),
+        Err(e) => {
+            leptos::logging::warn!(
+                "Couldn't count the protected files of folder {config_id}: {}",
+                e.user_message()
+            );
+            None
+        }
+    }
+}
+
 #[component]
 fn BackupConfigCard(
     config: DecryptedBackupConfigWithRemoteStorage,
@@ -1784,6 +1872,25 @@ fn BackupConfigCard(
             let _ = set_btn_loading.try_set(false);
         });
     };
+
+    // HIST-1: "N files protected" from this device's local index. Only this
+    // device's folders are in its index. Asked on mount and again each time a
+    // backup stops, so the number follows the runs.
+    let protected_count = RwSignal::new(Option::<u64>::None);
+    let was_running = StoredValue::new(None::<bool>);
+    Effect::new(move || {
+        let running = backup_progress.get().is_running;
+        let previous = was_running.get_value();
+        was_running.set_value(Some(running));
+        let first = previous.is_none();
+        let just_stopped = previous == Some(true) && !running;
+        if is_current_device && (first || just_stopped) {
+            spawn_local(async move {
+                let count = fetch_protected_count(config_id).await;
+                let _ = protected_count.try_set(count);
+            });
+        }
+    });
 
     // Opacity for disabled configs
     let card_opacity = if is_active { "" } else { "opacity-60" };
@@ -1852,6 +1959,11 @@ fn BackupConfigCard(
                         <span class="text-border">"·"</span>
                         <span>"Encryption: AES-256-GCM"</span>
                     </div>
+                    {move || protected_files_label(protected_count.get()).map(|text| view! {
+                        <div class="mt-1 text-xs text-text-secondary" data-testid="backup-card-protected">
+                            {text}
+                        </div>
+                    })}
                 </div>
             </div>
 
