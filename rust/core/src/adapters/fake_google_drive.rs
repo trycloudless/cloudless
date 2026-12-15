@@ -44,6 +44,11 @@ pub(crate) struct FakeDriveState {
     // ── Knobs ─────────────────────────────────────────────────────
     /// The next N token requests answer 500 (simulates a Google outage).
     pub fail_token_requests: usize,
+    /// Token requests answer 400 `invalid_grant` (the user revoked access).
+    pub reject_refresh_token: bool,
+    /// After this many tokens were issued, further token requests answer 400
+    /// `invalid_grant` (access revoked in the middle of a job).
+    pub max_tokens_issued: Option<usize>,
     /// `expires_in` (seconds) put in each token response.
     pub expires_in: u64,
     /// After this many authorised Drive requests, every token issued so far stops
@@ -105,12 +110,6 @@ impl FakeGoogleDrive {
         }
     }
 
-    /// Base URL of the fake (`http://127.0.0.1:port`), for adaptors that build
-    /// their own paths (the token endpoint answers any `POST .../token`).
-    pub(crate) fn base_url(&self) -> String {
-        format!("http://{}", self.addr)
-    }
-
     /// Runs `f` with the locked state (read counters or turn knobs).
     pub(crate) fn with_state<T>(&self, f: impl FnOnce(&mut FakeDriveState) -> T) -> T {
         f(&mut self.state.lock().expect("state"))
@@ -136,6 +135,7 @@ async fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<FakeDriveState
         let reason = match status {
             200 => "OK",
             204 => "No Content",
+            400 => "Bad Request",
             401 => "Unauthorized",
             404 => "Not Found",
             _ => "Internal Server Error",
@@ -243,6 +243,12 @@ fn route(request: &Request, state: &Arc<Mutex<FakeDriveState>>) -> (u16, String)
     // OAuth token endpoint (Google's `/token`, or OneDrive's `.../oauth2/v2.0/token`).
     if request.method == "POST" && path.ends_with("/token") {
         s.token_requests += 1;
+        if s.reject_refresh_token
+            || s.max_tokens_issued
+                .is_some_and(|max| s.tokens_issued >= max)
+        {
+            return (400, r#"{"error":"invalid_grant"}"#.to_string());
+        }
         if s.fail_token_requests > 0 {
             s.fail_token_requests -= 1;
             return (500, r#"{"error":"backend_error"}"#.to_string());
