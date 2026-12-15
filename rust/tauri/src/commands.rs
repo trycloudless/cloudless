@@ -3528,7 +3528,7 @@ async fn recovery_export_device_storages(
 }
 
 /// The recovery export setting and, per storage of this device (plus any
-/// with recorded state), the last export's status. No UI yet.
+/// with recorded state), the last export's status. Shown in Settings > Security.
 #[tauri::command]
 #[tracing::instrument(skip(state, app_handle))]
 pub async fn get_recovery_export_status(
@@ -3628,6 +3628,34 @@ pub async fn remove_recovery_data(
         )
         .await?,
     )
+}
+
+/// Whether the signed-in account has seen the one-time "Recovery without
+/// CloudLess" notice (or the setup step that explains it) on this computer.
+/// A local, per-account flag; the server is not asked.
+#[tauri::command]
+#[tracing::instrument(skip(state))]
+pub async fn get_recovery_notice_seen(state: State<'_, AppState>) -> TauriResult<bool> {
+    let user = KeySlots::of(&state).current_user().await?;
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || crate::recovery_notice::has_seen_notice(&data_dir, user))
+        .await
+        .map_err(|e| TauriError::from(format!("Couldn't read the recovery notice flag: {e}")))
+}
+
+/// Records that the signed-in account has seen the recovery notice on this
+/// computer (`via`: `setup` for the setup wizard, `notice` for the notice
+/// shown after an upgrade), so it is not shown again.
+#[tauri::command]
+#[tracing::instrument(skip(state))]
+pub async fn mark_recovery_notice_seen(
+    state: State<'_, AppState>,
+    via: crate::recovery_notice::NoticeSeenVia,
+) -> TauriResult<()> {
+    let user = KeySlots::of(&state).current_user().await?;
+    crate::recovery_notice::mark_notice_seen(&state.data_dir, user, via)
+        .await
+        .map_err(|e| TauriError::from(format!("Couldn't save the recovery notice flag: {e}")))
 }
 
 // ── Updater commands ──────────────────────────────────────────────────────────

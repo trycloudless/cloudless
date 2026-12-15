@@ -92,7 +92,9 @@ WARN  tauri_lib::logging: Slow command command="get_dashboard_stats" elapsed_ms=
 
 A command over 1000 ms (`SLOW_COMMAND_THRESHOLD`) logs at WARN. Otherwise it logs at DEBUG.
 Tauri 2 has no single hook that sees when an async command finishes, so each of these commands
-starts a `CommandTimer` guard. Other commands are not timed.
+starts a `CommandTimer` guard. Other commands are not timed. That includes the small settings
+commands such as `get_recovery_notice_seen`, `mark_recovery_notice_seen`,
+`get_recovery_export_status` and `set_recovery_export_enabled`.
 
 ## Personal data
 
