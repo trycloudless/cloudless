@@ -8,8 +8,9 @@
 # x86_64 binary also inside plain debian and alpine containers.
 #
 # This workflow holds no secrets, signs nothing and publishes nothing. The
-# release workflow calls it (workflow_call) and does the signing, the
-# notarisation and the draft release in a separate, protected job.
+# release workflow (release-recovery-cli.yml) calls it (workflow_call), then
+# attests the archives and creates a DRAFT release in a separate job. Nothing
+# is signed or notarised.
 # See docs/recovery-cli.md ("Release builds").
 
 name: Recovery CLI Build
@@ -559,6 +560,6 @@ jobs:
               echo "| \`$name\` | $size bytes | \`$sum\` | $targets | ${verify:-no result} |"
             done
             echo
-            echo "Signing, notarisation and the release itself are not part of this workflow."
+            echo "This workflow attests and releases nothing; release-recovery-cli.yml attests the archives and creates a draft release. Nothing is signed or notarised."
           } >> "$GITHUB_STEP_SUMMARY"
           cat "$GITHUB_STEP_SUMMARY"

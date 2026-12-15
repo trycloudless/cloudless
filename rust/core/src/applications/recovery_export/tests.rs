@@ -1340,21 +1340,43 @@ fn status_rows_union_sorted() {
     );
 }
 
-/// The HOW-TO text is static ASCII, names the tool and its commands, and
-/// carries no placeholders or personal data.
+/// The HOW-TO text is static ASCII, names the tool and its commands, points
+/// to the one stable docs page, and carries no placeholders or personal data.
 #[test]
 fn how_to_text_is_static_instructions() {
+    // The docs page explains where the CLI releases are (tags
+    // `recovery-cli-v*`), how to check them and how to build from source.
+    // The bare Releases page is not used: it lists every release (app,
+    // server, CLI) and has no CLI release until the first one is cut.
+    const DOCS_URL: &str =
+        "https://github.com/trycloudless/cloudless/blob/main/docs/recovery-without-cloudless.md";
+
     assert!(HOW_TO_RECOVER_TEXT.is_ascii());
     assert!(HOW_TO_RECOVER_TEXT.contains("cloudless-recover list"));
     assert!(HOW_TO_RECOVER_TEXT.contains("cloudless-recover restore"));
     assert!(HOW_TO_RECOVER_TEXT.contains("recovery key"));
+    assert!(HOW_TO_RECOVER_TEXT.contains("recovery-key-v1"));
+    // The URL stands alone on its line so it can be copied whole.
+    assert!(
+        HOW_TO_RECOVER_TEXT.lines().any(|l| l.trim() == DOCS_URL),
+        "the docs URL is on its own line"
+    );
+    assert!(
+        !HOW_TO_RECOVER_TEXT.contains("/releases"),
+        "no link to the bare Releases page"
+    );
     assert!(
         !HOW_TO_RECOVER_TEXT.contains('{'),
         "no template placeholders"
     );
     assert!(!HOW_TO_RECOVER_TEXT.contains('@'), "no e-mail address");
-    // A plain-text file: every line fits a narrow window.
-    assert!(HOW_TO_RECOVER_TEXT.lines().all(|l| l.len() <= 80));
+    // A plain-text file: every line fits a narrow window, except the URL
+    // line, which must not be broken.
+    assert!(
+        HOW_TO_RECOVER_TEXT
+            .lines()
+            .all(|l| l.len() <= 80 || l.trim() == DOCS_URL)
+    );
 }
 
 /// Export errors map to the matching application errors.
