@@ -14,6 +14,20 @@ identifier `com.cloudless.app`. The active file is `CloudLess.log`.
 | Windows | `%LOCALAPPDATA%\com.cloudless.app\logs\` |
 | Linux | `$XDG_DATA_HOME/com.cloudless.app/logs/` (usually `~/.local/share/...`) |
 
+### E2E, sanity and dev runs (`CLOUDLESS_DATA_DIR`)
+
+When `CLOUDLESS_DATA_DIR` is set to a non-empty path, the app logs to
+`<CLOUDLESS_DATA_DIR>/logs/CloudLess.log` (plus stdout) and does **not** write to the platform
+log folder at all. The e2e harness (`e2e/wdio.conf.ts`) always sets the variable to a temp
+directory and fails the run if `<temp dir>/logs/CloudLess.log` is missing or empty after the app
+starts. The decision is `log_destination_for` in `rust/tauri/src/logging.rs`; it uses the same
+override rule as the data directory (`account_state::data_dir_override`), so data and log always
+move together. Size and rotation limits are the same in both places.
+
+> **Warning:** a debug or e2e build keeps the production identifier `com.cloudless.app`. Run it
+> **without** `CLOUDLESS_DATA_DIR` and it shares the installed app's log file (and its rotation)
+> in the platform folder above. Always set the variable for local test runs.
+
 ## How many files and how big
 
 - One file grows to at most **5 MB** (`LOG_MAX_FILE_SIZE_BYTES`). The plugin rotates before a

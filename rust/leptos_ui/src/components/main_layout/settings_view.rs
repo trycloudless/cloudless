@@ -1,7 +1,7 @@
 use crate::components::common::{
-    TauriClientError, copy_to_clipboard, format_bytes, format_local_date, format_local_datetime,
-    masked_uuid, read_local_storage, tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args,
-    write_local_storage,
+    TauriClientError, copy_to_clipboard, format_bytes, format_local_date,
+    format_local_datetime_compact, format_local_datetime_sec, masked_uuid, read_local_storage,
+    tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args, write_local_storage,
 };
 use crate::components::device_card::{
     DeviceCard, ReplaceComputerDialog, device_name, folder_device_name,
@@ -3233,6 +3233,7 @@ fn StorageSection() -> impl IntoView {
                                 {list.into_iter().map(|s| {
                                     let icon = storage_type_icon(&s.storage_type);
                                     let created = format_local_date(&s.created_at);
+                                    let created_full = format_local_datetime_sec(&s.created_at);
                                     let is_expired = s.status == RemoteStorageStatus::AuthTokenExpired;
                                     let is_google_drive = matches!(s.storage_type, RemoteStorageType::GoogleDrive);
                                     let is_onedrive = matches!(s.storage_type, RemoteStorageType::OneDrive);
@@ -3283,7 +3284,7 @@ fn StorageSection() -> impl IntoView {
                                                 </div>
                                                 <div class="text-right flex-shrink-0 ml-3">
                                                     <div class="text-xs text-text-secondary">"Added"</div>
-                                                    <div class="text-xs font-medium">{created}</div>
+                                                    <div class="text-xs font-medium" title=created_full data-testid="storage-created-date">{created}</div>
                                                 </div>
                                             </div>
 
@@ -3631,18 +3632,22 @@ fn EncryptionSection(rk_saved_tick: RwSignal<u32>) -> impl IntoView {
                             </div>
                         }.into_any()
                     } else if status == RecoveryKeyStatus::Present {
-                        let verified_label = rk_verified_key()
+                        let verified_at = rk_verified_key()
                             .and_then(|key| read_local_storage(&key))
                             .and_then(|iso| {
                                 chrono::DateTime::parse_from_rfc3339(&iso).ok()
                             })
-                            .map(|dt| format!("Verified {}", format_local_date(&dt.with_timezone(&chrono::Utc))))
+                            .map(|dt| dt.with_timezone(&chrono::Utc));
+                        let verified_label = verified_at
+                            .as_ref()
+                            .map(|dt| format!("Verified {}", format_local_date(dt)))
                             .unwrap_or_else(|| "Saved".to_string());
+                        let verified_full = verified_at.as_ref().map(format_local_datetime_sec);
                         view! {
                             <div class="flex items-center justify-between py-1.5">
                                 <span class="text-sm text-text-secondary">"Recovery Key"</span>
                                 <div class="flex items-center gap-2">
-                                    <span class="text-sm font-medium">{verified_label}</span>
+                                    <span class="text-sm font-medium" title=verified_full data-testid="recovery-key-verified">{verified_label}</span>
                                     <span class="text-success" inner_html=ICON_CHECK_CIRCLE></span>
                                 </div>
                             </div>
@@ -5052,7 +5057,9 @@ fn GcHistorySection() -> impl IntoView {
                                 GcRunStatus::Running => "Running",
                             };
                             let freed = format_bytes(run.storage_freed_bytes as u64);
-                            let started = format_local_datetime(&run.started_at);
+                            // One date style (POLISH-1): compact, seconds in the tooltip.
+                            let started = format_local_datetime_compact(&run.started_at);
+                            let started_full = format_local_datetime_sec(&run.started_at);
                             let duration = run.completed_at.map(|c| {
                                 let diff = c - run.started_at;
                                 let secs = diff.num_seconds();
@@ -5080,7 +5087,7 @@ fn GcHistorySection() -> impl IntoView {
                                                 )}
                                             </div>
                                             <div class="text-xs text-text-secondary">
-                                                {started}
+                                                <span title=started_full data-testid="cleanup-run-date">{started}</span>
                                                 {duration.map(|d| format!(" ({d})"))}
                                             </div>
                                         </div>

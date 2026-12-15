@@ -1909,6 +1909,25 @@ pub async fn list_backed_up_files(
     )
 }
 
+/// How many files of a backup folder are protected on this device (local index
+/// rows with a backed-up version). Read-only, local, no server call; a count
+/// only, never names. Shown on the Backups folder cards and used to explain
+/// resumed runs in the report.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn count_protected_files(
+    state: State<'_, AppState>,
+    backup_config_id: uuid::Uuid,
+) -> TauriResult<u64> {
+    let _timer = crate::logging::CommandTimer::start("count_protected_files");
+    Ok(
+        cloudless_core::applications::backup::browse::count_protected_files(
+            &*state.env,
+            backup_config_id,
+        )
+        .await?,
+    )
+}
+
 // ── Bin operations ─────────────────────────────────────────────────
 
 #[tauri::command(rename_all = "snake_case")]

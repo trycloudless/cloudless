@@ -9,6 +9,7 @@ import {
   fillField,
 } from "../helpers/selectors";
 import { assertLayoutFits } from "../helpers/layout";
+import { COMPACT_DATE, DATE_WITH_SECONDS } from "../helpers/report-wording";
 
 // Runs after files.e2e.ts in the same session.
 
@@ -135,6 +136,13 @@ describe("Settings", () => {
           (await hasText("AWS")),
         { timeout: 10000, timeoutMsg: "Storage configuration not found" }
       );
+    });
+
+    it("shows when a storage was added as a date, with the full time in the tooltip (REP-2)", async () => {
+      const created = await $('[data-testid="storage-created-date"]');
+      await created.waitForExist({ timeout: 10000, timeoutMsg: "Storage has no Added date" });
+      assert.match(await created.getText(), /^\d{4}-\d{2}-\d{2}$/);
+      assert.match((await created.getAttribute("title")) ?? "", DATE_WITH_SECONDS);
     });
 
     // VIS-1: the tab, once loaded, fits inside its cards at the default and
@@ -447,6 +455,20 @@ describe("Settings", () => {
       const bodyText = await $("body").getText();
       // The plain "Loading..." placeholder must never survive past the load phase.
       expect(bodyText).not.toContain("Loading...");
+    });
+
+    it("dates cleanup runs in the compact style with seconds in the tooltip (REP-2)", async () => {
+      const dates = await $$('[data-testid="cleanup-run-date"]');
+      // The run above puts a row in the history; that test skips the run only
+      // when the button is not there, and then the history is empty.
+      if (dates.length === 0) {
+        assert.ok(await hasText("No garbage collection"), "GC History shows rows without dates");
+        return;
+      }
+      for (const d of dates) {
+        assert.match(await d.getText(), COMPACT_DATE);
+        assert.match((await d.getAttribute("title")) ?? "", DATE_WITH_SECONDS);
+      }
     });
 
     // VIS-1: the tab, once loaded, fits inside its cards at the default and

@@ -3,6 +3,11 @@ use std::collections::{HashMap, HashSet};
 
 use super::backup_outcome_panel::start_backup;
 use super::backup_progress_card::{LiveBackupProgressCard, LiveBackupProgressStrip};
+use super::report_file_sort::{FileOrder, FileSortKey, sort_files};
+use super::report_history::{
+    REPORT_FILES_TITLE, RunHistoryInput, is_newest_job_of_config, protected_files_label,
+    run_history_sentence,
+};
 use crate::components::common::{
     file_basename, format_local_date, format_local_datetime, format_local_datetime_compact,
     format_local_datetime_sec, tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args,
@@ -253,6 +258,50 @@ fn remember_cancelled(id: Uuid, cancelled: bool) {
     });
 }
 
+/// The cached answer to "was job `id` a cancel?", if this session has one.
+pub(crate) fn known_cancelled(id: Uuid) -> Option<bool> {
+    CANCELLED_LOOKUP.with(|cache| cache.borrow().get(&id).copied())
+}
+
+/// Whether failed job `id` was a cancel, from the session cache or from one
+/// detail request (REP-2: the Dashboard asks this for the latest failed job).
+/// The answer is cached for the Reports list too. `None` when the request
+/// failed (logged, not cached, asked again next time) or another view's
+/// request for the same job is still on its way (that view caches it).
+pub(crate) async fn lookup_cancelled(id: Uuid) -> Option<bool> {
+    if let Some(known) = known_cancelled(id) {
+        return Some(known);
+    }
+    let started = CANCELLED_IN_FLIGHT.with(|set| set.borrow_mut().insert(id));
+    if !started {
+        return None;
+    }
+    let result = tauri_invoke::<_, DecryptedBackupJobDetailResponse>(
+        "get_backup_job_detail",
+        "request",
+        GetBackupJobDetailRequest { id },
+    )
+    .await;
+    CANCELLED_IN_FLIGHT.with(|set| {
+        set.borrow_mut().remove(&id);
+    });
+    match result {
+        Ok(resp) => {
+            let cancelled =
+                is_cancelled_backup(&resp.job.status, resp.job.error_message.as_deref());
+            remember_cancelled(id, cancelled);
+            Some(cancelled)
+        }
+        Err(e) => {
+            leptos::logging::warn!(
+                "Couldn't check whether backup {id} was cancelled: {}",
+                e.user_message()
+            );
+            None
+        }
+    }
+}
+
 /// Failed rows among `jobs` whose cancel/failure answer is neither known nor
 /// on its way. Only `failed` rows can be a cancel; every other status is
 /// shown as is. Pure, so the "no request storm" rule is unit-tested.
@@ -283,6 +332,27 @@ fn running_job_to_open(jobs: &[BackupJobSummary], bp: &BackupProgress) -> Option
                     .is_none_or(|id| id == job.backup_config_id)
         })
         .map(|job| job.id)
+}
+
+/// Whether the report detail of a job shows the app's live counters instead
+/// of the job row's own numbers.
+///
+/// The job must still be "running" in its row and be the run of this app (a
+/// run that did not say which config, as a scheduled run, counts as it). The
+/// live counters are used while the run goes on, and also once it has ended
+/// while the report was open (`run_ended_here`) until the refetched row is no
+/// longer "running": the row keeps 0 files and 0 B until the server writes
+/// the final numbers, so falling back to it at the end showed "Running,
+/// 0 of 0, 0 B" for a moment (caught by the progress-views spec).
+fn report_uses_live_numbers(
+    job_status: &str,
+    job_config_id: Uuid,
+    bp: &BackupProgress,
+    run_ended_here: bool,
+) -> bool {
+    matches!(job_status, "in_progress" | "running" | "queued")
+        && bp.active_config_id.is_none_or(|id| id == job_config_id)
+        && (bp.is_running || run_ended_here)
 }
 
 /// Files, Stored and Saved cells of one Backup > Reports row (PROG-1).
@@ -798,35 +868,14 @@ fn BackupJobsList(
         if ids.is_empty() {
             return;
         }
-        CANCELLED_IN_FLIGHT.with(|set| set.borrow_mut().extend(ids.iter().copied()));
+        // `lookup_cancelled` marks each id in flight before its request, so a
+        // re-run of this effect meanwhile sends no second request.
         spawn_local(async move {
             for id in ids {
-                let result = tauri_invoke::<_, DecryptedBackupJobDetailResponse>(
-                    "get_backup_job_detail",
-                    "request",
-                    GetBackupJobDetailRequest { id },
-                )
-                .await;
-                CANCELLED_IN_FLIGHT.with(|set| {
-                    set.borrow_mut().remove(&id);
-                });
-                match result {
-                    Ok(resp) => {
-                        let cancelled = is_cancelled_backup(
-                            &resp.job.status,
-                            resp.job.error_message.as_deref(),
-                        );
-                        remember_cancelled(id, cancelled);
-                        let _ = cancelled_ids.try_update(|known| {
-                            known.insert(id, cancelled);
-                        });
-                    }
-                    // Not cached: the row keeps "Failed" and is asked about
-                    // again the next time the list is shown.
-                    Err(e) => leptos::logging::warn!(
-                        "Backup reports: couldn't check whether job {id} was cancelled: {}",
-                        e.user_message()
-                    ),
+                if let Some(cancelled) = lookup_cancelled(id).await {
+                    let _ = cancelled_ids.try_update(|known| {
+                        known.insert(id, cancelled);
+                    });
                 }
             }
         });
@@ -945,7 +994,7 @@ fn BackupJobsList(
                                         <th class="text-left p-2 w-[132px]">"Status"</th>
                                         <th class="text-left p-2">"Backup"</th>
                                         <th class="text-left p-2 w-[132px]">"Started"</th>
-                                        <th class="text-right p-2 w-[88px]">"Files"</th>
+                                        <th class="text-right p-2 w-[88px]" title=REPORT_FILES_TITLE>"Files"</th>
                                         <th class="text-right p-2 w-[84px]">"Stored"</th>
                                         <th class="text-right p-2 w-[112px]">"Saved"</th>
                                         <th class="hidden lg:table-cell text-right p-2 w-[78px]">"Duration"</th>
@@ -966,6 +1015,7 @@ fn BackupJobsList(
                                             "p-2 text-right whitespace-nowrap text-text-secondary"
                                         };
                                         let duration = report_duration_label(job.started_at, job.completed_at);
+                                        let finished = !matches!(job.status.as_str(), "running" | "in_progress" | "queued");
                                         view! {
                                             <tr class="border-b border-border-alpha hover:bg-bg/30 transition-colors">
                                                 <td class="p-2">
@@ -989,7 +1039,13 @@ fn BackupJobsList(
                                                     </div>
                                                 </td>
                                                 <td class="p-2 whitespace-nowrap" title=started_full>{started}</td>
-                                                <td class="p-2 text-right whitespace-nowrap">{display_files}</td>
+                                                <td
+                                                    class="p-2 text-right whitespace-nowrap"
+                                                    data-testid="backup-report-files"
+                                                    title=finished.then_some(REPORT_FILES_TITLE)
+                                                >
+                                                    {display_files}
+                                                </td>
                                                 <td class="p-2 text-right whitespace-nowrap">{format_bytes(display_uploaded_bytes)}</td>
                                                 <td class=savings_class data-testid="backup-report-saved">{savings}</td>
                                                 <td class="hidden lg:table-cell p-2 text-right whitespace-nowrap">{duration}</td>
@@ -1138,6 +1194,9 @@ fn BackupJobDetailView<F: Fn() + 'static>(
     let load_error: RwSignal<Option<String>> = RwSignal::new(None);
     let show_system = RwSignal::new(false);
     let file_status_filter = RwSignal::new(FileStatusFilter::All);
+    // POLISH-1: the order the user picked from a header; `None` = the default
+    // for the job's state (activity while running, file name A-Z when done).
+    let file_order = RwSignal::new(Option::<FileOrder>::None);
     let (backup_progress, _) = use_context::<BackupProgressSignal>().unwrap();
 
     // Fetch job detail on mount and refresh every 5 s while the job is running.
@@ -1227,6 +1286,9 @@ fn BackupJobDetailView<F: Fn() + 'static>(
     // 2. `backup_was_running` tracks the previous `is_running` value so the effect only
     //    fires on the running→stopped edge, not when the view opens on a stale "running"
     //    job from a prior killed session.
+    // Set when the run ends while this report is open: the KPI cells then keep
+    // the run's final live numbers instead of the still-"running" row's zeros.
+    let run_ended_here = RwSignal::new(false);
     let backup_was_running = StoredValue::new(backup_progress.get_untracked().is_running);
     Effect::new(move || {
         let bp = backup_progress.get();
@@ -1239,6 +1301,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                 .map(|j| matches!(j.status.as_str(), "in_progress" | "running" | "queued"))
                 .unwrap_or(false)
         {
+            run_ended_here.set(true);
             refresh_tick.update(|n| *n += 1);
         }
     });
@@ -1250,14 +1313,58 @@ fn BackupJobDetailView<F: Fn() + 'static>(
         let bp = backup_progress.get();
         detail
             .get()
-            .map(|j| {
-                matches!(j.status.as_str(), "in_progress" | "running" | "queued")
-                    && bp
-                        .active_config_id
-                        .is_none_or(|id| id == j.backup_config_id)
-            })
-            .unwrap_or(false)
-            && bp.is_running
+            .is_some_and(|j| report_uses_live_numbers(&j.status, j.backup_config_id, &bp, false))
+    });
+    // The KPI cells and the history sentence: live while the run goes on, and
+    // still live (the run's final numbers) after it ended here, until the
+    // refetched row is no longer "running" (see `report_uses_live_numbers`).
+    let shows_live_numbers = Signal::derive(move || {
+        let bp = backup_progress.get();
+        let ended = run_ended_here.get();
+        detail
+            .get()
+            .is_some_and(|j| report_uses_live_numbers(&j.status, j.backup_config_id, &bp, ended))
+    });
+
+    // HIST-1: what the report can say about files this run skipped. Needs the
+    // folder's protected count now and whether this is the folder's newest job
+    // (first page of the reports list), asked once when the job is finished.
+    // A stopped run needs neither (its sentence uses its own count only).
+    let history_protected = RwSignal::new(Option::<u64>::None);
+    let history_newest = RwSignal::new(Option::<bool>::None);
+    let history_requested = StoredValue::new(false);
+    Effect::new(move || {
+        let Some(job) = detail.get() else {
+            return;
+        };
+        if history_requested.get_value()
+            || !matches!(job.status.as_str(), "completed" | "completed_with_errors")
+        {
+            return;
+        }
+        history_requested.set_value(true);
+        let config_id = job.backup_config_id;
+        spawn_local(async move {
+            let req = ListBackupJobsRequest {
+                page: 1,
+                page_size: 20,
+            };
+            match tauri_invoke::<_, ListBackupJobsResponse>("list_backup_jobs", "request", req)
+                .await
+            {
+                Ok(resp) => {
+                    let _ = history_newest
+                        .try_set(is_newest_job_of_config(&resp.jobs, config_id, job_id));
+                }
+                // No sentence then; the rest of the report is unaffected.
+                Err(e) => leptos::logging::warn!(
+                    "backup report: couldn't check whether this is the newest run: {}",
+                    e.user_message()
+                ),
+            }
+            let count = fetch_protected_count(config_id).await;
+            let _ = history_protected.try_set(count);
+        });
     });
 
     // REP-1: keep the file table in step with the live "Files completed"
@@ -1400,6 +1507,26 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                         </span>
                                     </div>
                                     {error_note}
+                                    // HIST-1: how this run relates to the folder's history.
+                                    {
+                                        let status = job.status.clone();
+                                        let files_backed_up = total_files_succeeded.max(0) as u64;
+                                        move || {
+                                            if shows_live_numbers.get() {
+                                                return None;
+                                            }
+                                            run_history_sentence(RunHistoryInput {
+                                                status: &status,
+                                                cancelled,
+                                                files_backed_up,
+                                                protected_now: history_protected.get(),
+                                                is_newest_of_config: history_newest.get() == Some(true),
+                                            })
+                                            .map(|text| view! {
+                                                <p class="mb-4 text-sm text-text-secondary" data-testid="report-run-history">{text}</p>
+                                            })
+                                        }
+                                    }
                                     // The backup running here: same progress bar and Cancel
                                     // button as the Dashboard card.
                                     {move || is_live.get().then(|| view! { <LiveBackupProgressStrip /> })}
@@ -1412,11 +1539,11 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                         </div>
                                         <div>
                                             <div class="text-text-secondary text-xs mb-1">"Finished"</div>
-                                            <div title=finished_full>{move || if is_live.get() { "In progress".to_string() } else { finished_label.clone() }}</div>
+                                            <div title=finished_full>{move || if shows_live_numbers.get() { "In progress".to_string() } else { finished_label.clone() }}</div>
                                         </div>
                                         <div>
                                             <div class="text-text-secondary text-xs mb-1">"Total files"</div>
-                                            <div>{move || if is_live.get() {
+                                            <div>{move || if shows_live_numbers.get() {
                                                 backup_progress.get().total_files.to_string()
                                             } else {
                                                 total_files.to_string()
@@ -1424,7 +1551,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                         </div>
                                         <div>
                                             <div class="text-text-secondary text-xs mb-1">"Files completed"</div>
-                                            <div>{move || if is_live.get() {
+                                            <div>{move || if shows_live_numbers.get() {
                                                 backup_progress.get().completed_files.to_string()
                                             } else {
                                                 total_files_succeeded.to_string()
@@ -1432,7 +1559,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                         </div>
                                         <div>
                                             <div class="text-text-secondary text-xs mb-1">"Files failed"</div>
-                                            <div class={failed_count_class(total_files_failed, cancelled)}>{move || if is_live.get() {
+                                            <div class={failed_count_class(total_files_failed, cancelled)}>{move || if shows_live_numbers.get() {
                                                 backup_progress.get().failed_files.to_string()
                                             } else {
                                                 total_files_failed.to_string()
@@ -1444,7 +1571,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                     <div class="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm mt-4">
                                         <div>
                                             <div class="text-text-secondary text-xs mb-1">"Stored"</div>
-                                            <div>{move || if is_live.get() {
+                                            <div>{move || if shows_live_numbers.get() {
                                                 format_bytes(backup_progress.get().uploaded_bytes)
                                             } else {
                                                 uploaded_label.clone()
@@ -1452,7 +1579,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                         </div>
                                         <div>
                                             <div class="text-text-secondary text-xs mb-1">"Original size"</div>
-                                            <div>{move || if is_live.get() {
+                                            <div>{move || if shows_live_numbers.get() {
                                                 format_bytes(backup_progress.get().total_bytes)
                                             } else {
                                                 original_bytes_label.clone()
@@ -1460,7 +1587,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                         </div>
                                         <div>
                                             <div class="text-text-secondary text-xs mb-1">"Storage saved"</div>
-                                            <div class="text-success">{move || if is_live.get() {
+                                            <div class="text-success">{move || if shows_live_numbers.get() {
                                                 // Completed files only, so the file in progress cannot make it swing.
                                                 backup_progress.get().live_storage_saved_text()
                                             } else {
@@ -1474,7 +1601,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                             "Advanced details"
                                         </summary>
                                         <div class="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm mt-3">
-                                            {move || if !is_live.get() { view! {
+                                            {move || if !shows_live_numbers.get() { view! {
                                                 <div>
                                                     <div class="text-text-secondary text-xs mb-1">"Chunks reused"</div>
                                                     <div>{dedup_chunks.to_string()}</div>
@@ -1492,7 +1619,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                         {if has_dedup { view! {
                                             <div class="mt-3 text-sm">
                                                 <div class="text-text-secondary text-xs mb-1">"Skipped (already stored)"</div>
-                                                <div class="text-success">{move || if is_live.get() {
+                                                <div class="text-success">{move || if shows_live_numbers.get() {
                                                     format_bytes(backup_progress.get().deduplicated_bytes)
                                                 } else {
                                                     skipped_label.clone()
@@ -1506,7 +1633,8 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                 {
                                     let hidden_count = job.files.iter().filter(|f| is_system_file(&f.file_path)).count();
                                     let active_filter = file_status_filter.get();
-                                    let files: Vec<_> = job.files.into_iter()
+                                    let order = file_order.get().unwrap_or(FileOrder::default_for(is_running));
+                                    let mut files: Vec<_> = job.files.into_iter()
                                         .filter(|f| show_system.get() || !is_system_file(&f.file_path))
                                         .filter(|f| match active_filter {
                                             FileStatusFilter::All => true,
@@ -1516,6 +1644,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                             FileStatusFilter::Skipped => f.status == "skipped",
                                         })
                                         .collect();
+                                    sort_files(&mut files, order);
                                     view! {
                                         <div class="glass bg-surface border border-border rounded-2xl overflow-hidden">
                                             <div class="p-4 border-b border-border">
@@ -1569,12 +1698,12 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                                 <table class="w-full text-sm">
                                                     <thead>
                                                         <tr class="border-b border-border text-text-secondary">
-                                                            <th class="text-left p-3">"File"</th>
-                                                            <th class="text-right p-3">"Original size"</th>
-                                                            <th class="text-right p-3">"Stored"</th>
+                                                            <SortableHeader label="File" key=FileSortKey::Name order=order file_order=file_order align="left" />
+                                                            <SortableHeader label="Original size" key=FileSortKey::OriginalSize order=order file_order=file_order align="right" />
+                                                            <SortableHeader label="Stored" key=FileSortKey::Stored order=order file_order=file_order align="right" />
                                                             <th class="text-right p-3">"Storage saved"</th>
                                                             <th class="text-right p-3" title="Parts of the file that were already in your backup">"Reused"</th>
-                                                            <th class="text-center p-3">"Status"</th>
+                                                            <SortableHeader label="Status" key=FileSortKey::Status order=order file_order=file_order align="center" />
                                                         </tr>
                                                     </thead>
                                                     <tbody>
@@ -1675,6 +1804,47 @@ fn BackupJobDetailView<F: Fn() + 'static>(
     }
 }
 
+/// A header of the report's file table that sorts by its column (POLISH-1):
+/// a real `<button>` (Enter and Space work), `aria-sort` on the `<th>`, and a
+/// visible arrow on the sorted column. A click on the sorted column flips the
+/// direction; on another column it starts that column's natural direction.
+#[component]
+fn SortableHeader(
+    /// Column title.
+    label: &'static str,
+    /// Column it sorts by.
+    key: FileSortKey,
+    /// The order the table is in now.
+    order: FileOrder,
+    /// Where a click writes the new order.
+    file_order: RwSignal<Option<FileOrder>>,
+    /// "left", "right" (number columns) or "center", as the column's cells.
+    align: &'static str,
+) -> impl IntoView {
+    let (th_class, justify) = match align {
+        "right" => ("text-right p-0", "justify-end"),
+        "center" => ("text-center p-0", "justify-center"),
+        _ => ("text-left p-0", "justify-start"),
+    };
+    let button_class = format!(
+        "w-full p-3 flex items-center {justify} gap-1 hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded"
+    );
+    let arrow = order.arrow(key);
+    view! {
+        <th class=th_class aria-sort=order.aria_sort(key) data-testid="report-file-sort-header">
+            <button
+                type="button"
+                class=button_class
+                title=format!("Sort by {}", label.to_lowercase())
+                on:click=move |_| file_order.set(Some(order.toggled(key)))
+            >
+                <span>{label}</span>
+                <span aria-hidden="true" class="text-xs w-3">{arrow}</span>
+            </button>
+        </th>
+    }
+}
+
 // ── Backup Config Card (Job Card) ──────────────────────────────────
 
 fn storage_type_icon(storage_type: &RemoteStorageType) -> &'static str {
@@ -1734,6 +1904,22 @@ fn backup_card_action(
 /// is in the restore-only banner).
 const REPLACED_FOLDER_REASON: &str = "Computer replaced \u{2014} restore only";
 
+/// Asks the app how many files of a folder are protected on this device (the
+/// local index, no server call). `None` when the lookup fails; the failure is
+/// logged and the caller shows nothing rather than a wrong count.
+async fn fetch_protected_count(config_id: Uuid) -> Option<u64> {
+    match tauri_invoke::<_, u64>("count_protected_files", "backup_config_id", config_id).await {
+        Ok(count) => Some(count),
+        Err(e) => {
+            leptos::logging::warn!(
+                "Couldn't count the protected files of folder {config_id}: {}",
+                e.user_message()
+            );
+            None
+        }
+    }
+}
+
 #[component]
 fn BackupConfigCard(
     config: DecryptedBackupConfigWithRemoteStorage,
@@ -1784,6 +1970,25 @@ fn BackupConfigCard(
             let _ = set_btn_loading.try_set(false);
         });
     };
+
+    // HIST-1: "N files protected" from this device's local index. Only this
+    // device's folders are in its index. Asked on mount and again each time a
+    // backup stops, so the number follows the runs.
+    let protected_count = RwSignal::new(Option::<u64>::None);
+    let was_running = StoredValue::new(None::<bool>);
+    Effect::new(move || {
+        let running = backup_progress.get().is_running;
+        let previous = was_running.get_value();
+        was_running.set_value(Some(running));
+        let first = previous.is_none();
+        let just_stopped = previous == Some(true) && !running;
+        if is_current_device && (first || just_stopped) {
+            spawn_local(async move {
+                let count = fetch_protected_count(config_id).await;
+                let _ = protected_count.try_set(count);
+            });
+        }
+    });
 
     // Opacity for disabled configs
     let card_opacity = if is_active { "" } else { "opacity-60" };
@@ -1852,6 +2057,11 @@ fn BackupConfigCard(
                         <span class="text-border">"·"</span>
                         <span>"Encryption: AES-256-GCM"</span>
                     </div>
+                    {move || protected_files_label(protected_count.get()).map(|text| view! {
+                        <div class="mt-1 text-xs text-text-secondary" data-testid="backup-card-protected">
+                            {text}
+                        </div>
+                    })}
                 </div>
             </div>
 
@@ -2717,6 +2927,54 @@ mod tests {
 
         let finished = vec![job_row(mine, "completed")];
         assert_eq!(running_job_to_open(&finished, &bp), None);
+    }
+
+    /// The report detail reads the live counters while this app runs the job.
+    /// When the run ends while the report is open, the job row still says
+    /// "running" with 0 files and 0 B until the refetch lands: the KPI cells
+    /// must keep the live (final) numbers then, not fall back to those zeros.
+    /// The progress-views spec once sampled "Running, 0 of 0, 0 B" right
+    /// there, between 283/284 and the final 284/284.
+    #[test]
+    fn report_keeps_live_numbers_until_the_row_stops_running() {
+        let config = Uuid::now_v7();
+        let other = Uuid::now_v7();
+        let running_here = BackupProgress {
+            is_running: true,
+            active_config_id: Some(config),
+            ..BackupProgress::default()
+        };
+        // While the run goes on: live, whether or not it already ended here.
+        assert!(report_uses_live_numbers(
+            "running",
+            config,
+            &running_here,
+            false
+        ));
+        assert!(report_uses_live_numbers(
+            "in_progress",
+            config,
+            &running_here,
+            false
+        ));
+        // Another folder's run never drives this report.
+        assert!(!report_uses_live_numbers(
+            "running",
+            other,
+            &running_here,
+            false
+        ));
+
+        // `Completed` cleared `is_running` and the active config.
+        let ended = BackupProgress::default();
+        // Without having seen the end here (e.g. a stale row left by a killed
+        // session): the row's own numbers, as before.
+        assert!(!report_uses_live_numbers("running", config, &ended, false));
+        // Seen ending here, row not refetched yet: still the live numbers.
+        assert!(report_uses_live_numbers("running", config, &ended, true));
+        // Row refetched as finished: its own (final) numbers again.
+        assert!(!report_uses_live_numbers("completed", config, &ended, true));
+        assert!(!report_uses_live_numbers("cancelled", config, &ended, true));
     }
 
     /// A completed file whose parts were all already in the backup is

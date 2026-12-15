@@ -16,10 +16,12 @@ use wasm_bindgen_futures::spawn_local;
 
 use super::backup_outcome_panel::start_backup;
 use super::backup_progress_card::LiveBackupProgressCard;
+use super::backup_view::{known_cancelled, lookup_cancelled};
 use super::interrupted_restore_banner::InterruptedRestoreBanner;
 use crate::components::common::{
-    abbrev_home_path, format_local_datetime, format_relative_time, tauri_invoke,
-    tauri_invoke_no_args, use_ticking_now,
+    abbrev_home_path, format_local_datetime, format_local_datetime_compact,
+    format_local_datetime_sec, format_relative_time, tauri_invoke, tauri_invoke_no_args,
+    use_ticking_now,
 };
 use crate::components::main_layout::security_summary::SecurityStatusSummary;
 use crate::state::IsUnlockedSignal;
@@ -157,6 +159,74 @@ pub(crate) fn unresolved_configs(active_ids: &[Uuid], jobs_seen: &[BackupJobSumm
         .collect()
 }
 
+/// Latest finished job per config among `device_jobs`. Cancelled jobs say
+/// nothing about health and are skipped.
+fn latest_job_per_config<'a>(
+    device_jobs: &[&'a BackupJobSummary],
+) -> HashMap<Uuid, &'a BackupJobSummary> {
+    let mut latest: HashMap<Uuid, &BackupJobSummary> = HashMap::new();
+    for job in device_jobs.iter().filter(|j| j.status != "cancelled") {
+        let newer = latest
+            .get(&job.backup_config_id)
+            .is_none_or(|cur| job.started_at > cur.started_at);
+        if newer {
+            latest.insert(job.backup_config_id, job);
+        }
+    }
+    latest
+}
+
+/// The one job behind "Your latest backup failed" (REP-2): `Some(id)` only
+/// when exactly one active folder of this device has a failed latest job and
+/// no folder's latest job finished with errors or is running. Only then can a
+/// cancel explain the whole banner; with more than one problem the banner
+/// keeps its warning, so a real failure is never softened by a cancel
+/// elsewhere.
+pub(crate) fn sole_failed_latest_job(
+    configs: &[DecryptedBackupConfigWithRemoteStorage],
+    physical_device_id: &str,
+    jobs: &[BackupJobSummary],
+) -> Option<Uuid> {
+    let active_ids: HashSet<Uuid> = active_config_ids(configs, physical_device_id)
+        .into_iter()
+        .collect();
+    let device_jobs: Vec<_> = jobs
+        .iter()
+        .filter(|j| active_ids.contains(&j.backup_config_id))
+        .collect();
+    if device_jobs.iter().any(|j| job_is_running(&j.status)) {
+        return None;
+    }
+    let latest = latest_job_per_config(&device_jobs);
+    if latest.values().any(|j| j.status == "completed_with_errors") {
+        return None;
+    }
+    let mut failed = latest.values().filter(|j| j.status == "failed");
+    match (failed.next(), failed.next()) {
+        (Some(job), None) => Some(job.id),
+        _ => None,
+    }
+}
+
+/// Headline and look of the Attention banner. `cancelled` is the answer for
+/// the [`sole_failed_latest_job`] (`None` while unknown or when there is no
+/// single failed job): a cancel reads neutral, anything else keeps today's
+/// warning text, so the banner swaps at most once.
+pub(crate) fn attention_headline(
+    latest_failed: bool,
+    cancelled: Option<bool>,
+) -> (&'static str, bool) {
+    match (latest_failed, cancelled) {
+        (true, Some(true)) => (DASHBOARD_CANCELLED_HEADLINE, true),
+        (true, _) => ("Your latest backup failed", false),
+        (false, _) => ("Your latest backup finished with errors", false),
+    }
+}
+
+/// Dashboard headline after a cancelled backup (REP-2): neutral, no red.
+pub(crate) const DASHBOARD_CANCELLED_HEADLINE: &str =
+    "Your last backup was cancelled. Run it again to finish the rest.";
+
 /// Work out the protection status of the device `physical_device_id` (UX-SAFE-03).
 ///
 /// Only this device's configs and jobs count: jobs of other devices are ignored.
@@ -193,16 +263,7 @@ pub(crate) fn protection_status(
         return ProtectionStatus::Running { last_ok };
     }
 
-    // Latest finished job per config. Cancelled jobs say nothing about health.
-    let mut latest: HashMap<Uuid, &BackupJobSummary> = HashMap::new();
-    for job in device_jobs.iter().filter(|j| j.status != "cancelled") {
-        let newer = latest
-            .get(&job.backup_config_id)
-            .is_none_or(|cur| job.started_at > cur.started_at);
-        if newer {
-            latest.insert(job.backup_config_id, job);
-        }
-    }
+    let latest = latest_job_per_config(&device_jobs);
     let any_failed = latest.values().any(|j| j.status == "failed");
     let any_with_errors = latest.values().any(|j| j.status == "completed_with_errors");
     if any_failed || any_with_errors {
@@ -362,6 +423,35 @@ fn ProtectionStatusBar(session: ReadSignal<SessionInfo>) -> impl IntoView {
         was_running.set(running);
     });
 
+    // REP-2: is the single failed latest job a cancel? Asked once per job id
+    // (cached for the session with the Reports list's answers). Until the
+    // answer arrives the banner keeps today's text, then swaps at most once.
+    let latest_cancel: RwSignal<Option<(Uuid, bool)>> = RwSignal::new(None);
+    Effect::new(move || {
+        let LoadState::Ready((configs, jobs, _)) = inputs.get() else {
+            return;
+        };
+        let device_id = session.get_untracked().physical_device_id;
+        let Some(id) = sole_failed_latest_job(&configs, &device_id, &jobs) else {
+            return;
+        };
+        if latest_cancel
+            .get_untracked()
+            .is_some_and(|(known, _)| known == id)
+        {
+            return;
+        }
+        if let Some(cancelled) = known_cancelled(id) {
+            latest_cancel.set(Some((id, cancelled)));
+            return;
+        }
+        spawn_local(async move {
+            if let Some(cancelled) = lookup_cancelled(id).await {
+                let _ = latest_cancel.try_set(Some((id, cancelled)));
+            }
+        });
+    });
+
     let shield = r#"<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>"#;
     let shield_ok = r#"<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>"#;
 
@@ -441,11 +531,30 @@ fn ProtectionStatusBar(session: ReadSignal<SessionInfo>) -> impl IntoView {
                 </div>
             }.into_any(),
             ProtectionStatus::Attention { last_ok, latest_failed } => {
-                let headline = if latest_failed {
-                    "Your latest backup failed"
-                } else {
-                    "Your latest backup finished with errors"
+                let sole = sole_failed_latest_job(&configs, &device_id, &jobs);
+                let cancelled = match (sole, latest_cancel.get()) {
+                    (Some(id), Some((known, answer))) if known == id => Some(answer),
+                    _ => None,
                 };
+                let (headline, neutral) = attention_headline(latest_failed, cancelled);
+                if neutral {
+                    return view! {
+                        <div role="status" class="flex flex-col gap-1.5 px-4 py-2.5 rounded-xl border border-border bg-surface mb-6" data-testid="dashboard-backup-cancelled">
+                            <div class="flex items-center gap-2">
+                                <span class="text-text-secondary" inner_html=shield></span>
+                                <span class="text-sm text-text-primary">{headline}</span>
+                                <button
+                                    type="button"
+                                    class="ml-auto text-xs font-medium text-text-secondary underline"
+                                    on:click=move |_| set_phase.set(AppPhase::Main(MainView::BackupReports))
+                                >
+                                    "View report"
+                                </button>
+                            </div>
+                            <div class="ml-6">{last_ok_line(last_ok)}</div>
+                        </div>
+                    }.into_any();
+                }
                 view! {
                     <div role="alert" class="flex flex-col gap-1.5 px-4 py-2.5 rounded-xl border border-warning-border bg-warning-tint mb-6">
                         <div class="flex items-center gap-2">
@@ -1086,7 +1195,7 @@ fn RecentActivitySection(
                                             <span class="text-text-secondary">"·"</span>
                                             <span class="text-text-secondary">{format!("{} files · {} uploaded", j.total_files, format_bytes(j.uploaded_bytes as u64))}</span>
                                         </div>
-                                        <div class="text-xs text-text-secondary">{format_local_datetime(&j.started_at)}</div>
+                                        <div class="text-xs text-text-secondary" title=format_local_datetime_sec(&j.started_at) data-testid="dashboard-recent-date">{format_local_datetime_compact(&j.started_at)}</div>
                                     </div>
                                 </div>
                             }
@@ -1115,7 +1224,7 @@ fn RecentActivitySection(
                                             <span class="text-text-secondary">"·"</span>
                                             <span class="text-text-secondary">{format!("{} files, {}", j.total_files, format_bytes(j.restored_bytes as u64))}</span>
                                         </div>
-                                        <div class="text-xs text-text-secondary">{format_local_datetime(&j.started_at)}</div>
+                                        <div class="text-xs text-text-secondary" title=format_local_datetime_sec(&j.started_at) data-testid="dashboard-recent-date">{format_local_datetime_compact(&j.started_at)}</div>
                                     </div>
                                 </div>
                             }
@@ -1226,6 +1335,76 @@ mod protection_status_tests {
 
     fn at(minute: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 1, 1, 10, minute, 0).unwrap()
+    }
+
+    /// REP-2: the one failed latest job is found; anything that makes the
+    /// banner about more than that job (a second failure, errors, a running
+    /// backup, no failure at all) gives `None`, so the warning stays.
+    #[test]
+    fn sole_failed_latest_job_only_for_a_single_failure() {
+        let a = Uuid::now_v7();
+        let b = Uuid::now_v7();
+        let configs = [config(a, THIS_DEVICE), config(b, THIS_DEVICE)];
+
+        // Folder A failed last, folder B is fine: that job is the one.
+        let failed = job(a, "failed", 30);
+        let jobs = [
+            failed.clone(),
+            job(a, "completed", 10),
+            job(b, "completed", 20),
+        ];
+        assert_eq!(
+            sole_failed_latest_job(&configs, THIS_DEVICE, &jobs),
+            Some(failed.id)
+        );
+
+        // An older failure followed by a success is not the latest: None.
+        let jobs = [job(a, "completed", 40), job(a, "failed", 30)];
+        assert_eq!(sole_failed_latest_job(&configs, THIS_DEVICE, &jobs), None);
+
+        // Both folders failed: two problems, None.
+        let jobs = [job(a, "failed", 30), job(b, "failed", 31)];
+        assert_eq!(sole_failed_latest_job(&configs, THIS_DEVICE, &jobs), None);
+
+        // One failed, the other finished with errors: None.
+        let jobs = [job(a, "failed", 30), job(b, "completed_with_errors", 31)];
+        assert_eq!(sole_failed_latest_job(&configs, THIS_DEVICE, &jobs), None);
+
+        // A backup is running: the banner is not Attention, None.
+        let jobs = [job(a, "failed", 30), job(b, "running", 31)];
+        assert_eq!(sole_failed_latest_job(&configs, THIS_DEVICE, &jobs), None);
+
+        // Another device's failure does not count.
+        let other = Uuid::now_v7();
+        let configs = [config(a, THIS_DEVICE), config(other, "other-pc")];
+        let jobs = [job(other, "failed", 30), job(a, "completed", 10)];
+        assert_eq!(sole_failed_latest_job(&configs, THIS_DEVICE, &jobs), None);
+    }
+
+    /// REP-2: the banner reads neutral only for a known cancel; unknown or a
+    /// real failure keeps "Your latest backup failed"; errors keep theirs.
+    #[test]
+    fn attention_headline_after_a_cancel() {
+        assert_eq!(
+            attention_headline(true, Some(true)),
+            (
+                "Your last backup was cancelled. Run it again to finish the rest.",
+                true
+            )
+        );
+        assert_eq!(
+            attention_headline(true, None),
+            ("Your latest backup failed", false)
+        );
+        assert_eq!(
+            attention_headline(true, Some(false)),
+            ("Your latest backup failed", false)
+        );
+        assert_eq!(
+            attention_headline(false, Some(true)),
+            ("Your latest backup finished with errors", false)
+        );
+        assert!(!DASHBOARD_CANCELLED_HEADLINE.to_lowercase().contains("fail"));
     }
 
     /// No active config on this device ⇒ NotSetUp, even if other devices have some.

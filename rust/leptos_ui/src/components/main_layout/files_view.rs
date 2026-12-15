@@ -20,8 +20,8 @@ use wasm_bindgen_futures::spawn_local;
 use super::interrupted_restore_banner::InterruptedRestoreBanner;
 use super::restore_modal::{RestoreModal, RestoreSelection};
 use crate::components::common::{
-    abbrev_home_path, format_local_datetime, tauri_invoke, tauri_invoke_no_args,
-    tauri_invoke_with_args, use_ticking_now,
+    abbrev_home_path, format_local_datetime_compact, format_local_datetime_sec, tauri_invoke,
+    tauri_invoke_no_args, tauri_invoke_with_args, use_ticking_now,
 };
 use crate::components::device_card::{folder_device, folder_device_label, show_folder_in_files};
 use crate::state::*;
@@ -1999,8 +1999,12 @@ fn FileListTableDesktop(
                             let file_name = relative_path.rsplit('/').next().unwrap_or(&relative_path).to_string();
                             let checkbox_label = select_item_label(&file_name);
                             let icon = file_type_icon(&file_name);
+                            // One date style (POLISH-1): compact on the row, seconds in the tooltip.
                             let last_date = file.latest_restorable_version()
-                                .map(|v| format_local_datetime(&v.created_at))
+                                .map(|v| format_local_datetime_compact(&v.created_at))
+                                .unwrap_or_default();
+                            let last_date_full = file.latest_restorable_version()
+                                .map(|v| format_local_datetime_sec(&v.created_at))
                                 .unwrap_or_default();
 
                             view! {
@@ -2049,7 +2053,7 @@ fn FileListTableDesktop(
                                                 <span class="text-sm truncate">{relative_path}</span>
                                             </div>
                                             <div class="text-sm text-text-secondary text-right">{size_str}</div>
-                                            <div class="text-xs text-text-secondary text-right">{last_date}</div>
+                                            <div class="text-xs text-text-secondary text-right" title=last_date_full data-testid="file-latest-date">{last_date}</div>
                                             <div class="text-right">
                                                 <span class="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-primary-tint text-primary text-xs font-medium">
                                                     {version_count}
@@ -2449,7 +2453,9 @@ fn VersionRowDesktop(
     bin_files: RwSignal<Vec<BackedUpFile>>,
 ) -> impl IntoView {
     let v_size = format_size(v.size);
-    let v_date = format_local_datetime(&v.created_at);
+    // One date style (POLISH-1): compact on the row, seconds in the tooltip.
+    let v_date = format_local_datetime_compact(&v.created_at);
+    let v_date_full = format_local_datetime_sec(&v.created_at);
     let v_status = display_version_status(&v.status);
     // Only finished versions can be restored (N3); others get a disabled button.
     let restorable = v.status.is_restorable();
@@ -2492,7 +2498,7 @@ fn VersionRowDesktop(
             </span>
             <span class="w-16 text-right">{v_size}</span>
             <span class="truncate flex-1">{v_status}</span>
-            <span class="flex-shrink-0 w-36 text-right">{v_date}</span>
+            <span class="flex-shrink-0 w-36 text-right" title=v_date_full data-testid="file-version-date">{v_date}</span>
             <button
                 class="flex-shrink-0 flex items-center gap-1 px-2 py-1 rounded-lg text-accent opacity-0 group-hover:opacity-100 focus-visible:opacity-100 group-focus-within:opacity-100 hover:bg-accent-tint transition-all text-xs font-medium disabled:cursor-not-allowed disabled:text-text-secondary disabled:hover:bg-transparent"
                 style="min-height: 26px"
@@ -2546,7 +2552,9 @@ fn VersionRowMobile(
     bin_files: RwSignal<Vec<BackedUpFile>>,
 ) -> impl IntoView {
     let v_size = format_size(v.size);
-    let v_date = format_local_datetime(&v.created_at);
+    // One date style (POLISH-1): compact on the row, seconds in the tooltip.
+    let v_date = format_local_datetime_compact(&v.created_at);
+    let v_date_full = format_local_datetime_sec(&v.created_at);
     // Only finished versions can be restored (N3); others get a disabled button.
     let restorable = v.status.is_restorable();
     let version_id = v.version_id;
@@ -2633,7 +2641,7 @@ fn VersionRowMobile(
                     </button>
                 </div>
             </div>
-            <div class="mt-0.5 text-[10px] text-text-secondary/70">{v_date}</div>
+            <div class="mt-0.5 text-[10px] text-text-secondary/70" title=v_date_full data-testid="file-version-date">{v_date}</div>
             {delete_dialog}
         </div>
     }
@@ -2976,7 +2984,9 @@ fn BinVersionRow(
     main_files: RwSignal<Vec<BackedUpFile>>,
 ) -> impl IntoView {
     let v_size = format_size(v.size);
-    let v_date = format_local_datetime(&v.created_at);
+    // One date style (POLISH-1): compact on the row, seconds in the tooltip.
+    let v_date = format_local_datetime_compact(&v.created_at);
+    let v_date_full = format_local_datetime_sec(&v.created_at);
     let version_id = v.version_id;
     let version = v.version;
     let restoring = RwSignal::new(false);
@@ -2987,7 +2997,7 @@ fn BinVersionRow(
                 {format!("v{}", version)}
             </span>
             <span class="w-16 text-right">{v_size}</span>
-            <span class="flex-1 truncate">{v_date}</span>
+            <span class="flex-1 truncate" title=v_date_full data-testid="file-version-date">{v_date}</span>
             <button
                 class="flex-shrink-0 flex items-center gap-1 px-2 py-1 rounded-lg text-accent hover:bg-accent-tint transition-all text-xs font-medium"
                 style="min-height: 26px"
@@ -3035,6 +3045,34 @@ mod tests {
                 "{row} has no ConfirmDialog"
             );
         }
+    }
+
+    /// Regression (functional suite, Files spec, REP-2 date check): expanded
+    /// version rows use `animate-expand-in`. WebKit does not advance CSS
+    /// animations while the window is hidden or covered, so a keyframe that
+    /// starts at opacity 0 left the rows (and their dates) invisible. The
+    /// expand-in keyframes must never touch opacity.
+    #[test]
+    fn expand_in_animation_never_hides_the_row() {
+        let config = include_str!("../../../tailwind.config.js");
+        let start = config
+            .find("expandIn: {")
+            .unwrap_or_else(|| panic!("expandIn keyframes not found"));
+        let body = &config[start..];
+        // The keyframes block ends at the first line that closes it at the
+        // `expandIn` indentation level.
+        let end = body
+            .find("\n        },")
+            .unwrap_or_else(|| panic!("end of expandIn keyframes not found"));
+        let keyframes = &body[..end];
+        assert!(
+            !keyframes.contains("opacity"),
+            "expandIn must not animate opacity:\n{keyframes}"
+        );
+        assert!(
+            keyframes.contains("scaleY"),
+            "expandIn lost its scale motion"
+        );
     }
 
     /// Row checkboxes are named after the file or folder they select, so a

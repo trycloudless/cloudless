@@ -4,10 +4,66 @@
 //! `~/Library/Logs/com.cloudless.app/` on macOS) is what users send for support,
 //! so it must keep a long backup session and must not carry personal data.
 //! See `docs/engineering/desktop-app-logging.md`.
+//!
+//! When `CLOUDLESS_DATA_DIR` is set (e2e tests, the sanity runner, dev runs) the
+//! log goes to `<data dir>/logs/CloudLess.log` instead: a debug build keeps the
+//! production identifier, so the platform log folder is the installed app's log.
 
-use std::time::{Duration, Instant};
+use std::{
+    ffi::OsStr,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
-use tauri_plugin_log::RotationStrategy;
+use tauri_plugin_log::{RotationStrategy, Target, TargetKind};
+
+/// Base name of the log file (the plugin appends `.log`).
+pub const LOG_FILE_NAME: &str = "CloudLess";
+
+/// Sub-folder of the data directory that holds the log when
+/// `CLOUDLESS_DATA_DIR` is set.
+pub const DATA_DIR_LOG_FOLDER: &str = "logs";
+
+/// Where the log file is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogDestination {
+    /// The platform log folder for the app identifier (normal runs). On macOS
+    /// this is `~/Library/Logs/com.cloudless.app/`.
+    PlatformLogDir,
+    /// A folder under the overridden data directory (`<dir>/logs`). The
+    /// platform log folder is never written in this case.
+    DataDirFolder(PathBuf),
+}
+
+/// Decides the log destination from the raw `CLOUDLESS_DATA_DIR` value.
+///
+/// Uses the same override rule as the data directory
+/// ([`crate::account_state::data_dir_override`]): unset or empty means the
+/// normal platform log folder, anything else means `<that dir>/logs`, kept
+/// exactly as given (relative paths resolve against the working directory, like
+/// the data directory itself).
+pub fn log_destination_for(data_dir: Option<&OsStr>) -> LogDestination {
+    match crate::account_state::data_dir_override(data_dir) {
+        Some(dir) => LogDestination::DataDirFolder(dir.join(DATA_DIR_LOG_FOLDER)),
+        None => LogDestination::PlatformLogDir,
+    }
+}
+
+/// The plugin targets for a destination: stdout plus the one log file.
+///
+/// `PlatformLogDir` is exactly the plugin's default pair (stdout and the log
+/// folder with no file name, so the plugin uses the product name `CloudLess`),
+/// so normal runs are unchanged.
+pub fn log_targets(destination: &LogDestination) -> Vec<Target> {
+    let file_target = match destination {
+        LogDestination::PlatformLogDir => TargetKind::LogDir { file_name: None },
+        LogDestination::DataDirFolder(path) => TargetKind::Folder {
+            path: path.clone(),
+            file_name: Some(LOG_FILE_NAME.to_string()),
+        },
+    };
+    vec![Target::new(TargetKind::Stdout), Target::new(file_target)]
+}
 
 /// Size at which the active log file is rotated (archived), in bytes.
 ///
@@ -131,6 +187,61 @@ mod tests {
     #[test]
     fn max_file_size_is_megabytes_not_the_plugin_default() {
         const { assert!(LOG_MAX_FILE_SIZE_BYTES >= 1_000_000) };
+    }
+
+    /// No override: the normal platform log folder (today's behaviour).
+    #[test]
+    fn unset_data_dir_logs_to_platform_folder() {
+        assert_eq!(log_destination_for(None), LogDestination::PlatformLogDir);
+    }
+
+    /// An empty variable counts as unset, like the data directory itself.
+    #[test]
+    fn empty_data_dir_logs_to_platform_folder() {
+        assert_eq!(
+            log_destination_for(Some(OsStr::new(""))),
+            LogDestination::PlatformLogDir
+        );
+    }
+
+    /// A set data directory moves the log to `<dir>/logs`, never the platform
+    /// folder (which is the installed app's log for a debug build).
+    #[test]
+    fn absolute_data_dir_logs_under_it() {
+        let dest = log_destination_for(Some(OsStr::new("/tmp/e2e-data")));
+        assert_eq!(
+            dest,
+            LogDestination::DataDirFolder(PathBuf::from("/tmp/e2e-data/logs"))
+        );
+        assert_ne!(dest, LogDestination::PlatformLogDir);
+    }
+
+    /// Relative paths are kept relative, exactly like the data directory.
+    #[test]
+    fn relative_data_dir_stays_relative() {
+        assert_eq!(
+            log_destination_for(Some(OsStr::new("tmp/data"))),
+            LogDestination::DataDirFolder(PathBuf::from("tmp/data/logs"))
+        );
+    }
+
+    /// Spaces in the path survive unchanged.
+    #[test]
+    fn data_dir_with_spaces_is_kept() {
+        assert_eq!(
+            log_destination_for(Some(OsStr::new("/tmp/my data dir"))),
+            LogDestination::DataDirFolder(PathBuf::from("/tmp/my data dir/logs"))
+        );
+    }
+
+    /// Both destinations produce stdout plus exactly one file target; the
+    /// data-dir variant never includes the platform log folder.
+    #[test]
+    fn targets_are_stdout_plus_one_file() {
+        let platform = log_targets(&LogDestination::PlatformLogDir);
+        assert_eq!(platform.len(), 2);
+        let folder = log_targets(&LogDestination::DataDirFolder(PathBuf::from("/x/logs")));
+        assert_eq!(folder.len(), 2);
     }
 
     /// Exactly 1000 ms is not slow; anything above is.

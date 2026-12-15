@@ -12,6 +12,8 @@ import {
   isFinishedAgo,
   isReusedCellValue,
   isSavedCellValue,
+  isStoppedRunSentence,
+  protectedCount,
 } from "./report-wording";
 
 test("the Saved cell is a dash or a bare percentage, never link text", () => {
@@ -43,4 +45,20 @@ test("the Reused cell reads as parts, not dedup jargon", () => {
   assert.ok(isReusedCellValue("-"));
   assert.ok(!isReusedCellValue("0/0"));
   assert.ok(!isReusedCellValue("1/1"));
+});
+
+// HIST-1: the folder card count parses singular and plural, nothing else.
+test("protectedCount reads the folder card line", () => {
+  assert.equal(protectedCount("484 files protected"), 484);
+  assert.equal(protectedCount("1 file protected"), 1);
+  assert.equal(protectedCount("files protected"), null);
+  assert.equal(protectedCount("Protected: 3"), null);
+});
+
+// HIST-1: both stopped-run sentences match; other text does not.
+test("isStoppedRunSentence matches the stopped-run wording", () => {
+  assert.equal(isStoppedRunSentence("Stopped after 170 files. The next run continues with the rest."), true);
+  assert.equal(isStoppedRunSentence("Stopped after 1 file. The next run continues with the rest."), true);
+  assert.equal(isStoppedRunSentence("Stopped before any file was backed up. The next run starts again."), true);
+  assert.equal(isStoppedRunSentence("Stopped after -1 files."), false);
 });
