@@ -298,14 +298,19 @@ describe("Backup reports in plain words (REP-1)", () => {
     // Its one link opens the running report: progress bar, Cancel button,
     // and "Finished" still "In progress".
     await (await $('[data-testid="backup-card-view-report"]')).click();
+    // UI-TABS-1: the card's deep link lands on the Backup reports tab.
+    await browser.waitUntil(
+      async () => (await (await backupTab("Backup reports")).getAttribute("aria-selected")) === "true",
+      { timeout: 10000, timeoutMsg: "Card View report did not select the Backup reports tab" }
+    );
+    // The live strip re-renders as progress ticks, so query inside it with
+    // fresh selectors instead of holding on to an element that can go stale.
     const strip = await $('[data-testid="report-live-progress"]');
     await strip.waitForExist({ timeout: 20000, timeoutMsg: "Running report has no progress bar" });
-    // UI-TABS-1: the card's deep link lands on the Backup reports tab.
-    expect(await (await backupTab("Backup reports")).getAttribute("aria-selected")).toBe("true");
-    expect(await strip.$('[role="progressbar"]').isExisting()).toBe(true);
+    expect(await $('[data-testid="report-live-progress"] [role="progressbar"]').isExisting()).toBe(true);
     expect(await (await kpi("Finished")).getText()).toBe("In progress");
 
-    const cancel = await strip.$('[data-testid="cancel-backup-button"]');
+    const cancel = await $('[data-testid="report-live-progress"] [data-testid="cancel-backup-button"]');
     await cancel.waitForClickable({ timeout: 10000 });
     await cancel.click();
 
