@@ -33,7 +33,11 @@ The upload stays under about 25 MiB per run.
 ## What it does not cover
 
 - The desktop browser sign-in, the consent screen and reauth. These need a person; they
-  have unit tests in `rust/tauri/src/google_auth.rs`.
+  have unit tests in `rust/tauri/src/google_auth.rs`. Google lets people untick the Drive
+  box on its consent screen; the app then refuses the token (only `openid email` granted),
+  registers nothing, and shows a "Google Drive permission is needed" notice with Try again
+  instead of an error. The hint before Connect and Reconnect asks people to leave the box
+  ticked.
 - Revoked or expired refresh tokens, Drive quota errors and rate limits, and large files.
 - Google Drive on pull requests. It runs nightly only, because it needs the account's
   secrets, which are only available to `main`.
