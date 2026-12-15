@@ -1,0 +1,564 @@
+# Builds and verifies the `cloudless-recover` release artifacts (unsigned).
+#
+# Linux: static musl binaries for x86_64 and aarch64 (native Arm runner, no
+# cross compilation). macOS: one universal binary (arm64 + x86_64), unsigned.
+# Every archive is run against a backup fixture made by the real export writer
+# (rust/recovery_cli/tests/artifact_fixture.rs) with
+# scripts/verify-recovery-cli-artifact.sh: on the runners, and the Linux
+# x86_64 binary also inside plain debian and alpine containers.
+#
+# This workflow holds no secrets, signs nothing and publishes nothing. The
+# release workflow calls it (workflow_call) and does the signing, the
+# notarisation and the draft release in a separate, protected job.
+# See docs/recovery-cli.md ("Release builds").
+
+name: Recovery CLI Build
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "rust/recovery_cli/**"
+      - "rust/core/**"
+      - "rust/api_types/**"
+      - "rust/Cargo.lock"
+      - "rust/Cargo.toml"
+      - "LICENSE"
+      - ".github/workflows/recovery-cli-build.yml"
+      - "scripts/verify-recovery-cli-artifact.sh"
+      - "scripts/test-verify-recovery-cli-artifact.sh"
+      - "scripts/package-recovery-cli.sh"
+  workflow_call:
+    inputs:
+      disable-cache:
+        description: "Build without the Rust cache (clean build, e.g. for a release)."
+        type: boolean
+        default: false
+    outputs:
+      version:
+        description: "The cloudless-recover version (rust/recovery_cli/Cargo.toml)."
+        value: ${{ jobs.meta.outputs.version }}
+      artifact:
+        description: "Name of the run artifact holding every archive and SHA256SUMS."
+        value: ${{ jobs.checksums.outputs.artifact }}
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: recovery-cli-build-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  SQLX_OFFLINE: "true"
+  # Strip symbols from the release binaries (smaller downloads).
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+
+jobs:
+  meta:
+    name: Version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read the version from Cargo.toml
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' rust/recovery_cli/Cargo.toml | head -n 1)
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::unexpected version '$version' in rust/recovery_cli/Cargo.toml"
+            exit 1
+          fi
+          echo "cloudless-recover $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    name: Build Linux ${{ matrix.arch }} (musl, static)
+    needs: meta
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCHIVE: cloudless-recover-${{ needs.meta.outputs.version }}-linux-${{ matrix.arch }}
+      # C dependencies (sqlite, zstd, ring, aws-lc) compiled against musl.
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install musl tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        if: ${{ !inputs.disable-cache }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          key: ${{ matrix.target }}
+
+      - name: Build
+        working-directory: rust
+        run: |
+          rustc --version
+          cargo build --locked --release -p recovery_cli --target "$TARGET"
+
+      - name: Check the binary is static
+        run: |
+          bin="rust/target/$TARGET/release/cloudless-recover"
+          file "$bin"
+          if readelf -d "$bin" | grep -q '(NEEDED)'; then
+            echo "::error::$bin links shared libraries; the release binary must be static"
+            readelf -d "$bin"
+            exit 1
+          fi
+          ldd "$bin" || true
+          "$bin" --version
+
+      - name: Package
+        run: |
+          scripts/package-recovery-cli.sh "rust/target/$TARGET/release/cloudless-recover" "$ARCHIVE" dist
+          ls -l dist
+
+      - name: Upload archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-linux-${{ matrix.arch }}
+          path: dist/${{ env.ARCHIVE }}.tar.gz
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 14 }}
+
+  build-macos:
+    name: Build macOS universal (unsigned)
+    needs: meta
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      ARCHIVE: cloudless-recover-${{ needs.meta.outputs.version }}-macos-universal
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Rust cache
+        if: ${{ !inputs.disable-cache }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          key: macos-universal
+
+      - name: Build arm64 and x86_64
+        working-directory: rust
+        run: |
+          rustc --version
+          cargo build --locked --release -p recovery_cli --target aarch64-apple-darwin
+          cargo build --locked --release -p recovery_cli --target x86_64-apple-darwin
+
+      - name: Make the universal binary
+        run: |
+          mkdir -p universal
+          lipo -create -output universal/cloudless-recover \
+            rust/target/aarch64-apple-darwin/release/cloudless-recover \
+            rust/target/x86_64-apple-darwin/release/cloudless-recover
+          archs=$(lipo -archs universal/cloudless-recover)
+          echo "architectures: $archs"
+          for arch in arm64 x86_64; do
+            if [[ " $archs " != *" $arch "* ]]; then
+              echo "::error::universal binary lacks $arch"
+              exit 1
+            fi
+          done
+          # Only system libraries may be linked.
+          otool -L universal/cloudless-recover
+          if otool -L universal/cloudless-recover | grep -E '^[[:space:]]' | grep -v -E '^[[:space:]]+(/usr/lib/|/System/Library/)' | grep -q .; then
+            echo "::error::the binary links a library outside /usr/lib and /System"
+            exit 1
+          fi
+          vtool -show-build universal/cloudless-recover | grep -E 'architecture|minos' || true
+          universal/cloudless-recover --version
+
+      - name: Package
+        run: |
+          scripts/package-recovery-cli.sh universal/cloudless-recover "$ARCHIVE" dist
+          ls -l dist
+
+      - name: Upload archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-macos-universal
+          path: dist/${{ env.ARCHIVE }}.tar.gz
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 14 }}
+
+  fixture:
+    name: Fixture and script self-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Self-test the verify script
+        run: sh scripts/test-verify-recovery-cli-artifact.sh
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+        with:
+          toolchain: stable
+
+      - name: Rust cache
+        if: ${{ !inputs.disable-cache }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          key: fixture
+
+      # The test writes the backup with the real export writer, then restores
+      # it with the freshly built binary and checks every hash before it
+      # hands the folder out.
+      - name: Write the fixture
+        working-directory: rust
+        env:
+          CLOUDLESS_FIXTURE_OUT: ${{ runner.temp }}/fixture/recovery-fixture
+        run: cargo test --locked -p recovery_cli --test artifact_fixture -- --include-ignored --nocapture
+
+      # A tarball keeps names with spaces and non-ASCII characters intact.
+      - name: Pack the fixture
+        run: |
+          tar -C "$RUNNER_TEMP/fixture" -czf "$RUNNER_TEMP/recovery-fixture.tar.gz" recovery-fixture
+          ls -l "$RUNNER_TEMP/recovery-fixture.tar.gz"
+
+      - name: Upload fixture
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: recovery-cli-fixture
+          path: ${{ runner.temp }}/recovery-fixture.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  checksums:
+    name: Checksums
+    needs: [meta, build-linux, build-macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      artifact: ${{ steps.sums.outputs.artifact }}
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-*
+          merge-multiple: true
+          path: dist
+
+      - name: Write SHA256SUMS
+        id: sums
+        working-directory: dist
+        run: |
+          count=$(find . -maxdepth 1 -name 'cloudless-recover-*.tar.gz' | wc -l)
+          if [[ "$count" -ne 3 ]]; then
+            echo "::error::expected 3 archives, found $count"
+            ls -l
+            exit 1
+          fi
+          sha256sum cloudless-recover-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          echo "artifact=recovery-cli-$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Upload archives and SHA256SUMS
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.sums.outputs.artifact }}
+          path: |
+            dist/cloudless-recover-*.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 14 }}
+
+  verify-linux:
+    name: Verify ${{ matrix.label }}
+    needs: [meta, checksums, fixture]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64 on ubuntu-24.04
+            slug: linux-x86_64-runner
+            arch: x86_64
+            runner: ubuntu-24.04
+            image: ""
+          - label: linux-x86_64 in debian:stable-slim
+            slug: linux-x86_64-debian
+            arch: x86_64
+            runner: ubuntu-24.04
+            image: debian:stable-slim
+          - label: linux-x86_64 in alpine:latest
+            slug: linux-x86_64-alpine
+            arch: x86_64
+            runner: ubuntu-24.04
+            image: alpine:latest
+          - label: linux-aarch64 on ubuntu-24.04-arm
+            slug: linux-aarch64-runner
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+            image: ""
+    env:
+      ARCHIVE: cloudless-recover-${{ needs.meta.outputs.version }}-linux-${{ matrix.arch }}
+      IMAGE: ${{ matrix.image }}
+      LABEL: ${{ matrix.label }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.checksums.outputs.artifact }}
+          path: dist
+
+      - name: Download fixture
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: recovery-cli-fixture
+          path: fixture
+
+      - name: Check the archive against SHA256SUMS and unpack
+        run: |
+          (cd dist && grep -F "  $ARCHIVE.tar.gz" SHA256SUMS | sha256sum -c -)
+          mkdir -p unpacked
+          tar -xzf "dist/$ARCHIVE.tar.gz" -C unpacked
+          tar -xzf fixture/recovery-fixture.tar.gz -C fixture
+          ls -l "unpacked/$ARCHIVE"
+
+      - name: Run the verify script
+        id: verify
+        run: |
+          bin="unpacked/$ARCHIVE/cloudless-recover"
+          if [[ -z "$IMAGE" ]]; then
+            sh scripts/verify-recovery-cli-artifact.sh "$bin" fixture/recovery-fixture | tee verify.log
+          else
+            docker pull --quiet "$IMAGE"
+            echo "image: $(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE")"
+            # Read-only workspace and no network: the tool needs neither.
+            docker run --rm --network none -v "$GITHUB_WORKSPACE:/w:ro" "$IMAGE" sh -c \
+              'head -n 2 /etc/os-release; sh /w/scripts/verify-recovery-cli-artifact.sh "/w/$1" /w/fixture/recovery-fixture' \
+              sh "$bin" | tee verify.log
+          fi
+
+      - name: Record the result
+        if: ${{ always() }}
+        env:
+          OUTCOME: ${{ steps.verify.outcome }}
+        run: |
+          case "$OUTCOME" in
+            success) result=PASS ;;
+            failure) result=FAIL ;;
+            *) result="NOT RUN" ;;
+          esac
+          detail=$(grep '^RESULT:' verify.log 2>/dev/null | sed 's/ for .*//' || true)
+          mkdir -p results
+          printf '%s\t%s\t%s\t%s\n' "$ARCHIVE.tar.gz" "$LABEL" "$result" "$detail" > "results/${{ matrix.slug }}.tsv"
+          cat "results/${{ matrix.slug }}.tsv"
+
+      - name: Upload the result
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verify-result-${{ matrix.slug }}
+          path: results/${{ matrix.slug }}.tsv
+          retention-days: 7
+
+  verify-macos:
+    name: Verify macos-universal
+    needs: [meta, checksums, fixture]
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      ARCHIVE: cloudless-recover-${{ needs.meta.outputs.version }}-macos-universal
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.checksums.outputs.artifact }}
+          path: dist
+
+      - name: Download fixture
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: recovery-cli-fixture
+          path: fixture
+
+      - name: Check the archive against SHA256SUMS and unpack
+        run: |
+          (cd dist && grep -F "  $ARCHIVE.tar.gz" SHA256SUMS | shasum -a 256 -c -)
+          mkdir -p unpacked slices
+          tar -xzf "dist/$ARCHIVE.tar.gz" -C unpacked
+          tar -xzf fixture/recovery-fixture.tar.gz -C fixture
+          bin="unpacked/$ARCHIVE/cloudless-recover"
+          lipo -archs "$bin"
+          lipo "$bin" -thin arm64 -output slices/cloudless-recover-arm64
+          lipo "$bin" -thin x86_64 -output slices/cloudless-recover-x86_64
+          uname -m
+
+      - name: Verify the universal binary (runs the native arm64 slice)
+        id: universal
+        run: sh scripts/verify-recovery-cli-artifact.sh "unpacked/$ARCHIVE/cloudless-recover" fixture/recovery-fixture | tee universal.log
+
+      - name: Verify the arm64 slice alone
+        id: arm64
+        if: ${{ !cancelled() }}
+        run: sh scripts/verify-recovery-cli-artifact.sh slices/cloudless-recover-arm64 fixture/recovery-fixture | tee arm64.log
+
+      # The x86_64 slice can only run where Rosetta 2 is installed.
+      - name: Verify the x86_64 slice (Rosetta 2)
+        id: x86_64
+        if: ${{ !cancelled() }}
+        run: |
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            echo "Rosetta 2 is not available on this runner; the x86_64 slice was not executed." | tee x86_64.log
+            echo "skipped=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          sh scripts/verify-recovery-cli-artifact.sh slices/cloudless-recover-x86_64 fixture/recovery-fixture | tee x86_64.log
+
+      - name: Record the results
+        if: ${{ always() }}
+        env:
+          UNIVERSAL: ${{ steps.universal.outcome }}
+          ARM64: ${{ steps.arm64.outcome }}
+          X86_64: ${{ steps.x86_64.outcome }}
+          X86_64_SKIPPED: ${{ steps.x86_64.outputs.skipped }}
+        run: |
+          mkdir -p results
+          # Writes one result line. $1 = label, $2 = step outcome, $3 = log file.
+          record() {
+            case "$2" in
+              success) result=PASS ;;
+              failure) result=FAIL ;;
+              *) result="NOT RUN" ;;
+            esac
+            detail=$(grep '^RESULT:' "$3" 2>/dev/null | sed 's/ for .*//' || true)
+            printf '%s\t%s\t%s\t%s\n' "$ARCHIVE.tar.gz" "$1" "$result" "$detail" >> results/macos.tsv
+          }
+          record "universal on macos-latest (arm64)" "$UNIVERSAL" universal.log
+          record "arm64 slice on macos-latest" "$ARM64" arm64.log
+          if [[ "$X86_64_SKIPPED" == "true" ]]; then
+            printf '%s\t%s\t%s\t%s\n' "$ARCHIVE.tar.gz" "x86_64 slice" "NOT RUN" "no Rosetta 2 on the runner" >> results/macos.tsv
+          else
+            record "x86_64 slice on macos-latest (Rosetta 2)" "$X86_64" x86_64.log
+          fi
+          cat results/macos.tsv
+
+      - name: Upload the results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verify-result-macos
+          path: results/macos.tsv
+          retention-days: 7
+
+  summary:
+    name: Summary
+    if: ${{ always() }}
+    needs: [meta, checksums, verify-linux, verify-macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      ARTIFACT: ${{ needs.checksums.outputs.artifact }}
+    steps:
+      - name: Download archives
+        if: ${{ needs.checksums.result == 'success' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.checksums.outputs.artifact }}
+          path: dist
+
+      - name: Download verify results
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: verify-result-*
+          merge-multiple: true
+          path: results
+
+      - name: Write the job summary
+        run: |
+          mkdir -p dist results
+          cat results/*.tsv 2>/dev/null > all-results.tsv || true
+          {
+            echo "## cloudless-recover build artifacts (unsigned)"
+            echo
+            echo "Run artifact: \`${ARTIFACT:-none}\` (archives and SHA256SUMS)."
+            echo
+            echo "| Artifact | Size | SHA-256 | Targets | Verify |"
+            echo "|---|---|---|---|---|"
+            shopt -s nullglob
+            archives=(dist/cloudless-recover-*.tar.gz)
+            if [[ ${#archives[@]} -eq 0 ]]; then
+              echo "| (no archives: a build job failed) | | | | |"
+            fi
+            for path in "${archives[@]}"; do
+              name=$(basename "$path")
+              size=$(stat -c %s "$path")
+              sum=$(sha256sum "$path" | cut -d ' ' -f 1)
+              case "$name" in
+                *-linux-x86_64.tar.gz) targets="x86_64-unknown-linux-musl (static)" ;;
+                *-linux-aarch64.tar.gz) targets="aarch64-unknown-linux-musl (static)" ;;
+                *-macos-universal.tar.gz) targets="aarch64-apple-darwin + x86_64-apple-darwin" ;;
+                *) targets="?" ;;
+              esac
+              verify=$(awk -F '\t' -v n="$name" '$1 == n { printf "%s%s: **%s** %s", sep, $2, $3, $4; sep = "<br>" }' all-results.tsv)
+              echo "| \`$name\` | $size bytes | \`$sum\` | $targets | ${verify:-no result} |"
+            done
+            echo
+            echo "Signing, notarisation and the release itself are not part of this workflow."
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
