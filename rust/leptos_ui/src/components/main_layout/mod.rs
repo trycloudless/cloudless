@@ -1,4 +1,5 @@
 pub mod backup_outcome_panel;
+pub mod backup_progress_card;
 pub mod backup_view;
 pub mod dashboard;
 pub mod files_view;

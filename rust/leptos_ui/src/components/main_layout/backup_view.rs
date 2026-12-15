@@ -1,6 +1,5 @@
-use super::backup_outcome_panel::{
-    BackupOutcomePanel, CancelBackupButton, PanelState, panel_state, start_backup,
-};
+use super::backup_outcome_panel::start_backup;
+use super::backup_progress_card::LiveBackupProgressCard;
 use crate::components::common::{
     file_basename, format_local_date, format_local_datetime, format_local_datetime_compact,
     format_local_datetime_sec, tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args,
@@ -174,6 +173,43 @@ fn backup_savings_label(status: &str, original_bytes: i64, uploaded_bytes: i64) 
     format!("{:.1}% saved", pct)
 }
 
+/// Files, Stored and Saved cells of one Backup > Reports row (PROG-1).
+///
+/// A running row of the backup this app is running shows the live numbers on
+/// the same bases as the progress card: "finished / total" files, the live
+/// stored figure, and "Calculating..." then "In progress" for Saved (the
+/// figure needs the finished job). A row the server lists as running that is
+/// not the live backup shows the server's numbers, also with "In progress".
+/// Finished rows are unchanged.
+fn report_row_cells(job: &BackupJobSummary, bp: &BackupProgress) -> (String, u64, String) {
+    let is_running = matches!(job.status.as_str(), "running" | "in_progress" | "queued");
+    if !is_running {
+        return (
+            job.total_files.to_string(),
+            job.uploaded_bytes.max(0) as u64,
+            backup_savings_label(job.status.as_str(), job.original_bytes, job.uploaded_bytes),
+        );
+    }
+    // A scheduled run does not set `active_config_id`; its events still fill
+    // `bp`, so a missing id counts as this row's backup (as before PROG-1).
+    let is_live = bp
+        .active_config_id
+        .is_none_or(|id| id == job.backup_config_id);
+    if is_live {
+        (
+            bp.report_row_files_text(),
+            bp.uploaded_bytes,
+            bp.report_row_saved_text(),
+        )
+    } else {
+        (
+            job.total_files.to_string(),
+            job.uploaded_bytes.max(0) as u64,
+            "In progress".to_string(),
+        )
+    }
+}
+
 /// Bytes saved and the saved percentage over the files that completed.
 ///
 /// Failed or unfinished files are left out: nothing of them was kept as a new
@@ -335,7 +371,10 @@ fn BackupsTab(
     view! {
         <div>
             // Live progress while running; the result panel after it ends (until dismissed).
-            <BackupProgressPanel />
+            <LiveBackupProgressCard
+                configs=configs
+                card_class="glass bg-surface border border-border rounded-2xl p-4 md:p-6 mb-6"
+            />
 
             // Config cards — show ALL configs (active + disabled)
             {move || {
@@ -647,7 +686,7 @@ fn BackupJobsList(
                                         <th class="text-left p-2 w-[132px]">"Status"</th>
                                         <th class="text-left p-2">"Backup"</th>
                                         <th class="text-left p-2 w-[132px]">"Started"</th>
-                                        <th class="text-right p-2 w-[56px]">"Files"</th>
+                                        <th class="text-right p-2 w-[88px]">"Files"</th>
                                         <th class="text-right p-2 w-[84px]">"Stored"</th>
                                         <th class="text-right p-2 w-[112px]">"Saved"</th>
                                         <th class="hidden lg:table-cell text-right p-2 w-[78px]">"Duration"</th>
@@ -658,7 +697,6 @@ fn BackupJobsList(
                                     {visible_jobs.iter().map(|job| {
                                         let job_id = job.id;
                                         let identity = backup_report_identity(&config_list, &device_list, job.backup_config_id);
-                                        let is_running = matches!(job.status.as_str(), "running" | "in_progress" | "queued");
                                         let status_class = match job.status.as_str() {
                                             "completed" => "bg-success-tint text-success",
                                             "failed" | "interrupted" => "bg-error-tint text-error",
@@ -667,13 +705,7 @@ fn BackupJobsList(
                                         };
                                         let started = format_local_datetime_compact(&job.started_at);
                                         let started_full = format_local_datetime(&job.started_at);
-                                        let display_total_files = if is_running { bp.total_files } else { job.total_files as usize };
-                                        let display_uploaded_bytes = if is_running { bp.uploaded_bytes } else { job.uploaded_bytes as u64 };
-                                        let savings = if is_running {
-                                            backup_savings_label(job.status.as_str(), bp.completed_original_bytes as i64, bp.uploaded_bytes as i64)
-                                        } else {
-                                            backup_savings_label(job.status.as_str(), job.original_bytes, job.uploaded_bytes)
-                                        };
+                                        let (display_files, display_uploaded_bytes, savings) = report_row_cells(job, &bp);
                                         let duration = report_duration_label(job.started_at, job.completed_at);
                                         view! {
                                             <tr class="border-b border-border-alpha hover:bg-bg/30 transition-colors">
@@ -698,7 +730,7 @@ fn BackupJobsList(
                                                     </div>
                                                 </td>
                                                 <td class="p-2 whitespace-nowrap" title=started_full>{started}</td>
-                                                <td class="p-2 text-right whitespace-nowrap">{display_total_files}</td>
+                                                <td class="p-2 text-right whitespace-nowrap">{display_files}</td>
                                                 <td class="p-2 text-right whitespace-nowrap">{format_bytes(display_uploaded_bytes)}</td>
                                                 <td class="p-2 text-right whitespace-nowrap text-success">{savings}</td>
                                                 <td class="hidden lg:table-cell p-2 text-right whitespace-nowrap">{duration}</td>
@@ -714,7 +746,6 @@ fn BackupJobsList(
                             {visible_jobs.into_iter().map(|job| {
                                 let job_id = job.id;
                                 let identity = backup_report_identity(&config_list, &device_list, job.backup_config_id);
-                                let is_running = matches!(job.status.as_str(), "running" | "in_progress" | "queued");
                                 let status_class = match job.status.as_str() {
                                     "completed" => "bg-success-tint text-success",
                                     "failed" | "interrupted" => "bg-error-tint text-error",
@@ -722,13 +753,7 @@ fn BackupJobsList(
                                     _ => "bg-warning-tint text-warning",
                                 };
                                 let started = format_local_datetime(&job.started_at);
-                                let display_total_files = if is_running { bp.total_files } else { job.total_files as usize };
-                                let display_uploaded_bytes = if is_running { bp.uploaded_bytes } else { job.uploaded_bytes as u64 };
-                                let savings = if is_running {
-                                    backup_savings_label(job.status.as_str(), bp.completed_original_bytes as i64, bp.uploaded_bytes as i64)
-                                } else {
-                                    backup_savings_label(job.status.as_str(), job.original_bytes, job.uploaded_bytes)
-                                };
+                                let (display_files, display_uploaded_bytes, savings) = report_row_cells(&job, &bp);
                                 view! {
                                     <button
                                         data-testid="backup-report-row"
@@ -744,7 +769,7 @@ fn BackupJobsList(
                                         <div class="font-medium text-sm truncate">{identity.display_name}</div>
                                         <div class="text-xs text-text-secondary truncate">{format!("{} • {}", short_path(&identity.source_directory), identity.storage_label)}</div>
                                         <div class="flex items-center flex-wrap gap-x-3 gap-y-1 text-xs text-text-secondary mt-1.5">
-                                            <span>{format!("{} files", display_total_files)}</span>
+                                            <span>{format!("{} files", display_files)}</span>
                                             <span>{format!("{} stored", format_bytes(display_uploaded_bytes))}</span>
                                             <span class="text-success">{savings}</span>
                                             <span>{format!("Job {}", short_job_id(job.id))}</span>
@@ -1104,14 +1129,8 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                         <div>
                                             <div class="text-text-secondary text-xs mb-1">"Storage saved"</div>
                                             <div class="text-success">{move || if is_live.get() {
-                                                let bp = backup_progress.get();
-                                                if bp.completed_original_bytes > 0 {
-                                                    let saved = bp.completed_original_bytes.saturating_sub(bp.uploaded_bytes);
-                                                    let pct = (saved as f64 / bp.completed_original_bytes as f64 * 100.0).max(0.0);
-                                                    format!("{} ({:.1}%)", format_bytes(saved), pct)
-                                                } else {
-                                                    "Calculating...".to_string()
-                                                }
+                                                // Completed files only, so the file in progress cannot make it swing.
+                                                backup_progress.get().live_storage_saved_text()
                                             } else {
                                                 space_saved_label.clone()
                                             }}</div>
@@ -1298,80 +1317,6 @@ fn BackupJobDetailView<F: Fn() + 'static>(
             }}
         </div>
     }
-}
-
-// ── Backup Progress Panel ──────────────────────────────────────────
-
-#[component]
-fn BackupProgressPanel() -> impl IntoView {
-    let Some((backup_progress, _)) = use_context::<BackupProgressSignal>() else {
-        leptos::logging::error!("BackupProgressPanel rendered without BackupProgressSignal");
-        return ().into_any();
-    };
-
-    (move || {
-        let bp = backup_progress.get();
-        // Anything but a running backup is the result panel's job (or nothing).
-        if panel_state(&bp) != PanelState::Running {
-            return view! { <BackupOutcomePanel /> }.into_any();
-        }
-
-        let overall_pct = if bp.total_files > 0 {
-            (bp.completed_files as f64 / bp.total_files as f64 * 100.0).min(100.0)
-        } else {
-            0.0
-        };
-
-        let file_pct = if bp.current_file_size > 0 {
-            (bp.current_file_uploaded as f64 / bp.current_file_size as f64 * 100.0).min(100.0)
-        } else {
-            0.0
-        };
-
-        let current_file_basename = file_basename(&bp.current_file);
-
-        view! {
-            <div class="glass bg-surface border border-border rounded-2xl p-4 md:p-6 mb-6">
-                <div class="flex items-center justify-between gap-3 mb-3">
-                    <span role="status" class="font-semibold">{bp.phase.clone()}</span>
-                    <CancelBackupButton />
-                </div>
-
-                // Overall progress with file count caption
-                <div class="mb-4">
-                    <div class="text-xs text-text-secondary mb-1">
-                        {format!("Encrypting and uploading {} of {} files", bp.completed_files, bp.total_files)}
-                    </div>
-                    <shared_ui::display::ProgressBar value=overall_pct label="Backup progress" />
-                </div>
-
-                // Current file progress — show basename, full path on hover
-                {if bp.is_running && !bp.current_file.is_empty() {
-                    view! {
-                        <div>
-                            <div
-                                class="text-xs text-text-secondary mb-1 truncate"
-                                title={bp.current_file.clone()}
-                            >
-                                {current_file_basename}
-                            </div>
-                            <shared_ui::display::ProgressBar value=file_pct label="Current file progress" height_class="h-2" fill_class="bg-primary-light transition-all duration-300" />
-                        </div>
-                    }.into_any()
-                } else {
-                    ().into_any()
-                }}
-
-                // Stats with clearer labels
-                <div class="flex flex-wrap gap-4 md:gap-6 mt-4 text-xs md:text-sm text-text-secondary">
-                    <span>{format!("Uploaded so far: {}", format_bytes(bp.uploaded_bytes))}</span>
-                    <span>{format!("Total size: {}", format_bytes(bp.total_bytes))}</span>
-                </div>
-            </div>
-        }
-        .into_any()
-    })
-    .into_any()
 }
 
 // ── Backup Config Card (Job Card) ──────────────────────────────────
@@ -1787,7 +1732,7 @@ fn RestoreJobsList(
                                         <th class="text-left p-2 w-[132px]">"Status"</th>
                                         <th class="text-left p-2">"Backup"</th>
                                         <th class="text-left p-2 w-[132px]">"Started"</th>
-                                        <th class="text-right p-2 w-[56px]">"Files"</th>
+                                        <th class="text-right p-2 w-[88px]">"Files"</th>
                                         <th class="text-right p-2 w-[92px]">"Restored"</th>
                                         <th class="hidden lg:table-cell text-right p-2 w-[78px]">"Duration"</th>
                                         <th class="hidden xl:table-cell text-right p-2 w-[76px]">"Job"</th>
@@ -2316,6 +2261,74 @@ mod tests {
         assert_eq!(
             backup_savings_label("completed_with_errors", 1_000, 200),
             "See report"
+        );
+    }
+
+    /// A Reports list row of config `config` in `status`, with server totals.
+    fn job_row(config: Uuid, status: &str) -> BackupJobSummary {
+        BackupJobSummary {
+            id: Uuid::nil(),
+            backup_config_id: config,
+            status: status.to_string(),
+            total_files: 326,
+            original_bytes: 1_000,
+            uploaded_bytes: 250,
+            deduplicated_bytes: 0,
+            started_at: chrono::Utc::now(),
+            completed_at: None,
+        }
+    }
+
+    /// PROG-1: the running row of the live backup shows "finished / total",
+    /// the live stored figure and "Calculating..." (never "No source data")
+    /// until the first file completes, then "In progress".
+    #[test]
+    fn running_row_shows_live_cells() {
+        let config = Uuid::now_v7();
+        let mut bp = BackupProgress {
+            is_running: true,
+            active_config_id: Some(config),
+            total_files: 326,
+            uploaded_bytes: 4096,
+            ..BackupProgress::default()
+        };
+        let row = job_row(config, "running");
+        assert_eq!(
+            report_row_cells(&row, &bp),
+            ("0 / 326".to_string(), 4096, "Calculating...".to_string())
+        );
+        bp.completed_files = 1;
+        assert_eq!(
+            report_row_cells(&row, &bp),
+            ("1 / 326".to_string(), 4096, "In progress".to_string())
+        );
+    }
+
+    /// A row the server lists as running that is not the live backup keeps
+    /// the server's numbers and still never says "No source data".
+    #[test]
+    fn running_row_of_another_backup_uses_server_numbers() {
+        let bp = BackupProgress {
+            is_running: true,
+            active_config_id: Some(Uuid::now_v7()),
+            ..BackupProgress::default()
+        };
+        let row = job_row(Uuid::now_v7(), "in_progress");
+        assert_eq!(
+            report_row_cells(&row, &bp),
+            ("326".to_string(), 250, "In progress".to_string())
+        );
+    }
+
+    /// Finished rows are unchanged by PROG-1: total files, server stored, and
+    /// the existing savings label.
+    #[test]
+    fn finished_row_is_unchanged() {
+        let bp = BackupProgress::default();
+        let row = job_row(Uuid::now_v7(), "completed");
+        assert_eq!(
+            report_row_cells(&row, &bp),
+            ("326".to_string(), 250, "75.0% saved".to_string())
         );
     }
 
