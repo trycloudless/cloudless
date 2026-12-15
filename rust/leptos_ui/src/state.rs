@@ -31,8 +31,12 @@ pub enum SetupStep {
 pub enum MainView {
     Dashboard,
     Files,
+    /// Backup page on its "Backups" tab (the folder cards).
     Backup,
+    /// Backup page on its "Backup reports" tab.
     BackupReports,
+    /// Backup page on its "Restore reports" tab (deep link from restore cards).
+    RestoreReports,
     Settings,
 }
 
@@ -392,7 +396,7 @@ impl BackupProgress {
         format!("{} ({:.1}%)", shared_ui::utils::format_bytes(saved), pct)
     }
 
-    /// Files cell of the running row in Backup > Reports: "254 / 326" (finished
+    /// Files cell of the running row in Backup > Backup reports: "254 / 326" (finished
     /// of total), "0 / ..." while the run is still counting its files.
     pub fn report_row_files_text(&self) -> String {
         if self.total_files == 0 {
@@ -402,7 +406,7 @@ impl BackupProgress {
         }
     }
 
-    /// Saved cell of the running row in Backup > Reports: "Calculating..." until
+    /// Saved cell of the running row in Backup > Backup reports: "Calculating..." until
     /// the first file completes, then "In progress" (the figure appears when the
     /// backup ends).
     pub fn report_row_saved_text(&self) -> String {

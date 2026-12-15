@@ -37,7 +37,7 @@ export const CANCELLED_SUMMARY =
 export const ALREADY_STORED_TITLE =
   "An identical copy was already in your backup, so nothing new was uploaded";
 
-/** Tooltip of a finished run's Files cell in Backup > Reports (HIST-1). */
+/** Tooltip of a finished run's Files cell in Backup > Backup reports (HIST-1). */
 export const REPORT_FILES_TITLE =
   "Files this run handled. Files already backed up and unchanged are skipped.";
 
