@@ -3047,6 +3047,34 @@ mod tests {
         }
     }
 
+    /// Regression (functional suite, Files spec, REP-2 date check): expanded
+    /// version rows use `animate-expand-in`. WebKit does not advance CSS
+    /// animations while the window is hidden or covered, so a keyframe that
+    /// starts at opacity 0 left the rows (and their dates) invisible. The
+    /// expand-in keyframes must never touch opacity.
+    #[test]
+    fn expand_in_animation_never_hides_the_row() {
+        let config = include_str!("../../../tailwind.config.js");
+        let start = config
+            .find("expandIn: {")
+            .unwrap_or_else(|| panic!("expandIn keyframes not found"));
+        let body = &config[start..];
+        // The keyframes block ends at the first line that closes it at the
+        // `expandIn` indentation level.
+        let end = body
+            .find("\n        },")
+            .unwrap_or_else(|| panic!("end of expandIn keyframes not found"));
+        let keyframes = &body[..end];
+        assert!(
+            !keyframes.contains("opacity"),
+            "expandIn must not animate opacity:\n{keyframes}"
+        );
+        assert!(
+            keyframes.contains("scaleY"),
+            "expandIn lost its scale motion"
+        );
+    }
+
     /// Row checkboxes are named after the file or folder they select, so a
     /// screen reader says "Select report.pdf, checkbox" instead of "checkbox".
     #[test]

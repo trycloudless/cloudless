@@ -89,10 +89,15 @@ describe("Files", () => {
       const row = await $("//*[contains(text(),'test-file-1')]");
       if (await row.isExisting()) await row.click();
     }
-    await browser.pause(500);
-
+    // Wait for a version row that is really shown, not just present in the
+    // DOM: text checks pass even while the row is invisible (opacity 0).
     await browser.waitUntil(
-      async () => (await hasText("v1")) || (await hasText("Verified")),
+      async () => {
+        for (const d of await $$('[data-testid="file-version-date"]')) {
+          if (await d.isDisplayed()) return true;
+        }
+        return false;
+      },
       { timeout: 15000, timeoutMsg: "Version details did not expand" }
     );
   });
@@ -104,6 +109,31 @@ describe("Files", () => {
       for (const el of await $$(selector)) if (await el.isDisplayed()) out.push(el);
       return out;
     };
+    // If the date never shows, print the row's opacity and animation state:
+    // a row stuck at opacity 0 with a paused animation once hid every date.
+    const animationState = () =>
+      browser.execute(() =>
+        Array.from(document.querySelectorAll('[data-testid="file-version-date"]')).map((d) => {
+          const row = d.closest(".animate-expand-in") as HTMLElement | null;
+          const anim = row?.getAnimations()[0];
+          return {
+            opacity: row ? getComputedStyle(row).opacity : "no row",
+            playState: anim?.playState ?? "none",
+            currentTime: anim?.currentTime ?? null,
+            visibility: document.visibilityState,
+          };
+        })
+      );
+    await browser.waitUntil(
+      async () => (await shown('[data-testid="file-version-date"]')).length > 0,
+      {
+        timeout: 10000,
+        timeoutMsg: "the expanded row shows no version date",
+      }
+    ).catch(async (e) => {
+      console.log("[REP-2] version rows at timeout:", JSON.stringify(await animationState()));
+      throw e;
+    });
     const versionDates = await shown('[data-testid="file-version-date"]');
     const latestDates = await shown('[data-testid="file-latest-date"]');
     assert.ok(versionDates.length > 0, "the expanded row shows no version date");
