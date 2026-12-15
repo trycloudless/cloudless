@@ -547,3 +547,44 @@ export function renderMarkdown(
   lines.push("", "Rows marked **!** take part in a failed invariant.", "");
   return lines.join("\n");
 }
+
+/** Running time before the live card may show a time-left estimate (POLISH-1). */
+export const ETA_MIN_ELAPSED_MS = 20000;
+
+/** One reading of the live card's time-left line (`backup-progress-eta`). */
+export interface EtaReading {
+  /** Milliseconds since the spec clicked Backup (always >= the app's own run time). */
+  elapsedMs: number;
+  /** The line's text, or null when the card showed none. */
+  text: string | null;
+}
+
+/**
+ * What is wrong with a time-left line, or null when it reads well: it must
+ * name a time ("less than a minute", "N min", "N hour(s)", "more than 24
+ * hours") and a rate ending in "/s", and must never show NaN, Infinity,
+ * undefined or a negative number.
+ */
+export function etaTextProblem(text: string): string | null {
+  if (/nan|infinity|undefined/i.test(text)) return `not a number in "${text}"`;
+  if (/-\s*\d/.test(text)) return `negative value in "${text}"`;
+  if (!/(less than a minute|\d+ min|\d+ hours?|more than 24 hours) left/i.test(text)) return `no time left in "${text}"`;
+  if (!/\/s\b/.test(text)) return `no rate in "${text}"`;
+  return null;
+}
+
+/**
+ * Problems of the time-left readings of one run: a line shown before
+ * `ETA_MIN_ELAPSED_MS` (the spec's clock starts before the app's, so this
+ * cannot fire on a correct app), and every badly formed line.
+ */
+export function etaProblems(readings: EtaReading[]): string[] {
+  const out: string[] = [];
+  for (const r of readings) {
+    if (r.text == null) continue;
+    if (r.elapsedMs < ETA_MIN_ELAPSED_MS) out.push(`shown at ${(r.elapsedMs / 1000).toFixed(1)} s: "${r.text}"`);
+    const problem = etaTextProblem(r.text);
+    if (problem) out.push(problem);
+  }
+  return out;
+}

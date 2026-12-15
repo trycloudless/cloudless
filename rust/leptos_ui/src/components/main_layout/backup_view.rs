@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::backup_outcome_panel::start_backup;
 use super::backup_progress_card::{LiveBackupProgressCard, LiveBackupProgressStrip};
+use super::report_file_sort::{FileOrder, FileSortKey, sort_files};
 use super::report_history::{
     REPORT_FILES_TITLE, RunHistoryInput, is_newest_job_of_config, protected_files_label,
     run_history_sentence,
@@ -1149,6 +1150,9 @@ fn BackupJobDetailView<F: Fn() + 'static>(
     let load_error: RwSignal<Option<String>> = RwSignal::new(None);
     let show_system = RwSignal::new(false);
     let file_status_filter = RwSignal::new(FileStatusFilter::All);
+    // POLISH-1: the order the user picked from a header; `None` = the default
+    // for the job's state (activity while running, file name A-Z when done).
+    let file_order = RwSignal::new(Option::<FileOrder>::None);
     let (backup_progress, _) = use_context::<BackupProgressSignal>().unwrap();
 
     // Fetch job detail on mount and refresh every 5 s while the job is running.
@@ -1578,7 +1582,8 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                 {
                                     let hidden_count = job.files.iter().filter(|f| is_system_file(&f.file_path)).count();
                                     let active_filter = file_status_filter.get();
-                                    let files: Vec<_> = job.files.into_iter()
+                                    let order = file_order.get().unwrap_or(FileOrder::default_for(is_running));
+                                    let mut files: Vec<_> = job.files.into_iter()
                                         .filter(|f| show_system.get() || !is_system_file(&f.file_path))
                                         .filter(|f| match active_filter {
                                             FileStatusFilter::All => true,
@@ -1588,6 +1593,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                             FileStatusFilter::Skipped => f.status == "skipped",
                                         })
                                         .collect();
+                                    sort_files(&mut files, order);
                                     view! {
                                         <div class="glass bg-surface border border-border rounded-2xl overflow-hidden">
                                             <div class="p-4 border-b border-border">
@@ -1641,12 +1647,12 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                                 <table class="w-full text-sm">
                                                     <thead>
                                                         <tr class="border-b border-border text-text-secondary">
-                                                            <th class="text-left p-3">"File"</th>
-                                                            <th class="text-right p-3">"Original size"</th>
-                                                            <th class="text-right p-3">"Stored"</th>
+                                                            <SortableHeader label="File" key=FileSortKey::Name order=order file_order=file_order align="left" />
+                                                            <SortableHeader label="Original size" key=FileSortKey::OriginalSize order=order file_order=file_order align="right" />
+                                                            <SortableHeader label="Stored" key=FileSortKey::Stored order=order file_order=file_order align="right" />
                                                             <th class="text-right p-3">"Storage saved"</th>
                                                             <th class="text-right p-3" title="Parts of the file that were already in your backup">"Reused"</th>
-                                                            <th class="text-center p-3">"Status"</th>
+                                                            <SortableHeader label="Status" key=FileSortKey::Status order=order file_order=file_order align="center" />
                                                         </tr>
                                                     </thead>
                                                     <tbody>
@@ -1744,6 +1750,47 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                 }
             }}
         </div>
+    }
+}
+
+/// A header of the report's file table that sorts by its column (POLISH-1):
+/// a real `<button>` (Enter and Space work), `aria-sort` on the `<th>`, and a
+/// visible arrow on the sorted column. A click on the sorted column flips the
+/// direction; on another column it starts that column's natural direction.
+#[component]
+fn SortableHeader(
+    /// Column title.
+    label: &'static str,
+    /// Column it sorts by.
+    key: FileSortKey,
+    /// The order the table is in now.
+    order: FileOrder,
+    /// Where a click writes the new order.
+    file_order: RwSignal<Option<FileOrder>>,
+    /// "left", "right" (number columns) or "center", as the column's cells.
+    align: &'static str,
+) -> impl IntoView {
+    let (th_class, justify) = match align {
+        "right" => ("text-right p-0", "justify-end"),
+        "center" => ("text-center p-0", "justify-center"),
+        _ => ("text-left p-0", "justify-start"),
+    };
+    let button_class = format!(
+        "w-full p-3 flex items-center {justify} gap-1 hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded"
+    );
+    let arrow = order.arrow(key);
+    view! {
+        <th class=th_class aria-sort=order.aria_sort(key) data-testid="report-file-sort-header">
+            <button
+                type="button"
+                class=button_class
+                title=format!("Sort by {}", label.to_lowercase())
+                on:click=move |_| file_order.set(Some(order.toggled(key)))
+            >
+                <span>{label}</span>
+                <span aria-hidden="true" class="text-xs w-3">{arrow}</span>
+            </button>
+        </th>
     }
 }
 

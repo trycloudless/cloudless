@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+pub mod backup_eta;
 pub mod components;
 pub mod markdown;
 pub mod state;

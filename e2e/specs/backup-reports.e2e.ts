@@ -125,6 +125,23 @@ async function openNewestReport(): Promise<void> {
   });
 }
 
+/** File names of the report's desktop file table, top to bottom. */
+async function reportFileNames(): Promise<string[]> {
+  return browser.execute(() =>
+    Array.from(document.querySelectorAll("table"))
+      .filter((t) => (t.querySelector("thead")?.textContent || "").includes("Reused"))
+      .flatMap((t) => Array.from(t.querySelectorAll("tbody tr")))
+      .map((tr) => (tr.querySelector("td div")?.textContent || "").trim())
+  );
+}
+
+/** The sortable header of the report's file table named `label`. */
+async function sortHeader(label: string): Promise<WebdriverIO.Element> {
+  const header = await $(`//th[@data-testid="report-file-sort-header"][.//span[text()="${label}"]]`);
+  await header.waitForExist({ timeout: 10000, timeoutMsg: `No sortable "${label}" header` });
+  return header;
+}
+
 describe("Backup reports in plain words (REP-1)", () => {
   before(async () => {
     writeFiles(sourceDir, {
@@ -212,6 +229,43 @@ describe("Backup reports in plain words (REP-1)", () => {
       "This run backed up 1 new or changed file. 3 other files were already backed up and unchanged."
     );
     await waitForProtectedCount(4);
+  });
+
+  it("sorts the report's file table from its headers (POLISH-1)", async () => {
+    // Report 1 (finished, three files; report 2 handled only the copy). It
+    // opens sorted by file name A-Z.
+    await openReports();
+    const rows = await $$('[data-testid="backup-report-row"]');
+    expect(rows.length).toBeGreaterThan(1);
+    await rows[1].click();
+    await $('[data-testid="report-status-pill"]').waitForExist({ timeout: 15000 });
+    const fileHeader = await sortHeader("File");
+    expect(await fileHeader.getAttribute("aria-sort")).toBe("ascending");
+    expect(await (await sortHeader("Status")).getAttribute("aria-sort")).toBe("none");
+    const before = await reportFileNames();
+    expect(before.length).toBeGreaterThan(1);
+    expect(before).toEqual(
+      [...before].sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }))
+    );
+
+    // A click (a real button) flips it to Z-A and says so.
+    await (await fileHeader.$("button")).click();
+    await browser.waitUntil(
+      async () => (await (await sortHeader("File")).getAttribute("aria-sort")) === "descending",
+      { timeout: 5000, timeoutMsg: "File header did not switch to descending" }
+    );
+    expect(await reportFileNames()).toEqual([...before].reverse());
+    expect(await (await sortHeader("File")).getText()).toContain("\u25bc");
+
+    // Keyboard: Enter on the focused button flips it back.
+    const button = await (await sortHeader("File")).$("button");
+    await browser.execute((el) => (el as unknown as HTMLElement).focus(), button);
+    await browser.keys("Enter");
+    await browser.waitUntil(
+      async () => (await (await sortHeader("File")).getAttribute("aria-sort")) === "ascending",
+      { timeout: 5000, timeoutMsg: "File header did not switch back to ascending" }
+    );
+    expect(await reportFileNames()).toEqual(before);
   });
 
   it("cancels a running backup from its report and calls it Cancelled", async () => {
