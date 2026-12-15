@@ -9,6 +9,7 @@ import {
   clickButton,
 } from "../helpers/selectors";
 import { assertLayoutFits } from "../helpers/layout";
+import { COMPACT_DATE, DATE_WITH_SECONDS } from "../helpers/report-wording";
 
 // Runs after backup.e2e.ts — a backup has completed, files should be browsable.
 
@@ -94,6 +95,23 @@ describe("Files", () => {
       async () => (await hasText("v1")) || (await hasText("Verified")),
       { timeout: 15000, timeoutMsg: "Version details did not expand" }
     );
+  });
+
+  it("shows file and version dates in the compact style with seconds in the tooltip (REP-2)", async () => {
+    // The desktop and mobile layouts are both in the DOM; only the shown one counts.
+    const shown = async (selector: string) => {
+      const out = [];
+      for (const el of await $$(selector)) if (await el.isDisplayed()) out.push(el);
+      return out;
+    };
+    const versionDates = await shown('[data-testid="file-version-date"]');
+    const latestDates = await shown('[data-testid="file-latest-date"]');
+    assert.ok(versionDates.length > 0, "the expanded row shows no version date");
+    assert.ok(latestDates.length > 0, "the file list shows no latest-version date");
+    for (const d of [...versionDates, ...latestDates]) {
+      assert.match(await d.getText(), COMPACT_DATE);
+      assert.match((await d.getAttribute("title")) ?? "", DATE_WITH_SECONDS);
+    }
   });
 
   it("lays out the file list with an expanded row at the default and minimum window size (VIS-1)", async () => {

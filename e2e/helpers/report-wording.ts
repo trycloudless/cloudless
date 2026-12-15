@@ -54,3 +54,7 @@ export function isStoppedRunSentence(text: string): boolean {
     text === "Stopped before any file was backed up. The next run starts again."
   );
 }
+
+/** Dashboard headline when the only failed latest backup was a cancel (REP-2). */
+export const DASHBOARD_CANCELLED_HEADLINE =
+  "Your last backup was cancelled. Run it again to finish the rest.";

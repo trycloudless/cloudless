@@ -258,6 +258,50 @@ fn remember_cancelled(id: Uuid, cancelled: bool) {
     });
 }
 
+/// The cached answer to "was job `id` a cancel?", if this session has one.
+pub(crate) fn known_cancelled(id: Uuid) -> Option<bool> {
+    CANCELLED_LOOKUP.with(|cache| cache.borrow().get(&id).copied())
+}
+
+/// Whether failed job `id` was a cancel, from the session cache or from one
+/// detail request (REP-2: the Dashboard asks this for the latest failed job).
+/// The answer is cached for the Reports list too. `None` when the request
+/// failed (logged, not cached, asked again next time) or another view's
+/// request for the same job is still on its way (that view caches it).
+pub(crate) async fn lookup_cancelled(id: Uuid) -> Option<bool> {
+    if let Some(known) = known_cancelled(id) {
+        return Some(known);
+    }
+    let started = CANCELLED_IN_FLIGHT.with(|set| set.borrow_mut().insert(id));
+    if !started {
+        return None;
+    }
+    let result = tauri_invoke::<_, DecryptedBackupJobDetailResponse>(
+        "get_backup_job_detail",
+        "request",
+        GetBackupJobDetailRequest { id },
+    )
+    .await;
+    CANCELLED_IN_FLIGHT.with(|set| {
+        set.borrow_mut().remove(&id);
+    });
+    match result {
+        Ok(resp) => {
+            let cancelled =
+                is_cancelled_backup(&resp.job.status, resp.job.error_message.as_deref());
+            remember_cancelled(id, cancelled);
+            Some(cancelled)
+        }
+        Err(e) => {
+            leptos::logging::warn!(
+                "Couldn't check whether backup {id} was cancelled: {}",
+                e.user_message()
+            );
+            None
+        }
+    }
+}
+
 /// Failed rows among `jobs` whose cancel/failure answer is neither known nor
 /// on its way. Only `failed` rows can be a cancel; every other status is
 /// shown as is. Pure, so the "no request storm" rule is unit-tested.
@@ -803,35 +847,14 @@ fn BackupJobsList(
         if ids.is_empty() {
             return;
         }
-        CANCELLED_IN_FLIGHT.with(|set| set.borrow_mut().extend(ids.iter().copied()));
+        // `lookup_cancelled` marks each id in flight before its request, so a
+        // re-run of this effect meanwhile sends no second request.
         spawn_local(async move {
             for id in ids {
-                let result = tauri_invoke::<_, DecryptedBackupJobDetailResponse>(
-                    "get_backup_job_detail",
-                    "request",
-                    GetBackupJobDetailRequest { id },
-                )
-                .await;
-                CANCELLED_IN_FLIGHT.with(|set| {
-                    set.borrow_mut().remove(&id);
-                });
-                match result {
-                    Ok(resp) => {
-                        let cancelled = is_cancelled_backup(
-                            &resp.job.status,
-                            resp.job.error_message.as_deref(),
-                        );
-                        remember_cancelled(id, cancelled);
-                        let _ = cancelled_ids.try_update(|known| {
-                            known.insert(id, cancelled);
-                        });
-                    }
-                    // Not cached: the row keeps "Failed" and is asked about
-                    // again the next time the list is shown.
-                    Err(e) => leptos::logging::warn!(
-                        "Backup reports: couldn't check whether job {id} was cancelled: {}",
-                        e.user_message()
-                    ),
+                if let Some(cancelled) = lookup_cancelled(id).await {
+                    let _ = cancelled_ids.try_update(|known| {
+                        known.insert(id, cancelled);
+                    });
                 }
             }
         });

@@ -40,6 +40,7 @@ import {
   ALREADY_STORED_TITLE,
   CANCELLED_SUMMARY,
   COMPACT_DATE,
+  DASHBOARD_CANCELLED_HEADLINE,
   DATE_WITH_SECONDS,
   REPORT_FILES_TITLE,
   isReusedCellValue,
@@ -326,5 +327,26 @@ describe("Backup reports in plain words (REP-1)", () => {
     expect(await newestSaved.getText()).toBe("-");
     const newestPill = await $('[data-testid="backup-report-status"]');
     expect(await newestPill.getAttribute("class")).not.toContain("error");
+
+    // REP-2: the Dashboard calls it a cancel in a neutral style, not
+    // "Your latest backup failed", and its recent jobs use the compact date.
+    await navigateTo("Dashboard");
+    await waitForHeading(Headings.dashboard);
+    const cancelledBanner = await $('[data-testid="dashboard-backup-cancelled"]');
+    await cancelledBanner.waitForExist({
+      timeout: 20000,
+      timeoutMsg: "Dashboard did not call the last backup cancelled",
+    });
+    expect(await cancelledBanner.getText()).toContain(DASHBOARD_CANCELLED_HEADLINE);
+    const bannerClass = await cancelledBanner.getAttribute("class");
+    expect(bannerClass).not.toContain("error");
+    expect(bannerClass).not.toContain("warning");
+    expect(await hasText("Your latest backup failed")).toBe(false);
+    const recentDates = await $$('[data-testid="dashboard-recent-date"]');
+    expect(recentDates.length).toBeGreaterThan(0);
+    for (const d of recentDates) {
+      expect(await d.getText()).toMatch(COMPACT_DATE);
+      expect(await d.getAttribute("title")).toMatch(DATE_WITH_SECONDS);
+    }
   });
 });
