@@ -4,6 +4,7 @@ import { spawn, ChildProcess } from "child_process";
 import { closeSync, mkdirSync, mkdtempSync, openSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import path from "path";
+import { waitForAppLog } from "./helpers/app-log";
 import { FrameRecorder, recordingEnabled, safeName } from "./helpers/recorder";
 import { selectSpecs } from "./helpers/spec-select";
 
@@ -249,6 +250,12 @@ export const config: Options.Testrunner = {
     await new Promise((r) => setTimeout(r, 1000));
     const machineId = machineIdFor(specs);
     await startApp(machineId ? { CLOUDLESS_E2E_MACHINE_ID: machineId } : {});
+    // The app must log under the test data dir, never into the installed
+    // app's log folder (the e2e build shares its identifier). A throw here
+    // fails the run with this message.
+    if (testDataDir) {
+      await waitForAppLog(testDataDir);
+    }
   },
   onWorkerEnd: function () {
     stopApp();
