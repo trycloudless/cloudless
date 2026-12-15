@@ -334,6 +334,27 @@ fn running_job_to_open(jobs: &[BackupJobSummary], bp: &BackupProgress) -> Option
         .map(|job| job.id)
 }
 
+/// Whether the report detail of a job shows the app's live counters instead
+/// of the job row's own numbers.
+///
+/// The job must still be "running" in its row and be the run of this app (a
+/// run that did not say which config, as a scheduled run, counts as it). The
+/// live counters are used while the run goes on, and also once it has ended
+/// while the report was open (`run_ended_here`) until the refetched row is no
+/// longer "running": the row keeps 0 files and 0 B until the server writes
+/// the final numbers, so falling back to it at the end showed "Running,
+/// 0 of 0, 0 B" for a moment (caught by the progress-views spec).
+fn report_uses_live_numbers(
+    job_status: &str,
+    job_config_id: Uuid,
+    bp: &BackupProgress,
+    run_ended_here: bool,
+) -> bool {
+    matches!(job_status, "in_progress" | "running" | "queued")
+        && bp.active_config_id.is_none_or(|id| id == job_config_id)
+        && (bp.is_running || run_ended_here)
+}
+
 /// Files, Stored and Saved cells of one Backup > Reports row (PROG-1).
 ///
 /// A running row of the backup this app is running shows the live numbers on
@@ -1265,6 +1286,9 @@ fn BackupJobDetailView<F: Fn() + 'static>(
     // 2. `backup_was_running` tracks the previous `is_running` value so the effect only
     //    fires on the running→stopped edge, not when the view opens on a stale "running"
     //    job from a prior killed session.
+    // Set when the run ends while this report is open: the KPI cells then keep
+    // the run's final live numbers instead of the still-"running" row's zeros.
+    let run_ended_here = RwSignal::new(false);
     let backup_was_running = StoredValue::new(backup_progress.get_untracked().is_running);
     Effect::new(move || {
         let bp = backup_progress.get();
@@ -1277,6 +1301,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                 .map(|j| matches!(j.status.as_str(), "in_progress" | "running" | "queued"))
                 .unwrap_or(false)
         {
+            run_ended_here.set(true);
             refresh_tick.update(|n| *n += 1);
         }
     });
@@ -1288,14 +1313,17 @@ fn BackupJobDetailView<F: Fn() + 'static>(
         let bp = backup_progress.get();
         detail
             .get()
-            .map(|j| {
-                matches!(j.status.as_str(), "in_progress" | "running" | "queued")
-                    && bp
-                        .active_config_id
-                        .is_none_or(|id| id == j.backup_config_id)
-            })
-            .unwrap_or(false)
-            && bp.is_running
+            .is_some_and(|j| report_uses_live_numbers(&j.status, j.backup_config_id, &bp, false))
+    });
+    // The KPI cells and the history sentence: live while the run goes on, and
+    // still live (the run's final numbers) after it ended here, until the
+    // refetched row is no longer "running" (see `report_uses_live_numbers`).
+    let shows_live_numbers = Signal::derive(move || {
+        let bp = backup_progress.get();
+        let ended = run_ended_here.get();
+        detail
+            .get()
+            .is_some_and(|j| report_uses_live_numbers(&j.status, j.backup_config_id, &bp, ended))
     });
 
     // HIST-1: what the report can say about files this run skipped. Needs the
@@ -1484,7 +1512,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                         let status = job.status.clone();
                                         let files_backed_up = total_files_succeeded.max(0) as u64;
                                         move || {
-                                            if is_live.get() {
+                                            if shows_live_numbers.get() {
                                                 return None;
                                             }
                                             run_history_sentence(RunHistoryInput {
@@ -1511,11 +1539,11 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                         </div>
                                         <div>
                                             <div class="text-text-secondary text-xs mb-1">"Finished"</div>
-                                            <div title=finished_full>{move || if is_live.get() { "In progress".to_string() } else { finished_label.clone() }}</div>
+                                            <div title=finished_full>{move || if shows_live_numbers.get() { "In progress".to_string() } else { finished_label.clone() }}</div>
                                         </div>
                                         <div>
                                             <div class="text-text-secondary text-xs mb-1">"Total files"</div>
-                                            <div>{move || if is_live.get() {
+                                            <div>{move || if shows_live_numbers.get() {
                                                 backup_progress.get().total_files.to_string()
                                             } else {
                                                 total_files.to_string()
@@ -1523,7 +1551,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                         </div>
                                         <div>
                                             <div class="text-text-secondary text-xs mb-1">"Files completed"</div>
-                                            <div>{move || if is_live.get() {
+                                            <div>{move || if shows_live_numbers.get() {
                                                 backup_progress.get().completed_files.to_string()
                                             } else {
                                                 total_files_succeeded.to_string()
@@ -1531,7 +1559,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                         </div>
                                         <div>
                                             <div class="text-text-secondary text-xs mb-1">"Files failed"</div>
-                                            <div class={failed_count_class(total_files_failed, cancelled)}>{move || if is_live.get() {
+                                            <div class={failed_count_class(total_files_failed, cancelled)}>{move || if shows_live_numbers.get() {
                                                 backup_progress.get().failed_files.to_string()
                                             } else {
                                                 total_files_failed.to_string()
@@ -1543,7 +1571,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                     <div class="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm mt-4">
                                         <div>
                                             <div class="text-text-secondary text-xs mb-1">"Stored"</div>
-                                            <div>{move || if is_live.get() {
+                                            <div>{move || if shows_live_numbers.get() {
                                                 format_bytes(backup_progress.get().uploaded_bytes)
                                             } else {
                                                 uploaded_label.clone()
@@ -1551,7 +1579,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                         </div>
                                         <div>
                                             <div class="text-text-secondary text-xs mb-1">"Original size"</div>
-                                            <div>{move || if is_live.get() {
+                                            <div>{move || if shows_live_numbers.get() {
                                                 format_bytes(backup_progress.get().total_bytes)
                                             } else {
                                                 original_bytes_label.clone()
@@ -1559,7 +1587,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                         </div>
                                         <div>
                                             <div class="text-text-secondary text-xs mb-1">"Storage saved"</div>
-                                            <div class="text-success">{move || if is_live.get() {
+                                            <div class="text-success">{move || if shows_live_numbers.get() {
                                                 // Completed files only, so the file in progress cannot make it swing.
                                                 backup_progress.get().live_storage_saved_text()
                                             } else {
@@ -1573,7 +1601,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                             "Advanced details"
                                         </summary>
                                         <div class="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm mt-3">
-                                            {move || if !is_live.get() { view! {
+                                            {move || if !shows_live_numbers.get() { view! {
                                                 <div>
                                                     <div class="text-text-secondary text-xs mb-1">"Chunks reused"</div>
                                                     <div>{dedup_chunks.to_string()}</div>
@@ -1591,7 +1619,7 @@ fn BackupJobDetailView<F: Fn() + 'static>(
                                         {if has_dedup { view! {
                                             <div class="mt-3 text-sm">
                                                 <div class="text-text-secondary text-xs mb-1">"Skipped (already stored)"</div>
-                                                <div class="text-success">{move || if is_live.get() {
+                                                <div class="text-success">{move || if shows_live_numbers.get() {
                                                     format_bytes(backup_progress.get().deduplicated_bytes)
                                                 } else {
                                                     skipped_label.clone()
@@ -2899,6 +2927,54 @@ mod tests {
 
         let finished = vec![job_row(mine, "completed")];
         assert_eq!(running_job_to_open(&finished, &bp), None);
+    }
+
+    /// The report detail reads the live counters while this app runs the job.
+    /// When the run ends while the report is open, the job row still says
+    /// "running" with 0 files and 0 B until the refetch lands: the KPI cells
+    /// must keep the live (final) numbers then, not fall back to those zeros.
+    /// The progress-views spec once sampled "Running, 0 of 0, 0 B" right
+    /// there, between 283/284 and the final 284/284.
+    #[test]
+    fn report_keeps_live_numbers_until_the_row_stops_running() {
+        let config = Uuid::now_v7();
+        let other = Uuid::now_v7();
+        let running_here = BackupProgress {
+            is_running: true,
+            active_config_id: Some(config),
+            ..BackupProgress::default()
+        };
+        // While the run goes on: live, whether or not it already ended here.
+        assert!(report_uses_live_numbers(
+            "running",
+            config,
+            &running_here,
+            false
+        ));
+        assert!(report_uses_live_numbers(
+            "in_progress",
+            config,
+            &running_here,
+            false
+        ));
+        // Another folder's run never drives this report.
+        assert!(!report_uses_live_numbers(
+            "running",
+            other,
+            &running_here,
+            false
+        ));
+
+        // `Completed` cleared `is_running` and the active config.
+        let ended = BackupProgress::default();
+        // Without having seen the end here (e.g. a stale row left by a killed
+        // session): the row's own numbers, as before.
+        assert!(!report_uses_live_numbers("running", config, &ended, false));
+        // Seen ending here, row not refetched yet: still the live numbers.
+        assert!(report_uses_live_numbers("running", config, &ended, true));
+        // Row refetched as finished: its own (final) numbers again.
+        assert!(!report_uses_live_numbers("completed", config, &ended, true));
+        assert!(!report_uses_live_numbers("cancelled", config, &ended, true));
     }
 
     /// A completed file whose parts were all already in the backup is
