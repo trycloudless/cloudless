@@ -177,32 +177,84 @@ made by the real app code (`scripts/verify-recovery-cli-artifact.sh`):
 chunk. The Linux x86_64 binary is also run inside plain Debian and Alpine
 containers to show that it does not depend on the build machine's libraries.
 
-To check a download, put `SHA256SUMS` next to the archive and run:
+### Download and check a release
+
+Releases are on the repository's
+[Releases](https://github.com/trycloudless/cloudless/releases) page under tags
+`recovery-cli-vX.Y.Z`. They are built by
+`.github/workflows/release-recovery-cli.yml` from the tag, with the build
+workflow above and without any build cache. Pushing the tag only runs a dry
+run; a maintainer then starts the run that attests the files and creates the
+release, and publishes it after review. Download your archive and
+`SHA256SUMS`, then check:
+
+**1. The checksum** (the file was not damaged in transfer). Put `SHA256SUMS`
+next to the archive and run:
 
 ```
 sha256sum -c --ignore-missing SHA256SUMS        # Linux
 shasum -a 256 -c --ignore-missing SHA256SUMS    # macOS
 ```
 
-The line for your archive must say `OK`. Then unpack it:
+The line for your archive must say `OK`.
+
+**2. The build attestation** (where the file came from). A checksum alone does
+not prove this, because whoever can change the download can also change
+`SHA256SUMS`. Every archive and `SHA256SUMS` has a build provenance
+attestation, signed during the release run with a short-lived certificate tied
+to this repository's workflow (keyless, through Sigstore). With the
+[GitHub CLI](https://cli.github.com/):
+
+```
+gh attestation verify cloudless-recover-<version>-linux-x86_64.tar.gz \
+  --repo trycloudless/cloudless \
+  --signer-workflow trycloudless/cloudless/.github/workflows/release-recovery-cli.yml
+```
+
+It must end with a success line; the output names the commit and the tag the
+file was built from. The attestations are also listed on the repository's
+*Attestations* page.
+
+Then unpack it:
 
 ```
 tar -xzf cloudless-recover-<version>-linux-x86_64.tar.gz
 ./cloudless-recover-<version>-linux-x86_64/cloudless-recover --help
 ```
 
-These builds are **not signed yet**. A checksum only shows that the file
-was not damaged in transfer; it does not prove where it came from, because
-whoever can change the download can also change `SHA256SUMS`. Signed releases
-(macOS: signed and notarised by Apple; signed checksums and build provenance)
-come with the release workflow, and this section will say how to check them.
-Until then, the safest way to get the tool is to build it from source with
-Rust installed:
+### macOS: the binary is not signed
+
+The macOS binary is **not signed or notarised by Apple**. The project does not
+hold an Apple Developer ID; trust comes from the public source code, the
+checksums, the build attestation and the option to build the tool yourself.
+
+macOS marks files downloaded with a browser as quarantined and refuses to start
+an unsigned program that carries the mark. Either download with `curl`, which
+does not set it:
 
 ```
-cargo install --locked --git https://github.com/trycloudless/cloudless recovery_cli
+curl -LO https://github.com/trycloudless/cloudless/releases/download/recovery-cli-v<version>/cloudless-recover-<version>-macos-universal.tar.gz
 ```
 
-On macOS, Gatekeeper blocks an unsigned program downloaded with a browser.
-After the first refusal, allow it under System Settings › Privacy & Security,
-or remove the download flag with `xattr -d com.apple.quarantine cloudless-recover`.
+or, after checking the archive as above, remove the mark from the unpacked
+folder:
+
+```
+xattr -dr com.apple.quarantine cloudless-recover-<version>-macos-universal
+```
+
+### Build from source
+
+With [Rust](https://rustup.rs/) installed, build the same tagged source
+yourself:
+
+```
+cargo install --git https://github.com/trycloudless/cloudless --tag recovery-cli-v<version> recovery_cli --locked
+```
+
+This installs `cloudless-recover` into `~/.cargo/bin`. It is the way to get the
+tool if no release fits your system or you prefer not to trust a prebuilt
+binary.
+
+How maintainers make a release:
+[engineering/release-recovery-cli.md](engineering/release-recovery-cli.md).

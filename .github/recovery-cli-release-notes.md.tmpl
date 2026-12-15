@@ -1,0 +1,72 @@
+`cloudless-recover` @VERSION@ restores CloudLess backups offline. It needs your
+recovery key (`CLRK-...`) and a copy of the backup folder from your storage
+(Google Drive, OneDrive, S3, SFTP or a local folder). It does not need the
+CloudLess service, an account login or the desktop app, and it never uses the
+network.
+
+How to use it: [docs/recovery-cli.md](https://github.com/trycloudless/cloudless/blob/@TAG@/docs/recovery-cli.md).
+
+## Downloads
+
+@ARCHIVES@
+
+Each archive holds one folder with `cloudless-recover`, `LICENSE` and a short
+`README.txt`.
+
+## Check the download
+
+Put `SHA256SUMS` next to the archive and run:
+
+```
+shasum -a 256 -c --ignore-missing SHA256SUMS    # macOS
+sha256sum -c --ignore-missing SHA256SUMS        # Linux
+```
+
+The line for your archive must say `OK`. The SHA-256 of each file:
+
+```
+@CHECKSUMS@
+```
+
+A checksum only shows that the file was not damaged in transfer. To check
+where it came from, verify its build attestation with the GitHub CLI:
+
+```
+gh attestation verify cloudless-recover-@VERSION@-<system>.tar.gz --repo trycloudless/cloudless
+```
+
+This confirms that the file was built by this repository's release workflow
+from tag `@TAG@`, and records which commit it was built from.
+
+## macOS
+
+The macOS binary is **not signed or notarised by Apple**. The project does not
+hold an Apple Developer ID; trust comes from the public source code, the
+checksums, the build attestation and the option to build it yourself.
+
+Because of this, macOS quarantines a file downloaded with a browser and refuses
+to start it. Either download it with `curl` (no quarantine flag):
+
+```
+curl -LO https://github.com/trycloudless/cloudless/releases/download/@TAG@/cloudless-recover-@VERSION@-macos-universal.tar.gz
+```
+
+or, after checking the archive as above, remove the flag from the unpacked
+folder:
+
+```
+xattr -dr com.apple.quarantine cloudless-recover-@VERSION@-macos-universal
+```
+
+## Build from source
+
+With Rust installed:
+
+```
+cargo install --git https://github.com/trycloudless/cloudless --tag @TAG@ recovery_cli --locked
+```
+
+## What is not restored
+
+`cloudless-recover` restores file contents and names. It does not restore file
+permissions, modification times, symbolic links or empty folders.
