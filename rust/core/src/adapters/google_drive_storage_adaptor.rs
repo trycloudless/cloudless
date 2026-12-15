@@ -20,6 +20,32 @@ const DRIVE_API: &str = "https://www.googleapis.com/drive/v3/files";
 const DRIVE_UPLOAD_API: &str = "https://www.googleapis.com/upload/drive/v3/files";
 const TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 
+/// The three Google endpoints the adaptor talks to.
+///
+/// Production always uses [`GoogleDriveEndpoints::default`] (the real Google URLs);
+/// only in-crate tests build an adaptor against a local fake server, through the
+/// test-only constructor. There is no way to set these from credentials or config.
+#[derive(Debug, Clone)]
+pub(crate) struct GoogleDriveEndpoints {
+    /// Drive metadata API (`.../drive/v3/files`).
+    pub(crate) drive_api: String,
+    /// Drive media upload API (`.../upload/drive/v3/files`).
+    pub(crate) upload_api: String,
+    /// OAuth token endpoint used to exchange the refresh token.
+    pub(crate) token: String,
+}
+
+impl Default for GoogleDriveEndpoints {
+    /// The real Google endpoints.
+    fn default() -> Self {
+        Self {
+            drive_api: DRIVE_API.to_string(),
+            upload_api: DRIVE_UPLOAD_API.to_string(),
+            token: TOKEN_ENDPOINT.to_string(),
+        }
+    }
+}
+
 // ── Internal error type ─────────────────────────────────────────────
 
 #[derive(thiserror::Error, Debug)]
@@ -170,6 +196,8 @@ enum GoogleDriveStorageLayout {
 /// Drive API lookups. Token refresh is handled transparently on 401 responses.
 pub struct GoogleDriveStorageAdaptor {
     client: reqwest::Client,
+    /// Google endpoints; always the real ones outside in-crate tests.
+    endpoints: GoogleDriveEndpoints,
     access_token: RwLock<String>,
     client_id: String,
     /// Present only for credentials created before the Desktop-app migration.
@@ -192,6 +220,17 @@ impl GoogleDriveStorageAdaptor {
     /// access token. The `storage_id` is used to identify the storage in
     /// `AuthTokenExpired` errors when the refresh token is invalid/revoked.
     pub async fn new(creds: GoogleDriveCredentials, storage_id: Uuid) -> AppResult<Self> {
+        Self::new_with_endpoints(creds, storage_id, GoogleDriveEndpoints::default()).await
+    }
+
+    /// Same as [`Self::new`] with explicit endpoints. Production calls it only
+    /// through `new` (real Google URLs); in-crate tests point it at a local fake
+    /// server to count token, folder and upload requests.
+    pub(crate) async fn new_with_endpoints(
+        creds: GoogleDriveCredentials,
+        storage_id: Uuid,
+        endpoints: GoogleDriveEndpoints,
+    ) -> AppResult<Self> {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(60))
             .build()
@@ -202,6 +241,7 @@ impl GoogleDriveStorageAdaptor {
 
         let adaptor = Self {
             client,
+            endpoints,
             access_token: RwLock::new(String::new()),
             client_id: creds.client_id,
             client_secret: creds.client_secret,
@@ -252,12 +292,14 @@ impl GoogleDriveStorageAdaptor {
             .map_err(AppError::from)?;
         self.with_retry(|token| {
             let client = self.client.clone();
+            let api = &self.endpoints;
             let folder_id = folder_id.clone();
             let file_name = file_name.clone();
 
             async move {
                 let file = Self::search_file(
                     &client,
+                    api,
                     &token,
                     &folder_id,
                     &file_name,
@@ -289,7 +331,12 @@ impl GoogleDriveStorageAdaptor {
         if let Some(ref secret) = self.client_secret {
             form.push(("client_secret", secret.as_str()));
         }
-        let resp = self.client.post(TOKEN_ENDPOINT).form(&form).send().await?;
+        let resp = self
+            .client
+            .post(&self.endpoints.token)
+            .form(&form)
+            .send()
+            .await?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -345,6 +392,7 @@ impl GoogleDriveStorageAdaptor {
     /// Finds a Drive folder by name under the given parent. Returns the folder ID if found.
     async fn find_folder(
         client: &reqwest::Client,
+        api: &GoogleDriveEndpoints,
         token: &str,
         parent_id: &str,
         name: &str,
@@ -354,7 +402,7 @@ impl GoogleDriveStorageAdaptor {
             parent_id, name
         );
         let resp = client
-            .get(DRIVE_API)
+            .get(&api.drive_api)
             .bearer_auth(token)
             .query(&[("q", query.as_str()), ("fields", "files(id)")])
             .send()
@@ -376,6 +424,7 @@ impl GoogleDriveStorageAdaptor {
     /// Creates a Drive folder under the given parent. Returns the new folder ID.
     async fn create_folder(
         client: &reqwest::Client,
+        api: &GoogleDriveEndpoints,
         token: &str,
         parent_id: &str,
         name: &str,
@@ -386,7 +435,7 @@ impl GoogleDriveStorageAdaptor {
             "parents": [parent_id],
         });
         let resp = client
-            .post(DRIVE_API)
+            .post(&api.drive_api)
             .bearer_auth(token)
             .json(&metadata)
             .send()
@@ -418,21 +467,27 @@ impl GoogleDriveStorageAdaptor {
             if let Some(id) = cached {
                 id
             } else {
-                let id =
-                    match Self::find_folder(&self.client, token, &self.root_folder_id, "cloudless")
+                let id = match Self::find_folder(
+                    &self.client,
+                    &self.endpoints,
+                    token,
+                    &self.root_folder_id,
+                    "cloudless",
+                )
+                .await?
+                {
+                    Some(id) => id,
+                    None => {
+                        Self::create_folder(
+                            &self.client,
+                            &self.endpoints,
+                            token,
+                            &self.root_folder_id,
+                            "cloudless",
+                        )
                         .await?
-                    {
-                        Some(id) => id,
-                        None => {
-                            Self::create_folder(
-                                &self.client,
-                                token,
-                                &self.root_folder_id,
-                                "cloudless",
-                            )
-                            .await?
-                        }
-                    };
+                    }
+                };
                 *self.cloudless_folder_id.write().await = Some(id.clone());
                 id
             }
@@ -443,9 +498,26 @@ impl GoogleDriveStorageAdaptor {
         if let Some(id) = cached {
             return Ok(id);
         }
-        let id = match Self::find_folder(&self.client, token, &cloudless_id, user_id_str).await? {
+        let id = match Self::find_folder(
+            &self.client,
+            &self.endpoints,
+            token,
+            &cloudless_id,
+            user_id_str,
+        )
+        .await?
+        {
             Some(id) => id,
-            None => Self::create_folder(&self.client, token, &cloudless_id, user_id_str).await?,
+            None => {
+                Self::create_folder(
+                    &self.client,
+                    &self.endpoints,
+                    token,
+                    &cloudless_id,
+                    user_id_str,
+                )
+                .await?
+            }
         };
         self.user_folder_ids
             .write()
@@ -458,6 +530,7 @@ impl GoogleDriveStorageAdaptor {
     /// API. Returns the file resource if found.
     async fn search_file(
         client: &reqwest::Client,
+        api: &GoogleDriveEndpoints,
         token: &str,
         root_id: &str,
         name: &str,
@@ -469,7 +542,7 @@ impl GoogleDriveStorageAdaptor {
         );
 
         let resp = client
-            .get(DRIVE_API)
+            .get(&api.drive_api)
             .bearer_auth(token)
             .query(&[("q", query.as_str()), ("fields", fields)])
             .send()
@@ -498,13 +571,14 @@ impl GoogleDriveStorageAdaptor {
     /// a full chunk.
     fn media_update_request(
         client: &reqwest::Client,
+        api: &GoogleDriveEndpoints,
         token: &str,
         file_id: &str,
         data: Vec<u8>,
     ) -> reqwest::RequestBuilder {
         let deadline = transfer_deadline_for_len(data.len());
         client
-            .patch(format!("{}/{}?uploadType=media", DRIVE_UPLOAD_API, file_id))
+            .patch(format!("{}/{}?uploadType=media", api.upload_api, file_id))
             .bearer_auth(token)
             .header("Content-Type", "application/octet-stream")
             .timeout(deadline)
@@ -515,6 +589,7 @@ impl GoogleDriveStorageAdaptor {
     /// `folder_id`, with a size-aware deadline like [`Self::media_update_request`].
     fn multipart_create_request(
         client: &reqwest::Client,
+        api: &GoogleDriveEndpoints,
         token: &str,
         folder_id: &str,
         name: &str,
@@ -539,7 +614,7 @@ impl GoogleDriveStorageAdaptor {
             .part("metadata", metadata_part)
             .part("file", file_part);
         Ok(client
-            .post(format!("{}?uploadType=multipart", DRIVE_UPLOAD_API))
+            .post(format!("{}?uploadType=multipart", api.upload_api))
             .bearer_auth(token)
             .timeout(deadline)
             .multipart(form))
@@ -552,11 +627,12 @@ impl GoogleDriveStorageAdaptor {
     /// largest chunk object ([`download_deadline`]).
     fn download_request(
         client: &reqwest::Client,
+        api: &GoogleDriveEndpoints,
         token: &str,
         file: &FileResource,
     ) -> reqwest::RequestBuilder {
         client
-            .get(format!("{}/{}?alt=media", DRIVE_API, file.id))
+            .get(format!("{}/{}?alt=media", api.drive_api, file.id))
             .bearer_auth(token)
             .timeout(download_deadline(file.reported_size()))
     }
@@ -666,10 +742,22 @@ impl GoogleDriveStorageAdaptor {
     ) -> Result<String, GDriveBackendError> {
         let mut parent_id = self.root_folder_id.clone();
         for folder in folder_parts {
-            parent_id = match Self::find_folder(&self.client, token, &parent_id, folder).await? {
-                Some(id) => id,
-                None => Self::create_folder(&self.client, token, &parent_id, folder).await?,
-            };
+            parent_id =
+                match Self::find_folder(&self.client, &self.endpoints, token, &parent_id, folder)
+                    .await?
+                {
+                    Some(id) => id,
+                    None => {
+                        Self::create_folder(
+                            &self.client,
+                            &self.endpoints,
+                            token,
+                            &parent_id,
+                            folder,
+                        )
+                        .await?
+                    }
+                };
         }
         Ok(parent_id)
     }
@@ -692,16 +780,18 @@ impl StoragePort for GoogleDriveStorageAdaptor {
 
         self.with_retry(|token| {
             let client = self.client.clone();
+            let api = &self.endpoints;
             let folder_id = folder_id.clone();
             let hash_str = hash_str.clone();
             let data = data.clone();
 
             async move {
                 let existing =
-                    Self::search_file(&client, &token, &folder_id, &hash_str, "files(id)").await?;
+                    Self::search_file(&client, api, &token, &folder_id, &hash_str, "files(id)")
+                        .await?;
 
                 if let Some(file) = existing {
-                    let resp = Self::media_update_request(&client, &token, &file.id, data)
+                    let resp = Self::media_update_request(&client, api, &token, &file.id, data)
                         .send()
                         .await?;
                     let status = resp.status();
@@ -714,7 +804,7 @@ impl StoragePort for GoogleDriveStorageAdaptor {
                     }
                 } else {
                     let resp = Self::multipart_create_request(
-                        &client, &token, &folder_id, &hash_str, data,
+                        &client, api, &token, &folder_id, &hash_str, data,
                     )?
                     .send()
                     .await?;
@@ -748,17 +838,24 @@ impl StoragePort for GoogleDriveStorageAdaptor {
 
         self.with_retry(|token| {
             let client = self.client.clone();
+            let api = &self.endpoints;
             let folder_id = folder_id.clone();
             let hash_str = hash_str.clone();
 
             async move {
                 // `size` sizes the download deadline (see `download_request`).
-                let file =
-                    Self::search_file(&client, &token, &folder_id, &hash_str, "files(id,size)")
-                        .await?
-                        .ok_or(GDriveBackendError::NotFound { source: None })?;
+                let file = Self::search_file(
+                    &client,
+                    api,
+                    &token,
+                    &folder_id,
+                    &hash_str,
+                    "files(id,size)",
+                )
+                .await?
+                .ok_or(GDriveBackendError::NotFound { source: None })?;
 
-                let resp = Self::download_request(&client, &token, &file)
+                let resp = Self::download_request(&client, api, &token, &file)
                     .send()
                     .await?;
 
@@ -801,15 +898,17 @@ impl StoragePort for GoogleDriveStorageAdaptor {
 
         self.with_retry(|token| {
             let client = self.client.clone();
+            let api = &self.endpoints;
             let folder_id = folder_id.clone();
             let hash_str = hash_str.clone();
 
             async move {
                 let file =
-                    Self::search_file(&client, &token, &folder_id, &hash_str, "files(id)").await?;
+                    Self::search_file(&client, api, &token, &folder_id, &hash_str, "files(id)")
+                        .await?;
 
                 if let Some(file) = file {
-                    let url = format!("{}/{}", DRIVE_API, file.id);
+                    let url = format!("{}/{}", api.drive_api, file.id);
                     let resp = client.delete(&url).bearer_auth(&token).send().await?;
 
                     let status = resp.status();
@@ -836,6 +935,7 @@ impl StoragePort for GoogleDriveStorageAdaptor {
 
         self.with_retry(|token| {
             let client = self.client.clone();
+            let api = &self.endpoints;
             let folder_id = folder_id.clone();
 
             async move {
@@ -848,7 +948,7 @@ impl StoragePort for GoogleDriveStorageAdaptor {
                         folder_id
                     );
 
-                    let mut req = client.get(DRIVE_API).bearer_auth(&token).query(&[
+                    let mut req = client.get(&api.drive_api).bearer_auth(&token).query(&[
                         ("q", query.as_str()),
                         ("fields", "nextPageToken,files(id,name)"),
                         ("pageSize", "1000"),
@@ -914,12 +1014,14 @@ impl StoragePort for GoogleDriveStorageAdaptor {
 
         self.with_retry(|token| {
             let client = self.client.clone();
+            let api = &self.endpoints;
             let folder_id = folder_id.clone();
             let hash_str = hash_str.clone();
 
             async move {
                 let file =
-                    Self::search_file(&client, &token, &folder_id, &hash_str, "files(id)").await?;
+                    Self::search_file(&client, api, &token, &folder_id, &hash_str, "files(id)")
+                        .await?;
                 Ok(file.is_some())
             }
         })
@@ -1050,6 +1152,7 @@ mod tests {
         let client = reqwest::Client::new();
         let request = GoogleDriveStorageAdaptor::media_update_request(
             &client,
+            &GoogleDriveEndpoints::default(),
             "t",
             "id",
             vec![0u8; BACKUP_CHUNK_SIZE],
@@ -1072,6 +1175,7 @@ mod tests {
         let len = 3 * 1024 * 1024;
         let request = GoogleDriveStorageAdaptor::multipart_create_request(
             &client,
+            &GoogleDriveEndpoints::default(),
             "t",
             "folder",
             "name",
@@ -1095,11 +1199,16 @@ mod tests {
         use crate::adapters::transfer_deadline::{max_object_deadline, transfer_deadline};
         let client = reqwest::Client::new();
         let deadline_for = |size: Option<&str>| {
-            GoogleDriveStorageAdaptor::download_request(&client, "t", &file_resource(size))
-                .build()
-                .expect("build request")
-                .timeout()
-                .copied()
+            GoogleDriveStorageAdaptor::download_request(
+                &client,
+                &GoogleDriveEndpoints::default(),
+                "t",
+                &file_resource(size),
+            )
+            .build()
+            .expect("build request")
+            .timeout()
+            .copied()
         };
         assert_eq!(deadline_for(None), Some(max_object_deadline()));
         assert_eq!(

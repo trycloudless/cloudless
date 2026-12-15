@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use api_types::{
@@ -10,6 +11,7 @@ use api_types::{
     },
 };
 use chrono::Utc;
+use futures::future::BoxFuture;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -269,6 +271,41 @@ async fn run_backup<E: BackupEnv + Send + Sync + 'static>(
     Ok(())
 }
 
+/// Storage adapter shared by the files of a job.
+type SharedStorage = Arc<dyn StoragePort>;
+
+/// Builds the storage adapter of a job (see [`build_storage_adapter`]); tests pass
+/// a builder pointed at a fake provider or one that fails.
+type StorageBuilder<'a> = dyn Fn() -> BoxFuture<'a, AppResult<SharedStorage>> + Send + Sync + 'a;
+
+/// Builds the storage adapter for the decrypted storage config. For OAuth storages
+/// (Google Drive, OneDrive) this exchanges the refresh token for an access token,
+/// and a revoked refresh token comes back as `AppError::AuthTokenExpired`.
+async fn build_storage_adapter(
+    storage_config: &RemoteStorageConfig,
+    storage_id: Uuid,
+) -> AppResult<SharedStorage> {
+    Ok(match storage_config {
+        RemoteStorageConfig::Aws(s3_creds) => {
+            Arc::new(S3StorageAdaptor::new(s3_creds.clone()).await?)
+        }
+        RemoteStorageConfig::GoogleDrive(gdrive_creds) => {
+            Arc::new(GoogleDriveStorageAdaptor::new(gdrive_creds.clone(), storage_id).await?)
+        }
+        RemoteStorageConfig::OneDrive(onedrive_creds) => {
+            Arc::new(OneDriveStorageAdaptor::new(onedrive_creds.clone(), storage_id).await?)
+        }
+        RemoteStorageConfig::LocalFilesystem(cfg) => Arc::new(
+            crate::adapters::local_fs_storage_adaptor::LocalFsStorageAdaptor::new(&cfg.root_path)?,
+        ),
+        RemoteStorageConfig::Sftp(sftp_creds) => {
+            Arc::new(SftpStorageAdaptor::new(sftp_creds.clone())?)
+        }
+    })
+}
+
+/// Runs the file loop of a created job against the storage described by
+/// `storage_config` (see [`run_backup_job_with_storage`]).
 #[allow(clippy::too_many_arguments)]
 async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
     tx: &mpsc::Sender<BackupResult>,
@@ -282,6 +319,45 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
     user_id: Uuid,
     candidates: Vec<crate::model::backup_candidate::ClientBackupCandidate>,
     storage_config: RemoteStorageConfig,
+    cleanup_type: api_types::backup_config::CleanupType,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    let build_storage = || -> BoxFuture<'_, AppResult<SharedStorage>> {
+        Box::pin(build_storage_adapter(&storage_config, storage_id))
+    };
+    run_backup_job_with_storage(
+        tx,
+        env,
+        dek,
+        derived_keys,
+        device_id,
+        config_id,
+        job_id,
+        storage_id,
+        user_id,
+        candidates,
+        &build_storage,
+        cleanup_type,
+        cancel,
+    )
+    .await
+}
+
+/// The file loop of a created job: one job file per candidate, each file
+/// uploaded through the storage adapter from `build_storage`.
+#[allow(clippy::too_many_arguments)]
+async fn run_backup_job_with_storage<E: BackupEnv + Send + Sync + 'static>(
+    tx: &mpsc::Sender<BackupResult>,
+    env: &E,
+    dek: &Dek,
+    derived_keys: &DerivedKeys,
+    device_id: Uuid,
+    config_id: Uuid,
+    job_id: Uuid,
+    storage_id: Uuid,
+    user_id: Uuid,
+    candidates: Vec<crate::model::backup_candidate::ClientBackupCandidate>,
+    build_storage: &StorageBuilder<'_>,
     cleanup_type: api_types::backup_config::CleanupType,
     cancel: &CancellationToken,
 ) -> AppResult<()> {
@@ -328,29 +404,7 @@ async fn run_backup_job<E: BackupEnv + Send + Sync + 'static>(
         // mark the job file as failed before propagating so it doesn't stay in 'uploading'.
         // Timed: for OAuth storages this includes the access token refresh.
         let adapter_started = Instant::now();
-        let storage_result: AppResult<Box<dyn StoragePort>> = match &storage_config {
-            RemoteStorageConfig::Aws(s3_creds) => S3StorageAdaptor::new(s3_creds.clone())
-                .await
-                .map(|a| Box::new(a) as Box<dyn StoragePort>),
-            RemoteStorageConfig::GoogleDrive(gdrive_creds) => {
-                GoogleDriveStorageAdaptor::new(gdrive_creds.clone(), storage_id)
-                    .await
-                    .map(|a| Box::new(a) as Box<dyn StoragePort>)
-            }
-            RemoteStorageConfig::OneDrive(onedrive_creds) => {
-                OneDriveStorageAdaptor::new(onedrive_creds.clone(), storage_id)
-                    .await
-                    .map(|a| Box::new(a) as Box<dyn StoragePort>)
-            }
-            RemoteStorageConfig::LocalFilesystem(cfg) => {
-                crate::adapters::local_fs_storage_adaptor::LocalFsStorageAdaptor::new(
-                    &cfg.root_path,
-                )
-                .map(|a| Box::new(a) as Box<dyn StoragePort>)
-            }
-            RemoteStorageConfig::Sftp(sftp_creds) => SftpStorageAdaptor::new(sftp_creds.clone())
-                .map(|a| Box::new(a) as Box<dyn StoragePort>),
-        };
+        let storage_result = build_storage().await;
         let adapter_elapsed = adapter_started.elapsed();
         let storage = match storage_result {
             Ok(s) => s,
@@ -1945,5 +1999,162 @@ mod tests {
             .expect("entry");
         assert!(entry.last_backed_up_version.is_none());
         assert!(entry.synced_at.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // One storage adapter per job, measured against a fake Google Drive.
+    // -----------------------------------------------------------------------
+
+    use crate::adapters::fake_google_drive::FakeGoogleDrive;
+    use api_types::remote_storage::GoogleDriveCredentials;
+
+    /// `n` small source files with distinct content (no dedup between them),
+    /// each with the local index row a scan would have created.
+    struct JobFixture {
+        env: TestEnv,
+        candidates: Vec<crate::model::backup_candidate::ClientBackupCandidate>,
+        paths: Vec<String>,
+        config_id: Uuid,
+        _source_dir: tempfile::TempDir,
+    }
+
+    async fn job_fixture(n: usize) -> JobFixture {
+        let source_dir = tempfile::tempdir().unwrap();
+        let config_id = Uuid::now_v7();
+        let local_index = SqliteLocalIndex::open_in_memory().await.unwrap();
+        let mut candidates = Vec::new();
+        let mut paths = Vec::new();
+        for i in 0..n {
+            let path = source_dir.path().join(format!("file-{i}.txt"));
+            let data = format!("distinct content of file number {i}");
+            std::fs::write(&path, &data).unwrap();
+            let path_str = path.to_str().unwrap().to_string();
+            local_index
+                .upsert_file(&LocalIndexEntry {
+                    backup_config_id: config_id,
+                    path: path_str.clone(),
+                    size: data.len() as i64,
+                    mtime: Utc::now(),
+                    content_hash: None,
+                    encrypted_name: vec![1],
+                    encrypted_name_nonce: vec![2],
+                    blind_index: vec![3],
+                    remote_file_id: None,
+                    last_backed_up_version: None,
+                    synced_at: None,
+                })
+                .await
+                .unwrap();
+            candidates.push(crate::model::backup_candidate::ClientBackupCandidate {
+                path: path_str.clone(),
+                size: data.len() as i64,
+                mtime: Utc::now(),
+                base_version: None,
+                encrypted_name: vec![1],
+                encrypted_name_nonce: vec![2],
+                blind_index: vec![3],
+                remote_file_id: None,
+            });
+            paths.push(path_str);
+        }
+        JobFixture {
+            env: TestEnv {
+                file_version_api: MockFileVersionApi::new(),
+                chunk_api: MockChunkApi::default(),
+                backup_job_api: MockBackupJobApi::new(),
+                local_index,
+            },
+            candidates,
+            paths,
+            config_id,
+            _source_dir: source_dir,
+        }
+    }
+
+    /// Fake Google Drive credentials (no real secret: the fake accepts anything).
+    fn fake_drive_creds() -> GoogleDriveCredentials {
+        GoogleDriveCredentials {
+            client_id: "fake-client".to_string(),
+            client_secret: None,
+            refresh_token: "fake-refresh".to_string(),
+            root_folder_id: "root".to_string(),
+            google_user_id: None,
+            google_user_email: None,
+        }
+    }
+
+    /// Runs the real job loop over `fixture`'s files, uploading to `fake` through
+    /// real `GoogleDriveStorageAdaptor`s. Returns the job result and all events.
+    async fn run_drive_job(
+        fixture: &JobFixture,
+        fake: &FakeGoogleDrive,
+        cancel: &CancellationToken,
+    ) -> (AppResult<()>, Vec<BackupResult>) {
+        let endpoints = fake.endpoints();
+        let storage_id = Uuid::now_v7();
+        let build = || -> BoxFuture<'_, AppResult<SharedStorage>> {
+            let endpoints = endpoints.clone();
+            Box::pin(async move {
+                let adaptor = GoogleDriveStorageAdaptor::new_with_endpoints(
+                    fake_drive_creds(),
+                    storage_id,
+                    endpoints,
+                )
+                .await?;
+                Ok(Arc::new(adaptor) as SharedStorage)
+            })
+        };
+        let dek = Dek::generate().unwrap();
+        let derived_keys = DerivedKeys::derive(&dek).unwrap();
+        let (tx, mut rx) = mpsc::channel(32);
+        let drain = tokio::spawn(async move {
+            let mut events = Vec::new();
+            while let Some(event) = rx.recv().await {
+                events.push(event);
+            }
+            events
+        });
+        let result = run_backup_job_with_storage(
+            &tx,
+            &fixture.env,
+            &dek,
+            &derived_keys,
+            Uuid::now_v7(),
+            fixture.config_id,
+            Uuid::now_v7(),
+            storage_id,
+            Uuid::now_v7(),
+            fixture.candidates.clone(),
+            &build,
+            api_types::backup_config::CleanupType::NoCleanup,
+            cancel,
+        )
+        .await;
+        drop(tx);
+        (result, drain.await.unwrap())
+    }
+
+    /// Measurement: back up 20 small files to the fake Drive and print what the
+    /// provider saw, per job and per file. Run with `--nocapture` to read it.
+    #[tokio::test]
+    async fn drive_job_request_counts() {
+        const FILES: usize = 20;
+        let fake = FakeGoogleDrive::start().await;
+        let fixture = job_fixture(FILES).await;
+        let (result, _) = run_drive_job(&fixture, &fake, &CancellationToken::new()).await;
+        assert!(result.is_ok(), "job failed: {result:?}");
+        fake.with_state(|s| {
+            eprintln!(
+                "files={FILES} connections={} token_requests={} folder_searches={} folder_creates={} file_searches={} uploads={} unauthorized={}",
+                s.connections,
+                s.token_requests,
+                s.folder_searches,
+                s.folder_creates,
+                s.file_searches,
+                s.uploads,
+                s.unauthorized
+            );
+        });
+        let _ = &fixture.paths;
     }
 }
