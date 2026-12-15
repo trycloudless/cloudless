@@ -16,10 +16,12 @@ const USERINFO_ENDPOINT: &str = "https://www.googleapis.com/oauth2/v1/userinfo";
 const SCOPE: &str = "https://www.googleapis.com/auth/drive.file openid email";
 /// The scope CloudLess needs to read and write its backup folder.
 const DRIVE_FILE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
-/// Shown when the user signs in but leaves the Drive checkbox unticked on Google's consent screen.
-const DRIVE_SCOPE_NOT_GRANTED: &str =
-    "Google Drive access was not granted. Please try again and tick \
-     the box that lets CloudLess see, edit, create and delete the Google Drive files it uses.";
+/// Shown when the user signs in but leaves the Drive checkbox unticked on Google's
+/// consent screen. Sent as [`TauriError::PermissionNotGranted`]: a newer UI shows
+/// it in a calm notice with "Try again", an older UI shows it as-is.
+const DRIVE_SCOPE_NOT_GRANTED: &str = "Google Drive permission is needed. On Google's \
+     screen, tick the box that lets CloudLess see, edit, create and delete the files it uses, \
+     then try again.";
 
 #[derive(Deserialize)]
 struct TokenResponse {
@@ -36,6 +38,17 @@ struct TokenResponse {
 /// and if it doesn't, the first Drive call will surface any problem.
 fn drive_scope_missing(granted: Option<&str>) -> bool {
     granted.is_some_and(|scopes| !scopes.split_whitespace().any(|s| s == DRIVE_FILE_SCOPE))
+}
+
+/// Refuses a token that lacks the Drive scope with the typed "permission not
+/// granted" error, so the add and reauth paths both get the friendly retry.
+/// Only the granted scope list is logged (no email, no token).
+fn require_drive_scope(granted: Option<&str>) -> TauriResult<()> {
+    if drive_scope_missing(granted) {
+        tracing::warn!(granted = ?granted, "Google Drive scope not granted");
+        return Err(TauriError::permission_not_granted(DRIVE_SCOPE_NOT_GRANTED));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -269,10 +282,7 @@ pub async fn google_drive_oauth_flow(
         .await
         .map_err(|e| TauriError::from(format!("Failed to parse token response: {}", e)))?;
 
-    if drive_scope_missing(tokens.scope.as_deref()) {
-        tracing::warn!(granted = ?tokens.scope, "Google Drive scope not granted");
-        return Err(TauriError::from(DRIVE_SCOPE_NOT_GRANTED));
-    }
+    require_drive_scope(tokens.scope.as_deref())?;
 
     let refresh_token = tokens
         .refresh_token
@@ -471,5 +481,55 @@ mod tests {
     #[test]
     fn drive_scope_absent_field_is_not_missing() {
         assert!(!drive_scope_missing(None));
+    }
+
+    /// Only the identity scopes, without the userinfo URL form: still missing.
+    #[test]
+    fn drive_scope_only_openid_email_is_missing() {
+        assert!(drive_scope_missing(Some("openid email")));
+    }
+
+    /// Drive scope among several others, in any position: present.
+    #[test]
+    fn drive_scope_among_others_is_not_missing() {
+        let granted = "https://www.googleapis.com/auth/drive.file openid email";
+        assert!(!drive_scope_missing(Some(granted)));
+    }
+
+    /// An empty (or blank) scope list means nothing was granted: missing.
+    #[test]
+    fn drive_scope_empty_is_missing() {
+        assert!(drive_scope_missing(Some("")));
+        assert!(drive_scope_missing(Some("   ")));
+    }
+
+    /// The unticked box becomes the typed "permission not granted" error (not a
+    /// plain internal string), carrying the curated retry text.
+    #[test]
+    fn missing_drive_scope_is_permission_not_granted() {
+        let err = require_drive_scope(Some("openid email")).expect_err("must refuse");
+        assert!(matches!(
+            err,
+            TauriError::PermissionNotGranted { ref message } if message == DRIVE_SCOPE_NOT_GRANTED
+        ));
+        let v = serde_json::to_value(&err).expect("serialise");
+        assert_eq!(v["reason"], "permission_not_granted");
+        assert_eq!(v["user_facing"], true);
+    }
+
+    /// Granted (or no scope field at all): no error, the flow continues.
+    #[test]
+    fn present_or_absent_drive_scope_passes() {
+        assert!(require_drive_scope(Some(DRIVE_FILE_SCOPE)).is_ok());
+        assert!(require_drive_scope(None).is_ok());
+    }
+
+    /// The retry text says what to tick and has no OAuth jargon.
+    #[test]
+    fn not_granted_text_is_plain() {
+        assert!(DRIVE_SCOPE_NOT_GRANTED.starts_with("Google Drive permission is needed."));
+        assert!(DRIVE_SCOPE_NOT_GRANTED.contains("tick the box"));
+        assert!(!DRIVE_SCOPE_NOT_GRANTED.contains("scope"));
+        assert!(!DRIVE_SCOPE_NOT_GRANTED.contains("  "));
     }
 }
