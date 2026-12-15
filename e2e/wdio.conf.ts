@@ -149,6 +149,9 @@ const DEFAULT_SPECS: (string | string[])[] = [
   // Live backup progress on the dashboard, Backups card and Reports: its own
   // fresh app, account, folder and External Folder storage (about a minute)
   "./specs/backup-progress-views.e2e.ts",
+  // Backup reports in plain words (finished, already stored, cancelled):
+  // its own fresh app, account, folder and External Folder storage
+  "./specs/backup-reports.e2e.ts",
   // Replacing a computer: two apps with their own data dirs and machine ids,
   // in this order (A hands its account to B through a file)
   "./specs/replace-computer-a.e2e.ts",

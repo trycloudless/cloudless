@@ -154,6 +154,38 @@ pub(crate) fn LiveBackupProgressCard(
     .into_any()
 }
 
+/// Progress bar and Cancel button of the backup running here, for the page of
+/// its report (REP-1). Same pieces and command as [`LiveBackupProgressCard`]
+/// ("x of y files", the overall bar, [`CancelBackupButton`]), without the
+/// backup's name and the stored figures, which the report already shows.
+/// Renders nothing when no backup runs; the caller decides it is this job's.
+#[component]
+pub(crate) fn LiveBackupProgressStrip() -> impl IntoView {
+    let Some((backup_progress, _)) = use_context::<BackupProgressSignal>() else {
+        leptos::logging::error!("LiveBackupProgressStrip rendered without BackupProgressSignal");
+        return ().into_any();
+    };
+    (move || {
+        let bp = backup_progress.get();
+        if panel_state(&bp) != PanelState::Running {
+            return ().into_any();
+        }
+        view! {
+            <div class="mb-4" data-testid="report-live-progress">
+                <div class="flex items-center justify-between gap-3 mb-1">
+                    <span class="text-xs text-text-secondary" data-testid="report-live-files">
+                        {bp.files_done_text()}
+                    </span>
+                    <CancelBackupButton />
+                </div>
+                <shared_ui::display::ProgressBar value=bp.processed_percent() label="Backup progress" />
+            </div>
+        }
+        .into_any()
+    })
+    .into_any()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

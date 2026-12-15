@@ -363,6 +363,26 @@ pub fn format_local_datetime_compact(dt: &DateTime<Utc>) -> String {
     compact_datetime_label(&dt.with_timezone(&local_offset()), is_24h_format())
 }
 
+/// The current time as a signal that ticks every `period`, for text such as
+/// "Finished 12 minutes ago" and results that go away after a while
+/// (UX-RUN-1 #8). The interval is cleared when the calling component unmounts.
+/// If the browser refuses the interval the signal keeps its first value and the
+/// failure is logged (the text then only refreshes on the next render).
+pub fn use_ticking_now(period: std::time::Duration) -> leptos::prelude::ReadSignal<DateTime<Utc>> {
+    use leptos::prelude::*;
+    let (now, set_now) = signal(Utc::now());
+    match set_interval_with_handle(
+        move || {
+            let _ = set_now.try_set(Utc::now());
+        },
+        period,
+    ) {
+        Ok(handle) => on_cleanup(move || handle.clear()),
+        Err(e) => leptos::logging::error!("couldn't start the clock for relative times: {e:?}"),
+    }
+    now
+}
+
 /// Returns a human-readable relative time string, e.g. "just now", "5 minutes ago", "2 hours ago", "yesterday".
 /// Older than a week: the local date and time.
 pub fn format_relative_time(dt: &DateTime<Utc>) -> String {

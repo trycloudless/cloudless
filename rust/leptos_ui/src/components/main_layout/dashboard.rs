@@ -19,7 +19,7 @@ use super::backup_progress_card::LiveBackupProgressCard;
 use super::interrupted_restore_banner::InterruptedRestoreBanner;
 use crate::components::common::{
     abbrev_home_path, format_local_datetime, format_relative_time, tauri_invoke,
-    tauri_invoke_no_args,
+    tauri_invoke_no_args, use_ticking_now,
 };
 use crate::components::main_layout::security_summary::SecurityStatusSummary;
 use crate::state::IsUnlockedSignal;
@@ -623,13 +623,23 @@ enum RestoreCard {
     Resumable { reason: Option<String> },
 }
 
-/// Decide the restore card from the progress state. Pure so it is unit-tested.
-fn restore_card(rp: &RestoreProgress) -> RestoreCard {
+/// Decide the restore card from the progress state at `now`. Pure so it is
+/// unit-tested.
+///
+/// A successful restore's card goes away on its own once the user has opened
+/// the Files page (its banner showed the result there) or after
+/// [`RESTORE_SUCCESS_TTL_MINUTES`], whichever comes first (UX-RUN-1 #8: it used
+/// to stay for hours). Failed, interrupted and cancelled restores stay: they
+/// need the user.
+fn restore_card(rp: &RestoreProgress, now: DateTime<Utc>) -> RestoreCard {
     if rp.is_running {
         return RestoreCard::Running;
     }
     match &rp.outcome {
         None => RestoreCard::Hidden,
+        Some(RestoreOutcome::Succeeded) if rp.seen_on_files || rp.success_expired(now) => {
+            RestoreCard::Hidden
+        }
         Some(RestoreOutcome::Succeeded) => RestoreCard::Succeeded,
         Some(RestoreOutcome::Failed(reason)) => RestoreCard::Failed {
             reason: reason.clone(),
@@ -669,10 +679,13 @@ fn RestoreProgressWidget() -> impl IntoView {
     };
     let go_to_files = move |_| set_phase.set(AppPhase::Main(MainView::Files));
     let link_class = "text-sm font-medium text-primary-light hover:text-primary bg-primary-tint px-4 py-1.5 rounded-lg transition-colors";
+    // Ticks so "Finished N minutes ago" stays true and an old success goes away.
+    let now = use_ticking_now(std::time::Duration::from_secs(30));
 
     (move || {
         let rp = restore_progress.get();
-        let card = restore_card(&rp);
+        let now = now.get();
+        let card = restore_card(&rp, now);
         let neutral = "glass bg-elevation-1 border border-elevation-1-border shadow-elevation-1 rounded-2xl p-4 md:p-6 mb-6";
         match card {
             RestoreCard::Hidden => ().into_any(),
@@ -736,6 +749,7 @@ fn RestoreProgressWidget() -> impl IntoView {
                 } else {
                     "Restore completed".to_string()
                 };
+                let finished_ago = rp.finished_ago_text(now);
                 view! {
                     <div class=neutral>
                         <div class="flex items-center justify-between mb-4">
@@ -760,6 +774,7 @@ fn RestoreProgressWidget() -> impl IntoView {
                         <div class="flex flex-wrap gap-4 md:gap-6 mt-4 text-xs md:text-sm text-text-secondary">
                             <span>{format!("{} restored", format_bytes(rp.restored_bytes))}</span>
                             <span>{format!("{} total", format_bytes(rp.total_bytes))}</span>
+                            {finished_ago.map(|text| view! { <span data-testid="restore-finished-ago">{text}</span> })}
                         </div>
                     </div>
                 }.into_any()
@@ -1459,29 +1474,75 @@ mod restore_card_tests {
             outcome,
             ..RestoreProgress::default()
         };
-        assert_eq!(restore_card(&with(None)), RestoreCard::Hidden);
+        let now = Utc::now();
+        assert_eq!(restore_card(&with(None), now), RestoreCard::Hidden);
         assert_eq!(
-            restore_card(&with(Some(RestoreOutcome::Succeeded))),
+            restore_card(&with(Some(RestoreOutcome::Succeeded)), now),
             RestoreCard::Succeeded
         );
         assert_eq!(
-            restore_card(&with(Some(RestoreOutcome::Failed("Hash mismatch".into())))),
+            restore_card(
+                &with(Some(RestoreOutcome::Failed("Hash mismatch".into()))),
+                now
+            ),
             RestoreCard::Failed {
                 reason: "Hash mismatch".into()
             }
         );
         assert_eq!(
-            restore_card(&with(Some(RestoreOutcome::Interrupted(
-                "Network error".into()
-            )))),
+            restore_card(
+                &with(Some(RestoreOutcome::Interrupted("Network error".into()))),
+                now
+            ),
             RestoreCard::Resumable {
                 reason: Some("Network error".into())
             }
         );
         assert_eq!(
-            restore_card(&with(Some(RestoreOutcome::Cancelled))),
+            restore_card(&with(Some(RestoreOutcome::Cancelled)), now),
             RestoreCard::Resumable { reason: None }
         );
+    }
+
+    /// UX-RUN-1 #8: the "Restore completed" card goes away once the Files page
+    /// has shown the result, or 30 minutes after the restore finished. A
+    /// failed or interrupted restore stays, however old: it needs the user.
+    #[test]
+    fn successful_restore_card_goes_away_after_files_or_thirty_minutes() {
+        let finished = Utc::now();
+        let done = |outcome: RestoreOutcome, seen_on_files: bool| RestoreProgress {
+            outcome: Some(outcome),
+            finished_at: Some(finished),
+            seen_on_files,
+            ..RestoreProgress::default()
+        };
+        let soon = finished + chrono::Duration::minutes(5);
+        let later = finished + chrono::Duration::minutes(31);
+
+        // Fresh success, not opened on Files yet: shown.
+        assert_eq!(
+            restore_card(&done(RestoreOutcome::Succeeded, false), soon),
+            RestoreCard::Succeeded
+        );
+        // The user opened Files: hidden even though it is recent.
+        assert_eq!(
+            restore_card(&done(RestoreOutcome::Succeeded, true), soon),
+            RestoreCard::Hidden
+        );
+        // 30 minutes passed: hidden even if Files was never opened.
+        assert_eq!(
+            restore_card(&done(RestoreOutcome::Succeeded, false), later),
+            RestoreCard::Hidden
+        );
+        // Failures and interruptions are never auto-dismissed.
+        assert!(matches!(
+            restore_card(&done(RestoreOutcome::Failed("x".into()), true), later),
+            RestoreCard::Failed { .. }
+        ));
+        assert!(matches!(
+            restore_card(&done(RestoreOutcome::Interrupted("x".into()), true), later),
+            RestoreCard::Resumable { .. }
+        ));
     }
 
     /// The phase text no longer decides anything: "Failed: …" with no outcome
@@ -1492,12 +1553,12 @@ mod restore_card_tests {
             phase: "Failed: something".into(),
             ..RestoreProgress::default()
         };
-        assert_eq!(restore_card(&rp), RestoreCard::Hidden);
+        assert_eq!(restore_card(&rp, Utc::now()), RestoreCard::Hidden);
         let running = RestoreProgress {
             is_running: true,
             ..RestoreProgress::default()
         };
-        assert_eq!(restore_card(&running), RestoreCard::Running);
+        assert_eq!(restore_card(&running, Utc::now()), RestoreCard::Running);
         assert!(is_auth_expired("Auth token expired for storage x"));
         assert!(!is_auth_expired("Network error"));
     }

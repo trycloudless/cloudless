@@ -264,7 +264,7 @@ async function readDetailCells(): Promise<Record<string, string | null> | null> 
       if (!el) return null;
       out[label] = (el.nextElementSibling as HTMLElement | null)?.innerText.trim() ?? null;
     }
-    // "Backup report • <status> • Job <id>" under the title.
+    // "Backup report • <status>" under the title (the job id is in Advanced details).
     const marker = Array.from(document.querySelectorAll("span")).find((s) => s.textContent?.trim() === "Backup report");
     out.status = (marker?.parentElement?.children[2] as HTMLElement | undefined)?.innerText.trim() ?? null;
     return out;

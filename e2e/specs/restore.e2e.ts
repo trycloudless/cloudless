@@ -8,6 +8,7 @@ import {
   clickButton,
 } from "../helpers/selectors";
 import { assertLayoutFits } from "../helpers/layout";
+import { isFinishedAgo } from "../helpers/report-wording";
 
 // Runs after files.e2e.ts — files have been backed up and are browsable.
 
@@ -120,6 +121,22 @@ describe("Restore", () => {
         },
         { timeout: 60000, timeoutMsg: "Restore did not complete within 60s" }
       );
+    });
+
+    it("says how long ago the restore finished (REP-1)", async () => {
+      // The Files banner of a finished restore: "Finished just now" / "Finished 2 minutes ago".
+      const ago = await $('[data-testid="restore-banner-finished-ago"]');
+      await ago.waitForExist({ timeout: 30000, timeoutMsg: "Restore banner has no finished time" });
+      const text = await ago.getText();
+      assert.ok(isFinishedAgo(text), `unexpected finished text: "${text}"`);
+    });
+
+    it("does not keep the successful restore card on the Dashboard once Files showed it (REP-1)", async () => {
+      // The result was shown on Files, so the Dashboard card is dismissed.
+      await navigateTo("Dashboard");
+      await waitForHeading(Headings.dashboard);
+      await browser.pause(1000);
+      assert.equal(await $('[data-testid="restore-finished-ago"]').isExisting(), false);
     });
   });
 
