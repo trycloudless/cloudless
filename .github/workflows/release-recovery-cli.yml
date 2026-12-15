@@ -1,0 +1,332 @@
+# Builds `cloudless-recover` from a `recovery-cli-vX.Y.Z` tag and creates a
+# DRAFT GitHub release with the archives, SHA256SUMS and a build provenance
+# attestation for each file. A maintainer publishes the draft by hand.
+#
+# Nothing is signed or notarised; there are no secrets other than the
+# automatic GITHUB_TOKEN and no environment. This workflow never publishes a
+# release, never pushes a tag and never touches another repository.
+#
+# Jobs:
+#   self-test  the guard, file-check and notes scripts (also on pull requests)
+#   guard      read-only checks on the tag (scripts/recovery-cli-release-guard.sh)
+#   build      the reusable Recovery CLI Build workflow at the tag, no cache
+#   dry-run    (dry_run=true) shows what would be released; uploads nothing
+#   release    (otherwise) attests the files and creates the draft release
+#
+# Run by hand from the tag, never from a branch:
+#   gh workflow run release-recovery-cli.yml --ref recovery-cli-vX.Y.Z \
+#     -f tag=recovery-cli-vX.Y.Z -f dry_run=true
+# See docs/engineering/release-recovery-cli.md.
+
+name: Release Recovery CLI
+
+on:
+  push:
+    tags: ["recovery-cli-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (recovery-cli-vX.Y.Z). Choose the same tag under 'Use workflow from'."
+        required: true
+        type: string
+      dry_run:
+        description: "Dry run: build and check only; no attestation, no release."
+        type: boolean
+        default: true
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/release-recovery-cli.yml"
+      - ".github/recovery-cli-release-notes.md.tmpl"
+      - "scripts/recovery-cli-release-guard.sh"
+      - "scripts/render-recovery-cli-release-notes.sh"
+      - "scripts/check-recovery-cli-release-files.sh"
+      - "scripts/test-recovery-cli-release-guard.sh"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-recovery-cli-${{ github.event_name == 'pull_request' && github.ref || (inputs.tag || github.ref_name) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  self-test:
+    name: Release scripts self-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Shellcheck
+        run: |
+          shellcheck --version | head -n 2
+          shellcheck scripts/recovery-cli-release-guard.sh \
+            scripts/render-recovery-cli-release-notes.sh \
+            scripts/check-recovery-cli-release-files.sh \
+            scripts/test-recovery-cli-release-guard.sh
+
+      - name: Self-test (fixture tags in a temporary repository, fake gh)
+        run: bash scripts/test-recovery-cli-release-guard.sh
+
+  guard:
+    name: Guard
+    if: ${{ github.event_name != 'pull_request' }}
+    needs: self-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    outputs:
+      tag: ${{ steps.mode.outputs.tag }}
+      version: ${{ steps.guard.outputs.version }}
+      commit: ${{ steps.guard.outputs.commit }}
+      prerelease: ${{ steps.guard.outputs.prerelease }}
+      dry_run: ${{ steps.mode.outputs.dry_run }}
+    steps:
+      # The workflow file, the build and the attestation must all come from
+      # the tag, so a manual run must be started from the tag itself.
+      - name: Check the run is on the tag
+        id: mode
+        run: |
+          echo "event: $GITHUB_EVENT_NAME, ref: $GITHUB_REF, sha: $GITHUB_SHA, tag: $TAG"
+          if [[ "$GITHUB_REF" != "refs/tags/$TAG" ]]; then
+            echo "::error::the run is on $GITHUB_REF; start it from the tag (Use workflow from: $TAG, or gh workflow run --ref $TAG)"
+            exit 1
+          fi
+          if [[ "$DRY_RUN" == "true" ]]; then dry_run=true; else dry_run=false; fi
+          echo "dry_run=$dry_run"
+          {
+            echo "dry_run=$dry_run"
+            echo "tag=$TAG"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # actions/checkout may rewrite an annotated tag as lightweight; fetch
+      # the tag object and main again as they are on GitHub.
+      - name: Fetch the tag and main
+        run: |
+          git fetch --no-tags --force origin \
+            "+refs/tags/$TAG:refs/tags/$TAG" \
+            "+refs/heads/main:refs/remotes/origin/main"
+
+      - name: Run the guard
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECT_COMMIT: ${{ github.sha }}
+          MAIN_REF: origin/main
+        run: |
+          set -o pipefail
+          GUARD_OUTPUT="$GITHUB_OUTPUT" scripts/recovery-cli-release-guard.sh check "$TAG" | tee guard.log
+          status=${PIPESTATUS[0]}
+          {
+            echo "## Release guard for \`$TAG\`"
+            echo
+            echo '```'
+            cat guard.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+  build:
+    name: Build
+    needs: guard
+    permissions:
+      contents: read
+    uses: ./.github/workflows/recovery-cli-build.yml
+    with:
+      disable-cache: true
+
+  dry-run:
+    name: Dry run (nothing uploaded)
+    needs: [guard, build]
+    if: ${{ needs.guard.outputs.dry_run == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TAG: ${{ needs.guard.outputs.tag }}
+      VERSION: ${{ needs.guard.outputs.version }}
+      PRERELEASE: ${{ needs.guard.outputs.prerelease }}
+      COMMIT: ${{ needs.guard.outputs.commit }}
+      BUILD_VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: dist
+
+      - name: Check the files and render the notes
+        run: |
+          if [[ "$BUILD_VERSION" != "$VERSION" ]]; then
+            echo "::error::the build made version $BUILD_VERSION, the tag is $VERSION"
+            exit 1
+          fi
+          scripts/check-recovery-cli-release-files.sh dist "$VERSION"
+          scripts/render-recovery-cli-release-notes.sh .github/recovery-cli-release-notes.md.tmpl "$TAG" "$VERSION" dist > "$RUNNER_TEMP/notes.md"
+
+      - name: Write what would be released
+        run: |
+          {
+            echo "## Dry run: nothing was attested or uploaded"
+            echo
+            echo "A real run would create a **draft** release \`$TAG\` (prerelease: $PRERELEASE) from commit \`$COMMIT\`,"
+            echo "attest each file below and upload it."
+            echo
+            echo "| File | Size | SHA-256 |"
+            echo "|---|---|---|"
+            for path in dist/*; do
+              echo "| \`$(basename "$path")\` | $(stat -c %s "$path") bytes | \`$(sha256sum "$path" | cut -d ' ' -f 1)\` |"
+            done
+            echo
+            echo "### Release notes"
+            echo
+            cat "$RUNNER_TEMP/notes.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Attest and create the draft release
+    needs: [guard, build]
+    if: ${{ needs.guard.outputs.dry_run == 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # The only job with write access: the release, and the OIDC token and
+    # attestation write the build provenance needs.
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ needs.guard.outputs.tag }}
+      VERSION: ${{ needs.guard.outputs.version }}
+      PRERELEASE: ${{ needs.guard.outputs.prerelease }}
+      BUILD_VERSION: ${{ needs.build.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: dist
+
+      - name: Check the files and render the notes
+        run: |
+          if [[ "$BUILD_VERSION" != "$VERSION" ]]; then
+            echo "::error::the build made version $BUILD_VERSION, the tag is $VERSION"
+            exit 1
+          fi
+          scripts/check-recovery-cli-release-files.sh dist "$VERSION"
+          scripts/render-recovery-cli-release-notes.sh .github/recovery-cli-release-notes.md.tmpl "$TAG" "$VERSION" dist > "$RUNNER_TEMP/notes.md"
+
+      # A read-only token cannot see drafts, so the guard's check is repeated
+      # with this job's token. Never overwrite a release.
+      - name: Check again that no release exists
+        run: scripts/recovery-cli-release-guard.sh release-absent "$TAG"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/cloudless-recover-*.tar.gz
+            dist/SHA256SUMS
+
+      - name: Create the draft release
+        run: |
+          args=(--draft --verify-tag --title "cloudless-recover $VERSION" --notes-file "$RUNNER_TEMP/notes.md")
+          if [[ "$PRERELEASE" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$TAG" "${args[@]}" dist/cloudless-recover-*.tar.gz dist/SHA256SUMS
+
+      # Downloads every asset of the draft and checks it against the built
+      # file and its attestation. Any missing, extra or different file fails.
+      - name: Verify the draft release
+        run: |
+          set -o pipefail
+          release=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq ".[] | select(.tag_name == \"$TAG\")")
+          count=$(jq -s 'length' <<<"$release")
+          if [[ "$count" -ne 1 ]]; then
+            echo "::error::expected one release for $TAG, found $count"
+            exit 1
+          fi
+          draft=$(jq -r '.draft' <<<"$release")
+          prerelease=$(jq -r '.prerelease' <<<"$release")
+          if [[ "$draft" != "true" ]]; then
+            echo "::error::the release for $TAG is not a draft"
+            exit 1
+          fi
+          if [[ "$prerelease" != "$PRERELEASE" ]]; then
+            echo "::error::prerelease is $prerelease, expected $PRERELEASE"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/downloaded"
+          failed=0
+          rows=""
+          uploaded=$(jq -r '.assets[].name' <<<"$release" | sort)
+          expected=$(cd dist && find . -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
+          if [[ "$uploaded" != "$expected" ]]; then
+            echo "::error::uploaded assets differ from the built files"
+            diff <(echo "$expected") <(echo "$uploaded") || true
+            failed=1
+          fi
+          for name in $expected; do
+            id=$(jq -r --arg n "$name" '.assets[] | select(.name == $n) | .id' <<<"$release")
+            if [[ -z "$id" ]]; then
+              rows+="| \`$name\` | missing | not checked |"$'\n'
+              failed=1
+              continue
+            fi
+            out="$RUNNER_TEMP/downloaded/$name"
+            gh api -H "Accept: application/octet-stream" "repos/$GH_REPO/releases/assets/$id" > "$out"
+            if [[ "$(sha256sum < "$out")" == "$(sha256sum < "dist/$name")" ]]; then
+              same="identical"
+            else
+              same="**DIFFERS**"
+              failed=1
+            fi
+            if gh attestation verify "$out" --repo "$GH_REPO" \
+                --signer-workflow "$GH_REPO/.github/workflows/release-recovery-cli.yml" \
+                --source-ref "refs/tags/$TAG"; then
+              attested="verified"
+            else
+              attested="**FAILED**"
+              failed=1
+            fi
+            rows+="| \`$name\` | $same | $attested |"$'\n'
+          done
+          {
+            echo "## Draft release \`$TAG\`"
+            echo
+            echo "Draft: $draft, prerelease: $prerelease. Publish it by hand after review."
+            echo
+            echo "| Asset | Downloaded vs built | gh attestation verify |"
+            echo "|---|---|---|"
+            printf '%s' "$rows"
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
