@@ -2,6 +2,10 @@ use crate::components::common::tauri_invoke;
 use crate::components::common::tauri_invoke_no_args;
 use crate::components::storage::connection_probe::ConnectionProbeResult;
 use crate::components::storage::error_message::storage_error_message;
+use crate::components::storage::google_drive_consent::{
+    ConnectFailure, GoogleDriveConsentHint, PermissionNeededNotice, PermissionRetry,
+    connect_failure,
+};
 use crate::components::storage::oauth_waiting::OAuthWaitingView;
 use crate::components::storage::sftp_storage_form::{
     CreateRemoteStorageResponse as SftpCreateRemoteStorageResponse, SftpStorageForm,
@@ -57,6 +61,10 @@ const PROVIDERS: &[(&str, &str)] = &[
     ("sftp", "SFTP Server"),
     ("local", "External Folder"),
 ];
+
+/// Tauri command that connects Google Drive; only its "permission not granted"
+/// answer gets the retry notice (ONB-1).
+const ADD_GOOGLE_DRIVE_COMMAND: &str = "add_google_drive_storage";
 
 /// Who the user signs in with in the browser, and what is connected, for the
 /// providers that use a browser OAuth flow; `None` for the others.
@@ -120,6 +128,9 @@ pub fn RemoteStorageConfig() -> impl IntoView {
     // Bumped on every start and on cancel; a result from an older attempt is
     // ignored, so a cancelled flow's late "cancelled" error never shows.
     let oauth_attempt = RwSignal::new(0u32);
+    // Set when Google answered without the Drive permission (ONB-1): shows the
+    // retry notice instead of the red error, with the name to try again with.
+    let gdrive_permission = RwSignal::new(Option::<PermissionRetry<String>>::None);
 
     // "Use different storage" on the connected view shows the provider forms.
     let use_different = RwSignal::new(false);
@@ -243,6 +254,7 @@ pub fn RemoteStorageConfig() -> impl IntoView {
     let begin_oauth_wait = move || -> u32 {
         set_loading.set(true);
         set_error.set(None);
+        gdrive_permission.set(None);
         set_oauth_awaiting.set(true);
         set_oauth_timed_out.set(false);
         oauth_attempt.update(|n| *n = n.wrapping_add(1));
@@ -295,6 +307,17 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                     set_phase.set(AppPhase::Setup(SetupStep::BackupConfig));
                     return;
                 }
+                // Drive box left unticked: calm notice with "Try again" (same name).
+                Err(e) if command == ADD_GOOGLE_DRIVE_COMMAND => {
+                    match connect_failure(&e, context, name) {
+                        ConnectFailure::PermissionNeeded(retry) => {
+                            let _ = gdrive_permission.try_set(Some(retry));
+                        }
+                        ConnectFailure::Alert(text) => {
+                            let _ = set_error.try_set(Some(text));
+                        }
+                    }
+                }
                 Err(e) => {
                     let _ = set_error.try_set(Some(e.ui_message(context)));
                 }
@@ -307,12 +330,30 @@ pub fn RemoteStorageConfig() -> impl IntoView {
     let on_submit_gdrive = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
         run_oauth_connect(
-            "add_google_drive_storage",
+            ADD_GOOGLE_DRIVE_COMMAND,
             gdrive_name.get_untracked(),
             "Google Drive",
             "Couldn't connect Google Drive",
         );
     };
+
+    // "Try again" on the permission notice: restarts the Google flow right away
+    // with the name of the failed attempt. `loading` is the one-attempt guard:
+    // begin_oauth_wait sets it before anything else, so a second click is ignored.
+    let retry_gdrive = Callback::new(move |_: ()| {
+        if loading.get_untracked() {
+            return;
+        }
+        if let Some(retry) = gdrive_permission.get_untracked() {
+            run_oauth_connect(
+                ADD_GOOGLE_DRIVE_COMMAND,
+                retry.input,
+                "Google Drive",
+                "Couldn't connect Google Drive",
+            );
+        }
+    });
+    let dismiss_gdrive_permission = Callback::new(move |_: ()| gdrive_permission.set(None));
 
     let on_submit_onedrive = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
@@ -339,6 +380,7 @@ pub fn RemoteStorageConfig() -> impl IntoView {
     // cancelled too, so its listener doesn't linger for 5 minutes.
     let cancel_oauth = Callback::new(move |_: ()| {
         oauth_attempt.update(|n| *n = n.wrapping_add(1));
+        gdrive_permission.set(None);
         let _ = set_oauth_awaiting.try_set(false);
         let _ = set_oauth_timed_out.try_set(false);
         set_loading.set(false);
@@ -444,7 +486,7 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                             aria-checked=move || (provider.get() == key).to_string()
                             class=move || if provider.get() == key { active_class } else { inactive_class }
                             disabled=move || oauth_awaiting.get()
-                            on:click=move |_| { set_provider.set(key.to_string()); set_error.set(None); set_test_status.set(None); set_s3_probe.set(None); }
+                            on:click=move |_| { set_provider.set(key.to_string()); set_error.set(None); gdrive_permission.set(None); set_test_status.set(None); set_s3_probe.set(None); }
                         >
                             {label}
                         </button>
@@ -577,14 +619,25 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                         <form on:submit=on_submit_gdrive>
                             <div class="mb-4">
                                 <label class=label_class for="gdrive-storage-name">"Storage Name"</label>
+                                // prop:value keeps the typed name after the browser
+                                // round trip re-mounts this form (no retyping).
                                 <input type="text" id="gdrive-storage-name" aria-label="Google Drive Storage Name" class=input_class placeholder="My Google Drive"
+                                    prop:value=move || gdrive_name.try_get().unwrap_or_default()
                                     on:input=move |ev| set_gdrive_name.set(event_target_value(&ev)) required />
                             </div>
 
-                            <p class="text-text-secondary text-sm mb-5">
-                                "Clicking Connect will open Google's consent screen in your browser. "
-                                "CloudLess only requests access to files it creates (drive.file scope) — your existing Drive files are not accessible."
-                            </p>
+                            <GoogleDriveConsentHint button="Connect" class="text-text-secondary text-sm mb-5" />
+
+                            {move || gdrive_permission.try_get().flatten().map(|retry| view! {
+                                <div class="mb-4">
+                                    <PermissionNeededNotice
+                                        message=retry.message
+                                        busy=loading
+                                        on_retry=retry_gdrive
+                                        on_dismiss=dismiss_gdrive_permission
+                                    />
+                                </div>
+                            })}
 
                             {move || error.try_get().flatten().map(|e| view! {
                                 <ErrorAlert message=e />

@@ -7,10 +7,13 @@ use std::fmt;
 
 /// Error returned by every Tauri command. Sent to the UI as
 /// `{"code": "...", "message": "...", "user_facing"?: true, "network"?: true,
-/// "limit"?: "...", "upgrade_url"?: "..."}`.
+/// "limit"?: "...", "upgrade_url"?: "...", "reason"?: "..."}`.
 ///
 /// `UserFacing` and `Network` are sent with code `"internal"` plus a flag, so an
 /// older UI build that only knows the five codes still parses them (UX-COPY-01).
+/// `PermissionNotGranted` is sent like `UserFacing` plus
+/// `"reason": "permission_not_granted"`, so an older UI shows its curated message
+/// as-is while a newer one offers a calm "Try again" instead of a red error.
 #[derive(Debug)]
 pub enum TauriError {
     NotFound {
@@ -44,7 +47,16 @@ pub enum TauriError {
         message: String,
         upgrade_url: Option<String>,
     },
+    /// The user finished the provider's sign-in but did not grant a permission
+    /// CloudLess needs (e.g. left the Google Drive box unticked). Nothing was
+    /// registered; `message` is curated and tells the user how to try again.
+    PermissionNotGranted {
+        message: String,
+    },
 }
+
+/// Wire value of the `reason` key for [`TauriError::PermissionNotGranted`].
+pub const PERMISSION_NOT_GRANTED_REASON: &str = "permission_not_granted";
 
 impl TauriError {
     /// A message written for the user (shown as-is by the UI).
@@ -52,6 +64,15 @@ impl TauriError {
         Self::UserFacing {
             message: message.into(),
         }
+    }
+
+    /// The user did not grant a permission the provider's consent screen asked
+    /// for. Logged exactly as the plain string error it replaces ("Command failed"
+    /// at error level), so the desktop log does not change.
+    pub fn permission_not_granted(message: impl Into<String>) -> Self {
+        let message = message.into();
+        tracing::error!(message = %message, "Command failed");
+        Self::PermissionNotGranted { message }
     }
 
     /// The command needs the encryption key, but the app is locked. Expected after
@@ -72,6 +93,7 @@ impl TauriError {
             Self::UserFacing { message } => ("internal", message, true, false),
             Self::Network { message } => ("internal", message, false, true),
             Self::LimitReached { message, .. } => ("limit_reached", message, false, false),
+            Self::PermissionNotGranted { message } => ("internal", message, true, false),
         }
     }
 }
@@ -91,7 +113,12 @@ impl Serialize for TauriError {
             } => (Some(limit), upgrade_url.as_deref()),
             _ => (None, None),
         };
+        let reason = match self {
+            Self::PermissionNotGranted { .. } => Some(PERMISSION_NOT_GRANTED_REASON),
+            _ => None,
+        };
         let len = 2
+            + usize::from(reason.is_some())
             + usize::from(user_facing)
             + usize::from(network)
             + usize::from(limit.is_some())
@@ -110,6 +137,9 @@ impl Serialize for TauriError {
         }
         if let Some(url) = upgrade_url {
             map.serialize_entry("upgrade_url", url)?;
+        }
+        if let Some(reason) = reason {
+            map.serialize_entry("reason", reason)?;
         }
         map.end()
     }
@@ -346,5 +376,35 @@ mod tests {
             TauriError::LimitReached { limit: LimitKind::ReplaceCooldown, ref message, upgrade_url: None }
                 if message == "wait"
         ));
+    }
+
+    /// "Permission not granted" goes out as code "internal" + `user_facing` (so an
+    /// older UI that doesn't know `reason` shows the curated message as-is) plus
+    /// `reason: "permission_not_granted"` for a newer UI to offer "Try again".
+    #[test]
+    fn permission_not_granted_is_user_facing_with_a_reason() {
+        let v = serde_json::to_value(TauriError::permission_not_granted("Tick the box."))
+            .expect("serialise");
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "code": "internal",
+                "message": "Tick the box.",
+                "user_facing": true,
+                "reason": "permission_not_granted"
+            })
+        );
+        // Display is the curated message, like every other variant.
+        assert_eq!(
+            TauriError::permission_not_granted("Tick the box.").to_string(),
+            "Tick the box."
+        );
+    }
+
+    /// No other variant carries a `reason` key, so older error shapes are unchanged.
+    #[test]
+    fn other_variants_have_no_reason_key() {
+        let v = serde_json::to_value(TauriError::user_facing("x")).expect("serialise");
+        assert!(v.get("reason").is_none());
     }
 }
