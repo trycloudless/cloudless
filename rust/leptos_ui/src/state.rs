@@ -558,6 +558,13 @@ pub struct RestoreProgress {
     /// restore, and after the user dismisses it. Replaces matching on
     /// `phase.starts_with("Failed")`.
     pub outcome: Option<RestoreOutcome>,
+    /// When the last restore ended (set with `outcome`), so the result can say
+    /// "Finished 12 minutes ago" and a success can go away on its own
+    /// (UX-RUN-1 #8). `None` while running and before the first restore.
+    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The Files page has shown the finished restore's banner. The Dashboard
+    /// card of a successful restore is hidden from then on (the user has seen it).
+    pub seen_on_files: bool,
 }
 
 impl RestoreProgress {
@@ -592,7 +599,37 @@ impl RestoreProgress {
     pub fn known_file_count_text(&self) -> Option<String> {
         (self.total_files > 0).then(|| self.file_count_text())
     }
+
+    /// "Finished 12 minutes ago" for a restore that ended, measured from `now`
+    /// with the shared relative-time wording. `None` while running or when the
+    /// end time is unknown (or a week or more ago).
+    pub fn finished_ago_text(&self, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+        if self.is_running {
+            return None;
+        }
+        let finished = self.finished_at.as_ref()?;
+        crate::components::common::relative_time_label(finished, now)
+            .map(|ago| format!("Finished {ago}"))
+    }
+
+    /// Whether a successful restore's result is old enough to go away on its
+    /// own ([`RESTORE_SUCCESS_TTL_MINUTES`]). Failed, interrupted and cancelled
+    /// restores never expire: they need the user. A success with no end time
+    /// (should not happen) does not expire either, so nothing vanishes unseen.
+    pub fn success_expired(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        if self.is_running || self.outcome != Some(RestoreOutcome::Succeeded) {
+            return false;
+        }
+        self.finished_at.is_some_and(|finished| {
+            now.signed_duration_since(finished)
+                >= chrono::Duration::minutes(RESTORE_SUCCESS_TTL_MINUTES)
+        })
+    }
 }
+
+/// How long the result of a successful restore stays on the Dashboard card and
+/// the Files banner before it goes away on its own (UX-RUN-1 #8).
+pub const RESTORE_SUCCESS_TTL_MINUTES: i64 = 30;
 
 /// How a finished restore ended (UX-SAFE-04, D5, D6).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -638,6 +675,8 @@ pub fn apply_restore_event(rp: &mut RestoreProgress, event: RestoreResult) {
         RestoreResult::ConfigLoaded { .. } => {
             rp.phase = "Config loaded".to_string();
             rp.outcome = None;
+            rp.finished_at = None;
+            rp.seen_on_files = false;
         }
         RestoreResult::VerifyingChunks {
             total_files,
@@ -688,21 +727,25 @@ pub fn apply_restore_event(rp: &mut RestoreProgress, event: RestoreResult) {
             rp.skipped_files = skipped_files;
             rp.is_running = false;
             rp.outcome = Some(RestoreOutcome::Succeeded);
+            rp.finished_at = Some(chrono::Utc::now());
         }
         RestoreResult::Failed { reason, .. } => {
             rp.phase = format!("Failed: {}", reason);
             rp.is_running = false;
             rp.outcome = Some(RestoreOutcome::Failed(reason));
+            rp.finished_at = Some(chrono::Utc::now());
         }
         RestoreResult::Interrupted { reason, .. } => {
             rp.phase = format!("Interrupted: {}", reason);
             rp.is_running = false;
             rp.outcome = Some(RestoreOutcome::Interrupted(reason));
+            rp.finished_at = Some(chrono::Utc::now());
         }
         RestoreResult::Cancelled { .. } => {
             rp.phase = "Cancelled".to_string();
             rp.is_running = false;
             rp.outcome = Some(RestoreOutcome::Cancelled);
+            rp.finished_at = Some(chrono::Utc::now());
         }
     }
 }
@@ -721,6 +764,8 @@ impl Default for RestoreProgress {
             current_file_restored: 0,
             is_running: false,
             outcome: None,
+            finished_at: None,
+            seen_on_files: false,
         }
     }
 }
@@ -1707,5 +1752,69 @@ mod backup_progress_tests {
             "Backing up \"Docs\""
         );
         assert_eq!(running_backup_label(None, None), "Backup in progress");
+    }
+    /// UX-RUN-1 #8: a finished restore records when it ended, so the card and
+    /// banner can say how long ago; a new run clears it (and the "seen" flag).
+    #[test]
+    fn restore_records_when_it_finished() {
+        let mut rp = RestoreProgress {
+            is_running: true,
+            ..RestoreProgress::default()
+        };
+        apply_restore_event(
+            &mut rp,
+            RestoreResult::Completed {
+                total_files: 1,
+                total_bytes: 10,
+                skipped_files: 0,
+            },
+        );
+        let finished = rp.finished_at.expect("a finished restore has an end time");
+        let later = finished + chrono::Duration::minutes(12);
+        assert_eq!(
+            rp.finished_ago_text(later).as_deref(),
+            Some("Finished 12 minutes ago")
+        );
+
+        rp.seen_on_files = true;
+        apply_restore_event(
+            &mut rp,
+            RestoreResult::ConfigLoaded {
+                storage_id: uuid::Uuid::now_v7(),
+            },
+        );
+        assert_eq!(rp.finished_at, None, "a new run has no end time yet");
+        assert!(
+            !rp.seen_on_files,
+            "a new run has not been seen on Files yet"
+        );
+    }
+
+    /// Only a success expires, and only after 30 minutes. Failed, interrupted
+    /// and cancelled restores stay until the user acts on them.
+    #[test]
+    fn only_a_successful_restore_expires_after_thirty_minutes() {
+        let finished = chrono::Utc::now();
+        let with = |outcome: RestoreOutcome| RestoreProgress {
+            outcome: Some(outcome),
+            finished_at: Some(finished),
+            ..RestoreProgress::default()
+        };
+        let ok = with(RestoreOutcome::Succeeded);
+        assert!(!ok.success_expired(finished + chrono::Duration::minutes(29)));
+        assert!(ok.success_expired(finished + chrono::Duration::minutes(30)));
+
+        let hour_later = finished + chrono::Duration::minutes(60);
+        assert!(!with(RestoreOutcome::Failed("Hash mismatch".into())).success_expired(hour_later));
+        assert!(!with(RestoreOutcome::Interrupted("Network".into())).success_expired(hour_later));
+        assert!(!with(RestoreOutcome::Cancelled).success_expired(hour_later));
+
+        // No end time recorded: never vanishes on its own.
+        let unknown = RestoreProgress {
+            outcome: Some(RestoreOutcome::Succeeded),
+            ..RestoreProgress::default()
+        };
+        assert!(!unknown.success_expired(hour_later));
+        assert_eq!(unknown.finished_ago_text(hour_later), None);
     }
 }

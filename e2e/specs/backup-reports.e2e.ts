@@ -1,0 +1,237 @@
+/**
+ * Backup reports say what happened, in plain words (REP-1).
+ *
+ * Three backups of one folder, in its own app session with its own account,
+ * folder and External Folder storage:
+ * 1. a few small files: a normal finished backup;
+ * 2. the same folder plus an identical copy of one file: the copy is
+ *    "Already stored" (every part reused), shown as "1 of 1 parts";
+ * 3. the same folder plus enough large random files to run for a while,
+ *    cancelled from its running report: the list and the report then say
+ *    "Cancelled" in a neutral pill, with the plain sentence and no
+ *    "Technical details".
+ *
+ * Checked on the way: the Saved cell is "-" or a bare percentage (never
+ * "See report"), there is no Job column, the report says "Finished" (not
+ * "Completed") with the compact date and the seconds only in the tooltip,
+ * the folder card shows only "Running" and one link while its backup runs,
+ * and the running report has the progress bar and the Cancel button.
+ *
+ * Part of the default suite; to run it alone (E2E_RECORD=1 for an MP4):
+ *   E2E_SPEC=backup-reports ./run-functional-test.sh functional
+ */
+
+import { randomBytes } from "crypto";
+import path from "path";
+import { Headings, waitForHeading, navigateTo, clickButton, hasText } from "../helpers/selectors";
+import {
+  makeTempDir,
+  writeFiles,
+  signUpWithLocalFolder,
+  startBackupFromDashboard,
+  waitForBackedUpFile,
+} from "../helpers/account";
+import {
+  ALREADY_STORED_TITLE,
+  CANCELLED_SUMMARY,
+  COMPACT_DATE,
+  DATE_WITH_SECONDS,
+  isReusedCellValue,
+  isSavedCellValue,
+} from "../helpers/report-wording";
+
+const MIB = 1024 * 1024;
+/** Large random files of backup 3: enough for it to run while the spec cancels it. */
+const SLOW_FILES = 60;
+
+const sourceDir = makeTempDir("cloudless-e2e-reports-src-");
+const storageDir = makeTempDir("cloudless-e2e-reports-store-");
+const folderName = path.basename(sourceDir);
+/** Content of the file that gets an identical copy in backup 2. */
+const SHARED_TEXT = "REP-1 shared content: this exact text is backed up twice.\n".repeat(200);
+
+/** Opens Backup > Reports (the backup list). */
+async function openReports(): Promise<void> {
+  await navigateTo("Dashboard");
+  await navigateTo("Backup");
+  await waitForHeading(Headings.backup);
+  await clickButton("Reports");
+  await $('[data-testid="backup-report-row"]').waitForExist({
+    timeout: 20000,
+    timeoutMsg: "No backup report rows",
+  });
+}
+
+/** Texts of every desktop list row's status pill, newest first. */
+async function listStatuses(): Promise<string[]> {
+  const pills = Array.from(await $$('[data-testid="backup-report-status"]'));
+  return Promise.all(pills.map((p) => p.getText()));
+}
+
+/**
+ * Re-opens the list until its newest row has `status` (the server marks the
+ * job finished a moment after the files are listed).
+ */
+async function waitForNewestStatus(status: string): Promise<void> {
+  await browser.waitUntil(
+    async () => {
+      try {
+        await openReports();
+        return (await listStatuses())[0] === status;
+      } catch {
+        return false;
+      }
+    },
+    { timeout: 60000, interval: 2000, timeoutMsg: `Newest report never showed "${status}"` }
+  );
+}
+
+/** The value under a KPI label of the open report ("Started", "Finished"). */
+async function kpi(label: string): Promise<WebdriverIO.Element> {
+  const el = await $(`//div[text()="${label}"]/following-sibling::div[1]`);
+  await el.waitForExist({ timeout: 10000, timeoutMsg: `No "${label}" on the report` });
+  return el;
+}
+
+/** Opens the newest report of the list. */
+async function openNewestReport(): Promise<void> {
+  const row = await $('[data-testid="backup-report-row"]');
+  await row.waitForClickable({ timeout: 15000 });
+  await row.click();
+  await $('[data-testid="report-status-pill"]').waitForExist({
+    timeout: 15000,
+    timeoutMsg: "Backup report did not open",
+  });
+}
+
+describe("Backup reports in plain words (REP-1)", () => {
+  before(async () => {
+    writeFiles(sourceDir, {
+      "notes/shared.txt": SHARED_TEXT,
+      "notes/a.txt": "first file\n",
+      "notes/b.txt": "second file\n",
+    });
+    await signUpWithLocalFolder({
+      name: "Reports Tester",
+      sourceDir,
+      storageDir,
+      storageName: "Reports Storage",
+    });
+  });
+
+  it("lists a finished backup with a bare Saved value and no Job column", async () => {
+    await startBackupFromDashboard();
+    await waitForBackedUpFile(folderName, "shared.txt");
+    await waitForNewestStatus("Completed");
+
+    const headers = await Promise.all(Array.from(await $$("thead th")).map((th) => th.getText()));
+    expect(headers).toContain("Saved");
+    expect(headers).not.toContain("Job");
+
+    const saved = await Promise.all(
+      Array.from(await $$('[data-testid="backup-report-saved"]')).map((c) => c.getText())
+    );
+    expect(saved.length).toBeGreaterThan(0);
+    for (const value of saved) {
+      expect(value).not.toContain("See report");
+      expect(isSavedCellValue(value)).toBe(true);
+    }
+    expect(await listStatuses()).toContain("Completed");
+  });
+
+  it("reports an identical copy as Already stored, with Finished and one date format", async () => {
+    writeFiles(sourceDir, { "copy/shared-copy.txt": SHARED_TEXT });
+    await startBackupFromDashboard();
+    await waitForBackedUpFile(folderName, "shared-copy.txt");
+    await waitForNewestStatus("Completed");
+    await openNewestReport();
+
+    // "Finished", never the old "Completed" label; compact date, seconds in the tooltip.
+    expect(await (await $('//div[text()="Completed"]')).isExisting()).toBe(false);
+    const started = await kpi("Started");
+    const finished = await kpi("Finished");
+    expect(await started.getText()).toMatch(COMPACT_DATE);
+    expect(await finished.getText()).toMatch(COMPACT_DATE);
+    expect(await started.getAttribute("title")).toMatch(DATE_WITH_SECONDS);
+    expect(await finished.getAttribute("title")).toMatch(DATE_WITH_SECONDS);
+
+    // The copy uploaded nothing new: "Already stored", explained in its tooltip.
+    const already = await $('[data-testid="file-already-stored"]');
+    await already.waitForExist({ timeout: 15000, timeoutMsg: "No Already stored cell" });
+    expect(await already.getText()).toBe("Already stored");
+    expect(await already.getAttribute("title")).toBe(ALREADY_STORED_TITLE);
+    const body = await $("body").getText();
+    expect(body).toContain("Reused");
+    expect(body).toContain("1 of 1 parts");
+    expect(body).not.toContain("Dedup ratio");
+    expect(body).not.toMatch(/\b0\/0\b/);
+    // Every Reused cell (last-but-one column of the desktop file table).
+    const reused = await browser.execute(() =>
+      Array.from(document.querySelectorAll("table"))
+        .filter((t) => (t.querySelector("thead")?.textContent || "").includes("Reused"))
+        .flatMap((t) => Array.from(t.querySelectorAll("tbody tr")))
+        .map((tr) => {
+          const cells = tr.querySelectorAll("td");
+          return (cells[cells.length - 2]?.textContent || "").trim();
+        })
+    );
+    expect(reused.length).toBeGreaterThan(0);
+    for (const value of reused) expect(isReusedCellValue(value)).toBe(true);
+  });
+
+  it("cancels a running backup from its report and calls it Cancelled", async () => {
+    const slow: Record<string, Uint8Array> = {};
+    for (let i = 0; i < SLOW_FILES; i++) {
+      slow[`big/random-${String(i).padStart(3, "0")}.bin`] = randomBytes(MIB);
+    }
+    writeFiles(sourceDir, slow);
+    await startBackupFromDashboard();
+
+    // Folder card while it runs: only "Running" (no "Active") and one link.
+    await navigateTo("Backup");
+    await waitForHeading(Headings.backup);
+    const running = await $('[data-testid="backup-card-running"]');
+    await running.waitForExist({ timeout: 30000, timeoutMsg: "Folder card did not show Running" });
+    const card = await running.$("./ancestor::div[contains(@class,'rounded-2xl')][1]");
+    const cardText = await card.getText();
+    expect(cardText).not.toContain("Active");
+    expect(cardText).not.toContain("See Reports");
+
+    // Its one link opens the running report: progress bar, Cancel button,
+    // and "Finished" still "In progress".
+    await (await $('[data-testid="backup-card-view-report"]')).click();
+    const strip = await $('[data-testid="report-live-progress"]');
+    await strip.waitForExist({ timeout: 20000, timeoutMsg: "Running report has no progress bar" });
+    expect(await strip.$('[role="progressbar"]').isExisting()).toBe(true);
+    expect(await (await kpi("Finished")).getText()).toBe("In progress");
+
+    const cancel = await strip.$('[data-testid="cancel-backup-button"]');
+    await cancel.waitForClickable({ timeout: 10000 });
+    await cancel.click();
+
+    // The report turns into a neutral "Cancelled" with the plain sentence.
+    const pill = await $('[data-testid="report-status-pill"]');
+    await browser.waitUntil(async () => (await pill.getText()) === "Cancelled", {
+      timeout: 60000,
+      timeoutMsg: "Report did not say Cancelled after the cancel",
+    });
+    expect(await pill.getAttribute("class")).not.toContain("error");
+    const note = await $('[data-testid="report-cancelled-note"]');
+    await note.waitForExist({ timeout: 10000 });
+    expect(await note.getText()).toBe(CANCELLED_SUMMARY);
+    expect(await hasText("Technical details")).toBe(false);
+    expect(await $('[data-testid="report-error-note"]').isExisting()).toBe(false);
+
+    // The list says "Cancelled" too (after its lazy check of failed rows),
+    // with "-" in the Saved cell.
+    await openReports();
+    await browser.waitUntil(async () => (await listStatuses())[0] === "Cancelled", {
+      timeout: 20000,
+      timeoutMsg: "Reports list did not show the cancel as Cancelled",
+    });
+    const newestSaved = await $('[data-testid="backup-report-saved"]');
+    expect(await newestSaved.getText()).toBe("-");
+    const newestPill = await $('[data-testid="backup-report-status"]');
+    expect(await newestPill.getAttribute("class")).not.toContain("error");
+  });
+});

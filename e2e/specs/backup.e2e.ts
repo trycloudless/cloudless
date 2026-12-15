@@ -8,6 +8,7 @@ import {
 } from "../helpers/selectors";
 import { TEST_FILE_COUNT } from "../helpers/setup-wizard";
 import { assertLayoutFits } from "../helpers/layout";
+import { COMPACT_DATE, DATE_WITH_SECONDS, isSavedCellValue } from "../helpers/report-wording";
 
 // Runs after dashboard.e2e.ts. Test files exist in /tmp/cloudless-e2e-backup/.
 
@@ -105,6 +106,20 @@ describe("Backup", () => {
       await assertLayoutFits("Backup: reports");
     });
 
+    it("shows a value in the Saved cell, never link text, and no Job column (REP-1)", async () => {
+      const headers = await Promise.all(Array.from(await $$("thead th")).map((th) => th.getText()));
+      expect(headers).toContain("Saved");
+      expect(headers).not.toContain("Job");
+      const saved = await Promise.all(
+        Array.from(await $$('[data-testid="backup-report-saved"]')).map((c) => c.getText())
+      );
+      expect(saved.length).toBeGreaterThan(0);
+      for (const value of saved) {
+        expect(value).not.toContain("See report");
+        expect(isSavedCellValue(value)).toBe(true);
+      }
+    });
+
     it("should display job status as display-friendly label, not a raw backend token", async () => {
       // Status must be a title-case label — raw backend values like "in_progress"
       // or "completed_with_errors" must never be rendered verbatim.
@@ -147,7 +162,7 @@ describe("Backup", () => {
       await jobRow.click();
       await browser.waitUntil(
         async () =>
-          (await hasText("System files")) && (await hasText("Original size")),
+          (await hasText("Show system files")) && (await hasText("Original size")),
         { timeout: 15000, timeoutMsg: "Backup job detail did not open" }
       );
 
@@ -156,8 +171,8 @@ describe("Backup", () => {
       expect(bodyText).not.toContain(".DS_Store");
       expect(bodyText).not.toContain("Thumbs.db");
 
-      // The "System files" toggle must be present so users can opt in.
-      const hasToggle = bodyText.includes("System files");
+      // The "Show system files" toggle must be present so users can opt in.
+      const hasToggle = bodyText.includes("Show system files");
       expect(hasToggle).toBe(true);
       await assertLayoutFits("Backup: job detail");
     });
@@ -167,9 +182,21 @@ describe("Backup", () => {
       // File table column headers
       expect(bodyText).toContain("Original size");
       expect(bodyText).toContain("Storage saved");
-      expect(bodyText).toContain("Dedup ratio");
+      // REP-1: the reuse column is "Reused" ("1 of 1 parts"), no dedup jargon.
+      expect(bodyText).toContain("Reused");
+      expect(bodyText).not.toContain("Dedup ratio");
       // Advanced details labels
       expect(bodyText).toContain("Chunks reused");
+    });
+
+    it("says Finished with one compact date format, seconds in the tooltip (REP-1)", async () => {
+      expect(await (await $('//div[text()="Completed"]')).isExisting()).toBe(false);
+      for (const label of ["Started", "Finished"]) {
+        const value = await $(`//div[text()="${label}"]/following-sibling::div[1]`);
+        await value.waitForExist({ timeout: 10000, timeoutMsg: `No "${label}" on the report` });
+        expect(await value.getText()).toMatch(COMPACT_DATE);
+        expect(await value.getAttribute("title")).toMatch(DATE_WITH_SECONDS);
+      }
     });
 
     it("should show status filter pills above the file table", async () => {
@@ -237,6 +264,6 @@ describe("Restore Reports", () => {
     expect(bodyText).not.toContain("Thumbs.db");
 
     // Toggle must be present.
-    expect(bodyText).toContain("System files");
+    expect(bodyText).toContain("Show system files");
   });
 });

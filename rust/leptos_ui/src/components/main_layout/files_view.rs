@@ -21,7 +21,7 @@ use super::interrupted_restore_banner::InterruptedRestoreBanner;
 use super::restore_modal::{RestoreModal, RestoreSelection};
 use crate::components::common::{
     abbrev_home_path, format_local_datetime, tauri_invoke, tauri_invoke_no_args,
-    tauri_invoke_with_args,
+    tauri_invoke_with_args, use_ticking_now,
 };
 use crate::components::device_card::{folder_device, folder_device_label, show_folder_in_files};
 use crate::state::*;
@@ -547,11 +547,31 @@ fn RestoreProgressBanner() -> impl IntoView {
         });
     };
 
+    // The Files page has now shown this restore's result: the Dashboard card
+    // of a successful restore can go away (UX-RUN-1 #8). Guarded so it only
+    // writes once per finished restore.
+    Effect::new(move |_| {
+        let should_mark =
+            restore_progress.with(|rp| !rp.is_running && rp.outcome.is_some() && !rp.seen_on_files);
+        if should_mark {
+            set_restore_progress.update(|rp| rp.seen_on_files = true);
+        }
+    });
+    // Ticks so "Finished N minutes ago" stays true and an old success goes away.
+    let now = use_ticking_now(std::time::Duration::from_secs(30));
+
     (move || {
         let rp = restore_progress.get();
+        let now = now.get();
+        // A successful restore's banner fades out after 30 minutes; failed or
+        // interrupted ones stay until dismissed or resumed.
+        if rp.success_expired(now) {
+            return ().into_any();
+        }
         let Some(label) = restore_progress_label(&rp) else {
             return ().into_any();
         };
+        let finished_ago = rp.finished_ago_text(now);
 
         let outcome = rp.outcome.clone();
         let is_error = matches!(outcome, Some(RestoreOutcome::Failed(_)));
@@ -657,6 +677,10 @@ fn RestoreProgressBanner() -> impl IntoView {
                 } else {
                     ().into_any()
                 }}
+
+                {finished_ago.map(|text| view! {
+                    <div class="text-xs text-text-secondary" data-testid="restore-banner-finished-ago">{text}</div>
+                })}
 
                 {if rp.is_running && !rp.current_file.is_empty() {
                     view! {
