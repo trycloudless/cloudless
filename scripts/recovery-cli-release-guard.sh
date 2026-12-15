@@ -21,6 +21,11 @@
 #   recovery-cli-release-guard.sh release-absent <tag>
 #       Only check 7. The release job runs it again with its write token,
 #       because a token with `contents: read` cannot see draft releases.
+#   recovery-cli-release-guard.sh release-mode <event-name> <dry-run-input>
+#       Decides whether the run may create the draft release. Only a manual
+#       run (`workflow_dispatch`) with dry_run exactly `false` may; a tag push
+#       and anything else is a dry run. Prints `dry_run=true|false` (also to
+#       $GUARD_OUTPUT if set) and exits 0.
 #
 # Environment:
 #   GUARD_REPO          owner/name for the API checks (default: $GITHUB_REPOSITORY,
@@ -32,7 +37,8 @@
 #                       required-for-main workflows, see below)
 #   GH                  the gh command (default: gh; the self-test mocks it)
 #   GUARD_OUTPUT        if set, `version=`, `commit=` and `prerelease=` lines
-#                       are appended to this file (e.g. $GITHUB_OUTPUT)
+#                       (check) or the `dry_run=` line (release-mode) are
+#                       appended to this file (e.g. $GITHUB_OUTPUT)
 #
 # Output: one `OK <check>` / `REFUSED <check>: <why>` line per check, then a
 # `DECISION:` line. Never prints tokens or other secrets.
@@ -109,6 +115,26 @@ check_ci() {
         esac
     done
 }
+
+# release-mode: fail safe, so anything unexpected is a dry run.
+if [ "${1:-}" = "release-mode" ]; then
+    if [ "$#" -ne 3 ]; then
+        echo "usage: $0 release-mode <event-name> <dry-run-input>" >&2
+        exit 2
+    fi
+    if [ "$2" = "workflow_dispatch" ] && [ "$3" = "false" ]; then
+        DRY_RUN=false
+        echo "manual run with dry_run=false: the draft release will be created"
+    else
+        DRY_RUN=true
+        echo "event '$2' with dry_run='$3': dry run, nothing is attested or uploaded"
+    fi
+    echo "dry_run=$DRY_RUN"
+    if [ -n "$GUARD_OUTPUT" ]; then
+        echo "dry_run=$DRY_RUN" >>"$GUARD_OUTPUT"
+    fi
+    exit 0
+fi
 
 if [ "$#" -ne 2 ]; then
     echo "usage: $0 check|release-absent <tag>" >&2

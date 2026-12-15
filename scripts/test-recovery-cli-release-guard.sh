@@ -187,6 +187,29 @@ expect "missing argument is a usage error" 2 "usage:"
 run_guard publish recovery-cli-v1.2.3
 expect "unknown mode is a usage error" 2 "usage:"
 
+# --- release mode: only a manual run with dry_run=false releases ----------------------
+# Runs release-mode and records whether it printed dry_run=$4.
+# $1 = description, $2 = event name, $3 = dry_run input, $4 = expected value.
+expect_mode() {
+    : >"$WORK/mode_output"
+    GUARD_OUTPUT="$WORK/mode_output" run_guard release-mode "$2" "$3"
+    if [ "$RC" -eq 0 ] && grep -q -x "dry_run=$4" "$WORK/mode_output"; then
+        RC=0
+    else
+        RC=1
+    fi
+    expect "$1" 0 ""
+}
+expect_mode "release-mode: tag push is a dry run" push "" true
+expect_mode "release-mode: tag push stays a dry run even with dry_run=false" push false true
+expect_mode "release-mode: manual run with dry_run=true is a dry run" workflow_dispatch true true
+expect_mode "release-mode: manual run with dry_run=false creates the draft" workflow_dispatch false false
+expect_mode "release-mode: manual run with an empty input is a dry run" workflow_dispatch "" true
+expect_mode "release-mode: manual run with 'False' is a dry run (exact match only)" workflow_dispatch False true
+expect_mode "release-mode: pull_request with dry_run=false is a dry run" pull_request false true
+run_guard release-mode push
+expect "release-mode: missing argument is a usage error" 2 "usage:"
+
 # --- release files -----------------------------------------------------------------
 FILES="$WORK/files"
 mkdir -p "$FILES"

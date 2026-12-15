@@ -1,6 +1,12 @@
-# Builds `cloudless-recover` from a `recovery-cli-vX.Y.Z` tag and creates a
-# DRAFT GitHub release with the archives, SHA256SUMS and a build provenance
-# attestation for each file. A maintainer publishes the draft by hand.
+# Builds `cloudless-recover` from a `recovery-cli-vX.Y.Z` tag and, only when
+# a maintainer asks for it by hand, creates a DRAFT GitHub release with the
+# archives, SHA256SUMS and a build provenance attestation for each file. A
+# maintainer publishes the draft by hand.
+#
+# - Push of a `recovery-cli-v*` tag: guard + build + dry-run summary only.
+#   No attestation, no release.
+# - Manual run (workflow_dispatch) from the tag with dry_run=false: guard +
+#   build + attestation + draft release. dry_run defaults to true.
 #
 # Nothing is signed or notarised; there are no secrets other than the
 # automatic GITHUB_TOKEN and no environment. This workflow never publishes a
@@ -10,12 +16,14 @@
 #   self-test  the guard, file-check and notes scripts (also on pull requests)
 #   guard      read-only checks on the tag (scripts/recovery-cli-release-guard.sh)
 #   build      the reusable Recovery CLI Build workflow at the tag, no cache
-#   dry-run    (dry_run=true) shows what would be released; uploads nothing
-#   release    (otherwise) attests the files and creates the draft release
+#   dry-run    (tag push, or manual dry_run=true) shows what would be
+#              released; attests and uploads nothing
+#   release    (manual run with dry_run=false only) attests the files and
+#              creates the draft release
 #
-# Run by hand from the tag, never from a branch:
+# Create the draft by hand, from the tag, never from a branch:
 #   gh workflow run release-recovery-cli.yml --ref recovery-cli-vX.Y.Z \
-#     -f tag=recovery-cli-vX.Y.Z -f dry_run=true
+#     -f tag=recovery-cli-vX.Y.Z -f dry_run=false
 # See docs/engineering/release-recovery-cli.md.
 
 name: Release Recovery CLI
@@ -30,7 +38,7 @@ on:
         required: true
         type: string
       dry_run:
-        description: "Dry run: build and check only; no attestation, no release."
+        description: "Dry run: build and check only; no attestation, no release. Set to false to create the draft release."
         type: boolean
         default: true
   pull_request:
@@ -86,9 +94,10 @@ jobs:
       actions: read
     env:
       TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+      # Empty for a tag push. Only workflow_dispatch + "false" releases.
+      DRY_RUN_INPUT: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) || '' }}
     outputs:
-      tag: ${{ steps.mode.outputs.tag }}
+      tag: ${{ steps.ref.outputs.tag }}
       version: ${{ steps.guard.outputs.version }}
       commit: ${{ steps.guard.outputs.commit }}
       prerelease: ${{ steps.guard.outputs.prerelease }}
@@ -97,19 +106,14 @@ jobs:
       # The workflow file, the build and the attestation must all come from
       # the tag, so a manual run must be started from the tag itself.
       - name: Check the run is on the tag
-        id: mode
+        id: ref
         run: |
           echo "event: $GITHUB_EVENT_NAME, ref: $GITHUB_REF, sha: $GITHUB_SHA, tag: $TAG"
           if [[ "$GITHUB_REF" != "refs/tags/$TAG" ]]; then
             echo "::error::the run is on $GITHUB_REF; start it from the tag (Use workflow from: $TAG, or gh workflow run --ref $TAG)"
             exit 1
           fi
-          if [[ "$DRY_RUN" == "true" ]]; then dry_run=true; else dry_run=false; fi
-          echo "dry_run=$dry_run"
-          {
-            echo "dry_run=$dry_run"
-            echo "tag=$TAG"
-          } >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -123,6 +127,12 @@ jobs:
           git fetch --no-tags --force origin \
             "+refs/tags/$TAG:refs/tags/$TAG" \
             "+refs/heads/main:refs/remotes/origin/main"
+
+      # A tag push is always a dry run; only a manual run with dry_run=false
+      # may create the draft (scripts/recovery-cli-release-guard.sh).
+      - name: Decide dry run or draft release
+        id: mode
+        run: GUARD_OUTPUT="$GITHUB_OUTPUT" scripts/recovery-cli-release-guard.sh release-mode "$GITHUB_EVENT_NAME" "$DRY_RUN_INPUT"
 
       - name: Run the guard
         id: guard
@@ -189,8 +199,12 @@ jobs:
           {
             echo "## Dry run: nothing was attested or uploaded"
             echo
-            echo "A real run would create a **draft** release \`$TAG\` (prerelease: $PRERELEASE) from commit \`$COMMIT\`,"
-            echo "attest each file below and upload it."
+            echo "A manual run with \`dry_run=false\` would create a **draft** release \`$TAG\` (prerelease: $PRERELEASE)"
+            echo "from commit \`$COMMIT\`, attest each file below and upload it. After reviewing this summary:"
+            echo
+            echo '```'
+            echo "gh workflow run release-recovery-cli.yml --ref $TAG -f tag=$TAG -f dry_run=false"
+            echo '```'
             echo
             echo "| File | Size | SHA-256 |"
             echo "|---|---|---|"
@@ -207,7 +221,8 @@ jobs:
   release:
     name: Attest and create the draft release
     needs: [guard, build]
-    if: ${{ needs.guard.outputs.dry_run == 'false' }}
+    # Both conditions on purpose: a tag push never creates a release.
+    if: ${{ github.event_name == 'workflow_dispatch' && needs.guard.outputs.dry_run == 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     # The only job with write access: the release, and the OIDC token and

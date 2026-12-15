@@ -183,7 +183,9 @@ Releases are on the repository's
 [Releases](https://github.com/trycloudless/cloudless/releases) page under tags
 `recovery-cli-vX.Y.Z`. They are built by
 `.github/workflows/release-recovery-cli.yml` from the tag, with the build
-workflow above and without any build cache. Download your archive and
+workflow above and without any build cache. Pushing the tag only runs a dry
+run; a maintainer then starts the run that attests the files and creates the
+release, and publishes it after review. Download your archive and
 `SHA256SUMS`, then check:
 
 **1. The checksum** (the file was not damaged in transfer). Put `SHA256SUMS`
