@@ -77,9 +77,10 @@ export const Selectors = {
   // never found it, so the GC test silently skipped).
   runGcButton: "button*=Run Garbage Collection",
 
-  // ── Backup view tabs ──────────────────────────────────────────────
-  tabBackups: "button=Backups",
-  tabReports: "button=Reports",
+  // ── Backup view tabs (one row: Backups | Backup reports | Restore reports) ──
+  backupTablist: '[data-testid="backup-tablist"]',
+  backupTabs: '[data-testid="backup-tablist"] [role="tab"]',
+  reportStatusChips: '[data-testid="report-status-chips"]',
 
   // ── Files view ────────────────────────────────────────────────────
   fileSearchInput: 'input[placeholder="Search files..."]',
@@ -347,6 +348,31 @@ export async function clickButton(text: string): Promise<void> {
   const btn = await $(`button=${text}`);
   await btn.waitForClickable();
   await btn.click();
+}
+
+/** Labels of the Backup page's single tab row (UI-TABS-1), in order. */
+export const BACKUP_TAB_LABELS = ["Backups", "Backup reports", "Restore reports"] as const;
+export type BackupTabLabel = (typeof BACKUP_TAB_LABELS)[number];
+
+/** The tab of the Backup page's tab row labelled `label`. */
+export async function backupTab(label: BackupTabLabel): Promise<WebdriverIO.Element> {
+  return $(
+    `//div[@data-testid="backup-tablist"]/button[@role="tab"][normalize-space(.)="${label}"]`
+  );
+}
+
+/**
+ * Opens one tab of the Backup page (the page must be showing) and waits until
+ * the tab says it is selected, so the caller reads the right panel.
+ */
+export async function openBackupTab(label: BackupTabLabel): Promise<void> {
+  const tab = await backupTab(label);
+  await tab.waitForClickable({ timeout: 15000, timeoutMsg: `No "${label}" tab on the Backup page` });
+  await tab.click();
+  await browser.waitUntil(async () => (await tab.getAttribute("aria-selected")) === "true", {
+    timeout: 10000,
+    timeoutMsg: `"${label}" tab did not become selected`,
+  });
 }
 
 /**
