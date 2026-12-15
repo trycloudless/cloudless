@@ -7,7 +7,7 @@
  * - dashboard: the live progress card (the running backup's name, "X of N
  *   files done", the overall bar, "A of B processed", "C stored"), then the
  *   result panel ("All N files were backed up.") when the backup ends;
- * - list: the newest row of Backup > Reports (Files "done / total" while
+ * - list: the newest row of Backup > Backup reports (Files "done / total" while
  *   running, Stored, Saved). On the way to it the Backup > Backups tab shows
  *   the same live card, whose backup name is recorded with the list sample;
  * - detail: the report opened from that row (Total files, Files completed,

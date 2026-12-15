@@ -4,7 +4,7 @@ import {
   hasText,
   waitForText,
   navigateTo,
-  clickButton,
+  openBackupTab,
 } from "../helpers/selectors";
 import { TEST_FILE_COUNT } from "../helpers/setup-wizard";
 import { assertLayoutFits } from "../helpers/layout";
@@ -76,9 +76,12 @@ describe("Backup", () => {
       await assertLayoutFits("Backup: folders");
     });
 
-    it("should show Reports tab with the completed backup job", async () => {
-      await clickButton("Reports");
-      await browser.pause(2000);
+    it("should show the Backup reports tab with the completed backup job", async () => {
+      await openBackupTab("Backup reports");
+      await $('[data-testid="backup-report-row"]').waitForExist({
+        timeout: 30000,
+        timeoutMsg: "Backup reports tab listed no backup",
+      });
 
       // Backup reports may take a moment to populate after the job completes
       await browser.waitUntil(
@@ -238,15 +241,15 @@ describe("Restore Reports", () => {
   before(async () => {
     await navigateTo("Backup");
     await waitForHeading(Headings.backup);
-    await clickButton("Reports");
-    await browser.pause(1000);
-
-    // Switch to the Restore tab within Reports.
-    const restoreTab = await $("//button[contains(text(),'Restore')]");
-    if (await restoreTab.isExisting()) {
-      await restoreTab.click();
-      await browser.pause(1000);
-    }
+    await openBackupTab("Restore reports");
+    // The restore list has loaded: its rows, or its empty state (no restore
+    // has run yet at this point of the grouped session).
+    await browser.waitUntil(
+      async () =>
+        (await $('[data-testid="restore-report-row"]').isExisting()) ||
+        (await hasText("No restore jobs found.")),
+      { timeout: 20000, timeoutMsg: "Restore reports tab did not load" }
+    );
   });
 
   it("should hide system files by default in restore job detail", async () => {

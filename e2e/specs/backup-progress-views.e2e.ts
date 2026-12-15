@@ -6,7 +6,7 @@
  * - the live card (backup_progress_card.rs, on the Dashboard and on Backup >
  *   Backups): the running backup's name, "X of N files done", the overall bar
  *   (source bytes processed), "A of B processed", "C stored";
- * - Backup > Reports list (backup_view.rs, BackupJobsList): Files ("done /
+ * - Backup > Backup reports list (backup_view.rs, BackupJobsList): Files ("done /
  *   total" while running), Stored, Saved;
  * - the running report (backup_view.rs, BackupJobDetailView): Total files,
  *   Files completed, Files failed, Stored, Original size, Storage saved.
@@ -36,7 +36,7 @@ import { randomBytes } from "crypto";
 import { mkdirSync, writeFileSync } from "fs";
 import path from "path";
 import assert from "node:assert/strict";
-import { navigateTo, clickButton } from "../helpers/selectors";
+import { navigateTo, openBackupTab } from "../helpers/selectors";
 import { makeTempDir, writeFiles, signUpWithLocalFolder, startBackupFromDashboard } from "../helpers/account";
 import { RESULTS_DIR, recordingEnabled } from "../helpers/recorder";
 import {
@@ -245,14 +245,14 @@ interface ListReading {
 
 /**
  * Opens Backup (the Backups tab shows first: its live card's backup name is
- * read if the card is there), then Reports (the list, not a report) and reads
+ * read if the card is there), then Backup reports (the list, not a report) and reads
  * the newest row. `value` is null if no row showed within `VIEW_TIMEOUT`.
  */
 async function readList(): Promise<Polled<ListReading>> {
   await navigateTo("Backup");
   const backupsCardName = (await snapshotWithName()).name;
-  await clickButton("Reports");
-  // If the Reports tab kept an open report, go back to the list.
+  await openBackupTab("Backup reports");
+  // If the Backup reports tab kept an open report, go back to the list.
   const back = await $("button*=Back to reports");
   if (await back.isExisting()) await back.click();
   return pollView(async () => {

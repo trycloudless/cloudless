@@ -241,8 +241,8 @@ thread_local! {
     /// Job ids whose detail request is on its way, so a re-render never sends
     /// a second request for the same row.
     static CANCELLED_IN_FLIGHT: RefCell<HashSet<Uuid>> = RefCell::new(HashSet::new());
-    /// Set by a folder card's "View report" while its backup runs: the Reports
-    /// list then opens the running report instead of only listing it.
+    /// Set by a folder card's "View report" while its backup runs: the Backup
+    /// reports list then opens the running report instead of only listing it.
     static OPEN_RUNNING_REPORT: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -355,7 +355,7 @@ fn report_uses_live_numbers(
         && (bp.is_running || run_ended_here)
 }
 
-/// Files, Stored and Saved cells of one Backup > Reports row (PROG-1).
+/// Files, Stored and Saved cells of one Backup > Backup reports row (PROG-1).
 ///
 /// A running row of the backup this app is running shows the live numbers on
 /// the same bases as the progress card: "finished / total" files, the live
@@ -510,8 +510,77 @@ fn backup_report_matches_query(
     haystack.contains(&query)
 }
 
+/// The three segments of the Backup page's single tab row (UI-TABS-1):
+/// `[ Backups | Backup reports | Restore reports ]`. Replaces the old
+/// "Backups | Reports" row plus the "Backup reports | Restore reports" sub-row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupTab {
+    /// The folder cards (default).
+    Backups,
+    /// The backup report list (and one backup report when opened).
+    BackupReports,
+    /// The restore report list (and one restore report when opened).
+    RestoreReports,
+}
+
+impl BackupTab {
+    /// Every tab, in the order the row shows them.
+    pub(crate) const ALL: [BackupTab; 3] = [
+        BackupTab::Backups,
+        BackupTab::BackupReports,
+        BackupTab::RestoreReports,
+    ];
+
+    /// The tab a main view opens on. Deep links ("View report", "See Backup
+    /// reports", an interrupted restore's "View report") pick the view; every
+    /// view that is not a report view opens the default "Backups" tab.
+    pub(crate) fn for_view(view: MainView) -> BackupTab {
+        match view {
+            MainView::BackupReports => BackupTab::BackupReports,
+            MainView::RestoreReports => BackupTab::RestoreReports,
+            _ => BackupTab::Backups,
+        }
+    }
+
+    /// The label shown on the tab.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            BackupTab::Backups => "Backups",
+            BackupTab::BackupReports => "Backup reports",
+            BackupTab::RestoreReports => "Restore reports",
+        }
+    }
+
+    /// Stable DOM id of the tab button, so the tab panel can point back at the
+    /// selected tab with `aria-labelledby` (and e2e tests can find it).
+    pub(crate) fn dom_id(self) -> &'static str {
+        match self {
+            BackupTab::Backups => "backup-tab-backups",
+            BackupTab::BackupReports => "backup-tab-backup-reports",
+            BackupTab::RestoreReports => "backup-tab-restore-reports",
+        }
+    }
+
+    /// Which report list the tab shows; `None` for the folder cards. The
+    /// status chip row only exists inside a report list, so it shows on the
+    /// two report tabs only.
+    pub(crate) fn report_kind(self) -> Option<ReportKind> {
+        match self {
+            BackupTab::Backups => None,
+            BackupTab::BackupReports => Some(ReportKind::Backup),
+            BackupTab::RestoreReports => Some(ReportKind::Restore),
+        }
+    }
+}
+
+/// Where a folder card's "View report" / "See Backup reports" links go.
+const CARD_REPORTS_VIEW: MainView = MainView::BackupReports;
+
+/// DOM id of the Backup page's single tab panel (its content swaps with the tab).
+const BACKUP_TABPANEL_ID: &str = "backup-tabpanel";
+
 #[component]
-pub fn BackupView(#[prop(default = "backups")] initial_tab: &'static str) -> impl IntoView {
+pub fn BackupView(#[prop(default = BackupTab::Backups)] initial_tab: BackupTab) -> impl IntoView {
     let (active_tab, set_active_tab) = signal(initial_tab);
     let (session, _) = use_context::<SessionSignal>().unwrap();
     let is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
@@ -564,36 +633,53 @@ pub fn BackupView(#[prop(default = "backups")] initial_tab: &'static str) -> imp
     });
     let retry_configs = Callback::new(move |_: ()| load_configs());
 
-    let tabs = vec![("backups", "Backups"), ("reports", "Reports")];
-
     view! {
         <div>
             <h2 class="text-2xl md:text-3xl font-display font-bold gradient-text mb-2">"Backup"</h2>
             <p class="text-text-secondary mb-6 md:mb-8 text-sm md:text-base">"Run backups and review backup history"</p>
 
-            // Tab bar
-            <div class="flex gap-1 mb-6 bg-surface border border-border rounded-xl p-1 overflow-x-auto flex-nowrap">
-                {tabs.into_iter().map(|(id, label)| {
+            // One tab row (UI-TABS-1): tablist / tab / tabpanel, like Settings,
+            // so screen readers announce "Restore reports, tab, 3 of 3, selected".
+            <div
+                class="flex gap-1 mb-6 bg-surface border border-border rounded-xl p-1 overflow-x-auto flex-nowrap"
+                role="tablist"
+                aria-label="Backup sections"
+                data-testid="backup-tablist"
+            >
+                {BackupTab::ALL.into_iter().map(|tab| {
                     view! {
                         <button
-                            class=move || if active_tab.get() == id {
+                            type="button"
+                            role="tab"
+                            id=tab.dom_id()
+                            aria-controls=BACKUP_TABPANEL_ID
+                            aria-selected=move || if active_tab.get() == tab { "true" } else { "false" }
+                            class=move || if active_tab.get() == tab {
                                 "flex-1 py-2 px-3 md:px-4 rounded-lg bg-primary-tint text-primary-light font-medium text-xs md:text-sm transition-all whitespace-nowrap"
                             } else {
                                 "flex-1 py-2 px-3 md:px-4 rounded-lg text-text-secondary hover:text-text-primary text-xs md:text-sm transition-all whitespace-nowrap"
                             }
-                            on:click=move |_| set_active_tab.set(id)
+                            on:click=move |_| set_active_tab.set(tab)
                         >
-                            {label}
+                            {tab.label()}
                         </button>
                     }
                 }).collect_view()}
             </div>
 
-            // Tab content
-            {move || match active_tab.get() {
-                "reports" => view! { <ReportsTab configs=configs devices=devices /> }.into_any(),
-                _ => view! { <BackupsTab configs=configs devices=devices loading=loading load_error=load_error on_retry=retry_configs session=session /> }.into_any(),
-            }}
+            // Tab content. Re-created on every tab click, as before: an open
+            // report closes and each list starts on its own "All" chip, so the
+            // backup filter never leaks into the restore list.
+            <div
+                role="tabpanel"
+                id=BACKUP_TABPANEL_ID
+                aria-labelledby=move || active_tab.get().dom_id()
+            >
+                {move || match active_tab.get().report_kind() {
+                    Some(kind) => view! { <ReportsTab kind=kind configs=configs devices=devices /> }.into_any(),
+                    None => view! { <BackupsTab configs=configs devices=devices loading=loading load_error=load_error on_retry=retry_configs session=session /> }.into_any(),
+                }}
+            </div>
         </div>
     }
 }
@@ -701,63 +787,34 @@ fn BackupsTab(
 
 // ── Reports Tab ────────────────────────────────────────────────────
 
+/// One report tab: the backup or restore report list, or the one report the
+/// user opened from it ("Back to reports" returns to the list).
 #[component]
 fn ReportsTab(
+    /// Which reports this tab lists.
+    kind: ReportKind,
     configs: RwSignal<Vec<DecryptedBackupConfigWithRemoteStorage>>,
     /// The account's computers, to name each report's device.
     devices: RwSignal<Vec<DeviceSummary>>,
 ) -> impl IntoView {
-    let (report_tab, set_report_tab) = signal("backup");
-    let (selected_backup_job, set_selected_backup_job) = signal(Option::<Uuid>::None);
-    let (selected_restore_job, set_selected_restore_job) = signal(Option::<Uuid>::None);
-
-    let sub_tabs = vec![("backup", "Backup reports"), ("restore", "Restore reports")];
+    let (selected_job, set_selected_job) = signal(Option::<Uuid>::None);
+    let on_select = Callback::new(move |id| set_selected_job.set(Some(id)));
+    let on_back = move || set_selected_job.set(None);
 
     view! {
         <div>
-            // Sub-tab bar
-            <div class="flex gap-1 mb-4 bg-bg/50 rounded-lg p-0.5 w-fit">
-                {sub_tabs.into_iter().map(|(id, label)| {
-                    view! {
-                        <button
-                            class=move || if report_tab.get() == id {
-                                "px-4 py-1.5 rounded-md text-sm font-medium bg-primary-tint text-primary-light transition-all"
-                            } else {
-                                "px-4 py-1.5 rounded-md text-sm font-medium text-text-secondary hover:text-text-primary transition-all"
-                            }
-                            on:click=move |_| {
-                                set_report_tab.set(id);
-                                set_selected_backup_job.set(None);
-                                set_selected_restore_job.set(None);
-                            }
-                        >
-                            {label}
-                        </button>
-                    }
-                }).collect_view()}
-            </div>
-
-            // Sub-tab content
-            {move || match report_tab.get() {
-                "restore" => {
-                    match selected_restore_job.get() {
-                        Some(job_id) => {
-                            view! { <RestoreJobDetailView job_id=job_id configs=configs devices=devices on_back=move || set_selected_restore_job.set(None) /> }.into_any()
-                        }
-                        None => {
-                            view! { <RestoreJobsList configs=configs devices=devices on_select=Callback::new(move |id| set_selected_restore_job.set(Some(id))) /> }.into_any()
-                        }
-                    }
+            {move || match (kind, selected_job.get()) {
+                (ReportKind::Restore, Some(job_id)) => {
+                    view! { <RestoreJobDetailView job_id=job_id configs=configs devices=devices on_back=on_back /> }.into_any()
                 }
-                _ => {
-                    match selected_backup_job.get() {
-                        Some(job_id) => {
-                            view! { <BackupJobDetailView job_id=job_id configs=configs devices=devices on_back=move || set_selected_backup_job.set(None) /> }.into_any()
-                        }
-                        None => {
-                            view! { <BackupJobsList configs=configs devices=devices on_select=Callback::new(move |id| set_selected_backup_job.set(Some(id))) /> }.into_any()
-                        }
-                    }
+                (ReportKind::Restore, None) => {
+                    view! { <RestoreJobsList configs=configs devices=devices on_select=on_select /> }.into_any()
+                }
+                (ReportKind::Backup, Some(job_id)) => {
+                    view! { <BackupJobDetailView job_id=job_id configs=configs devices=devices on_back=on_back /> }.into_any()
+                }
+                (ReportKind::Backup, None) => {
+                    view! { <BackupJobsList configs=configs devices=devices on_select=on_select /> }.into_any()
                 }
             }}
         </div>
@@ -965,7 +1022,7 @@ fn BackupJobsList(
                                     </button>
                                 })}
                             </div>
-                            <div class="flex flex-wrap items-center gap-1.5">
+                            <div class="flex flex-wrap items-center gap-1.5" data-testid="report-status-chips">
                                 {[
                                     (ReportStatusFilter::All, "All"),
                                     (ReportStatusFilter::Completed, "Completed"),
@@ -1997,10 +2054,10 @@ fn BackupConfigCard(
         let bp = backup_progress.get();
         bp.is_running && bp.active_config_id == Some(config_id)
     });
-    // Opens the Reports tab on this folder's running report.
+    // Opens the Backup reports tab on this folder's running report.
     let open_running_report = move |_| {
         OPEN_RUNNING_REPORT.with(|flag| flag.set(true));
-        set_phase.set(AppPhase::Main(MainView::BackupReports));
+        set_phase.set(AppPhase::Main(CARD_REPORTS_VIEW));
     };
 
     view! {
@@ -2130,7 +2187,7 @@ fn BackupConfigCard(
                 }}
 
                 // Right: one link. While this folder backs up it opens the
-                // running report; otherwise the Reports tab.
+                // running report; otherwise the Backup reports tab.
                 {move || if this_config_running.get() {
                     view! {
                         <button
@@ -2145,9 +2202,9 @@ fn BackupConfigCard(
                     view! {
                         <button
                             class="text-xs text-text-secondary hover:text-primary-light transition-colors"
-                            on:click=move |_| set_phase.set(AppPhase::Main(MainView::BackupReports))
+                            on:click=move |_| set_phase.set(AppPhase::Main(CARD_REPORTS_VIEW))
                         >
-                            "See Reports →"
+                            "See Backup reports →"
                         </button>
                     }.into_any()
                 }}
@@ -2295,7 +2352,7 @@ fn RestoreJobsList(
                                     </button>
                                 })}
                             </div>
-                            <div class="flex flex-wrap items-center gap-1.5">
+                            <div class="flex flex-wrap items-center gap-1.5" data-testid="report-status-chips">
                                 {[
                                     (ReportStatusFilter::All, "All"),
                                     (ReportStatusFilter::Completed, "Completed"),
@@ -2708,7 +2765,7 @@ fn RestoreJobDetailView<F: Fn() + 'static>(
     }
 }
 
-/// Which report a [`ReportErrorNote`] belongs to.
+/// Which report a [`ReportErrorNote`] or a report tab ([`BackupTab::report_kind`]) belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReportKind {
     Backup,
@@ -2758,6 +2815,62 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// UI-TABS-1: one tab row with three segments, in this order and with
+    /// these exact labels (e2e specs click them by label).
+    #[test]
+    fn backup_tab_row_has_three_tabs_in_order() {
+        let labels: Vec<&str> = BackupTab::ALL.iter().map(|t| t.label()).collect();
+        assert_eq!(labels, vec!["Backups", "Backup reports", "Restore reports"]);
+    }
+
+    /// Each main view opens the right tab: plain Backup (sidebar) opens the
+    /// default "Backups" tab; the report deep links open their report tab.
+    #[test]
+    fn main_view_maps_to_backup_tab() {
+        assert_eq!(BackupTab::for_view(MainView::Backup), BackupTab::Backups);
+        assert_eq!(
+            BackupTab::for_view(MainView::BackupReports),
+            BackupTab::BackupReports
+        );
+        assert_eq!(
+            BackupTab::for_view(MainView::RestoreReports),
+            BackupTab::RestoreReports
+        );
+        // Views that never render the Backup page still fall back to the default.
+        assert_eq!(BackupTab::for_view(MainView::Dashboard), BackupTab::Backups);
+    }
+
+    /// The tab decides which list shows: none on Backups (no chip row there),
+    /// the backup list and the restore list on the two report tabs.
+    #[test]
+    fn backup_tab_maps_to_report_list() {
+        assert_eq!(BackupTab::Backups.report_kind(), None);
+        assert_eq!(
+            BackupTab::BackupReports.report_kind(),
+            Some(ReportKind::Backup)
+        );
+        assert_eq!(
+            BackupTab::RestoreReports.report_kind(),
+            Some(ReportKind::Restore)
+        );
+    }
+
+    /// Tab ids are unique, so `aria-labelledby` on the panel names one tab.
+    #[test]
+    fn backup_tab_dom_ids_are_unique() {
+        let ids: HashSet<&str> = BackupTab::ALL.iter().map(|t| t.dom_id()).collect();
+        assert_eq!(ids.len(), BackupTab::ALL.len());
+    }
+
+    /// A folder card's report links open the Backup reports tab.
+    #[test]
+    fn folder_card_report_link_lands_on_backup_reports_tab() {
+        assert_eq!(
+            BackupTab::for_view(CARD_REPORTS_VIEW),
+            BackupTab::BackupReports
+        );
+    }
 
     /// DEV-1: a replaced computer's folders never offer "Run Now" and say why;
     /// everything else keeps its old behaviour.

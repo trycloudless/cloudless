@@ -5,9 +5,11 @@ import {
   waitForText,
   hasText,
   navigateTo,
-  clickButton,
+  openBackupTab,
+  Selectors,
+  BACKUP_TAB_LABELS,
 } from "../helpers/selectors";
-import { assertLayoutFits } from "../helpers/layout";
+import { appWindowSizes, assertLayoutFits, setViewportSize } from "../helpers/layout";
 import { isFinishedAgo } from "../helpers/report-wording";
 
 // Runs after files.e2e.ts — files have been backed up and are browsable.
@@ -142,30 +144,102 @@ describe("Restore", () => {
 
   describe("Restore Reports", () => {
     before(async () => {
-      await browser.pause(2000); // Let any modal/overlay dismiss
       await navigateTo("Backup");
       await waitForHeading(Headings.backup, 20000);
     });
 
-    it("should show restore job in Reports > Restore tab", async () => {
-      await clickButton("Reports");
-      await browser.pause(500);
+    it("should show the restore job on the Restore reports tab", async () => {
+      await openBackupTab("Restore reports");
+      // The restore above finished, so the list has at least its row.
+      await $('[data-testid="restore-report-row"]').waitForExist({
+        timeout: 20000,
+        timeoutMsg: "Restore reports tab listed no restore",
+      });
+    });
 
-      const restoreTab = await $("//button[text()='Restore']");
-      if (await restoreTab.isExisting()) {
-        await restoreTab.click();
-        await browser.pause(1000);
-      }
-
-      // The restore tab should load — may show jobs or "No restore jobs"
-      await browser.waitUntil(
-        async () =>
-          (await hasText("completed")) ||
-          (await hasText("Completed")) ||
-          (await hasText("No restore jobs")) ||
-          (await hasText("Restore")),
-        { timeout: 15000, timeoutMsg: "Restore reports did not load" }
+    it("has one tab row: Backups, Backup reports, Restore reports, chips only on reports (UI-TABS-1)", async () => {
+      // Exactly one tab row on the page, with the three tabs in order.
+      assert.equal((await $$('[role="tablist"]')).length, 1, "Backup page must have one tab row");
+      const labels = await Promise.all(
+        Array.from(await $$(Selectors.backupTabs)).map(async (t) => (await t.getText()).trim())
       );
+      assert.deepEqual(labels, [...BACKUP_TAB_LABELS]);
+
+      // Backups: the folder cards, no report list, no chip row.
+      await openBackupTab("Backups");
+      await $('[data-testid="backup-run-now"]').waitForExist({
+        timeout: 20000,
+        timeoutMsg: "Backups tab showed no folder card",
+      });
+      assert.equal(await $(Selectors.reportStatusChips).isExisting(), false, "No chips on Backups");
+      assert.equal(await $('[data-testid="backup-report-row"]').isExisting(), false);
+
+      // Backup reports: the backup list with its one chip row.
+      await openBackupTab("Backup reports");
+      await $('[data-testid="backup-report-row"]').waitForExist({
+        timeout: 20000,
+        timeoutMsg: "Backup reports tab listed no backup",
+      });
+      assert.equal((await $$(Selectors.reportStatusChips)).length, 1, "One chip row on Backup reports");
+      assert.equal(await $('[data-testid="restore-report-row"]').isExisting(), false);
+      // Pick a chip here; the restore list must not inherit it.
+      const backupChips = await $(Selectors.reportStatusChips);
+      await (await backupChips.$("button=Completed")).click();
+      await browser.waitUntil(
+        async () => ((await (await backupChips.$("button=Completed")).getAttribute("class")) || "").includes("bg-primary "),
+        { timeout: 5000, timeoutMsg: "Completed chip did not become active" }
+      );
+
+      // Restore reports: the restore list with its own chip row, on "All".
+      await openBackupTab("Restore reports");
+      await $('[data-testid="restore-report-row"]').waitForExist({
+        timeout: 20000,
+        timeoutMsg: "Restore reports tab listed no restore",
+      });
+      assert.equal(await $('[data-testid="backup-report-row"]').isExisting(), false);
+      const restoreChips = await $$(Selectors.reportStatusChips);
+      assert.equal(restoreChips.length, 1, "One chip row on Restore reports");
+      const allChipClass = (await (await restoreChips[0].$("button=All")).getAttribute("class")) || "";
+      assert.ok(allChipClass.includes("bg-primary "), "Restore reports must start on the All chip");
+
+      // The panel names the selected tab for screen readers.
+      const panel = await $('[role="tabpanel"]');
+      assert.equal(await panel.getAttribute("aria-labelledby"), "backup-tab-restore-reports");
+    });
+
+    it("fits the three tabs on one line at the minimum window width (UI-TABS-1)", async () => {
+      const minimum = appWindowSizes().find((s) => s.name === "minimum");
+      assert.ok(minimum, "tauri.conf.json has no minimum window size");
+      const original = await browser.execute(() => ({ w: window.innerWidth, h: window.innerHeight }));
+      try {
+        await setViewportSize(minimum.width, minimum.height);
+        // Wait for layout to follow the resize before measuring.
+        await browser.waitUntil(
+          async () => (await browser.execute(() => window.innerWidth)) <= minimum.width,
+          { timeout: 5000, timeoutMsg: "Window did not shrink to the minimum width" }
+        );
+        const fit = await browser.execute((sel: string) => {
+          const row = document.querySelector<HTMLElement>(sel);
+          if (!row) return null;
+          const tabs = Array.from(row.querySelectorAll<HTMLElement>('[role="tab"]'));
+          const tops = new Set(tabs.map((t) => Math.round(t.getBoundingClientRect().top)));
+          return {
+            rowScrolls: row.scrollWidth > row.clientWidth,
+            oneLine: tops.size === 1,
+            clipped: tabs.filter((t) => t.scrollWidth > t.clientWidth).map((t) => t.textContent),
+            heights: tabs.map((t) => Math.round(t.getBoundingClientRect().height)),
+          };
+        }, Selectors.backupTablist);
+        assert.ok(fit, "No Backup tab row");
+        assert.equal(fit.rowScrolls, false, "Tab row scrolls sideways at the minimum width");
+        assert.equal(fit.oneLine, true, "Tabs wrapped onto more than one line");
+        assert.deepEqual(fit.clipped, [], "Tab labels are clipped");
+        assert.equal(new Set(fit.heights).size, 1, `Tab heights differ (a label wrapped): ${fit.heights}`);
+      } finally {
+        await setViewportSize(original.w, original.h);
+      }
+      // The whole page still fits at both window sizes (VIS-1).
+      await assertLayoutFits("Backup: Restore reports tab");
     });
   });
 });

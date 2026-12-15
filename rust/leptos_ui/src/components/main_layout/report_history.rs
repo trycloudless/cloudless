@@ -10,7 +10,7 @@ use api_types::backup_job::BackupJobSummary;
 use uuid::Uuid;
 
 /// Tooltip of a finished run's Files cell (and the column header) in
-/// Backup > Reports: the number is what this run handled, not the folder size.
+/// Backup > Backup reports: the number is what this run handled, not the folder size.
 pub const REPORT_FILES_TITLE: &str =
     "Files this run handled. Files already backed up and unchanged are skipped.";
 

@@ -44,12 +44,16 @@ const NAV_ITEMS: &[NavItem] = &[
     },
 ];
 
-/// Whether a nav item is the current page. Backup reports are part of the
-/// Backup section, so the Backup item stays current there. Drives both the
+/// Whether a nav item is the current page. Backup and restore reports are
+/// tabs of the Backup page, so the Backup item stays current there. Drives both the
 /// highlight and `aria-current="page"` (UX-A11Y-06).
 fn nav_item_is_active(active_view: MainView, item_view: MainView) -> bool {
     active_view == item_view
-        || (item_view == MainView::Backup && active_view == MainView::BackupReports)
+        || (item_view == MainView::Backup
+            && matches!(
+                active_view,
+                MainView::BackupReports | MainView::RestoreReports
+            ))
 }
 
 /// Text of the sidebar status line, from the live backup and restore state.
@@ -294,6 +298,7 @@ mod tests {
             MainView::Files,
             MainView::Backup,
             MainView::BackupReports,
+            MainView::RestoreReports,
             MainView::Settings,
         ] {
             let current: Vec<&str> = NAV_ITEMS
@@ -305,6 +310,11 @@ mod tests {
         }
         assert!(nav_item_is_active(
             MainView::BackupReports,
+            MainView::Backup
+        ));
+        // The Restore reports tab is part of the Backup page too.
+        assert!(nav_item_is_active(
+            MainView::RestoreReports,
             MainView::Backup
         ));
     }

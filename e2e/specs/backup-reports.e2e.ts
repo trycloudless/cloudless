@@ -28,7 +28,7 @@
 
 import { randomBytes } from "crypto";
 import path from "path";
-import { Headings, waitForHeading, navigateTo, clickButton, hasText } from "../helpers/selectors";
+import { Headings, waitForHeading, navigateTo, openBackupTab, backupTab, hasText } from "../helpers/selectors";
 import {
   makeTempDir,
   writeFiles,
@@ -59,12 +59,12 @@ const folderName = path.basename(sourceDir);
 /** Content of the file that gets an identical copy in backup 2. */
 const SHARED_TEXT = "REP-1 shared content: this exact text is backed up twice.\n".repeat(200);
 
-/** Opens Backup > Reports (the backup list). */
+/** Opens Backup > Backup reports (the backup list). */
 async function openReports(): Promise<void> {
   await navigateTo("Dashboard");
   await navigateTo("Backup");
   await waitForHeading(Headings.backup);
-  await clickButton("Reports");
+  await openBackupTab("Backup reports");
   await $('[data-testid="backup-report-row"]').waitForExist({
     timeout: 20000,
     timeoutMsg: "No backup report rows",
@@ -293,17 +293,24 @@ describe("Backup reports in plain words (REP-1)", () => {
     const card = await running.$("./ancestor::div[contains(@class,'rounded-2xl')][1]");
     const cardText = await card.getText();
     expect(cardText).not.toContain("Active");
-    expect(cardText).not.toContain("See Reports");
+    expect(cardText).not.toContain("See Backup reports");
 
     // Its one link opens the running report: progress bar, Cancel button,
     // and "Finished" still "In progress".
     await (await $('[data-testid="backup-card-view-report"]')).click();
+    // UI-TABS-1: the card's deep link lands on the Backup reports tab.
+    await browser.waitUntil(
+      async () => (await (await backupTab("Backup reports")).getAttribute("aria-selected")) === "true",
+      { timeout: 10000, timeoutMsg: "Card View report did not select the Backup reports tab" }
+    );
+    // The live strip re-renders as progress ticks, so query inside it with
+    // fresh selectors instead of holding on to an element that can go stale.
     const strip = await $('[data-testid="report-live-progress"]');
     await strip.waitForExist({ timeout: 20000, timeoutMsg: "Running report has no progress bar" });
-    expect(await strip.$('[role="progressbar"]').isExisting()).toBe(true);
+    expect(await $('[data-testid="report-live-progress"] [role="progressbar"]').isExisting()).toBe(true);
     expect(await (await kpi("Finished")).getText()).toBe("In progress");
 
-    const cancel = await strip.$('[data-testid="cancel-backup-button"]');
+    const cancel = await $('[data-testid="report-live-progress"] [data-testid="cancel-backup-button"]');
     await cancel.waitForClickable({ timeout: 10000 });
     await cancel.click();
 
@@ -350,6 +357,16 @@ describe("Backup reports in plain words (REP-1)", () => {
     expect(bannerClass).not.toContain("error");
     expect(bannerClass).not.toContain("warning");
     expect(await hasText("Your latest backup failed")).toBe(false);
+    // UI-TABS-1: the banner's "View report" lands on the Backup reports tab.
+    await (await cancelledBanner.$("button=View report")).click();
+    await waitForHeading(Headings.backup);
+    await $('[data-testid="backup-report-row"]').waitForExist({
+      timeout: 20000,
+      timeoutMsg: "Dashboard View report did not open the backup list",
+    });
+    expect(await (await backupTab("Backup reports")).getAttribute("aria-selected")).toBe("true");
+    await navigateTo("Dashboard");
+    await waitForHeading(Headings.dashboard);
     const recentDates = await $$('[data-testid="dashboard-recent-date"]');
     expect(recentDates.length).toBeGreaterThan(0);
     for (const d of recentDates) {
