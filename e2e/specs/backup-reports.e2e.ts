@@ -11,6 +11,11 @@
  *    "Cancelled" in a neutral pill, with the plain sentence and no
  *    "Technical details".
  *
+ * HIST-1 on the way: the folder card says "3 files protected" after backup 1,
+ * report 2 says it backed up 1 new file and 3 others were already backed up,
+ * the Files cell explains itself in a tooltip, and the stopped report says
+ * how far it got.
+ *
  * Checked on the way: the Saved cell is "-" or a bare percentage (never
  * "See report"), there is no Job column, the report says "Finished" (not
  * "Completed") with the compact date and the seconds only in the tooltip,
@@ -35,9 +40,13 @@ import {
   ALREADY_STORED_TITLE,
   CANCELLED_SUMMARY,
   COMPACT_DATE,
+  DASHBOARD_CANCELLED_HEADLINE,
   DATE_WITH_SECONDS,
+  REPORT_FILES_TITLE,
   isReusedCellValue,
   isSavedCellValue,
+  isStoppedRunSentence,
+  protectedCount,
 } from "../helpers/report-wording";
 
 const MIB = 1024 * 1024;
@@ -93,6 +102,19 @@ async function kpi(label: string): Promise<WebdriverIO.Element> {
   return el;
 }
 
+/** The folder card's "N files protected" count, waiting until it shows `expected`. */
+async function waitForProtectedCount(expected: number): Promise<void> {
+  await navigateTo("Dashboard");
+  await navigateTo("Backup");
+  await waitForHeading(Headings.backup);
+  const line = await $('[data-testid="backup-card-protected"]');
+  await line.waitForExist({ timeout: 20000, timeoutMsg: "Folder card has no protected count" });
+  await browser.waitUntil(async () => protectedCount(await line.getText()) === expected, {
+    timeout: 20000,
+    timeoutMsg: `Folder card never said ${expected} files protected`,
+  });
+}
+
 /** Opens the newest report of the list. */
 async function openNewestReport(): Promise<void> {
   const row = await $('[data-testid="backup-report-row"]');
@@ -102,6 +124,23 @@ async function openNewestReport(): Promise<void> {
     timeout: 15000,
     timeoutMsg: "Backup report did not open",
   });
+}
+
+/** File names of the report's desktop file table, top to bottom. */
+async function reportFileNames(): Promise<string[]> {
+  return browser.execute(() =>
+    Array.from(document.querySelectorAll("table"))
+      .filter((t) => (t.querySelector("thead")?.textContent || "").includes("Reused"))
+      .flatMap((t) => Array.from(t.querySelectorAll("tbody tr")))
+      .map((tr) => (tr.querySelector("td div")?.textContent || "").trim())
+  );
+}
+
+/** The sortable header of the report's file table named `label`. */
+async function sortHeader(label: string): Promise<WebdriverIO.Element> {
+  const header = await $(`//th[@data-testid="report-file-sort-header"][.//span[text()="${label}"]]`);
+  await header.waitForExist({ timeout: 10000, timeoutMsg: `No sortable "${label}" header` });
+  return header;
 }
 
 describe("Backup reports in plain words (REP-1)", () => {
@@ -137,6 +176,12 @@ describe("Backup reports in plain words (REP-1)", () => {
       expect(isSavedCellValue(value)).toBe(true);
     }
     expect(await listStatuses()).toContain("Completed");
+
+    // HIST-1: a finished row's Files cell says what the number is.
+    const files = await $('[data-testid="backup-report-files"]');
+    expect(await files.getAttribute("title")).toBe(REPORT_FILES_TITLE);
+    // HIST-1: the folder card counts the protected files.
+    await waitForProtectedCount(3);
   });
 
   it("reports an identical copy as Already stored, with Finished and one date format", async () => {
@@ -177,6 +222,59 @@ describe("Backup reports in plain words (REP-1)", () => {
     );
     expect(reused.length).toBeGreaterThan(0);
     for (const value of reused) expect(isReusedCellValue(value)).toBe(true);
+
+    // HIST-1: this run handled the one new file; the other three were skipped.
+    const history = await $('[data-testid="report-run-history"]');
+    await history.waitForExist({ timeout: 15000, timeoutMsg: "No resumed-run sentence" });
+    expect(await history.getText()).toBe(
+      "This run backed up 1 new or changed file. 3 other files were already backed up and unchanged."
+    );
+    await waitForProtectedCount(4);
+  });
+
+  it("sorts the report's file table from its headers (POLISH-1)", async () => {
+    // Report 1 (finished, three files; report 2 handled only the copy). It
+    // opens sorted by file name A-Z.
+    await openReports();
+    const rows = await $$('[data-testid="backup-report-row"]');
+    expect(rows.length).toBeGreaterThan(1);
+    await rows[1].click();
+    await $('[data-testid="report-status-pill"]').waitForExist({ timeout: 15000 });
+    const fileHeader = await sortHeader("File");
+    expect(await fileHeader.getAttribute("aria-sort")).toBe("ascending");
+    expect(await (await sortHeader("Status")).getAttribute("aria-sort")).toBe("none");
+    const before = await reportFileNames();
+    expect(before.length).toBeGreaterThan(1);
+    expect(before).toEqual(
+      [...before].sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }))
+    );
+
+    // A click (a real button) flips it to Z-A and says so.
+    await (await fileHeader.$("button")).click();
+    await browser.waitUntil(
+      async () => (await (await sortHeader("File")).getAttribute("aria-sort")) === "descending",
+      { timeout: 5000, timeoutMsg: "File header did not switch to descending" }
+    );
+    expect(await reportFileNames()).toEqual([...before].reverse());
+    expect(await (await sortHeader("File")).getText()).toContain("\u25bc");
+
+    // Keyboard reach: the header is a native, focusable <button>, so Enter and
+    // Space activate it in the real app. The embedded WebDriver's synthetic
+    // keys don't trigger a button's built-in activation, so the flip back is
+    // done with a click.
+    const button = await (await sortHeader("File")).$("button");
+    const focusable = await browser.execute((el) => {
+      const b = el as unknown as HTMLButtonElement;
+      b.focus();
+      return document.activeElement === b && b.tagName === "BUTTON" && b.type === "button";
+    }, button);
+    expect(focusable).toBe(true);
+    await button.click();
+    await browser.waitUntil(
+      async () => (await (await sortHeader("File")).getAttribute("aria-sort")) === "ascending",
+      { timeout: 5000, timeoutMsg: "File header did not switch back to ascending" }
+    );
+    expect(await reportFileNames()).toEqual(before);
   });
 
   it("cancels a running backup from its report and calls it Cancelled", async () => {
@@ -221,6 +319,10 @@ describe("Backup reports in plain words (REP-1)", () => {
     expect(await note.getText()).toBe(CANCELLED_SUMMARY);
     expect(await hasText("Technical details")).toBe(false);
     expect(await $('[data-testid="report-error-note"]').isExisting()).toBe(false);
+    // HIST-1: the stopped report says how far it got.
+    const stopped = await $('[data-testid="report-run-history"]');
+    await stopped.waitForExist({ timeout: 10000, timeoutMsg: "No stopped-run sentence" });
+    expect(isStoppedRunSentence(await stopped.getText())).toBe(true);
 
     // The list says "Cancelled" too (after its lazy check of failed rows),
     // with "-" in the Saved cell.
@@ -233,5 +335,26 @@ describe("Backup reports in plain words (REP-1)", () => {
     expect(await newestSaved.getText()).toBe("-");
     const newestPill = await $('[data-testid="backup-report-status"]');
     expect(await newestPill.getAttribute("class")).not.toContain("error");
+
+    // REP-2: the Dashboard calls it a cancel in a neutral style, not
+    // "Your latest backup failed", and its recent jobs use the compact date.
+    await navigateTo("Dashboard");
+    await waitForHeading(Headings.dashboard);
+    const cancelledBanner = await $('[data-testid="dashboard-backup-cancelled"]');
+    await cancelledBanner.waitForExist({
+      timeout: 20000,
+      timeoutMsg: "Dashboard did not call the last backup cancelled",
+    });
+    expect(await cancelledBanner.getText()).toContain(DASHBOARD_CANCELLED_HEADLINE);
+    const bannerClass = await cancelledBanner.getAttribute("class");
+    expect(bannerClass).not.toContain("error");
+    expect(bannerClass).not.toContain("warning");
+    expect(await hasText("Your latest backup failed")).toBe(false);
+    const recentDates = await $$('[data-testid="dashboard-recent-date"]');
+    expect(recentDates.length).toBeGreaterThan(0);
+    for (const d of recentDates) {
+      expect(await d.getText()).toMatch(COMPACT_DATE);
+      expect(await d.getAttribute("title")).toMatch(DATE_WITH_SECONDS);
+    }
   });
 });

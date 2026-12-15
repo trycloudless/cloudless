@@ -52,6 +52,19 @@ pub trait LocalIndexPort: Send + Sync {
     /// Removes all entries from the index for a given backup config.
     async fn clear_all(&self, config_id: Uuid) -> AppResult<()>;
 
+    /// Counts the files of a backup config that have a backed-up version
+    /// (`last_backed_up_version` set): the "N files protected" number in the UI.
+    ///
+    /// The default counts [`Self::list_all`]; the SQLite index overrides it with
+    /// a `COUNT(*)` so large folders don't load every row.
+    async fn count_backed_up(&self, config_id: Uuid) -> AppResult<u64> {
+        let entries = self.list_all(config_id).await?;
+        Ok(entries
+            .iter()
+            .filter(|e| e.last_backed_up_version.is_some())
+            .count() as u64)
+    }
+
     /// Returns entries whose `synced_at` is non-null and older than `backed_up_before`.
     /// These are candidates for local deletion after a successful backup.
     async fn find_cleanup_candidates(

@@ -14,7 +14,10 @@ import {
   ViewLoad,
   ViewSample,
   MIN_FILE_MS,
+  ETA_MIN_ELAPSED_MS,
   checkBarNeverDecreases,
+  etaProblems,
+  etaTextProblem,
   checkCardNamesBackup,
   checkCompletedNeverDecreases,
   checkCompletedRateBounded,
@@ -284,4 +287,31 @@ test("runAllChecks and renderMarkdown report PASS and FAIL per invariant", () =>
   assert.match(md, /\| totals-agree \| PASS \|/);
   // The samples in the failed check are flagged in the table.
   assert.match(md, /\| 0 \*\*!\*\* \|/);
+});
+
+test("etaTextProblem accepts the card's time-left lines", () => {
+  for (const ok of [
+    "About 3 min left · 1.2 MB/s",
+    "Less than a minute left · 980.0 KB/s",
+    "About 1 hour 15 min left · 2.0 MB/s",
+    "About 5 hours left · 12 B/s",
+    "More than 24 hours left · 1 B/s",
+  ]) {
+    assert.equal(etaTextProblem(ok), null, ok);
+  }
+});
+
+test("etaTextProblem names NaN, Infinity, negatives and missing parts", () => {
+  assert.match(etaTextProblem("About NaN min left · 1 MB/s") ?? "", /not a number/);
+  assert.match(etaTextProblem("About Infinity min left · 1 MB/s") ?? "", /not a number/);
+  assert.match(etaTextProblem("About -3 min left · 1 MB/s") ?? "", /negative/);
+  assert.match(etaTextProblem("1 MB/s") ?? "", /no time left/);
+  assert.match(etaTextProblem("About 3 min left") ?? "", /no rate/);
+});
+
+test("etaProblems flags a line shown in the first 20 s and ignores hidden readings", () => {
+  const good = "About 3 min left · 1.2 MB/s";
+  assert.deepEqual(etaProblems([{ elapsedMs: 1000, text: null }, { elapsedMs: 25000, text: good }]), []);
+  assert.equal(etaProblems([{ elapsedMs: ETA_MIN_ELAPSED_MS - 1, text: good }]).length, 1);
+  assert.equal(etaProblems([{ elapsedMs: 30000, text: "About NaN min left · x/s" }]).length, 1);
 });

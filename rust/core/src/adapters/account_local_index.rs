@@ -717,6 +717,11 @@ impl LocalIndexPort for AccountLocalIndex {
             .await
     }
 
+    async fn count_backed_up(&self, config_id: Uuid) -> AppResult<u64> {
+        let slot = self.shared.slot.read().await;
+        self.usable(&slot)?.count_backed_up(config_id).await
+    }
+
     async fn clear_all(&self, config_id: Uuid) -> AppResult<()> {
         let slot = self.shared.slot.read().await;
         self.usable(&slot)?.clear_all(config_id).await

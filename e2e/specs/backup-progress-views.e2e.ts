@@ -53,6 +53,8 @@ import {
   parseDashboardOutcomeTotal,
   parseDashboardStats,
   parseListFiles,
+  EtaReading,
+  etaProblems,
 } from "../helpers/progress-views";
 
 // ── The folder to back up ─────────────────────────────────────────────────
@@ -208,6 +210,14 @@ function readDashboardText(snap: { text: string; barPct: number | null; name: st
  * Opens the Dashboard and reads it once the progress card or result panel
  * shows. `value` is null if neither showed within `VIEW_TIMEOUT`.
  */
+/** The live card's time-left line (POLISH-1), or null when it shows none. */
+async function readEta(): Promise<string | null> {
+  return browser.execute(() => {
+    const el = document.querySelector('[data-testid="backup-progress-eta"]') as HTMLElement | null;
+    return el ? el.innerText.trim() : null;
+  });
+}
+
 async function readDashboard(): Promise<Polled<DashboardReading>> {
   await navigateTo("Dashboard");
   return pollView(async () => {
@@ -298,6 +308,8 @@ describe("Backup progress views agree (dashboard, reports list, report)", () => 
   let backupDurationMs = 0;
   let results: Record<InvariantName, Violation[]> | undefined;
   const notes: string[] = [];
+  /** Time-left lines of the live card, read on the dashboard each round. */
+  const etaReadings: EtaReading[] = [];
 
   before(async () => {
     const files = buildFolder();
@@ -370,6 +382,8 @@ describe("Backup progress views agree (dashboard, reports list, report)", () => 
         },
         { timeout: 120000, interval: 100, timeoutMsg: "Backup did not count its files within 120 s" },
       );
+      // POLISH-1: the start of the run, where no time-left line may show yet.
+      etaReadings.push({ elapsedMs: Date.now() - t0, text: await readEta() });
 
       // Each round reads dashboard, list, then the running report. A view
       // that does not load is recorded (views-load) and the round goes on.
@@ -387,7 +401,10 @@ describe("Backup progress views agree (dashboard, reports list, report)", () => 
           backupDurationMs = Date.now() - t0;
           break;
         }
-        if (d) addDashboard(round, "running", d);
+        if (d) {
+          addDashboard(round, "running", d);
+          etaReadings.push({ elapsedMs: Date.now() - t0, text: await readEta() });
+        }
 
         const list = await readList();
         noteLoad(round, "list", "running", list);
@@ -427,6 +444,12 @@ describe("Backup progress views agree (dashboard, reports list, report)", () => 
     } finally {
       // Always write what was collected, also when sampling stopped early.
       if (backupDurationMs === 0) backupDurationMs = Date.now() - t0;
+      const shownEta = etaReadings.filter((r) => r.text != null);
+      notes.push(
+        `Time left: ${etaReadings.length} readings, ${shownEta.length} with a line` +
+          (shownEta.length ? `, first at ${(shownEta[0].elapsedMs / 1000).toFixed(1)} s ("${shownEta[0].text}")` : "") +
+          ".",
+      );
       const avgRound = roundTimes.length ? roundTimes.reduce((a, b) => a + b, 0) / roundTimes.length : 0;
       notes.push(
         `Recording: ${recordingEnabled() ? "on (E2E_RECORD=1)" : "off"}.`,
@@ -449,6 +472,17 @@ describe("Backup progress views agree (dashboard, reports list, report)", () => 
     const running = samples.filter((s) => s.phase === "running");
     assert.ok(running.filter((s) => s.view === "dashboard").length >= 3, "fewer than 3 dashboard readings while the backup ran");
     assert.ok(running.filter((s) => s.view === "detail" && s.live).length >= 2, "fewer than 2 live report readings while the backup ran");
+  });
+
+  // POLISH-1: the time-left line is hidden at the start of the run and never
+  // shows NaN, Infinity or a negative value.
+  it("time left: hidden at the start, never NaN, Infinity or negative", () => {
+    assert.ok(etaReadings.length > 0, "sampling did not run");
+    assert.ok(
+      etaReadings.some((r) => r.elapsedMs < 20000),
+      "no reading in the first 20 s, so 'hidden at the start' was not checked",
+    );
+    assert.deepEqual(etaProblems(etaReadings), []);
   });
 
   // One test per invariant, so each reports on its own (see helpers/progress-views.ts).

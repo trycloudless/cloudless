@@ -62,8 +62,13 @@ pub fn run() {
     builder
         .plugin(
             // Explicit size and rotation: the plugin defaults (40 KB, KeepOne)
-            // delete the whole log on rotation. See `logging`.
+            // delete the whole log on rotation. With CLOUDLESS_DATA_DIR set
+            // (e2e/dev) the log goes under that directory, never into the
+            // installed app's platform log folder. See `logging`.
             tauri_plugin_log::Builder::new()
+                .targets(logging::log_targets(&logging::log_destination_for(
+                    account_state::data_dir_env_value().as_deref(),
+                )))
                 .max_file_size(logging::LOG_MAX_FILE_SIZE_BYTES)
                 .rotation_strategy(logging::log_rotation_strategy())
                 .level(log::LevelFilter::Debug)
@@ -137,6 +142,7 @@ pub fn run() {
             move_all_versions_to_bin,
             restore_version_from_bin,
             list_bin_versions,
+            count_protected_files,
             list_backup_jobs,
             get_backup_job_detail,
             get_latest_backup_job,

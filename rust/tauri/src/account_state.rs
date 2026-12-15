@@ -229,7 +229,7 @@ impl<R: tauri::Runtime> KeyValueStore for PluginKeyValueStore<R> {
 /// (e2e tests and the sanity runner use it to stay away from real data),
 /// otherwise `default`.
 pub fn data_dir_from_env(default: impl FnOnce() -> std::path::PathBuf) -> std::path::PathBuf {
-    resolve_data_dir(std::env::var_os("CLOUDLESS_DATA_DIR").as_deref(), default)
+    resolve_data_dir(data_dir_env_value().as_deref(), default)
 }
 
 /// [`data_dir_from_env`] with the variable passed in, for tests.
@@ -237,10 +237,25 @@ fn resolve_data_dir(
     override_dir: Option<&std::ffi::OsStr>,
     default: impl FnOnce() -> std::path::PathBuf,
 ) -> std::path::PathBuf {
-    match override_dir {
-        Some(dir) if !dir.is_empty() => Path::new(dir).to_path_buf(),
-        _ => default(),
+    data_dir_override(override_dir).unwrap_or_else(default)
+}
+
+/// The data directory override from the raw `CLOUDLESS_DATA_DIR` value: the
+/// path when it is set and non-empty, otherwise `None`.
+///
+/// The one place that decides whether the override applies, shared by the data
+/// directory ([`resolve_data_dir`]) and the log destination
+/// ([`crate::logging::log_destination_for`]) so they can never disagree.
+pub fn data_dir_override(raw: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    match raw {
+        Some(dir) if !dir.is_empty() => Some(Path::new(dir).to_path_buf()),
+        _ => None,
     }
+}
+
+/// The raw `CLOUDLESS_DATA_DIR` value from the process environment.
+pub fn data_dir_env_value() -> Option<std::ffi::OsString> {
+    std::env::var_os("CLOUDLESS_DATA_DIR")
 }
 
 #[cfg(test)]
@@ -402,7 +417,7 @@ mod tests {
     /// CLOUDLESS_DATA_DIR overrides the base directory; empty or unset uses the
     /// default.
     #[test]
-    fn data_dir_override() {
+    fn data_dir_override_sets_base_dir() {
         let default = || PathBuf::from("/default/cloudless");
         assert_eq!(
             resolve_data_dir(Some(std::ffi::OsStr::new("/tmp/e2e")), default),
@@ -415,6 +430,23 @@ mod tests {
         assert_eq!(
             resolve_data_dir(None, default),
             PathBuf::from("/default/cloudless")
+        );
+    }
+
+    /// The override helper itself: only a non-empty value counts, and the path is
+    /// kept exactly as given (relative paths and spaces included).
+    #[test]
+    fn data_dir_override_only_for_non_empty_values() {
+        use std::ffi::OsStr;
+        assert_eq!(data_dir_override(None), None);
+        assert_eq!(data_dir_override(Some(OsStr::new(""))), None);
+        assert_eq!(
+            data_dir_override(Some(OsStr::new("rel/dir"))),
+            Some(PathBuf::from("rel/dir"))
+        );
+        assert_eq!(
+            data_dir_override(Some(OsStr::new("/tmp/with space"))),
+            Some(PathBuf::from("/tmp/with space"))
         );
     }
 }

@@ -71,14 +71,16 @@ module.exports = {
           "0%": { opacity: "0", transform: "translateY(20px)" },
           "100%": { opacity: "1", transform: "translateY(0)" },
         },
+        // No opacity here on purpose: WebKit pauses CSS animations while the
+        // window is hidden or covered, and a row that starts at opacity 0
+        // then stays invisible (the Files spec caught version rows stuck at
+        // opacity 0). Only the scale moves, so the content is always visible.
         expandIn: {
           "0%": {
-            opacity: "0",
             transform: "scaleY(0.95)",
             transformOrigin: "top",
           },
           "100%": {
-            opacity: "1",
             transform: "scaleY(1)",
             transformOrigin: "top",
           },

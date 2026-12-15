@@ -2,6 +2,7 @@
 //! Backup > Backups tab so both show the same numbers with the same words
 //! (PROG-1). When no backup runs, the shared result panel shows instead.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 
 use api_types::backup_config::DecryptedBackupConfigWithRemoteStorage;
@@ -12,7 +13,8 @@ use wasm_bindgen_futures::spawn_local;
 use super::backup_outcome_panel::{
     BackupOutcomePanel, CancelBackupButton, PanelState, panel_state,
 };
-use crate::components::common::{file_basename, tauri_invoke_no_args};
+use crate::backup_eta::{EtaDisplay, EtaEstimator, EtaSample};
+use crate::components::common::{file_basename, tauri_invoke_no_args, use_ticking_now};
 use crate::state::{
     BackupProgress, BackupProgressSignal, STORED_EXPLANATION, running_backup_label,
 };
@@ -34,6 +36,38 @@ fn running_backup_identity(
             Some(c.source_directory.clone()),
         ),
         None => (running_backup_label(None, None), None),
+    }
+}
+
+thread_local! {
+    /// Time-left estimator of the running backup. Kept outside the card so
+    /// switching between the dashboard and the Backups tab (which remounts the
+    /// card) does not restart the estimate. Reset whenever no backup runs.
+    static ETA: RefCell<EtaEstimator> = RefCell::new(EtaEstimator::new());
+}
+
+/// The estimator's sample for `bp` at `now_ms`.
+fn eta_sample(bp: &BackupProgress, now_ms: f64) -> EtaSample {
+    EtaSample {
+        now_ms,
+        processed_bytes: bp.processed_bytes,
+        total_bytes: bp.total_bytes,
+        files_done: bp.completed_files + bp.failed_files,
+        total_files: bp.total_files,
+    }
+}
+
+/// "about 3 min left · 12.4 MB/s", the line under the stored figures.
+fn eta_line(d: &EtaDisplay) -> String {
+    format!("{} \u{b7} {}", capitalize_first(&d.time_left), d.rate)
+}
+
+/// First letter upper-case ("about" -> "About").
+fn capitalize_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => String::new(),
     }
 }
 
@@ -90,8 +124,34 @@ pub(crate) fn LiveBackupProgressCard(
         });
     });
 
+    // Time left and rate (POLISH-1): fed on every progress event and every
+    // second (so a stall is noticed), shown text throttled by the estimator.
+    let eta: RwSignal<Option<EtaDisplay>> = RwSignal::new(None);
+    let tick = use_ticking_now(std::time::Duration::from_secs(1));
+    Effect::new(move || {
+        // Subscribe to the clock; read the real time (an event may arrive
+        // between two ticks).
+        tick.track();
+        let now_ms = chrono::Utc::now().timestamp_millis() as f64;
+        let shown = backup_progress.with(|bp| {
+            ETA.with(|cell| {
+                let mut est = cell.borrow_mut();
+                if bp.is_running {
+                    est.observe(eta_sample(bp, now_ms))
+                } else {
+                    *est = EtaEstimator::new();
+                    None
+                }
+            })
+        });
+        if eta.get_untracked() != shown {
+            eta.set(shown);
+        }
+    });
+
     (move || {
         let bp = backup_progress.get();
+        let eta_text = eta.get().as_ref().map(eta_line);
         // Finished (or idle): the shared result panel decides what to show.
         if panel_state(&bp) != PanelState::Running {
             return view! { <BackupOutcomePanel /> }.into_any();
@@ -147,6 +207,9 @@ pub(crate) fn LiveBackupProgressCard(
                     <span data-testid="backup-progress-stored">{bp.stored_text()}</span>
                 </div>
                 <div class="text-xs text-text-muted mt-1">{STORED_EXPLANATION}</div>
+                {eta_text.map(|text| view! {
+                    <div class="text-xs text-text-secondary mt-2" data-testid="backup-progress-eta">{text}</div>
+                })}
             </div>
         }
         .into_any()
@@ -245,5 +308,35 @@ mod tests {
         let (line, title) = running_backup_identity(&bp, &[]);
         assert_eq!(line, "Backup in progress");
         assert!(title.is_none());
+    }
+
+    /// The sample counts failed files as finished and passes the byte totals.
+    #[test]
+    fn eta_sample_counts_failed_files_as_done() {
+        let bp = BackupProgress {
+            completed_files: 7,
+            failed_files: 2,
+            total_files: 20,
+            processed_bytes: 300,
+            total_bytes: 900,
+            ..BackupProgress::default()
+        };
+        let s = eta_sample(&bp, 1234.0);
+        assert_eq!(s.files_done, 9);
+        assert_eq!(s.total_files, 20);
+        assert_eq!(s.processed_bytes, 300);
+        assert_eq!(s.total_bytes, 900);
+        assert_eq!(s.now_ms, 1234.0);
+    }
+
+    /// The line starts with a capital and joins time left and rate.
+    #[test]
+    fn eta_line_reads_as_a_sentence() {
+        let d = EtaDisplay {
+            time_left: "about 3 min left".into(),
+            rate: "1.2 MB/s".into(),
+        };
+        assert_eq!(eta_line(&d), "About 3 min left \u{b7} 1.2 MB/s");
+        assert_eq!(capitalize_first(""), "");
     }
 }
