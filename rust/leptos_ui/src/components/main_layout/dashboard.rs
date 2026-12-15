@@ -14,12 +14,11 @@ use shared_ui::display::{ErrorAlert, LoadError};
 use uuid::Uuid;
 use wasm_bindgen_futures::spawn_local;
 
-use super::backup_outcome_panel::{
-    BackupOutcomePanel, CancelBackupButton, PanelState, panel_state, start_backup,
-};
+use super::backup_outcome_panel::start_backup;
+use super::backup_progress_card::LiveBackupProgressCard;
 use super::interrupted_restore_banner::InterruptedRestoreBanner;
 use crate::components::common::{
-    abbrev_home_path, file_basename, format_local_datetime, format_relative_time, tauri_invoke,
+    abbrev_home_path, format_local_datetime, format_relative_time, tauri_invoke,
     tauri_invoke_no_args,
 };
 use crate::components::main_layout::security_summary::SecurityStatusSummary;
@@ -592,73 +591,17 @@ fn StatCard(
 
 // ── Backup Progress Widget ─────────────────────────────────────────
 
+/// Dashboard placement of the shared live backup card. It has its own config
+/// list, filled by the card when a backup starts, to name the running backup.
 #[component]
 fn BackupProgressWidget() -> impl IntoView {
-    let Some((backup_progress, _)) = use_context::<BackupProgressSignal>() else {
-        leptos::logging::error!("BackupProgressWidget rendered without BackupProgressSignal");
-        return ().into_any();
-    };
-
-    (move || {
-        let bp = backup_progress.get();
-        // Finished (or idle): the shared result panel decides what to show.
-        if panel_state(&bp) != PanelState::Running {
-            return view! { <BackupOutcomePanel /> }.into_any();
-        }
-
-        let card_class = "glass bg-elevation-1 border border-elevation-1-border shadow-elevation-1 rounded-2xl p-4 md:p-6 mb-6";
-
-        let overall_pct = if bp.total_files > 0 {
-            (bp.completed_files as f64 / bp.total_files as f64 * 100.0).min(100.0)
-        } else {
-            0.0
-        };
-
-        let file_pct = if bp.current_file_size > 0 {
-            (bp.current_file_uploaded as f64 / bp.current_file_size as f64 * 100.0).min(100.0)
-        } else {
-            0.0
-        };
-
-        let current_file_basename = file_basename(&bp.current_file);
-        let current_file_full = bp.current_file.clone();
-
-        view! {
-            <div class=card_class>
-                <div class="flex items-center justify-between gap-3 mb-3">
-                    <span role="status" class="font-semibold">{bp.phase.clone()}</span>
-                    <CancelBackupButton />
-                </div>
-
-                <div class="mb-4">
-                    <div class="text-xs text-text-secondary mb-1">
-                        {format!("Encrypting and uploading {} of {} files", bp.completed_files, bp.total_files)}
-                    </div>
-                    <shared_ui::display::ProgressBar value=overall_pct label="Backup progress" />
-                </div>
-
-                {if bp.is_running && !bp.current_file.is_empty() {
-                    view! {
-                        <div>
-                            <div class="text-xs text-text-secondary mb-1 truncate"
-                                title={current_file_full}>
-                                {current_file_basename}
-                            </div>
-                            <shared_ui::display::ProgressBar value=file_pct label="Current file progress" height_class="h-2" fill_class="bg-primary-light transition-all duration-300" />
-                        </div>
-                    }.into_any()
-                } else {
-                    ().into_any()
-                }}
-
-                <div class="flex flex-wrap gap-4 md:gap-6 mt-4 text-xs md:text-sm text-text-secondary">
-                    <span>{format!("Uploaded so far: {}", format_bytes(bp.uploaded_bytes))}</span>
-                    <span>{format!("Total size: {}", format_bytes(bp.total_bytes))}</span>
-                </div>
-            </div>
-        }.into_any()
-    })
-    .into_any()
+    let configs: RwSignal<Vec<DecryptedBackupConfigWithRemoteStorage>> = RwSignal::new(Vec::new());
+    view! {
+        <LiveBackupProgressCard
+            configs=configs
+            card_class="glass bg-elevation-1 border border-elevation-1-border shadow-elevation-1 rounded-2xl p-4 md:p-6 mb-6"
+        />
+    }
 }
 
 // ── Restore Progress Widget ────────────────────────────────────────

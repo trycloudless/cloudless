@@ -146,6 +146,9 @@ const DEFAULT_SPECS: (string | string[])[] = [
   "./specs/local-storage-wizard.e2e.ts",
   // Two accounts taking turns on one computer: its own fresh app
   "./specs/account-switch.e2e.ts",
+  // Live backup progress on the dashboard, Backups card and Reports: its own
+  // fresh app, account, folder and External Folder storage (about a minute)
+  "./specs/backup-progress-views.e2e.ts",
   // Replacing a computer: two apps with their own data dirs and machine ids,
   // in this order (A hands its account to B through a file)
   "./specs/replace-computer-a.e2e.ts",
@@ -154,11 +157,10 @@ const DEFAULT_SPECS: (string | string[])[] = [
 
 /**
  * Specs that run only when asked for with E2E_SPEC (each in its own app
- * session). backup-progress-views records a known UI inconsistency (see its
- * header and docs/engineering/functional-tests-list.md), so it stays out of
- * the default run until that is fixed.
+ * session). Empty for now; kept so a slow or exploratory spec can be added
+ * without touching `selectSpecs`.
  */
-const OPT_IN_SPECS: string[] = ["./specs/backup-progress-views.e2e.ts"];
+const OPT_IN_SPECS: string[] = [];
 
 /** The recorder of the test that is running (E2E_RECORD=1 only). */
 let recorder: FrameRecorder | undefined;

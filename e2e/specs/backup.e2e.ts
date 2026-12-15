@@ -197,11 +197,11 @@ describe("Backup", () => {
       // This test only verifies the label format is present — if no backup is running,
       // the progress panel is hidden and the test passes trivially.
       const bodyText = await $("body").getText();
-      // When backup is running, the "of N files" caption pattern must be present.
-      if (bodyText.includes("Uploaded so far:")) {
-        expect(bodyText).toContain("of");
-        expect(bodyText).toContain("files");
-        expect(bodyText).toContain("Total selected size:");
+      // When backup is running, the live card shows "X of N files done",
+      // "A of B processed" and "C stored" (backup_progress_card.rs).
+      if (/\d+ of \d+ files? done/.test(bodyText)) {
+        expect(bodyText).toMatch(/ of .+ processed/);
+        expect(bodyText).toMatch(/ stored/);
       }
     });
   });

@@ -14,6 +14,8 @@ import {
   ViewLoad,
   ViewSample,
   MIN_FILE_MS,
+  checkBarNeverDecreases,
+  checkCardNamesBackup,
   checkCompletedNeverDecreases,
   checkCompletedRateBounded,
   checkCompletedWithinTotal,
@@ -29,6 +31,8 @@ import {
   parseCount,
   parseDashboardCount,
   parseDashboardOutcomeTotal,
+  parseDashboardStats,
+  parseListFiles,
   renderMarkdown,
   runAllChecks,
   slowestLoads,
@@ -66,12 +70,78 @@ test("parseBytes reads UI sizes back and rejects placeholders", () => {
 });
 
 test("dashboard texts parse to counts", () => {
-  assert.deepEqual(parseDashboardCount("x\nEncrypting and uploading 12 of 40 files\ny"), { completed: 12, total: 40 });
+  // The live card's files line, with and without failures, and the singular.
+  assert.deepEqual(parseDashboardCount("x\n12 of 40 files done\ny"), { completed: 12, total: 40, failed: 0 });
+  assert.deepEqual(parseDashboardCount("12 of 40 files done, 2 failed"), { completed: 12, total: 40, failed: 2 });
+  assert.deepEqual(parseDashboardCount("0 of 1 file done"), { completed: 0, total: 1, failed: 0 });
+  // Before the folder is counted, and the old wording, are not counts.
+  assert.equal(parseDashboardCount("Counting files..."), null);
+  assert.equal(parseDashboardCount("Encrypting and uploading 12 of 40 files"), null);
   assert.equal(parseDashboardCount("Completed"), null);
   assert.equal(parseDashboardOutcomeTotal("Completed\nAll 244 files were backed up."), 244);
-  assert.equal(parseDashboardOutcomeTotal("Encrypting and uploading 1 of 2 files"), null);
+  assert.equal(parseDashboardOutcomeTotal("12 of 40 files done"), null);
   assert.equal(parseCount(" 40 "), 40);
   assert.equal(parseCount("See report"), null);
+});
+
+test("dashboard stats parse processed, total size and stored", () => {
+  // The line the card prints, as one string or split over lines.
+  assert.deepEqual(parseDashboardStats("49.2 MB of 69.1 MB processed | 40.8 MB stored"), {
+    processed: "49.2 MB", totalSize: "69.1 MB", stored: "40.8 MB",
+  });
+  assert.deepEqual(parseDashboardStats("0 B of 1.0 KB processed\n0 B stored\nStored is the space used"), {
+    processed: "0 B", totalSize: "1.0 KB", stored: "0 B",
+  });
+  // The explanation sentence ("Stored is ...") must not be read as a value.
+  assert.deepEqual(parseDashboardStats("Stored is the space used in your storage so far"), {
+    processed: null, totalSize: null, stored: null,
+  });
+});
+
+test("list Files cell parses running and finished forms", () => {
+  assert.deepEqual(parseListFiles("254 / 326"), { completed: 254, total: 326 });
+  assert.deepEqual(parseListFiles("0 / ..."), { completed: 0, total: null });
+  assert.deepEqual(parseListFiles(" 326 "), { completed: null, total: 326 });
+  assert.deepEqual(parseListFiles("No source data"), { completed: null, total: null });
+  assert.deepEqual(parseListFiles(null), { completed: null, total: null });
+});
+
+test("bar-never-decreases checks only the dashboard bar, in time order", () => {
+  const ok = [
+    sample({ seq: 0, at: 0, barPct: 10 }),
+    sample({ seq: 1, at: 5, view: "list", barPct: 1 }), // not a dashboard: ignored
+    sample({ seq: 2, at: 10, barPct: 10 }),
+    sample({ seq: 3, at: 20 }), // no bar (result panel): ignored
+    sample({ seq: 4, at: 30, barPct: 55 }),
+  ];
+  assert.deepEqual(checkBarNeverDecreases(ok), []);
+  const bad = [sample({ seq: 0, at: 0, barPct: 40 }), sample({ seq: 1, at: 10, barPct: 39 })];
+  const v = checkBarNeverDecreases(bad);
+  assert.equal(v.length, 1);
+  assert.deepEqual(v[0].seqs, [0, 1]);
+});
+
+test("card-names-backup needs the name on every live card reading", () => {
+  const name = 'Backing up "Default Backup" from the src folder';
+  const ok = [
+    sample({ seq: 0, backupName: name }),
+    sample({ seq: 1, phase: "final", live: false }), // result panel: no name needed
+    sample({ seq: 2, view: "list", backupName: name }),
+    sample({ seq: 3, view: "list", phase: "final", live: false }), // card gone: ignored
+  ];
+  assert.deepEqual(checkCardNamesBackup(ok, name), []);
+  // The unnamed fallback on the dashboard, and a wrong name on Backups.
+  const bad = [
+    sample({ seq: 0, backupName: "Backup in progress" }),
+    sample({ seq: 1, view: "list", backupName: "Backing up \"Other\"" }),
+  ];
+  const v = checkCardNamesBackup(bad, name);
+  assert.equal(v.length, 1);
+  assert.deepEqual(v[0].seqs, [0, 1]);
+  // Never reading the Backups card is a failure, not a pass on nothing.
+  const none = checkCardNamesBackup([sample({ seq: 0, backupName: name })], name);
+  assert.equal(none.length, 1);
+  assert.match(none[0].message, /never read/);
 });
 
 test("totals-agree passes when every view shows the folder's file count", () => {
@@ -106,8 +176,9 @@ test("completed-never-decreases follows time order across views", () => {
 });
 
 test("stored-never-decreases catches a drop between any two views", () => {
-  // The shape the spec looks for: the dashboard counts a big file's plain
-  // bytes while it uploads, then the report shows less once it is compressed.
+  // The shape the spec guards against (the bug before the fix): the
+  // dashboard counted a big file's plain bytes while it uploaded, then the
+  // report showed less once it was compressed.
   const s = [
     sample({ seq: 0, at: 0, stored: "40.0 MB", storedBytes: parseBytes("40.0 MB") }),
     sample({ seq: 1, at: 10, view: "detail", stored: "12.0 MB", storedBytes: parseBytes("12.0 MB") }),

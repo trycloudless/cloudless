@@ -3,9 +3,11 @@
  *
  * The desktop app shows backup progress in three places, all reading the same
  * live `BackupProgress` (rust/leptos_ui/src/state.rs) while a backup runs:
- * - Dashboard card (dashboard.rs, BackupProgressWidget): "Encrypting and
- *   uploading X of N files", "Uploaded so far", "Total size";
- * - Backup > Reports list (backup_view.rs, BackupJobsList): Files, Stored, Saved;
+ * - the live card (backup_progress_card.rs, on the Dashboard and on Backup >
+ *   Backups): the running backup's name, "X of N files done", the overall bar
+ *   (source bytes processed), "A of B processed", "C stored";
+ * - Backup > Reports list (backup_view.rs, BackupJobsList): Files ("done /
+ *   total" while running), Stored, Saved;
  * - the running report (backup_view.rs, BackupJobDetailView): Total files,
  *   Files completed, Files failed, Stored, Original size, Storage saved.
  *
@@ -13,9 +15,10 @@
  * large and compressible, some random) and cycles Dashboard -> Reports list ->
  * report detail while it runs, reading every number each view shows. It then
  * checks only invariants a correct UI must keep (helpers/progress-views.ts):
- * totals agree, completed <= total, completed and stored never go down, the
- * completed count moves no faster than files can finish, the total size is the
- * folder's size, after the backup the three views agree, and every view
+ * totals agree, completed <= total, completed, stored and the bar never go
+ * down, the live card names the running backup, the completed count moves no
+ * faster than files can finish, the total size is the folder's size, after
+ * the backup the three views agree, and every view
  * shows its numbers within 20 s of being opened (a view that does not is
  * recorded and sampling goes on, so one stuck view does not hide the rest).
  *
@@ -24,8 +27,8 @@
  * test is also recorded to an MP4 (helpers/recorder.ts).
  *
  * Runs in its own app session with its own account, folder and External
- * Folder storage, so it does not depend on or disturb other specs. Not in the
- * default suite list: run it with
+ * Folder storage, so it does not depend on or disturb other specs. Part of
+ * the default suite; to run it alone:
  *   E2E_SPEC=backup-progress-views ./run-functional-test.sh functional
  */
 
@@ -48,6 +51,8 @@ import {
   parseCount,
   parseDashboardCount,
   parseDashboardOutcomeTotal,
+  parseDashboardStats,
+  parseListFiles,
 } from "../helpers/progress-views";
 
 // ── The folder to back up ─────────────────────────────────────────────────
@@ -98,9 +103,47 @@ const VIEW_TIMEOUT = 20000;
 /** Longest the backup may run before the spec gives up. */
 const BACKUP_TIMEOUT = 10 * 60 * 1000;
 
-/** Text of the page, read in one call (one consistent snapshot of the DOM). */
-async function pageText(): Promise<string> {
-  return browser.execute(() => document.body.innerText);
+/**
+ * How long a freshly opened live card may show its generic "Backup in
+ * progress" line while it loads the backup's name (one config list call).
+ */
+const NAME_SETTLE_MS = 3000;
+
+/** The card's line before it knows the backup's name. */
+const UNNAMED_CARD = "Backup in progress";
+
+/**
+ * `pageSnapshot`, but when the live card is still unnamed it re-reads for up
+ * to `NAME_SETTLE_MS`, so a name that loads a moment after the page opens is
+ * not reported as missing. A card that stays unnamed is still returned (and
+ * fails card-names-backup).
+ */
+async function snapshotWithName(): Promise<{ text: string; barPct: number | null; name: string | null }> {
+  const start = Date.now();
+  for (;;) {
+    const snap = await pageSnapshot();
+    if (snap.name !== UNNAMED_CARD || Date.now() - start >= NAME_SETTLE_MS) return snap;
+    await browser.pause(100);
+  }
+}
+
+/**
+ * The page text plus the live card's bar value and backup name, read in one
+ * call so they belong to the same moment. Bar and name are null when no live
+ * card shows.
+ */
+async function pageSnapshot(): Promise<{ text: string; barPct: number | null; name: string | null }> {
+  return browser.execute(() => {
+    const card = document.querySelector('[data-testid="backup-progress-card"]');
+    const bar = card?.querySelector('[role="progressbar"][aria-label="Backup progress"]');
+    const now = bar?.getAttribute("aria-valuenow");
+    const name = card?.querySelector('[data-testid="backup-progress-name"]') as HTMLElement | null | undefined;
+    return {
+      text: document.body.innerText,
+      barPct: now == null ? null : Number(now),
+      name: name ? name.innerText.trim() : null,
+    };
+  });
 }
 
 /** What a view showed, and how long it took to show it. `value` is null when it timed out. */
@@ -131,23 +174,32 @@ interface DashboardReading {
   finished: boolean;
   completed: number | null;
   total: number | null;
+  failed: number | null;
+  processed: string | null;
   stored: string | null;
   totalSize: string | null;
+  barPct: number | null;
+  name: string | null;
   text: string;
 }
 
-/** Parses the dashboard's text into a `DashboardReading`. */
-function readDashboardText(text: string): DashboardReading {
+/** Parses a dashboard snapshot into a `DashboardReading`. */
+function readDashboardText(snap: { text: string; barPct: number | null; name: string | null }): DashboardReading {
+  const { text } = snap;
   const count = parseDashboardCount(text);
   const outcomeTotal = parseDashboardOutcomeTotal(text);
-  const size = String.raw`(\d+(?:\.\d+)? (?:B|KB|MB|GB))`;
+  const stats = parseDashboardStats(text);
   return {
     running: count != null,
     finished: count == null && outcomeTotal != null,
     completed: count ? count.completed : outcomeTotal,
     total: count ? count.total : outcomeTotal,
-    stored: text.match(new RegExp(`Uploaded so far: ${size}`))?.[1] ?? null,
-    totalSize: text.match(new RegExp(`Total size: ${size}`))?.[1] ?? null,
+    failed: count ? count.failed : null,
+    processed: stats.processed,
+    stored: stats.stored,
+    totalSize: stats.totalSize,
+    barPct: snap.barPct,
+    name: snap.name,
     text,
   };
 }
@@ -159,7 +211,7 @@ function readDashboardText(text: string): DashboardReading {
 async function readDashboard(): Promise<Polled<DashboardReading>> {
   await navigateTo("Dashboard");
   return pollView(async () => {
-    const reading = readDashboardText(await pageText());
+    const reading = readDashboardText(await snapshotWithName());
     return reading.running || reading.finished ? reading : null;
   });
 }
@@ -174,19 +226,28 @@ async function readListRow(): Promise<string[] | null> {
   });
 }
 
+/** What the Reports list read: the newest row, and the Backups tab card's name. */
+interface ListReading {
+  cells: string[];
+  /** Backup name on the Backup > Backups live card, null when it did not show. */
+  backupsCardName: string | null;
+}
+
 /**
- * Opens Backup > Reports (the list, not a report) and reads the newest row.
- * `value` is null if no row showed within `VIEW_TIMEOUT`.
+ * Opens Backup (the Backups tab shows first: its live card's backup name is
+ * read if the card is there), then Reports (the list, not a report) and reads
+ * the newest row. `value` is null if no row showed within `VIEW_TIMEOUT`.
  */
-async function readList(): Promise<Polled<string[]>> {
+async function readList(): Promise<Polled<ListReading>> {
   await navigateTo("Backup");
+  const backupsCardName = (await snapshotWithName()).name;
   await clickButton("Reports");
   // If the Reports tab kept an open report, go back to the list.
   const back = await $("button*=Back to reports");
   if (await back.isExisting()) await back.click();
   return pollView(async () => {
     const cells = await readListRow();
-    return cells != null && cells.length >= 6 ? cells : null;
+    return cells != null && cells.length >= 6 ? { cells, backupsCardName } : null;
   });
 }
 
@@ -226,6 +287,9 @@ async function readDetail(): Promise<Polled<Record<string, string | null>>> {
 describe("Backup progress views agree (dashboard, reports list, report)", () => {
   const runId = process.env.E2E_RUN_ID || String(Date.now());
   const sourceDir = makeTempDir("cloudless-e2e-progress-src-");
+  // The setup wizard names the first backup "Default Backup"; the live card
+  // names it with its folder's own name (never the full path).
+  const expectedName = `Backing up "Default Backup" from the ${path.basename(sourceDir)} folder`;
   const storageDir = makeTempDir("cloudless-e2e-progress-store-");
   const samples: ViewSample[] = [];
   const loads: ViewLoad[] = [];
@@ -261,22 +325,27 @@ describe("Backup progress views agree (dashboard, reports list, report)", () => 
     const noteLoad = (round: number, view: ViewLoad["view"], phase: ViewLoad["phase"], p: Polled<unknown>): void => {
       loads.push({ round, view, phase, elapsedMs: Date.now() - p.loadMs - t0, loadMs: p.loadMs, loaded: p.value != null });
     };
-    /** Records a dashboard reading: completed of total, Uploaded so far, Total size. */
+    /** Records a dashboard reading: files done of total, processed, stored, bar, name. */
     const addDashboard = (round: number, phase: ViewSample["phase"], d: DashboardReading): void =>
       add({
         round, view: "dashboard", phase, live: d.running, status: null,
-        completed: d.completed, total: d.total, failed: null,
+        completed: d.completed, total: d.total, failed: d.failed,
         stored: d.stored, storedBytes: parseBytes(d.stored),
         totalSize: d.totalSize, totalSizeBytes: parseBytes(d.totalSize), saved: null,
+        processed: d.processed, barPct: d.barPct, backupName: d.name,
       });
-    /** Records a Reports row: status, Files (the total), Stored, Saved. */
-    const addList = (round: number, phase: ViewSample["phase"], row: string[]): void =>
+    /** Records a Reports row (status, Files, Stored, Saved) and the Backups card's name. */
+    const addList = (round: number, phase: ViewSample["phase"], l: ListReading): void => {
+      const row = l.cells;
+      const files = parseListFiles(row[3]);
       add({
         round, view: "list", phase, live: row[0] === "Running", status: row[0],
-        completed: null, total: parseCount(row[3]), failed: null,
+        completed: files.completed, total: files.total, failed: null,
         stored: row[4], storedBytes: parseBytes(row[4]),
         totalSize: null, totalSizeBytes: null, saved: row[5],
+        backupName: l.backupsCardName,
       });
+    };
     /** Records the report's KPIs. */
     const addDetail = (round: number, phase: ViewSample["phase"], k: Record<string, string | null>): void =>
       add({
@@ -296,7 +365,7 @@ describe("Backup progress views agree (dashboard, reports list, report)", () => 
       // before that every view shows 0 files, which says nothing.
       await browser.waitUntil(
         async () => {
-          const d = readDashboardText(await pageText());
+          const d = readDashboardText(await pageSnapshot());
           return (d.running && (d.total ?? 0) > 0) || d.finished;
         },
         { timeout: 120000, interval: 100, timeoutMsg: "Backup did not count its files within 120 s" },
@@ -339,17 +408,17 @@ describe("Backup progress views agree (dashboard, reports list, report)", () => 
       // The list reloads from the server each time it opens; reopen it until
       // it shows the job's final status (at most 60 s), then read the report.
       const listDeadline = Date.now() + 60000;
-      let row: string[] | null = null;
+      let row: ListReading | null = null;
       for (;;) {
         const list = await readList();
         noteLoad(round, "list", "final", list);
         row = list.value;
-        if ((row && row[0] !== "Running") || Date.now() > listDeadline) break;
+        if ((row && row.cells[0] !== "Running") || Date.now() > listDeadline) break;
         await browser.pause(1000);
       }
       if (row) {
         addList(round, "final", row);
-        if (row[0] !== "Running") {
+        if (row.cells[0] !== "Running") {
           const detail = await readDetail();
           noteLoad(round, "detail", "final", detail);
           if (detail.value) addDetail(round, "final", detail.value);
@@ -366,7 +435,7 @@ describe("Backup progress views agree (dashboard, reports list, report)", () => 
           ? `Backup duration is measured from the Backup click to the first dashboard reading that showed the result, so it is up to one round long.`
           : `Sampling stopped before the dashboard showed the result; the duration is only how long sampling ran.`,
       );
-      const input: CheckInput = { samples, expectedFiles, expectedBytes, backupDurationMs, loads, viewTimeoutMs: VIEW_TIMEOUT };
+      const input: CheckInput = { samples, expectedFiles, expectedBytes, backupDurationMs, loads, viewTimeoutMs: VIEW_TIMEOUT, expectedName };
       results = runAllChecks(input);
       mkdirSync(RESULTS_DIR, { recursive: true });
       const base = path.join(RESULTS_DIR, `backup-progress-views-${runId}`);
@@ -388,6 +457,8 @@ describe("Backup progress views agree (dashboard, reports list, report)", () => 
     "completed-within-total",
     "completed-never-decreases",
     "stored-never-decreases",
+    "bar-never-decreases",
+    "card-names-backup",
     "completed-rate-bounded",
     "total-size-constant",
     "final-views-agree",

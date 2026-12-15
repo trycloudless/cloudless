@@ -51,16 +51,39 @@ pub struct BackupProgress {
     pub total_files: usize,
     pub completed_files: usize,
     pub failed_files: usize,
+    /// Source (original) size of every file this run backs up, from `CandidatesFound`.
     pub total_bytes: u64,
+    /// Live "Stored" figure: bytes written to storage so far by this run, after
+    /// compression and deduplication. Never goes down during a run (see
+    /// [`apply_backup_event`]).
     pub uploaded_bytes: u64,
     pub deduplicated_bytes: u64,
+    /// Stored bytes of the files that have completed (the sum of their final
+    /// `FileCompleted::uploaded_bytes`).
     pub completed_bytes: u64,
     /// Sum of original file sizes for files that have fully completed (not in-progress).
     /// Used to compute accurate storage savings mid-backup without conflating
     /// "not yet uploaded" files with actual dedup/compression savings.
     pub completed_original_bytes: u64,
+    /// Source size of the files that failed in this run. They count as processed
+    /// (the run is done with them) but not as completed.
+    pub failed_original_bytes: u64,
+    /// Stored bytes the failed files wrote before failing. They are in storage
+    /// and in the server's job total (which sums every job file), so the live
+    /// "Stored" figure counts them too.
+    pub failed_stored_bytes: u64,
+    /// Source bytes this run has worked through: completed and failed files plus
+    /// the part of the current file read so far. The overall progress bar uses
+    /// it; it never goes down during a run.
+    pub processed_bytes: u64,
     pub current_file_size: u64,
+    /// Source bytes of the current file read so far (the per-file bar).
     pub current_file_uploaded: u64,
+    /// Stored bytes of the current file so far: the sum of `uploaded_size` of its
+    /// chunk events (about 0 for a deduplicated chunk).
+    pub current_file_stored: u64,
+    /// A `FileStarted` was seen and its file has not completed or failed yet.
+    pub current_file_open: bool,
     pub is_running: bool,
     /// Which backup config is currently running, so per-card UI can check
     /// `active_config_id == Some(config_id)` rather than the global `is_running`.
@@ -117,6 +140,13 @@ pub fn apply_backup_event(bp: &mut BackupProgress, event: BackupResult) {
             bp.deduplicated_bytes = 0;
             bp.completed_bytes = 0;
             bp.completed_original_bytes = 0;
+            bp.failed_original_bytes = 0;
+            bp.failed_stored_bytes = 0;
+            bp.processed_bytes = 0;
+            bp.current_file_size = 0;
+            bp.current_file_uploaded = 0;
+            bp.current_file_stored = 0;
+            bp.current_file_open = false;
         }
         BackupResult::IndexUpdated { files_updated, .. } => {
             bp.phase = format!("Synced {} files", files_updated);
@@ -138,15 +168,45 @@ pub fn apply_backup_event(bp: &mut BackupProgress, event: BackupResult) {
             bp.current_file = file_path;
             bp.current_file_size = file_size;
             bp.current_file_uploaded = 0;
+            bp.current_file_stored = 0;
+            bp.current_file_open = true;
         }
         BackupResult::ChunkUploaded {
             file_path,
+            chunk_index,
+            uploaded_size,
             bytes_uploaded,
             ..
         } => {
+            // The engine sends a file's chunks in order, so chunk 0 after other
+            // chunks means the file is being uploaded again into a new version
+            // (second `VersionCreated` in backup_job.rs). The engine's per-file
+            // counters start over there, so ours do too.
+            if chunk_index == 0 {
+                bp.current_file_stored = 0;
+            }
             bp.current_file = file_path;
+            // `bytes_uploaded` is the cumulative PLAINTEXT size of the file's
+            // chunks: source progress, for the per-file bar and the overall bar.
             bp.current_file_uploaded = bytes_uploaded;
-            bp.uploaded_bytes = bp.completed_bytes + bytes_uploaded;
+            // `uploaded_size` is what this chunk STORED (compressed; about 0
+            // when deduplicated): the live "Stored" figure sums these.
+            bp.current_file_stored += u64::from(uploaded_size);
+            if bp.current_file_open {
+                let settled = bp.completed_original_bytes + bp.failed_original_bytes;
+                // A file can grow after the scan: never count more than its size.
+                let in_flight = if bp.current_file_size > 0 {
+                    bytes_uploaded.min(bp.current_file_size)
+                } else {
+                    bytes_uploaded
+                };
+                bp.processed_bytes = bp.processed_bytes.max(settled + in_flight);
+            }
+            // High-water mark: after a restart into a new version the in-flight
+            // sum starts over, but what was already written stays shown.
+            bp.uploaded_bytes = bp
+                .uploaded_bytes
+                .max(bp.completed_bytes + bp.failed_stored_bytes + bp.current_file_stored);
         }
         BackupResult::FileCompleted {
             uploaded_bytes,
@@ -154,15 +214,40 @@ pub fn apply_backup_event(bp: &mut BackupProgress, event: BackupResult) {
             ..
         } => {
             bp.completed_files += 1;
-            bp.completed_bytes += uploaded_bytes;
-            bp.uploaded_bytes = bp.completed_bytes;
+            // The engine's final total is the sum of the same `uploaded_size`
+            // values since the last version restart, so it equals our in-flight
+            // sum. It could only be smaller if a chunk event went missing; take
+            // the larger so the file never counts for less than was shown.
+            bp.completed_bytes += uploaded_bytes.max(bp.current_file_stored);
+            bp.uploaded_bytes = bp
+                .uploaded_bytes
+                .max(bp.completed_bytes + bp.failed_stored_bytes);
             bp.deduplicated_bytes += deduplicated_bytes;
-            bp.completed_original_bytes += bp.current_file_size;
+            if bp.current_file_open {
+                bp.completed_original_bytes += bp.current_file_size;
+            }
             bp.current_file_uploaded = bp.current_file_size;
+            bp.current_file_stored = 0;
+            bp.current_file_open = false;
+            bp.processed_bytes = bp
+                .processed_bytes
+                .max(bp.completed_original_bytes + bp.failed_original_bytes);
         }
         BackupResult::FileFailed { .. } => {
             bp.phase = "Uploading".to_string();
             bp.failed_files += 1;
+            // The run is done with this file: its size counts as processed, so
+            // the bar does not jump back when the next file starts. What it
+            // already stored stays in `uploaded_bytes` (it was written).
+            if bp.current_file_open {
+                bp.failed_original_bytes += bp.current_file_size;
+                bp.failed_stored_bytes += bp.current_file_stored;
+            }
+            bp.current_file_stored = 0;
+            bp.current_file_open = false;
+            bp.processed_bytes = bp
+                .processed_bytes
+                .max(bp.completed_original_bytes + bp.failed_original_bytes);
         }
         BackupResult::Completed { .. } => {
             bp.phase = "Completed".to_string();
@@ -208,13 +293,152 @@ impl Default for BackupProgress {
             deduplicated_bytes: 0,
             completed_bytes: 0,
             completed_original_bytes: 0,
+            failed_original_bytes: 0,
+            failed_stored_bytes: 0,
+            processed_bytes: 0,
             current_file_size: 0,
             current_file_uploaded: 0,
+            current_file_stored: 0,
+            current_file_open: false,
             is_running: false,
             active_config_id: None,
             outcome: None,
             cleaned_up_files: 0,
         }
+    }
+}
+
+/// Small caption under the live "stored" figure: what "stored" means, said once
+/// per card so "stored" is never read as "uploaded of the total".
+pub const STORED_EXPLANATION: &str = "Stored is the space used in your storage so far, after compression and skipping data that is already backed up.";
+
+/// Live texts of a running backup, shared by the dashboard card, the
+/// Backup > Backups card and the running report so they all use one base:
+/// files finished, source bytes processed, and bytes stored.
+impl BackupProgress {
+    /// Overall progress in percent (0-100), by SOURCE bytes processed out of the
+    /// run's total. Never goes down during a run, because `processed_bytes`
+    /// does not. Falls back to finished files when every file is empty, and is
+    /// 0 before the run has counted its files.
+    pub fn processed_percent(&self) -> f64 {
+        if self.total_bytes > 0 {
+            (self.processed_bytes as f64 / self.total_bytes as f64 * 100.0).min(100.0)
+        } else if self.total_files > 0 {
+            let finished = self.completed_files + self.failed_files;
+            (finished as f64 / self.total_files as f64 * 100.0).min(100.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// "254 of 326 files done" (finished files, not the file in progress), with
+    /// ", 2 failed" when some failed. "Counting files..." until the run knows
+    /// how many files it backs up.
+    pub fn files_done_text(&self) -> String {
+        if self.total_files == 0 {
+            return "Counting files...".to_string();
+        }
+        let noun = if self.total_files == 1 {
+            "file"
+        } else {
+            "files"
+        };
+        let done = format!(
+            "{} of {} {} done",
+            self.completed_files, self.total_files, noun
+        );
+        if self.failed_files > 0 {
+            format!("{done}, {} failed", self.failed_files)
+        } else {
+            done
+        }
+    }
+
+    /// "49.2 MB of 69.1 MB processed": source bytes worked through, on the same
+    /// base as the bar. `None` until the run knows its total.
+    pub fn processed_text(&self) -> Option<String> {
+        if self.total_files == 0 && self.total_bytes == 0 {
+            return None;
+        }
+        let processed = self.processed_bytes.min(self.total_bytes);
+        Some(format!(
+            "{} of {} processed",
+            shared_ui::utils::format_bytes(processed),
+            shared_ui::utils::format_bytes(self.total_bytes)
+        ))
+    }
+
+    /// "40.8 MB stored": the live stored figure (after compression and
+    /// deduplication, see [`STORED_EXPLANATION`]).
+    pub fn stored_text(&self) -> String {
+        format!(
+            "{} stored",
+            shared_ui::utils::format_bytes(self.uploaded_bytes)
+        )
+    }
+
+    /// Live "Storage saved" over COMPLETED files only (their source size against
+    /// what they stored), so the file in progress cannot make it swing.
+    /// "Calculating..." until a file with data has completed. The percentage
+    /// stays within 0-100: a file that grew when stored saved nothing.
+    pub fn live_storage_saved_text(&self) -> String {
+        if self.completed_original_bytes == 0 {
+            return "Calculating...".to_string();
+        }
+        let saved = self
+            .completed_original_bytes
+            .saturating_sub(self.completed_bytes);
+        let pct = (saved as f64 / self.completed_original_bytes as f64 * 100.0).clamp(0.0, 100.0);
+        format!("{} ({:.1}%)", shared_ui::utils::format_bytes(saved), pct)
+    }
+
+    /// Files cell of the running row in Backup > Reports: "254 / 326" (finished
+    /// of total), "0 / ..." while the run is still counting its files.
+    pub fn report_row_files_text(&self) -> String {
+        if self.total_files == 0 {
+            format!("{} / ...", self.completed_files)
+        } else {
+            format!("{} / {}", self.completed_files, self.total_files)
+        }
+    }
+
+    /// Saved cell of the running row in Backup > Reports: "Calculating..." until
+    /// the first file completes, then "In progress" (the figure appears when the
+    /// backup ends).
+    pub fn report_row_saved_text(&self) -> String {
+        if self.completed_files == 0 {
+            "Calculating...".to_string()
+        } else {
+            "In progress".to_string()
+        }
+    }
+}
+
+/// Last component of a folder path ("/a/b/Desktop/" -> "Desktop"), for both
+/// `/` and `\` separators. Empty for an empty path.
+fn folder_name(path: &str) -> &str {
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+}
+
+/// One line naming the backup that is running, from its display name and
+/// source folder (only the folder's own name, never the full path):
+/// - `Backing up "Test Backup" from the Desktop folder`;
+/// - `Backing up "Desktop"` when the name is the folder's name;
+/// - `Backing up the Desktop folder` when there is no name;
+/// - `Backup in progress` when the backup's settings are not loaded yet.
+pub fn running_backup_label(display_name: Option<&str>, source_directory: Option<&str>) -> String {
+    let name = display_name.map(str::trim).unwrap_or("");
+    let folder = source_directory.map(folder_name).unwrap_or("");
+    match (name.is_empty(), folder.is_empty()) {
+        (false, false) if !name.eq_ignore_ascii_case(folder) => {
+            format!("Backing up \"{name}\" from the {folder} folder")
+        }
+        (false, _) => format!("Backing up \"{name}\""),
+        (true, false) => format!("Backing up the {folder} folder"),
+        (true, true) => "Backup in progress".to_string(),
     }
 }
 
@@ -1095,5 +1319,393 @@ mod add_folder_nav_tests {
                 AppPhase::Main(MainView::Settings)
             ));
         });
+    }
+}
+
+/// PROG-1: the live backup numbers. Each test replays a sequence of engine
+/// events through `apply_backup_event` and checks, after EVERY event, that the
+/// live "Stored" figure and the overall bar never go down and that the live
+/// "Storage saved" stays a sane percentage.
+#[cfg(test)]
+mod backup_progress_tests {
+    use super::*;
+
+    const MIB: u64 = 1024 * 1024;
+
+    /// Start of a run: config loaded, `files` candidates of `bytes` in total.
+    fn started(files: usize, bytes: u64) -> Vec<BackupResult> {
+        vec![
+            BackupResult::ConfigLoaded {
+                config_id: Uuid::nil(),
+                storage_id: Uuid::nil(),
+            },
+            BackupResult::CandidatesFound {
+                total_files: files,
+                total_bytes: bytes,
+            },
+        ]
+    }
+
+    fn file_started(path: &str, size: u64) -> BackupResult {
+        BackupResult::FileStarted {
+            file_path: path.to_string(),
+            file_size: size,
+            base_version: None,
+        }
+    }
+
+    /// Chunk `index` of `path`: `plain` source bytes, `stored` bytes written
+    /// (0 when deduplicated), `so_far` cumulative source bytes of the file.
+    fn chunk(
+        path: &str,
+        index: u32,
+        plain: u32,
+        stored: u32,
+        so_far: u64,
+        size: u64,
+    ) -> BackupResult {
+        BackupResult::ChunkUploaded {
+            file_path: path.to_string(),
+            chunk_index: index,
+            chunk_size: plain,
+            uploaded_size: stored,
+            deduplicated: stored == 0,
+            bytes_uploaded: so_far,
+            file_size: size,
+        }
+    }
+
+    fn file_completed(path: &str, chunks: u32, stored: u64, dedup: u64) -> BackupResult {
+        BackupResult::FileCompleted {
+            file_path: path.to_string(),
+            total_chunks: chunks,
+            uploaded_bytes: stored,
+            deduplicated_bytes: dedup,
+        }
+    }
+
+    /// The live saved percentage shown by `live_storage_saved_text`, or `None`
+    /// while it says "Calculating...".
+    fn saved_pct(bp: &BackupProgress) -> Option<f64> {
+        let text = bp.live_storage_saved_text();
+        let open = text.find('(')?;
+        text[open + 1..text.len() - 2].parse().ok()
+    }
+
+    /// Applies `events` in order and asserts the PROG-1 invariants after each
+    /// one. Returns the final state.
+    fn replay(events: Vec<BackupResult>) -> BackupProgress {
+        let mut bp = BackupProgress {
+            is_running: true,
+            ..BackupProgress::default()
+        };
+        let mut last_stored = 0;
+        let mut last_pct = 0.0;
+        for (i, event) in events.into_iter().enumerate() {
+            let label = format!("{event:?}");
+            apply_backup_event(&mut bp, event);
+            assert!(
+                bp.uploaded_bytes >= last_stored,
+                "stored went down at event {i} ({label}): {last_stored} -> {}",
+                bp.uploaded_bytes
+            );
+            let pct = bp.processed_percent();
+            assert!(
+                pct >= last_pct,
+                "bar went down at event {i} ({label}): {last_pct} -> {pct}"
+            );
+            assert!((0.0..=100.0).contains(&pct), "bar out of range: {pct}");
+            if let Some(saved) = saved_pct(&bp) {
+                assert!(
+                    (0.0..=100.0).contains(&saved),
+                    "saved out of range at event {i}: {saved}"
+                );
+            }
+            last_stored = bp.uploaded_bytes;
+            last_pct = pct;
+        }
+        bp
+    }
+
+    /// A 3-chunk file whose middle chunk is deduplicated: Stored adds only what
+    /// was written (the PR #60 bug added the plaintext size and then dropped
+    /// back to the stored size on completion).
+    #[test]
+    fn multi_chunk_file_with_a_deduplicated_chunk() {
+        let size = 12 * MIB;
+        let mut events = started(1, size);
+        events.extend([
+            file_started("a.log", size),
+            chunk("a.log", 0, 4 * MIB as u32, 1000, 4 * MIB, size),
+            chunk("a.log", 1, 4 * MIB as u32, 0, 8 * MIB, size),
+        ]);
+        let bp = replay(events.clone());
+        assert_eq!(
+            bp.uploaded_bytes, 1000,
+            "only stored bytes count, dedup adds 0"
+        );
+        assert_eq!(
+            bp.current_file_uploaded,
+            8 * MIB,
+            "per-file bar is by source bytes"
+        );
+        assert_eq!(
+            bp.processed_text().as_deref(),
+            Some("8.0 MB of 12.0 MB processed")
+        );
+        assert_eq!(
+            bp.live_storage_saved_text(),
+            "Calculating...",
+            "no file completed yet"
+        );
+
+        events.extend([
+            chunk("a.log", 2, 4 * MIB as u32, 1200, 12 * MIB, size),
+            file_completed("a.log", 3, 2200, 4 * MIB),
+        ]);
+        let bp = replay(events);
+        assert_eq!(bp.uploaded_bytes, 2200);
+        assert_eq!(bp.completed_bytes, 2200);
+        assert_eq!(bp.processed_percent(), 100.0);
+        assert!(
+            bp.live_storage_saved_text().ends_with("(100.0%)"),
+            "{}",
+            bp.live_storage_saved_text()
+        );
+    }
+
+    /// If the engine's final total were smaller than the chunk events added
+    /// up to (a lost event cannot make it larger, but this guards the rule),
+    /// the file keeps what was shown: Stored never drops at completion.
+    #[test]
+    fn file_completing_smaller_than_its_in_flight_sum_does_not_drop() {
+        let mut events = started(2, 200);
+        events.extend([
+            file_started("a", 100),
+            chunk("a", 0, 100, 90, 100, 100),
+            file_completed("a", 1, 40, 0),
+        ]);
+        let bp = replay(events);
+        assert_eq!(bp.uploaded_bytes, 90);
+        assert_eq!(bp.completed_bytes, 90, "the larger of final and in-flight");
+    }
+
+    /// A failed file: what it stored stays shown (it was written), the bar
+    /// counts it as processed so it does not jump back when the next file
+    /// starts, and it is not counted as done or as saved.
+    #[test]
+    fn failed_file_keeps_stored_and_bar() {
+        let mut events = started(2, 200);
+        events.extend([
+            file_started("a", 100),
+            chunk("a", 0, 60, 50, 60, 100),
+            BackupResult::FileFailed {
+                file_path: "a".into(),
+                reason: "locked".into(),
+            },
+            file_started("b", 100),
+            chunk("b", 0, 100, 10, 100, 100),
+            file_completed("b", 1, 10, 0),
+        ]);
+        let bp = replay(events);
+        assert_eq!(bp.uploaded_bytes, 60, "50 stored by the failed file + 10");
+        assert_eq!(bp.completed_bytes, 10);
+        assert_eq!(bp.processed_percent(), 100.0);
+        assert_eq!(bp.files_done_text(), "1 of 2 files done, 1 failed");
+        assert_eq!(
+            bp.live_storage_saved_text(),
+            "90 B (90.0%)",
+            "only the completed file counts"
+        );
+    }
+
+    /// A file moved to a new version mid-upload re-sends chunk 0: the per-file
+    /// sums start over (like the engine's), but Stored and the bar keep their
+    /// high-water marks.
+    #[test]
+    fn file_restarted_into_a_new_version() {
+        let mut events = started(1, 200);
+        events.extend([
+            file_started("a", 200),
+            chunk("a", 0, 100, 80, 100, 200),
+            chunk("a", 1, 100, 80, 200, 200),
+            // Second VersionCreated in the engine: chunk 0 again. The first
+            // attempt's objects exist, so the new version deduplicates them.
+            chunk("a", 0, 100, 0, 100, 200),
+        ]);
+        let bp = replay(events.clone());
+        assert_eq!(bp.current_file_stored, 0, "per-file sum restarted");
+        assert_eq!(bp.current_file_uploaded, 100, "per-file bar restarted");
+        assert_eq!(bp.uploaded_bytes, 160, "stored keeps what was written");
+        assert_eq!(
+            bp.processed_percent(),
+            100.0,
+            "bar keeps its high-water mark"
+        );
+
+        events.extend([
+            chunk("a", 1, 100, 0, 200, 200),
+            file_completed("a", 2, 0, 200),
+        ]);
+        let bp = replay(events);
+        assert_eq!(
+            bp.completed_bytes, 0,
+            "the recorded version stored nothing new"
+        );
+        assert_eq!(bp.uploaded_bytes, 160);
+    }
+
+    /// Two files back to back: the second file's in-flight bytes add to the
+    /// first file's final total, and the counts and texts line up.
+    #[test]
+    fn two_files_back_to_back() {
+        let mut events = started(2, 300);
+        events.extend([
+            file_started("a", 100),
+            chunk("a", 0, 100, 30, 100, 100),
+            file_completed("a", 1, 30, 0),
+            file_started("b", 200),
+            chunk("b", 0, 100, 70, 100, 200),
+        ]);
+        let bp = replay(events.clone());
+        assert_eq!(bp.uploaded_bytes, 100, "30 completed + 70 in flight");
+        assert_eq!(bp.processed_bytes, 200);
+        assert_eq!(bp.files_done_text(), "1 of 2 files done");
+        assert_eq!(bp.report_row_files_text(), "1 / 2");
+        assert_eq!(bp.report_row_saved_text(), "In progress");
+        assert_eq!(bp.live_storage_saved_text(), "70 B (70.0%)", "file a only");
+
+        events.extend([
+            chunk("b", 1, 100, 70, 200, 200),
+            file_completed("b", 2, 140, 0),
+        ]);
+        let bp = replay(events);
+        assert_eq!(bp.uploaded_bytes, 170);
+        assert_eq!(bp.completed_original_bytes, 300);
+        assert_eq!(bp.files_done_text(), "2 of 2 files done");
+        assert_eq!(bp.live_storage_saved_text(), "130 B (43.3%)");
+    }
+
+    /// Incompressible data can store more than its size (encryption overhead):
+    /// saved is 0 %, never negative.
+    #[test]
+    fn saved_never_goes_negative() {
+        let mut events = started(1, 100);
+        events.extend([
+            file_started("a", 100),
+            chunk("a", 0, 100, 128, 100, 100),
+            file_completed("a", 1, 128, 0),
+        ]);
+        let bp = replay(events);
+        assert_eq!(bp.live_storage_saved_text(), "0 B (0.0%)");
+    }
+
+    /// A new run starts from zero, also the per-file and high-water fields.
+    #[test]
+    fn config_loaded_resets_the_live_numbers() {
+        let mut events = started(1, 100);
+        events.extend([file_started("a", 100), chunk("a", 0, 100, 50, 100, 100)]);
+        let mut bp = replay(events);
+        apply_backup_event(
+            &mut bp,
+            BackupResult::ConfigLoaded {
+                config_id: Uuid::nil(),
+                storage_id: Uuid::nil(),
+            },
+        );
+        assert_eq!(bp.uploaded_bytes, 0);
+        assert_eq!(bp.processed_bytes, 0);
+        assert_eq!(bp.current_file_stored, 0);
+        assert!(!bp.current_file_open);
+    }
+
+    // ── Text builders ────────────────────────────────────────────────
+
+    /// Before the run has counted its files nothing claims "0 of 0".
+    #[test]
+    fn texts_while_totals_are_unknown() {
+        let bp = BackupProgress::default();
+        assert_eq!(bp.files_done_text(), "Counting files...");
+        assert_eq!(bp.processed_text(), None);
+        assert_eq!(bp.stored_text(), "0 B stored");
+        assert_eq!(bp.processed_percent(), 0.0);
+        assert_eq!(bp.report_row_files_text(), "0 / ...");
+        assert_eq!(bp.report_row_saved_text(), "Calculating...");
+        assert_eq!(bp.live_storage_saved_text(), "Calculating...");
+    }
+
+    /// The exact strings at the start, mid-run, and at 100 %.
+    #[test]
+    fn texts_with_known_totals() {
+        let mut bp = BackupProgress {
+            total_files: 326,
+            total_bytes: 69_100 * 1024,
+            completed_files: 254,
+            processed_bytes: 49_200 * 1024,
+            uploaded_bytes: 40_800 * 1024,
+            ..BackupProgress::default()
+        };
+        assert_eq!(bp.files_done_text(), "254 of 326 files done");
+        assert_eq!(
+            bp.processed_text().as_deref(),
+            Some("48.0 MB of 67.5 MB processed")
+        );
+        assert_eq!(bp.stored_text(), "39.8 MB stored");
+        assert_eq!(bp.report_row_files_text(), "254 / 326");
+
+        bp.completed_files = 326;
+        bp.processed_bytes = bp.total_bytes + 5; // a file grew: still 100 %
+        assert_eq!(bp.processed_percent(), 100.0);
+        assert_eq!(
+            bp.processed_text().as_deref(),
+            Some("67.5 MB of 67.5 MB processed")
+        );
+        assert_eq!(bp.files_done_text(), "326 of 326 files done");
+    }
+
+    /// One file is "file", and a run of empty files moves the bar by files.
+    #[test]
+    fn single_file_and_empty_files() {
+        let bp = BackupProgress {
+            total_files: 1,
+            ..BackupProgress::default()
+        };
+        assert_eq!(bp.files_done_text(), "0 of 1 file done");
+        assert_eq!(bp.processed_text().as_deref(), Some("0 B of 0 B processed"));
+
+        let bp = BackupProgress {
+            total_files: 4,
+            completed_files: 1,
+            failed_files: 1,
+            ..BackupProgress::default()
+        };
+        assert_eq!(bp.processed_percent(), 50.0);
+    }
+
+    /// The running backup's line: name and folder, never the full path.
+    #[test]
+    fn running_backup_label_variants() {
+        assert_eq!(
+            running_backup_label(Some("Test Backup"), Some("/home/u/Desktop")),
+            "Backing up \"Test Backup\" from the Desktop folder"
+        );
+        assert_eq!(
+            running_backup_label(Some("Desktop"), Some("/home/u/Desktop/")),
+            "Backing up \"Desktop\"",
+            "no repeat when the name is the folder's name"
+        );
+        assert_eq!(
+            running_backup_label(Some("Docs"), Some("C:\\Users\\u\\Documents")),
+            "Backing up \"Docs\" from the Documents folder"
+        );
+        assert_eq!(
+            running_backup_label(Some("  "), Some("/data/Photos")),
+            "Backing up the Photos folder"
+        );
+        assert_eq!(
+            running_backup_label(Some("Docs"), None),
+            "Backing up \"Docs\""
+        );
+        assert_eq!(running_backup_label(None, None), "Backup in progress");
     }
 }

@@ -4,10 +4,12 @@
  *
  * The three views (all read the shared `BackupProgress` signal while a backup
  * runs, and the server's job record after it ends):
- * - dashboard: the progress card ("Encrypting and uploading X of N files",
- *   "Uploaded so far", "Total size"), then the result panel
- *   ("All N files were backed up.") when the backup ends;
- * - list: the newest row of Backup > Reports (Files, Stored, Saved);
+ * - dashboard: the live progress card (the running backup's name, "X of N
+ *   files done", the overall bar, "A of B processed", "C stored"), then the
+ *   result panel ("All N files were backed up.") when the backup ends;
+ * - list: the newest row of Backup > Reports (Files "done / total" while
+ *   running, Stored, Saved). On the way to it the Backup > Backups tab shows
+ *   the same live card, whose backup name is recorded with the list sample;
  * - detail: the report opened from that row (Total files, Files completed,
  *   Files failed, Stored, Original size, Storage saved).
  *
@@ -38,15 +40,25 @@ export interface ViewSample {
   completed: number | null;
   total: number | null;
   failed: number | null;
-  /** "Uploaded so far" (dashboard) or "Stored" (list, detail), as shown. */
+  /** "C stored" (dashboard) or "Stored" (list, detail), as shown. */
   stored: string | null;
   /** `stored` parsed to bytes (rounded the same way the UI rounds). */
   storedBytes: number | null;
-  /** "Total size" (dashboard) or "Original size" (detail), as shown. */
+  /** B of "A of B processed" (dashboard) or "Original size" (detail), as shown. */
   totalSize: string | null;
   totalSizeBytes: number | null;
   /** "Saved" (list) or "Storage saved" (detail), as shown. */
   saved: string | null;
+  /** A of "A of B processed" (dashboard only): source bytes worked through. */
+  processed?: string | null;
+  /** The overall bar's percentage (aria-valuenow), dashboard only. */
+  barPct?: number | null;
+  /**
+   * The running backup's line on the live card: the dashboard card for
+   * dashboard samples, the Backup > Backups card (read just before the list)
+   * for list samples. Null when the card was not showing.
+   */
+  backupName?: string | null;
 }
 
 /**
@@ -78,6 +90,8 @@ export type InvariantName =
   | "completed-within-total"
   | "completed-never-decreases"
   | "stored-never-decreases"
+  | "bar-never-decreases"
+  | "card-names-backup"
   | "completed-rate-bounded"
   | "total-size-constant"
   | "final-views-agree"
@@ -87,12 +101,15 @@ export type InvariantName =
 export const INVARIANT_DESCRIPTIONS: Record<InvariantName, string> = {
   "totals-agree": "Total files is the same in all three views, and equals the files in the folder",
   "completed-within-total": "completed + failed <= total in every sample",
-  "completed-never-decreases": "Completed files never go down between samples (dashboard and detail, time order)",
+  "completed-never-decreases": "Completed files never go down between samples (all three views, time order)",
   "stored-never-decreases":
-    "Uploaded so far / Stored never goes down between samples (all three views, time order, finals included)",
+    "Stored never goes down between samples (all three views, time order, finals included)",
+  "bar-never-decreases": "The dashboard's overall progress bar never goes down while the backup runs",
+  "card-names-backup":
+    "The live card names the running backup, on the dashboard (every running sample) and on Backup > Backups (at least once)",
   "completed-rate-bounded":
     "Completed files of adjacent samples differ by no more than the files that can finish in the time between them",
-  "total-size-constant": "Total size / Original size is the same in every sample and equals the folder's size",
+  "total-size-constant": "The \"of B processed\" total / Original size is the same in every sample and equals the folder's size",
   "final-views-agree": "After the backup ends, all three views agree and the report equals the dashboard result",
   "views-load": "Every view shows its numbers within the view timeout of being opened, also while the backup runs",
 };
@@ -125,10 +142,40 @@ export function parseBytes(label: string | null | undefined): number | null {
   return Math.round(parseFloat(m[1]) * factor);
 }
 
-/** Parses "Encrypting and uploading 12 of 40 files" to {completed, total}. */
-export function parseDashboardCount(text: string): { completed: number; total: number } | null {
-  const m = text.match(/Encrypting and uploading (\d+) of (\d+) files/);
-  return m ? { completed: Number(m[1]), total: Number(m[2]) } : null;
+/**
+ * Parses the live card's "12 of 40 files done" (or "1 of 1 file done",
+ * "12 of 40 files done, 2 failed") to {completed, total, failed}.
+ */
+export function parseDashboardCount(text: string): { completed: number; total: number; failed: number } | null {
+  const m = text.match(/(\d+) of (\d+) files? done(?:, (\d+) failed)?/);
+  return m ? { completed: Number(m[1]), total: Number(m[2]), failed: m[3] ? Number(m[3]) : 0 } : null;
+}
+
+const SIZE = String.raw`(\d+(?:\.\d+)? (?:B|KB|MB|GB))`;
+
+/**
+ * Parses the live card's "49.2 MB of 69.1 MB processed" and "40.8 MB stored".
+ * Each value is null when not shown.
+ */
+export function parseDashboardStats(text: string): { processed: string | null; totalSize: string | null; stored: string | null } {
+  const p = text.match(new RegExp(`${SIZE} of ${SIZE} processed`));
+  return {
+    processed: p?.[1] ?? null,
+    totalSize: p?.[2] ?? null,
+    stored: text.match(new RegExp(`${SIZE} stored(?!\\w)`))?.[1] ?? null,
+  };
+}
+
+/**
+ * Parses the Reports list's Files cell: "254 / 326" while the live backup
+ * runs, "326" once it ended, "0 / ..." while it is still counting.
+ */
+export function parseListFiles(text: string | null | undefined): { completed: number | null; total: number | null } {
+  if (text == null) return { completed: null, total: null };
+  const t = text.trim();
+  const m = t.match(/^(\d+) \/ (\d+|\.\.\.)$/);
+  if (m) return { completed: Number(m[1]), total: m[2] === "..." ? null : Number(m[2]) };
+  return { completed: null, total: parseCount(t) };
 }
 
 /** Parses the result panel's "All 40 files were backed up." to 40. */
@@ -214,6 +261,42 @@ export function checkCompletedNeverDecreases(samples: ViewSample[]): Violation[]
     (s) => s.completed,
     (s) => `${s.completed} completed`,
   );
+}
+
+/**
+ * bar-never-decreases: the dashboard's overall bar (by source bytes
+ * processed) never goes back, in time order.
+ */
+export function checkBarNeverDecreases(samples: ViewSample[]): Violation[] {
+  return checkNonDecreasing(
+    samples.filter((s) => s.view === "dashboard"),
+    "bar-never-decreases",
+    (s) => s.barPct ?? null,
+    (s) => `bar ${s.barPct}%`,
+  );
+}
+
+/**
+ * card-names-backup: every running dashboard sample shows `expectedName` on
+ * the live card; every Backup > Backups card reading shows it too, and there
+ * is at least one such reading (or the check would pass on nothing).
+ */
+export function checkCardNamesBackup(samples: ViewSample[], expectedName: string): Violation[] {
+  const out: Violation[] = [];
+  const dashboard = samples.filter((s) => s.view === "dashboard" && s.phase === "running" && s.live);
+  const backups = samples.filter((s) => s.view === "list" && s.backupName != null);
+  const wrong = [...dashboard, ...backups].filter((s) => s.backupName !== expectedName);
+  if (wrong.length) {
+    out.push({
+      invariant: "card-names-backup",
+      message: `expected "${expectedName}"; got ${wrong.map((s) => `${s.view}#${s.seq}=${JSON.stringify(s.backupName ?? null)}`).join(", ")}`,
+      seqs: wrong.map((s) => s.seq),
+    });
+  }
+  if (backups.length === 0) {
+    out.push({ invariant: "card-names-backup", message: "the Backup > Backups card was never read while the backup ran", seqs: [] });
+  }
+  return out;
 }
 
 /** stored-never-decreases, over all three views. */
@@ -385,17 +468,21 @@ export interface CheckInput {
   loads?: ViewLoad[];
   /** How long a view may take to show its numbers. */
   viewTimeoutMs?: number;
+  /** The line the live card must show for this backup (card-names-backup). */
+  expectedName?: string;
 }
 
 /** Runs every check; the result has one (possibly empty) list per invariant. */
 export function runAllChecks(input: CheckInput): Record<InvariantName, Violation[]> {
-  const { samples, expectedFiles, expectedBytes, loads = [], viewTimeoutMs = 0 } = input;
+  const { samples, expectedFiles, expectedBytes, loads = [], viewTimeoutMs = 0, expectedName = "" } = input;
   const finals = samples.filter((s) => s.phase === "final");
   return {
     "totals-agree": checkTotalsAgree(samples, expectedFiles),
     "completed-within-total": checkCompletedWithinTotal(samples),
     "completed-never-decreases": checkCompletedNeverDecreases(samples),
     "stored-never-decreases": checkStoredNeverDecreases(samples),
+    "bar-never-decreases": checkBarNeverDecreases(samples),
+    "card-names-backup": checkCardNamesBackup(samples, expectedName),
     "completed-rate-bounded": checkCompletedRateBounded(samples),
     "total-size-constant": checkTotalSizeConstant(samples, expectedBytes),
     "final-views-agree": checkFinalViewsAgree(finals, expectedFiles),
@@ -416,9 +503,10 @@ function pct(num: number | null, den: number | null): string {
 
 /**
  * Markdown report: one table row per sample, then each invariant with PASS or
- * FAIL and the samples that broke it. "files %" is completed/total and
- * "bytes %" is stored/total size, side by side, because the dashboard shows
- * both and they are on different bases (see the spec's header comment).
+ * FAIL and the samples that broke it. "files %" is completed/total, "bar %"
+ * is the dashboard bar (source bytes processed / total size) and "stored %"
+ * is stored/total size: the last one is NOT progress (compression and
+ * deduplication make it smaller), it is shown to make the bases visible.
  */
 export function renderMarkdown(
   title: string,
@@ -446,14 +534,14 @@ export function renderMarkdown(
   }
   lines.push("", "## Samples", "");
   lines.push(
-    "| # | round | t (s) | view | phase | status | completed | total | failed | stored | total/original size | saved | files % | bytes % |",
-    "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+    "| # | round | t (s) | view | phase | status | completed | total | failed | processed | stored | total/original size | saved | files % | bar % | stored % | card name |",
+    "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
   );
   const flagged = new Set(Object.values(results).flatMap((vs) => vs.flatMap((v) => v.seqs)));
   for (const s of byTime(input.samples)) {
     const cell = (v: unknown) => (v == null ? "" : String(v));
     lines.push(
-      `| ${s.seq}${flagged.has(s.seq) ? " **!**" : ""} | ${s.round} | ${(s.elapsedMs / 1000).toFixed(1)} | ${s.view} | ${s.phase} | ${cell(s.status)} | ${cell(s.completed)} | ${cell(s.total)} | ${cell(s.failed)} | ${cell(s.stored)} | ${cell(s.totalSize)} | ${cell(s.saved)} | ${pct(s.completed, s.total)} | ${pct(s.storedBytes, s.totalSizeBytes)} |`,
+      `| ${s.seq}${flagged.has(s.seq) ? " **!**" : ""} | ${s.round} | ${(s.elapsedMs / 1000).toFixed(1)} | ${s.view} | ${s.phase} | ${cell(s.status)} | ${cell(s.completed)} | ${cell(s.total)} | ${cell(s.failed)} | ${cell(s.processed)} | ${cell(s.stored)} | ${cell(s.totalSize)} | ${cell(s.saved)} | ${pct(s.completed, s.total)} | ${s.barPct == null ? "" : `${s.barPct}%`} | ${pct(s.storedBytes, s.totalSizeBytes)} | ${cell(s.backupName).replace(/\|/g, "\\|")} |`,
     );
   }
   lines.push("", "Rows marked **!** take part in a failed invariant.", "");
