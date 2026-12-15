@@ -77,8 +77,12 @@ without the CloudLess service.
 To restore:
 
 1. Download this whole folder (or bucket) to your computer.
-2. Get the CloudLess recovery tool, cloudless-recover, from
-   https://github.com/trycloudless/cloudless/releases
+2. Get the CloudLess recovery tool, cloudless-recover. This page says
+   where to download it, how to check the download and how to build it
+   from source:
+
+   https://github.com/trycloudless/cloudless/blob/main/docs/recovery-without-cloudless.md
+
 3. List the files, then restore them:
 
      cloudless-recover list    --from <downloaded folder>

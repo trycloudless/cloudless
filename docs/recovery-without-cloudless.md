@@ -87,8 +87,37 @@ Only **Ready** means the storage can be restored without CloudLess.
 ## Restoring with the recovery tool
 
 1. Download your whole CloudLess folder (or bucket) from your storage.
-2. Get `cloudless-recover` from
-   <https://github.com/trycloudless/cloudless/releases>.
+2. Get `cloudless-recover`, the CloudLess recovery tool:
+
+   - **Download it.** Open the repository's
+     [Releases](https://github.com/trycloudless/cloudless/releases) page and
+     take the newest release whose tag is named `recovery-cli-vX.Y.Z` (for
+     example `recovery-cli-v0.1.0`). Other releases on that page, such as
+     the app or the server, are not the recovery tool. Download the archive
+     for your system and `SHA256SUMS`:
+
+     | Archive | System |
+     |---------|--------|
+     | `cloudless-recover-<version>-linux-x86_64.tar.gz` | Linux, 64-bit Intel/AMD |
+     | `cloudless-recover-<version>-linux-aarch64.tar.gz` | Linux, 64-bit Arm |
+     | `cloudless-recover-<version>-macos-universal.tar.gz` | macOS 11 or newer, Apple silicon and Intel |
+
+   - **Check it.** Compare the checksum and verify the build attestation as
+     described in
+     [Download and check a release](recovery-cli.md#download-and-check-a-release).
+     The macOS binary is not signed or notarised; see
+     [macOS: the binary is not signed](recovery-cli.md#macos-the-binary-is-not-signed)
+     for how to start it.
+   - **Or build it from source.** With [Rust](https://rustup.rs/) installed:
+
+     ```
+     cargo install --git https://github.com/trycloudless/cloudless --tag recovery-cli-v<version> recovery_cli --locked
+     ```
+
+     If there is no `recovery-cli-v` release yet, leave out
+     `--tag recovery-cli-v<version>` to build the current source. See
+     [Build from source](recovery-cli.md#build-from-source).
+
 3. Run:
 
    ```
