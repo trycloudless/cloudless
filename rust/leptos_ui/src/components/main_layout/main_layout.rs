@@ -2,7 +2,7 @@ use crate::state::*;
 use api_types::local_device::RETIRED_DEVICE_MESSAGE;
 use leptos::prelude::*;
 
-use super::backup_view::BackupView;
+use super::backup_view::{BackupTab, BackupView};
 use super::dashboard::Dashboard;
 use super::files_view::FilesView;
 use super::settings_view::SettingsView;
@@ -20,8 +20,9 @@ pub fn MainLayout(active_view: MainView) -> impl IntoView {
                     {match active_view {
                         MainView::Dashboard => view! { <Dashboard /> }.into_any(),
                         MainView::Files => view! { <FilesView /> }.into_any(),
-                        MainView::Backup => view! { <BackupView initial_tab="backups" /> }.into_any(),
-                        MainView::BackupReports => view! { <BackupView initial_tab="reports" /> }.into_any(),
+                        MainView::Backup | MainView::BackupReports | MainView::RestoreReports => {
+                            view! { <BackupView initial_tab=BackupTab::for_view(active_view) /> }.into_any()
+                        }
                         MainView::Settings => view! { <SettingsView /> }.into_any(),
                     }}
                 </div>

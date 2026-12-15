@@ -15,6 +15,10 @@ use wasm_bindgen_futures::spawn_local;
 use crate::components::common::{format_bytes, tauri_invoke, tauri_invoke_no_args};
 use crate::state::*;
 
+/// Where the banner's "View report" goes: the Backup page's Restore reports
+/// tab, where this interrupted restore's report is listed.
+const VIEW_REPORT_TARGET: MainView = MainView::RestoreReports;
+
 /// The banner's sentence, e.g. "A restore was interrupted: 3 files (1.2 GB) left to restore."
 ///
 /// Pure so the wording (including the singular) is unit-tested.
@@ -181,8 +185,8 @@ pub fn InterruptedRestoreBanner() -> impl IntoView {
         });
     });
 
-    // Restore reports live under Backup > Reports > Restore reports.
-    let view_report = move |_| set_phase.set(AppPhase::Main(MainView::BackupReports));
+    // Restore reports live under Backup > Restore reports: open that tab.
+    let view_report = move |_| set_phase.set(AppPhase::Main(VIEW_REPORT_TARGET));
 
     (move || {
         if restore_progress.with(|rp| rp.is_running) {
@@ -257,6 +261,17 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::components::main_layout::backup_view::BackupTab;
+
+    /// "View report" on an interrupted restore must land on the Restore
+    /// reports tab, not on the backup report list (UI-TABS-1 deep link).
+    #[test]
+    fn view_report_lands_on_restore_reports_tab() {
+        assert_eq!(
+            BackupTab::for_view(VIEW_REPORT_TARGET),
+            BackupTab::RestoreReports
+        );
+    }
 
     /// A summary with the given counts; other fields don't affect the message.
     fn summary(pending_files: usize, pending_bytes: i64) -> InterruptedRestoreSummary {
