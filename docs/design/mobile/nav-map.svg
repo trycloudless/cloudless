@@ -1,0 +1,159 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="790" viewBox="0 0 1240 790" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12">
+  <title>CloudLess mobile navigation map</title>
+  <desc>Auth and setup flow into four tabs (Home, Files, Backups, Settings), each with its own stack. Solid boxes are v1 screens, green boxes are sheets, dashed grey boxes are Later.</desc>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <style>
+      .v1 { fill: #eef2ff; stroke: #4f46e5; stroke-width: 1.5; }
+      .later { fill: #f8fafc; stroke: #94a3b8; stroke-width: 1.5; stroke-dasharray: 5 4; }
+      .sheet { fill: #ecfdf5; stroke: #059669; stroke-width: 1.5; }
+      .tab { fill: #4f46e5; }
+      .tabt { fill: #ffffff; font-weight: 600; font-size: 13px; }
+      .t { fill: #0f172a; }
+      .tl { fill: #64748b; }
+      .h { fill: #0f172a; font-weight: 700; font-size: 14px; }
+      .ln { stroke: #475569; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .sp { stroke: #475569; stroke-width: 1.2; fill: none; }
+      .lnd { stroke: #94a3b8; stroke-width: 1.2; fill: none; stroke-dasharray: 4 3; marker-end: url(#arr); }
+      .spd { stroke: #94a3b8; stroke-width: 1.2; fill: none; stroke-dasharray: 4 3; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1240" height="790" fill="#ffffff"/>
+  <text x="20" y="28" class="h" font-size="18">CloudLess mobile: navigation map (proposal)</text>
+
+  <!-- Legend -->
+  <rect x="820" y="14" width="80" height="22" rx="6" class="v1"/><text x="834" y="29" class="t">v1 screen</text>
+  <rect x="910" y="14" width="96" height="22" rx="6" class="sheet"/><text x="920" y="29" class="t">sheet / modal</text>
+  <rect x="1016" y="14" width="96" height="22" rx="6" class="later"/><text x="1030" y="29" class="tl">Later screen</text>
+
+  <!-- Auth and onboarding -->
+  <text x="20" y="62" class="h">Auth and onboarding</text>
+  <rect x="20" y="72" width="120" height="34" rx="6" class="v1"/><text x="30" y="93" class="t">01 Welcome / login</text>
+  <rect x="20" y="120" width="120" height="30" rx="6" class="v1"/><text x="30" y="139" class="t">03 Forgot password</text>
+  <rect x="160" y="72" width="110" height="34" rx="6" class="v1"/><text x="170" y="93" class="t">02 Verify email</text>
+  <rect x="290" y="72" width="90" height="34" rx="6" class="v1"/><text x="300" y="93" class="t">04 Policy</text>
+  <rect x="400" y="72" width="90" height="34" rx="6" class="v1"/><text x="410" y="93" class="t">05 Unlock</text>
+  <rect x="400" y="120" width="110" height="30" rx="6" class="v1"/><text x="410" y="139" class="t">06 Recovery key</text>
+  <rect x="530" y="72" width="140" height="34" rx="6" class="v1"/><text x="540" y="93" class="t">08 Device pick/create</text>
+  <rect x="530" y="120" width="140" height="30" rx="6" class="v1"/><text x="540" y="139" class="t">12b Device limit</text>
+  <path d="M140,89 H158" class="ln"/>
+  <path d="M80,106 V118" class="ln"/>
+  <path d="M270,89 H288" class="ln"/>
+  <path d="M380,89 H398" class="ln"/>
+  <path d="M445,106 V118" class="ln"/>
+  <path d="M490,89 H528" class="ln"/>
+  <path d="M600,106 V118" class="ln"/>
+  <text x="680" y="140" class="tl">replace a device, or restore-only</text>
+
+  <!-- First-time setup -->
+  <text x="20" y="182" class="h">First-time setup (on the phone)</text>
+  <rect x="290" y="192" width="150" height="34" rx="6" class="v1"/><text x="300" y="213" class="t">09 Encryption password</text>
+  <rect x="460" y="192" width="110" height="34" rx="6" class="v1"/><text x="470" y="213" class="t">10 Recovery key</text>
+  <rect x="590" y="192" width="125" height="34" rx="6" class="v1"/><text x="600" y="213" class="t">11 Connect storage</text>
+  <rect x="735" y="192" width="110" height="34" rx="6" class="v1"/><text x="745" y="213" class="t">12 First folder</text>
+  <path d="M335,106 V190" class="ln"/>
+  <text x="342" y="160" class="tl">no key yet (new account)</text>
+  <path d="M440,209 H458" class="ln"/>
+  <path d="M570,209 H588" class="ln"/>
+  <path d="M715,209 H733" class="ln"/>
+
+  <!-- Enter the app -->
+  <rect x="900" y="120" width="150" height="34" rx="6" fill="#e2e8f0" stroke="#475569" stroke-width="1.2"/>
+  <text x="912" y="141" class="t" font-weight="600">Main app (tabs)</text>
+  <path d="M670,89 H975 V118" class="ln"/>
+  <text x="700" y="83" class="tl">unlocked, device resolved</text>
+  <path d="M845,209 H975 V156" class="ln"/>
+  <path d="M975,154 V296" class="ln"/>
+
+  <!-- Tab bar -->
+  <rect x="20" y="300" width="1200" height="34" rx="8" fill="#e2e8f0"/>
+  <rect x="30" y="304" width="280" height="26" rx="6" class="tab"/><text x="150" y="322" class="tabt">Home</text>
+  <rect x="330" y="304" width="280" height="26" rx="6" class="tab"/><text x="452" y="322" class="tabt">Files</text>
+  <rect x="630" y="304" width="280" height="26" rx="6" class="tab"/><text x="740" y="322" class="tabt">Backups</text>
+  <rect x="930" y="304" width="280" height="26" rx="6" class="tab"/><text x="1040" y="322" class="tabt">Settings</text>
+
+  <!-- Home stack -->
+  <rect x="30" y="352" width="120" height="34" rx="6" class="v1"/><text x="40" y="373" class="t">13 Home</text>
+  <path d="M42,386 V517" class="sp"/>
+  <rect x="60" y="400" width="150" height="34" rx="6" class="sheet"/><text x="70" y="421" class="t">07 Biometric (once)</text>
+  <rect x="60" y="450" width="150" height="34" rx="6" class="sheet"/><text x="70" y="471" class="t">14 Active job sheet</text>
+  <rect x="60" y="500" width="150" height="34" rx="6" class="v1"/><text x="70" y="521" class="t">20 Interrupted restore</text>
+  <path d="M42,417 H58" class="ln"/>
+  <path d="M42,467 H58" class="ln"/>
+  <path d="M42,517 H58" class="ln"/>
+  <path d="M42,517 V613" class="spd"/>
+  <rect x="60" y="596" width="150" height="34" rx="6" class="later"/><text x="70" y="617" class="tl">L4 Backup overdue</text>
+  <path d="M42,613 H58" class="lnd"/>
+
+  <!-- Files stack -->
+  <rect x="330" y="352" width="130" height="34" rx="6" class="v1"/><text x="340" y="373" class="t">15 Folder list</text>
+  <path d="M342,386 V661" class="sp"/>
+  <rect x="360" y="400" width="165" height="34" rx="6" class="v1"/><text x="370" y="421" class="t">16 Folder tree / search</text>
+  <path d="M342,417 H358" class="ln"/>
+  <path d="M372,434 V517" class="sp"/>
+  <rect x="390" y="450" width="130" height="34" rx="6" class="sheet"/><text x="400" y="471" class="t">17 Versions sheet</text>
+  <rect x="390" y="500" width="130" height="34" rx="6" class="sheet"/><text x="400" y="521" class="t">18 Restore sheet</text>
+  <path d="M372,467 H388" class="ln"/>
+  <path d="M372,517 H388" class="ln"/>
+  <path d="M455,484 V498" class="ln"/>
+  <rect x="420" y="548" width="140" height="34" rx="6" class="v1"/><text x="430" y="569" class="t">19 Restore progress</text>
+  <path d="M402,534 V565 H418" class="ln"/>
+  <rect x="360" y="596" width="110" height="34" rx="6" class="v1"/><text x="370" y="617" class="t">21 Bin</text>
+  <path d="M342,613 H358" class="ln"/>
+  <text x="478" y="617" class="tl">folder menu</text>
+    <rect x="360" y="644" width="150" height="34" rx="6" class="later"/><text x="370" y="665" class="tl">L6 Share / into Photos</text>
+  <path d="M342,630 V661 H358" class="lnd"/>
+
+  <!-- Backups stack -->
+  <rect x="630" y="352" width="140" height="34" rx="6" class="v1"/><text x="640" y="373" class="t">22 Backup folders</text>
+  <path d="M642,386 V613" class="sp"/>
+  <rect x="660" y="400" width="110" height="34" rx="6" class="v1"/><text x="670" y="421" class="t">23 Add folder</text>
+  <rect x="660" y="450" width="130" height="34" rx="6" class="v1"/><text x="670" y="471" class="t">24 Folder settings</text>
+  <rect x="660" y="500" width="130" height="34" rx="6" class="v1"/><text x="670" y="521" class="t">28 Unreadable</text>
+  <rect x="660" y="548" width="130" height="34" rx="6" class="v1"/><text x="670" y="569" class="t">25 Back up now</text>
+  <path d="M642,417 H658" class="ln"/>
+  <path d="M642,467 H658" class="ln"/>
+  <path d="M642,517 H658" class="ln"/>
+  <path d="M642,565 H658" class="ln"/>
+  <rect x="660" y="596" width="130" height="34" rx="6" class="later"/><text x="670" y="617" class="tl">L1 Photos source</text>
+  <path d="M642,565 V613 H658" class="lnd"/>
+  <rect x="800" y="352" width="110" height="34" rx="6" class="v1"/><text x="810" y="373" class="t">26 Reports</text>
+  <rect x="800" y="400" width="110" height="34" rx="6" class="v1"/><text x="810" y="421" class="t">27 Report detail</text>
+  <path d="M770,369 H798" class="ln"/>
+  <text x="768" y="348" class="tl">segment</text>
+  <path d="M855,386 V398" class="ln"/>
+
+  <!-- Settings stack -->
+  <rect x="930" y="352" width="130" height="34" rx="6" class="v1"/><text x="940" y="373" class="t">29 Settings list</text>
+  <path d="M942,386 V655" class="sp"/>
+  <rect x="960" y="400" width="122" height="30" rx="6" class="v1"/><text x="970" y="419" class="t">30 Storage</text>
+  <rect x="960" y="440" width="122" height="30" rx="6" class="v1"/><text x="970" y="459" class="t">31 Devices</text>
+  <rect x="960" y="480" width="122" height="30" rx="6" class="v1"/><text x="970" y="499" class="t">32 Security</text>
+  <rect x="960" y="520" width="122" height="30" rx="6" class="v1"/><text x="970" y="539" class="t">33 Account</text>
+  <rect x="960" y="560" width="122" height="30" rx="6" class="v1"/><text x="970" y="579" class="t">34 Appearance</text>
+  <rect x="960" y="600" width="122" height="30" rx="6" class="v1"/><text x="970" y="619" class="t">35 Data retention</text>
+  <rect x="960" y="640" width="122" height="30" rx="6" class="v1"/><text x="970" y="659" class="t">36 About</text>
+  <path d="M942,415 H958" class="ln"/>
+  <path d="M942,455 H958" class="ln"/>
+  <path d="M942,495 H958" class="ln"/>
+  <path d="M942,535 H958" class="ln"/>
+  <path d="M942,575 H958" class="ln"/>
+  <path d="M942,615 H958" class="ln"/>
+  <path d="M942,655 H958" class="ln"/>
+  <path d="M1060,369 H1092 V495" class="spd"/>
+  <rect x="1100" y="400" width="115" height="30" rx="6" class="later"/><text x="1108" y="419" class="tl">L2 Schedule</text>
+  <rect x="1100" y="440" width="115" height="30" rx="6" class="later"/><text x="1108" y="459" class="tl">L3 Background</text>
+  <rect x="1100" y="480" width="115" height="30" rx="6" class="later"/><text x="1108" y="499" class="tl">L5 Battery</text>
+  <path d="M1092,415 H1098" class="lnd"/>
+  <path d="M1092,455 H1098" class="lnd"/>
+  <path d="M1092,495 H1098" class="lnd"/>
+
+  <!-- Cross-tab links -->
+  <text x="20" y="712" class="h">Links across tabs</text>
+  <text x="20" y="734" class="t">Home "Back up now" opens 25 in Backups. Settings › Storage "Add storage" opens 11. Account (33): Lock returns to 05, Sign out returns to 01.</text>
+  <text x="20" y="754" class="t">A restore-only device (from 12b) enters the tabs with backups turned off. The Home stale banner points to Back up now (25); a Home activity row opens 27.</text>
+  <text x="20" y="774" class="tl">Hand-written SVG: edit it as text. There is no Excalidraw source.</text>
+</svg>
