@@ -10,9 +10,15 @@
 //! keep-alive, `Content-Length` and chunked request bodies, JSON responses. It keeps
 //! folders and files in memory so a search after a create finds the object.
 //!
+//! It also answers the few Microsoft Graph app-folder calls the OneDrive adaptor
+//! makes (`/me/drive/special/approot:/{path}` metadata, `:/content` upload and
+//! download, delete), keeping objects in memory, and can play back a script of
+//! failures (429, 503, dropped connections) so retry and 401 handling can be
+//! tested end to end without a real account.
+//!
 //! [`GoogleDriveStorageAdaptor`]: crate::adapters::google_drive_storage_adaptor::GoogleDriveStorageAdaptor
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -40,6 +46,9 @@ pub(crate) struct FakeDriveState {
     pub uploads: usize,
     /// Drive requests answered with 401.
     pub unauthorized: usize,
+    /// Requests to the Microsoft Graph drive API (`/me/drive...`), counted before
+    /// the bearer check, so every attempt (401s and scripted failures included) shows.
+    pub graph_requests: usize,
 
     // ── Knobs ─────────────────────────────────────────────────────
     /// The next N token requests answer 500 (simulates a Google outage).
@@ -54,6 +63,9 @@ pub(crate) struct FakeDriveState {
     /// After this many authorised Drive requests, every token issued so far stops
     /// being accepted (one time): the next request gets a 401.
     pub revoke_tokens_after_drive_requests: Option<usize>,
+    /// Replies played back, in order, to the next authorised API requests before
+    /// normal routing (e.g. two 503s then real handling). Token requests are not affected.
+    pub scripted_replies: VecDeque<ScriptedReply>,
 
     // ── Internal ──────────────────────────────────────────────────
     drive_requests: usize,
@@ -64,6 +76,28 @@ pub(crate) struct FakeDriveState {
     folders: HashMap<(String, String), String>,
     /// `(parent id, name) -> file id`.
     files: HashMap<(String, String), String>,
+    /// Microsoft Graph app-folder path (after `approot:/`) -> content.
+    graph_objects: HashMap<String, Vec<u8>>,
+}
+
+/// One scripted reply for [`FakeDriveState::scripted_replies`].
+#[derive(Debug, Clone)]
+pub(crate) enum ScriptedReply {
+    /// Answer with this status and JSON body.
+    Status(u16, &'static str),
+    /// Close the connection without answering (a dropped home connection).
+    DropConnection,
+}
+
+/// What [`route`] decided: a response, or hang up.
+enum Reply {
+    Respond(u16, Vec<u8>),
+    Drop,
+}
+
+/// Shorthand for a response with a text/JSON body.
+fn respond(status: u16, body: impl Into<String>) -> Reply {
+    Reply::Respond(status, body.into().into_bytes())
 }
 
 /// A running fake. The server task stops when this is dropped.
@@ -137,20 +171,31 @@ async fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<FakeDriveState
         let Some(request) = read_request(&mut stream, &mut buf).await else {
             return;
         };
-        let (status, body) = route(&request, &state);
+        let (status, body) = match route(&request, &state) {
+            Reply::Respond(status, body) => (status, body),
+            Reply::Drop => return,
+        };
         let reason = match status {
             200 => "OK",
+            201 => "Created",
             204 => "No Content",
             400 => "Bad Request",
             401 => "Unauthorized",
+            403 => "Forbidden",
             404 => "Not Found",
+            429 => "Too Many Requests",
+            503 => "Service Unavailable",
             _ => "Internal Server Error",
         };
-        let response = format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        // One write per response: two small writes trip Nagle / delayed ACK and
+        // make the client open extra connections, which would skew the counters.
+        let mut response = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
             body.len()
-        );
-        if stream.write_all(response.as_bytes()).await.is_err() {
+        )
+        .into_bytes();
+        response.extend_from_slice(&body);
+        if stream.write_all(&response).await.is_err() {
             return;
         }
     }
@@ -239,8 +284,8 @@ fn quoted_after<'a>(q: &'a str, prefix: &str) -> Option<&'a str> {
     Some(&rest[..end])
 }
 
-/// Answers one request and updates the counters. Returns `(status, json body)`.
-fn route(request: &Request, state: &Arc<Mutex<FakeDriveState>>) -> (u16, String) {
+/// Answers one request and updates the counters.
+fn route(request: &Request, state: &Arc<Mutex<FakeDriveState>>) -> Reply {
     let mut s = state.lock().expect("state");
     let url = url::Url::parse(&format!("http://fake{}", request.target)).expect("target url");
     let path = url.path().to_string();
@@ -253,16 +298,16 @@ fn route(request: &Request, state: &Arc<Mutex<FakeDriveState>>) -> (u16, String)
             || s.max_tokens_issued
                 .is_some_and(|max| s.tokens_issued >= max)
         {
-            return (400, r#"{"error":"invalid_grant"}"#.to_string());
+            return respond(400, r#"{"error":"invalid_grant"}"#);
         }
         if s.fail_token_requests > 0 {
             s.fail_token_requests -= 1;
-            return (500, r#"{"error":"backend_error"}"#.to_string());
+            return respond(500, r#"{"error":"backend_error"}"#);
         }
         s.tokens_issued += 1;
         let token = format!("fake-access-{}", s.tokens_issued);
         s.valid_tokens.insert(token.clone());
-        return (
+        return respond(
             200,
             serde_json::json!({
                 "access_token": token,
@@ -271,6 +316,10 @@ fn route(request: &Request, state: &Arc<Mutex<FakeDriveState>>) -> (u16, String)
             })
             .to_string(),
         );
+    }
+
+    if path.starts_with("/me/drive") {
+        s.graph_requests += 1;
     }
 
     // Everything else is the Drive API and needs a currently valid bearer token.
@@ -282,7 +331,7 @@ fn route(request: &Request, state: &Arc<Mutex<FakeDriveState>>) -> (u16, String)
         .to_string();
     if !s.valid_tokens.contains(&bearer) {
         s.unauthorized += 1;
-        return (401, r#"{"error":"unauthorized"}"#.to_string());
+        return respond(401, r#"{"error":"unauthorized"}"#);
     }
     s.drive_requests += 1;
     if let Some(limit) = s.revoke_tokens_after_drive_requests
@@ -291,7 +340,23 @@ fn route(request: &Request, state: &Arc<Mutex<FakeDriveState>>) -> (u16, String)
         s.revoke_tokens_after_drive_requests = None;
         s.valid_tokens.clear();
         s.unauthorized += 1;
-        return (401, r#"{"error":"unauthorized"}"#.to_string());
+        return respond(401, r#"{"error":"unauthorized"}"#);
+    }
+
+    if let Some(scripted) = s.scripted_replies.pop_front() {
+        return match scripted {
+            ScriptedReply::Status(status, body) => {
+                if status == 401 {
+                    s.unauthorized += 1;
+                }
+                respond(status, body)
+            }
+            ScriptedReply::DropConnection => Reply::Drop,
+        };
+    }
+
+    if let Some(graph_path) = path.strip_prefix("/me/drive/special/approot:/") {
+        return route_graph(&mut s, &request.method, graph_path, &request.body);
     }
 
     match (request.method.as_str(), path.as_str()) {
@@ -300,7 +365,7 @@ fn route(request: &Request, state: &Arc<Mutex<FakeDriveState>>) -> (u16, String)
             let parent = quoted_after(&q, "'").unwrap_or_default().to_string();
             let Some(name) = quoted_after(&q, "name = '") else {
                 // Listing a folder: not needed by these tests.
-                return (200, r#"{"files":[]}"#.to_string());
+                return respond(200, r#"{"files":[]}"#);
             };
             let key = (parent, name.to_string());
             let found = if q.contains("mimeType = 'application/vnd.google-apps.folder'") {
@@ -314,7 +379,7 @@ fn route(request: &Request, state: &Arc<Mutex<FakeDriveState>>) -> (u16, String)
                 .into_iter()
                 .map(|id| serde_json::json!({ "id": id }))
                 .collect();
-            (200, serde_json::json!({ "files": files }).to_string())
+            respond(200, serde_json::json!({ "files": files }).to_string())
         }
         ("POST", "/drive/v3/files") => {
             let meta: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
@@ -323,7 +388,7 @@ fn route(request: &Request, state: &Arc<Mutex<FakeDriveState>>) -> (u16, String)
             s.next_id += 1;
             let id = format!("folder-{}", s.next_id);
             s.folders.insert((parent, name), id.clone());
-            (200, serde_json::json!({ "id": id }).to_string())
+            respond(200, serde_json::json!({ "id": id }).to_string())
         }
         ("POST", "/upload/drive/v3/files") => {
             // Multipart: the metadata part is the one JSON line in the body.
@@ -338,14 +403,45 @@ fn route(request: &Request, state: &Arc<Mutex<FakeDriveState>>) -> (u16, String)
             s.next_id += 1;
             let id = format!("file-{}", s.next_id);
             s.files.insert((parent, name), id.clone());
-            (200, serde_json::json!({ "id": id }).to_string())
+            respond(200, serde_json::json!({ "id": id }).to_string())
         }
         ("PATCH", p) if p.starts_with("/upload/drive/v3/files/") => {
             s.uploads += 1;
-            (200, r#"{"id":"patched"}"#.to_string())
+            respond(200, r#"{"id":"patched"}"#)
         }
-        ("DELETE", _) => (204, String::new()),
-        _ => (404, r#"{"error":"not found"}"#.to_string()),
+        ("DELETE", _) => respond(204, ""),
+        _ => respond(404, r#"{"error":"not found"}"#),
+    }
+}
+
+/// Microsoft Graph app-folder calls, `graph_path` being what follows `approot:/`:
+/// `{path}:/content` (PUT stores, GET returns the bytes) and `{path}` (GET
+/// metadata, DELETE removes). Unknown objects answer 404 like Graph does.
+fn route_graph(s: &mut FakeDriveState, method: &str, graph_path: &str, body: &[u8]) -> Reply {
+    if let Some(object) = graph_path.strip_suffix(":/content") {
+        return match method {
+            "PUT" => {
+                s.graph_objects.insert(object.to_string(), body.to_vec());
+                respond(201, r#"{"id":"item"}"#)
+            }
+            "GET" => match s.graph_objects.get(object) {
+                Some(bytes) => Reply::Respond(200, bytes.clone()),
+                None => respond(404, r#"{"error":{"code":"itemNotFound"}}"#),
+            },
+            _ => respond(404, r#"{"error":"not found"}"#),
+        };
+    }
+    let exists = s.graph_objects.contains_key(graph_path);
+    match (method, exists) {
+        ("GET", true) => {
+            let name = graph_path.rsplit('/').next().unwrap_or_default();
+            respond(200, serde_json::json!({ "name": name }).to_string())
+        }
+        ("DELETE", true) => {
+            s.graph_objects.remove(graph_path);
+            respond(204, "")
+        }
+        _ => respond(404, r#"{"error":{"code":"itemNotFound"}}"#),
     }
 }
 
