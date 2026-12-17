@@ -1,5 +1,6 @@
 # Functional Test Cases
 
+> Last updated: 2026-12-17 (DBX: Dropbox storage (preview): `dropbox_storage_adaptor_tests.rs` runs the adaptor against an in-process fake Dropbox (`fake_dropbox.rs`) with a zero-delay retry policy: roundtrip and paging, 401 refresh once, revoked refresh token as `AuthTokenExpired`, 429 `Retry-After`, 503, dropped connections, case-insensitive paths, odd and long names; Tauri `dropbox_auth.rs` and shared `oauth_flow.rs` helpers; UI provider and reconnect mapping; `api_types` Dropbox variant)
 > Last updated: 2026-12-17 (S3-010 reconnect: S3 `InvalidAccessKeyId` / `SignatureDoesNotMatch` on a storage-bound `S3StorageAdaptor` are `AuthTokenExpired` (storage marked for reconnect), `AccessDenied` and other 403 codes stay `Internal`; a body-less HEAD 403 is classified by a one-byte ranged GET; a mid-file `AuthTokenExpired` now stops the backup job. New tests: `fake_s3_denial.rs` stub, five credential tests in `s3_storage_adaptor.rs` (replacing `denied_credentials_fail_every_storage_call_loudly`), four S3 job tests in `backup_job.rs`; `s3_regressions.rs` fakes return the new error)
 > Last updated: 2026-12-17 (S3-010, v0.10.0 S3 regression slice: deterministic credential-denial -> reconnect -> resume -> byte-identical restore and two-devices-one-bucket tests on the `backup_file` fakes (`backup_file/tests/s3_regressions.rs`); the real `S3StorageAdaptor` against a local 403 stub (`denied_credentials_fail_every_storage_call_loudly`); `FakeVersionServer` now keys files by `(backup_config_id, name_blind_index)` like the server; new "S3 regression audit (v0.10.0)" section lists what is proven locally and what still needs a live run)
 > Last updated: 2026-12-17 (OneDrive recovery regressions: `onedrive_storage_adaptor.rs` drives the real adaptor against the local fake (`fake_google_drive.rs` now also answers Graph app-folder calls and plays back scripted 429/503/403/401 replies and dropped connections) for 429/503/drop recovery, giving up after the policy's attempts, one refresh per 401, revoked refresh token without backoff, no refresh loop on a second 401, transient token-endpoint failure, `AuthTokenExpired` vs Network at build, missing objects and 403; the adaptor takes its retry policy as a field so tests use zero delays (`retry_with_policy_uses_the_given_policy`); `onedrive_auth.rs` callback denial, missing code/state, code decoding and a token response without a refresh token).
@@ -71,6 +72,7 @@ This section maps supported product features to the tests that currently protect
 | Recovery without CloudLess setting and status UI (Settings › Security card, one-time notice, setup line) | Unit tests for every decision; WebDriver checks of the card are in `settings.e2e.ts` (CI); a run against real Google Drive / OneDrive / S3 storage is manual | leptos_ui `recovery_export_copy` tests, Tauri `recovery_notice` tests, `settings.e2e.ts` Security Tab |
 | Local index rebuild from server | Covered | `e2e_full_backup_and_restore_flow`, backup recovery unit tests |
 | Local index older than the server (put back from an earlier copy) | Covered | `e2e_index_behind_server_catches_up_without_409_loop`, backup_file version-conflict unit tests |
+| Dropbox storage (preview) | Unit tests against a fake Dropbox server only; no live Dropbox test yet | `dropbox_storage_adaptor_tests.rs`, `dropbox_auth.rs`, `oauth_flow.rs` |
 | Dashboard stats | Covered | `dashboard.e2e.ts`, Rust integration stats validation, dashboard application tests |
 | Storage usage and non-zero metrics | Covered | `settings.e2e.ts`, dashboard application tests |
 | Auto-backup settings UI | Partial | Settings E2E validates presence; Tauri commands exist for enable, disable, and read |
@@ -697,7 +699,26 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **retry_with_policy_uses_the_given_policy**: the production wiring honours a caller-chosen policy (adapter tests pass zero delays, same attempt count)
 - **cloud_drive_policy_total_wait_is_bounded**: production policy worst-case total wait stays at or under ~16 s
 
-#### Cloud-Drive Error Classification
+#### Dropbox Storage Adaptor (`rust/core/src/adapters/dropbox_storage_adaptor_tests.rs`, fake server `fake_dropbox.rs`)
+All fake-backed tests use a zero-delay retry policy, so they never sleep.
+- **chunk_keys_map_to_cloudless_paths / recovery_object_keys_are_valid_dropbox_keys / restored_paths_are_validated / user_folder_from_prefix**: object keys map to `/cloudless/...` paths inside the App folder; recovery-index and restored-file keys are accepted; keys with `..`, empty or absolute parts are refused
+- **header_safe_json_escapes_non_ascii**: the `Dropbox-API-Arg` header is pure ASCII (non-ASCII escaped as `\uXXXX`, surrogate pairs too)
+- **content_hash_matches_block_definition**: `content_hash` is SHA-256 over the SHA-256 of each 4 MiB block (empty input, one block, block boundary)
+- **token_failures_are_classified / api_failures_are_classified / summaries_are_sanitized**: 400/401 from the token endpoint is a revoked token, 429/5xx are transient; 409 `error_summary` values map to not found, malformed path or write conflict; summaries are trimmed and stripped of control characters
+- **wait_before_retry_honours_and_caps_retry_after**: a `Retry-After` hint replaces the backoff delay and is capped at `MAX_RETRY_AFTER`
+- **backend_errors_map_to_app_errors**: not found, revoked token (`AuthTokenExpired`), network and other errors map to the right `AppError`
+- **roundtrip_upload_download_exists_list_delete**: put, get, exists, list across several `list_folder/continue` pages, delete
+- **list_of_missing_folder_is_empty / missing_object_is_not_found_without_retry**: a missing folder lists as empty; a missing object is `NotFound` after one call
+- **restored_files_layout_roundtrip**: the restored-files layout writes and reads under its own root
+- **expired_access_token_refreshes_once_then_succeeds / second_401_does_not_loop**: a 401 refreshes the access token once and retries; a second 401 fails instead of looping
+- **revoked_refresh_token_mid_job_is_auth_token_expired_without_retry / revoked_refresh_token_at_build_is_auth_token_expired**: a refused refresh token becomes `AuthTokenExpired` (reconnect card) with no retries
+- **rate_limit_honours_retry_after / long_retry_after_is_capped**: 429 with `Retry-After: 3` waits 3 s (recorded, not slept); a huge value is capped
+- **write_contention_is_retried / service_unavailable_is_retried_then_reported / dropped_connection_is_retried**: `too_many_write_operations`, 503 and dropped connections are retried; an exhausted 503 is reported without the HTML body
+- **case_insensitive_paths_collide / odd_characters_roundtrip / long_names_are_handled**: Dropbox paths are case-insensitive; spaces, quotes, emoji and non-Latin names round-trip; a component over 255 characters fails with a clear error
+- **invalid_keys_fail_before_any_request**: bad keys are refused with no HTTP call
+- **token_endpoint_outage_is_retried_then_reported / unreachable_token_endpoint_fails_build_with_network_error**: token endpoint 5xx is retried, then reported; an unreachable endpoint is a network error
+- **upload_request_shape**: `files/upload` sends `mode=overwrite`, the escaped path and the `content_hash` in an ASCII `Dropbox-API-Arg` header, with the size-aware transfer deadline
+
 - **google_drive_is_transient_classifies_errors** (`google_drive_storage_adaptor.rs`): only 429/5xx and network errors are retried
 - **onedrive_is_transient_classifies_errors** (`onedrive_storage_adaptor.rs`): only 429/5xx and network errors are retried
 
@@ -1324,6 +1345,14 @@ The real job loop (`run_backup_job_with_storage`) with real `S3StorageAdaptor`s 
 
 ### Tauri
 
+#### Dropbox Connect (`rust/tauri/src/dropbox_auth.rs`, shared helpers `rust/tauri/src/oauth_flow.rs`, `commands.rs`)
+- **authorization_url_contains_required_parameters**: the authorize URL asks for `token_access_type=offline`, PKCE S256, the scopes and the loopback redirect, and never a client secret
+- **cancelled_consent_is_reported / missing_code_or_state_is_rejected / callback_with_error_is_denied / callback_without_code_or_state_is_rejected**: a refused consent or a callback without code or matching state ends the flow with a clear error
+- **redirect_uri_validation / loopback_redirect_uri_validation**: the redirect must be http loopback with the expected path and a fixed port
+- **token_and_account_responses_parse / error_messages_are_report_safe**: token and account responses parse; error text never carries tokens or raw bodies
+- **pkce_challenge_matches_rfc_example / urlencode_roundtrip**: the PKCE challenge matches the RFC 7636 example; URL encoding round-trips
+- **dropbox_reauth_rejects_different_account / dropbox_reauth_accepts_same_or_unknown_account**: Reconnect refuses a different Dropbox account
+
 #### Recovery Notice Seen Flag (`rust/tauri/src/recovery_notice.rs`)
 - **missing_flag_is_not_seen / corrupt_flag_counts_as_not_seen**: no file or an unreadable one means "not seen"
 - **flag_is_per_account**: marking one account leaves another account on the same computer unseen
@@ -1563,6 +1592,8 @@ Pure estimator fed with replayed samples (time in ms, bytes processed, files don
 - **device_row_shows_locked_or_unlocked / key_storage_row_is_accurate**: the lock row follows the real state; the key row says the server stores the key only in encrypted form
 
 #### Settings and Navigation (`main_layout/settings_view.rs`, `main_layout/sidebar.rs`)
+- **reauth_command_matches_provider** (`settings_view.rs`): the reconnect card calls `reauth_google_drive_storage`, `reauth_onedrive_storage` or `reauth_dropbox_storage` by storage type, and none for S3, SFTP or local
+- **only_browser_providers_wait_for_oauth** (`setup/remote_storage_config.rs`): Dropbox waits for the browser sign-in like Google Drive and OneDrive, and is listed as "Dropbox (preview)"
 - **lowering_retention_warns / gc_confirm_names_days_and_permanence / retention_options_match_server_bounds**: lowering retention warns; the cleanup confirmation names the days and says deletion is permanent
 - **tab_ids_are_derived_from_the_tab_key**: each Settings tab and the panel are linked by id
 - **exactly_one_nav_item_is_current**: one sidebar item is current; Backup reports count as Backup
@@ -1637,6 +1668,10 @@ Pure estimator fed with replayed samples (time in ms, bytes processed, files don
 - **images_keep_only_alt_text**: images are not loaded; only their alt text is shown
 
 ### API Types
+
+#### Dropbox Storage Type (`rust/api_types/src/remote_storage.rs`)
+- **dropbox_storage_type_display_parse_and_db_string / dropbox_storage_config_json_round_trip**: the `Dropbox` type and config round-trip through strings and JSON
+- **dropbox_credentials_debug_redacts_refresh_token**: `Debug` output never shows the refresh token
 
 #### Base64 Bytes Helper (`rust/api_types/src/base64_bytes.rs`)
 - **writes_standard_padded_base64_and_reads_it_back**: bytes become standard-alphabet, padded base64 and read back unchanged; empty bytes are ""

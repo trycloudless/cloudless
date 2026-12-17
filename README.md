@@ -251,6 +251,15 @@ The desktop app requires OAuth credentials for Google Drive and OneDrive. You mu
 3. Under Authentication, enable "Allow public client flows".
 4. Copy the Application (client) ID.
 
+#### Dropbox (preview)
+
+1. Go to the [Dropbox App Console](https://www.dropbox.com/developers/apps) → Create app → **Scoped access**, **App folder**.
+2. Settings: add the redirect URI `http://localhost:3000/api/storage/dropbox/callback` and allow public clients (PKCE). No app secret is used.
+3. Permissions: `account_info.read`, `files.metadata.read`, `files.content.read`, `files.content.write`.
+4. Copy the App key into `DROPBOX_APP_KEY`. A different redirect URI can be set with `DROPBOX_REDIRECT_URI` (it must include the port and be registered).
+
+Details: [`docs/engineering/dropbox-design.md`](docs/engineering/dropbox-design.md).
+
 #### Build with your credentials
 
 Set the variables as environment variables before building. They are baked into the binary at compile time:
@@ -259,6 +268,7 @@ Set the variables as environment variables before building. They are baked into 
 export GOOGLE_CLIENT_ID=your_google_client_id
 export GOOGLE_CLIENT_SECRET=your_google_client_secret  # required by Google for Desktop app clients
 export ONEDRIVE_CLIENT_ID=your_microsoft_application_id
+export DROPBOX_APP_KEY=your_dropbox_app_key          # optional, Dropbox preview
 export API_BASE_URL=https://your-api-server.example.com
 
 cargo tauri build
@@ -271,6 +281,7 @@ For local development, put these in `rust/tauri/.env`:
 GOOGLE_CLIENT_ID=your_google_client_id
 GOOGLE_CLIENT_SECRET=your_google_client_secret
 ONEDRIVE_CLIENT_ID=your_microsoft_application_id
+DROPBOX_APP_KEY=your_dropbox_app_key
 API_BASE_URL=http://localhost:9000
 ```
 

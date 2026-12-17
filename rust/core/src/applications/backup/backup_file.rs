@@ -92,7 +92,7 @@ fn chunk_idempotency_key(
 ///
 /// `chunk_id` is the keyed v2 id for chunks this app writes (legacy chunks were
 /// named by the plaintext SHA-256). Flat on purpose (one level under the user
-/// id): OneDrive lists objects as `{user_id}/{name}`, and GC deletes by this
+/// id): OneDrive and Dropbox list objects as `{user_id}/{name}`, and GC deletes by this
 /// exact key from `storage_meta.key`.
 fn chunk_object_key(user_id: Uuid, chunk_id: &[u8; CHUNK_ID_LEN]) -> ObjectKey {
     ObjectKey::new(format!("{}/{}", user_id, hex::encode(chunk_id)))

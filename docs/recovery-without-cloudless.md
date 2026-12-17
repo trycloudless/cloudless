@@ -8,7 +8,7 @@ Words used here:
 
 - **Recovery key**: the `CLRK-...` key you created in the app. It is the only
   other way to unlock your backup if you forget your encryption password.
-- **Your storage**: the Google Drive, OneDrive, Amazon S3, SFTP or local folder
+- **Your storage**: the Google Drive, OneDrive, Dropbox, Amazon S3, SFTP or local folder
   where CloudLess keeps your backups.
 - **Index**: a list of your backed-up files and versions, and where the
   encrypted pieces of each file are in your storage.
@@ -69,7 +69,7 @@ Only **Ready** means the storage can be restored without CloudLess.
   storage. This deletes only the files listed above. Your backups are not
   touched. If the setting is still on, CloudLess writes the files again, so
   use **Turn off and remove**, or turn the setting off first.
-- Google Drive and OneDrive can keep old versions of deleted or changed files
+- Google Drive, OneDrive and Dropbox can keep old versions of deleted or changed files
   for a while, as part of their own version history or bin.
 
 ## Limits

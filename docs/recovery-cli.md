@@ -38,6 +38,11 @@ place and never changes them.
   handled.
 - **OneDrive (web)**: open *My files › Apps*, open the CloudLess app folder,
   select the `cloudless` folder and choose *Download*. Unzip the file.
+- **Dropbox (web, preview)**: open *Apps*, open the CloudLess app folder,
+  select the `cloudless` folder and choose *Download*. Unzip the file. The web
+  download has size and file-count limits; for a large backup, let the Dropbox
+  desktop app sync the app folder and pass the synced `cloudless` folder (or
+  its `<user id>` subfolder, as for the other providers) to `--from`.
 - **Amazon S3**: with the AWS CLI and read access to the bucket:
   `aws s3 sync s3://<bucket>/ ./cloudless-backup/`
 - **SFTP**: copy the remote folder you configured, for example

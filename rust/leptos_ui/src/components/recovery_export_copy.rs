@@ -235,7 +235,7 @@ pub fn remove_confirm_body(storage_name: &str, enabled: bool) -> Vec<String> {
         format!(
             "This deletes only CloudLess's recovery files from \u{201c}{storage_name}\u{201d}: the encrypted index, the copy of your key and HOW-TO-RECOVER.txt. Your backups are not touched."
         ),
-        "Recovery without CloudLess stops working for this storage. Google Drive and OneDrive may keep old versions of these files for a while.".to_string(),
+        "Recovery without CloudLess stops working for this storage. Google Drive, OneDrive and Dropbox may keep old versions of these files for a while.".to_string(),
     ];
     if enabled {
         body.push("Recovery without CloudLess is still on, so CloudLess will write these files again, for example after the next backup. To keep them removed, turn it off first.".to_string());
@@ -467,7 +467,7 @@ mod tests {
             "only CloudLess's recovery files",
             "\u{201c}My Drive\u{201d}",
             "Your backups are not touched",
-            "Google Drive and OneDrive may keep old versions",
+            "Google Drive, OneDrive and Dropbox may keep old versions",
             "stops working for this storage",
         ] {
             assert!(

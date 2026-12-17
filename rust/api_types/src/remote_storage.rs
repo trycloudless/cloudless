@@ -34,6 +34,7 @@ pub enum RemoteStorageType {
     LocalFilesystem,
     Sftp,
     OneDrive,
+    Dropbox,
 }
 
 impl std::fmt::Display for RemoteStorageType {
@@ -44,6 +45,7 @@ impl std::fmt::Display for RemoteStorageType {
             Self::LocalFilesystem => write!(f, "Local Filesystem"),
             Self::Sftp => write!(f, "SFTP Server"),
             Self::OneDrive => write!(f, "Microsoft OneDrive"),
+            Self::Dropbox => write!(f, "Dropbox"),
         }
     }
 }
@@ -58,6 +60,7 @@ impl std::str::FromStr for RemoteStorageType {
             "LocalFilesystem" | "Local Filesystem" => Ok(Self::LocalFilesystem),
             "Sftp" | "SFTP" | "SFTP Server" => Ok(Self::Sftp),
             "OneDrive" | "Microsoft OneDrive" | "MS OneDrive" => Ok(Self::OneDrive),
+            "Dropbox" => Ok(Self::Dropbox),
             _ => Err(format!("unknown storage type: {}", s)),
         }
     }
@@ -76,6 +79,7 @@ impl RemoteStorageType {
             Self::LocalFilesystem => "LocalFilesystem",
             Self::Sftp => "Sftp",
             Self::OneDrive => "OneDrive",
+            Self::Dropbox => "Dropbox",
         }
     }
 }
@@ -176,6 +180,38 @@ pub struct OneDriveCredentials {
     pub microsoft_user_email: Option<String>,
 }
 
+/// Dropbox OAuth2 credentials (app folder access, PKCE, offline refresh token).
+///
+/// Encrypted client-side inside `RemoteStorageConfig` like every other
+/// storage config; the server never sees them in plaintext. The access token is
+/// short-lived and obtained at runtime from `refresh_token`. `app_key` is the
+/// public OAuth client id of the Dropbox app (PKCE, no app secret).
+/// `dropbox_account_id` is captured during the first authorisation and checked
+/// on reconnect so the storage can never be re-pointed at another account.
+///
+/// `Debug` is written by hand so the refresh token never reaches a log line.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct DropboxCredentials {
+    pub app_key: String,
+    pub refresh_token: String,
+    #[serde(default)]
+    pub dropbox_account_id: Option<String>,
+    #[serde(default)]
+    pub dropbox_account_email: Option<String>,
+}
+
+impl std::fmt::Debug for DropboxCredentials {
+    /// Prints everything except the refresh token.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DropboxCredentials")
+            .field("app_key", &self.app_key)
+            .field("refresh_token", &"<redacted>")
+            .field("dropbox_account_id", &self.dropbox_account_id)
+            .field("dropbox_account_email", &self.dropbox_account_email)
+            .finish()
+    }
+}
+
 /// Local filesystem storage configuration.
 /// The root path is where chunk files are stored on the local disk
 /// (e.g. an external USB drive or NAS mount point).
@@ -219,6 +255,7 @@ pub enum RemoteStorageConfig {
     LocalFilesystem(LocalFilesystemConfig),
     Sftp(SftpCredentials),
     OneDrive(OneDriveCredentials),
+    Dropbox(DropboxCredentials),
 }
 
 impl RemoteStorageConfig {
@@ -229,6 +266,7 @@ impl RemoteStorageConfig {
             Self::LocalFilesystem(_) => RemoteStorageType::LocalFilesystem,
             Self::Sftp(_) => RemoteStorageType::Sftp,
             Self::OneDrive(_) => RemoteStorageType::OneDrive,
+            Self::Dropbox(_) => RemoteStorageType::Dropbox,
         }
     }
 }
@@ -417,6 +455,62 @@ mod tests {
             }
             _ => panic!("expected OneDrive config"),
         }
+    }
+
+    /// Dropbox is stored as `Dropbox` in the `storage_type` column, shown as
+    /// "Dropbox", and parses back from the DB string.
+    #[test]
+    fn dropbox_storage_type_display_parse_and_db_string() {
+        assert_eq!(RemoteStorageType::Dropbox.to_string(), "Dropbox");
+        assert_eq!(RemoteStorageType::Dropbox.as_db_str(), "Dropbox");
+        assert!(matches!(
+            RemoteStorageType::from_str("Dropbox").unwrap(),
+            RemoteStorageType::Dropbox
+        ));
+    }
+
+    /// The encrypted Dropbox config survives a JSON round trip, and configs
+    /// written without the identity fields still parse (they default to None).
+    #[test]
+    fn dropbox_storage_config_json_round_trip() {
+        let config = RemoteStorageConfig::Dropbox(DropboxCredentials {
+            app_key: "app-key".to_string(),
+            refresh_token: "refresh-token".to_string(),
+            dropbox_account_id: Some("dbid:abc".to_string()),
+            dropbox_account_email: Some("user@example.com".to_string()),
+        });
+        let json = serde_json::to_string(&config).unwrap();
+        let decoded: RemoteStorageConfig = serde_json::from_str(&json).unwrap();
+        match decoded {
+            RemoteStorageConfig::Dropbox(creds) => {
+                assert_eq!(creds.app_key, "app-key");
+                assert_eq!(creds.refresh_token, "refresh-token");
+                assert_eq!(creds.dropbox_account_id.as_deref(), Some("dbid:abc"));
+            }
+            _ => panic!("expected Dropbox config"),
+        }
+        assert!(matches!(config.get_type(), RemoteStorageType::Dropbox));
+
+        let minimal: RemoteStorageConfig =
+            serde_json::from_str(r#"{"Dropbox":{"app_key":"k","refresh_token":"r"}}"#).unwrap();
+        match minimal {
+            RemoteStorageConfig::Dropbox(creds) => assert!(creds.dropbox_account_id.is_none()),
+            _ => panic!("expected Dropbox config"),
+        }
+    }
+
+    /// The refresh token must never appear in Debug output (logs).
+    #[test]
+    fn dropbox_credentials_debug_redacts_refresh_token() {
+        let creds = DropboxCredentials {
+            app_key: "app-key".to_string(),
+            refresh_token: "very-secret-refresh".to_string(),
+            dropbox_account_id: None,
+            dropbox_account_email: None,
+        };
+        let printed = format!("{creds:?}");
+        assert!(!printed.contains("very-secret-refresh"));
+        assert!(printed.contains("<redacted>"));
     }
 }
 

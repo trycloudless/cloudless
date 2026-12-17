@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use crate::{
     adapters::{
-        aes_gcm_encryptor::AesGcmEncryptor,
+        aes_gcm_encryptor::AesGcmEncryptor, dropbox_storage_adaptor::DropboxStorageAdaptor,
         google_drive_storage_adaptor::GoogleDriveStorageAdaptor,
         local_fs_storage_adaptor::LocalFsStorageAdaptor,
         onedrive_storage_adaptor::OneDriveStorageAdaptor, s3_storage_adaptor::S3StorageAdaptor,
@@ -52,6 +52,15 @@ pub async fn create_storage_port(
             )),
             StorageLayout::RestoredFiles => Ok(Box::new(
                 OneDriveStorageAdaptor::new_for_restored_files(onedrive_creds.clone(), storage_id)
+                    .await?,
+            )),
+        },
+        RemoteStorageConfig::Dropbox(dropbox_creds) => match layout {
+            StorageLayout::BackupChunks => Ok(Box::new(
+                DropboxStorageAdaptor::new(dropbox_creds.clone(), storage_id).await?,
+            )),
+            StorageLayout::RestoredFiles => Ok(Box::new(
+                DropboxStorageAdaptor::new_for_restored_files(dropbox_creds.clone(), storage_id)
                     .await?,
             )),
         },

@@ -42,11 +42,11 @@ use api_types::{
     },
     remote_storage::{
         ConnectionProbeReport, CreateRemoteStorageRequest, CreateRemoteStorageResponse,
-        GetRemoteStorageRequest, GoogleDriveCredentials, ListRemoteStoragesResponse,
-        LocalFilesystemConfig, OneDriveCredentials, ReauthRemoteStorageRequest,
-        ReauthRemoteStorageResponse, ReconnectS3StorageRequest, ReconnectS3StorageResponse,
-        RemoteStorageConfig, RemoteStorageType, S3Credentials, SftpAuthConfig, SftpCredentials,
-        SftpHostKeyPolicy,
+        DropboxCredentials, GetRemoteStorageRequest, GoogleDriveCredentials,
+        ListRemoteStoragesResponse, LocalFilesystemConfig, OneDriveCredentials,
+        ReauthRemoteStorageRequest, ReauthRemoteStorageResponse, ReconnectS3StorageRequest,
+        ReconnectS3StorageResponse, RemoteStorageConfig, RemoteStorageType, S3Credentials,
+        SftpAuthConfig, SftpCredentials, SftpHostKeyPolicy,
     },
     restore_job::{
         DecryptedRestoreJobDetailResponse, GetLatestRestoreJobResponse, GetRestoreJobDetailRequest,
@@ -1878,6 +1878,175 @@ pub async fn reauth_onedrive_storage(
     Ok(response)
 }
 
+// ── Dropbox storage (preview) ──────────────────────────────────────
+
+/// Dropbox app key: runtime env `DROPBOX_APP_KEY`, else the value baked in at
+/// build time (same pattern as `ONEDRIVE_CLIENT_ID`). Never stored in the repo.
+fn dropbox_app_key() -> TauriResult<String> {
+    std::env::var("DROPBOX_APP_KEY")
+        .or_else(|_| {
+            option_env!("DROPBOX_APP_KEY")
+                .map(String::from)
+                .ok_or(std::env::VarError::NotPresent)
+        })
+        .map_err(|_| {
+            TauriError::from("DROPBOX_APP_KEY not configured. Set it as an environment variable.")
+        })
+}
+
+/// Dropbox loopback redirect URI: `DROPBOX_REDIRECT_URI` (runtime, then build
+/// time), else the default registered URI on port 3000.
+fn dropbox_redirect_uri() -> String {
+    std::env::var("DROPBOX_REDIRECT_URI")
+        .or_else(|_| {
+            option_env!("DROPBOX_REDIRECT_URI")
+                .map(String::from)
+                .ok_or(std::env::VarError::NotPresent)
+        })
+        .unwrap_or_else(|_| crate::dropbox_auth::DEFAULT_DROPBOX_REDIRECT_URI.to_string())
+}
+
+/// Rejects a reconnect with a different Dropbox account than the one the
+/// storage was created with: the chunks live in the original account's app
+/// folder, so switching accounts would make every restore fail.
+fn ensure_same_dropbox_account(
+    existing: &DropboxCredentials,
+    new: &DropboxCredentials,
+) -> TauriResult<()> {
+    match (&existing.dropbox_account_id, &new.dropbox_account_id) {
+        (Some(stored), Some(fresh)) if stored != fresh => {
+            let stored_email = existing
+                .dropbox_account_email
+                .as_deref()
+                .unwrap_or("unknown");
+            let new_email = new.dropbox_account_email.as_deref().unwrap_or("unknown");
+            Err(TauriError::from(format!(
+                "Different Dropbox account detected. Expected account: {} but got: {}. \
+                 Please sign in with the same Dropbox account to prevent restore failures.",
+                stored_email, new_email
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Runs Dropbox OAuth2 PKCE, encrypts credentials, and registers Dropbox storage.
+#[tauri::command(rename_all = "snake_case")]
+#[tracing::instrument(skip(state, app), fields(storage_name = %storage_name))]
+pub async fn add_dropbox_storage(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    storage_name: String,
+) -> TauriResult<CreateRemoteStorageResponse> {
+    tracing::info!("Starting Dropbox storage setup: {}", storage_name);
+
+    let app_key = dropbox_app_key()?;
+    let redirect_uri = dropbox_redirect_uri();
+
+    let flow = state.oauth.begin();
+    let creds =
+        crate::dropbox_auth::dropbox_oauth_flow(&app, &app_key, &redirect_uri, &flow).await?;
+    drop(flow);
+
+    let dek = state
+        .dek_cache
+        .read()
+        .await
+        .clone()
+        .ok_or_else(TauriError::not_unlocked)?;
+
+    let config = RemoteStorageConfig::Dropbox(creds);
+    let config_json = serde_json::to_vec(&config)?;
+    let encryptor = AesGcmEncryptor::new(&dek)?;
+    let encrypted_config = encryptor.encrypt(&config_json)?;
+
+    Ok(
+        cloudless_core::applications::config::application::register_remote_storage(
+            &*state.env,
+            CreateRemoteStorageRequest {
+                name: storage_name,
+                storage_type: RemoteStorageType::Dropbox,
+                config: encrypted_config.into(),
+            },
+        )
+        .await?,
+    )
+}
+
+/// Reauthorizes Dropbox storage (after the app was unlinked or the refresh
+/// token revoked) and rejects login with a different account.
+#[tauri::command(rename_all = "snake_case")]
+#[tracing::instrument(skip(state, app), fields(storage_id = %storage_id))]
+pub async fn reauth_dropbox_storage(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    storage_id: uuid::Uuid,
+) -> TauriResult<ReauthRemoteStorageResponse> {
+    tracing::info!("Starting Dropbox reauth for storage: {}", storage_id);
+
+    let dek = state
+        .dek_cache
+        .read()
+        .await
+        .clone()
+        .ok_or_else(TauriError::not_unlocked)?;
+
+    let storage_response = RestoreEnv::remote_storage_api(&*state.env)
+        .get_by_id(GetRemoteStorageRequest { id: storage_id })
+        .await
+        .map_err(|e| TauriError::from(format!("Failed to fetch storage: {}", e)))?;
+
+    let encrypted_data: cloudless_core::model::base::EncryptedData = storage_response
+        .storage
+        .config
+        .try_into()
+        .map_err(|e| TauriError::from(format!("Failed to parse encrypted config: {}", e)))?;
+    let encryptor = AesGcmEncryptor::new(&dek)?;
+    let decrypted_config = encryptor.decrypt(&encrypted_data)?;
+    let existing_config: RemoteStorageConfig = serde_json::from_slice(&decrypted_config)?;
+
+    let existing = match existing_config {
+        RemoteStorageConfig::Dropbox(creds) => creds,
+        _ => return Err(TauriError::from("Storage is not Dropbox — cannot reauth")),
+    };
+
+    let flow = state.oauth.begin();
+    let new_creds = crate::dropbox_auth::dropbox_oauth_flow(
+        &app,
+        &existing.app_key,
+        &dropbox_redirect_uri(),
+        &flow,
+    )
+    .await?;
+    drop(flow);
+
+    ensure_same_dropbox_account(&existing, &new_creds)?;
+
+    let updated_creds = DropboxCredentials {
+        app_key: existing.app_key,
+        refresh_token: new_creds.refresh_token,
+        dropbox_account_id: new_creds.dropbox_account_id.or(existing.dropbox_account_id),
+        dropbox_account_email: new_creds
+            .dropbox_account_email
+            .or(existing.dropbox_account_email),
+    };
+
+    let updated_config = RemoteStorageConfig::Dropbox(updated_creds);
+    let config_json = serde_json::to_vec(&updated_config)?;
+    let encrypted_config = encryptor.encrypt(&config_json)?;
+
+    let response = RestoreEnv::remote_storage_api(&*state.env)
+        .reauth(ReauthRemoteStorageRequest {
+            id: storage_id,
+            config: encrypted_config.into(),
+        })
+        .await
+        .map_err(|e| TauriError::from(format!("Failed to reauth storage: {}", e)))?;
+
+    tracing::info!("Dropbox storage reauth successful");
+    Ok(response)
+}
+
 // ── File browsing ──────────────────────────────────────────────────
 
 #[tauri::command(rename_all = "snake_case")]
@@ -2583,7 +2752,11 @@ pub async fn open_restored_file(
                 .map_err(|e| TauriError::from(format!("Cannot open restored file: {}", e)))?;
             None
         }
-        RemoteStorageConfig::Aws(_) | RemoteStorageConfig::Sftp(_) => {
+        // Dropbox: the app folder name (`Apps/<app name>`) is not known to the
+        // API, so there is no reliable web link yet.
+        RemoteStorageConfig::Aws(_)
+        | RemoteStorageConfig::Sftp(_)
+        | RemoteStorageConfig::Dropbox(_) => {
             return Err(TauriError::from(
                 "Opening restored files is not supported for this storage provider yet."
                     .to_string(),
@@ -3991,6 +4164,39 @@ pub async fn is_start_at_login_enabled(app_handle: AppHandle) -> TauriResult<boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dropbox credentials for the account-check tests (fake token).
+    fn dropbox_creds(account: Option<&str>, email: Option<&str>) -> DropboxCredentials {
+        DropboxCredentials {
+            app_key: "key".into(),
+            refresh_token: "fake".into(),
+            dropbox_account_id: account.map(String::from),
+            dropbox_account_email: email.map(String::from),
+        }
+    }
+
+    /// Reconnecting Dropbox with another account is refused (its app folder
+    /// does not hold this storage's chunks); the message names both emails.
+    #[test]
+    fn dropbox_reauth_rejects_different_account() {
+        let stored = dropbox_creds(Some("dbid:a"), Some("a@example.com"));
+        let other = dropbox_creds(Some("dbid:b"), Some("b@example.com"));
+        let err = ensure_same_dropbox_account(&stored, &other).expect_err("different");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("a@example.com") && msg.contains("b@example.com"),
+            "{msg}"
+        );
+    }
+
+    /// Same account, or an id missing on either side (older config), passes.
+    #[test]
+    fn dropbox_reauth_accepts_same_or_unknown_account() {
+        let stored = dropbox_creds(Some("dbid:a"), None);
+        assert!(ensure_same_dropbox_account(&stored, &dropbox_creds(Some("dbid:a"), None)).is_ok());
+        assert!(ensure_same_dropbox_account(&dropbox_creds(None, None), &stored).is_ok());
+        assert!(ensure_same_dropbox_account(&stored, &dropbox_creds(None, None)).is_ok());
+    }
 
     /// A scheduler handle with `id` whose task just waits, plus its two tokens so
     /// a test can see which one was fired.

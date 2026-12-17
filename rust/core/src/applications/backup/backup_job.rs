@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::{
     adapters::{
-        aes_gcm_encryptor::AesGcmEncryptor,
+        aes_gcm_encryptor::AesGcmEncryptor, dropbox_storage_adaptor::DropboxStorageAdaptor,
         google_drive_storage_adaptor::GoogleDriveStorageAdaptor,
         onedrive_storage_adaptor::OneDriveStorageAdaptor, s3_storage_adaptor::S3StorageAdaptor,
         sftp_storage_adaptor::SftpStorageAdaptor,
@@ -291,7 +291,7 @@ type SharedStorage = Arc<dyn StoragePort>;
 type StorageBuilder<'a> = dyn Fn() -> BoxFuture<'a, AppResult<SharedStorage>> + Send + Sync + 'a;
 
 /// Builds the storage adapter for the decrypted storage config. For OAuth storages
-/// (Google Drive, OneDrive) this exchanges the refresh token for an access token,
+/// (Google Drive, OneDrive, Dropbox) this exchanges the refresh token for an access token,
 /// and a revoked refresh token comes back as `AppError::AuthTokenExpired`.
 async fn build_storage_adapter(
     storage_config: &RemoteStorageConfig,
@@ -308,6 +308,9 @@ async fn build_storage_adapter(
         }
         RemoteStorageConfig::OneDrive(onedrive_creds) => {
             Arc::new(OneDriveStorageAdaptor::new(onedrive_creds.clone(), storage_id).await?)
+        }
+        RemoteStorageConfig::Dropbox(dropbox_creds) => {
+            Arc::new(DropboxStorageAdaptor::new(dropbox_creds.clone(), storage_id).await?)
         }
         RemoteStorageConfig::LocalFilesystem(cfg) => Arc::new(
             crate::adapters::local_fs_storage_adaptor::LocalFsStorageAdaptor::new(&cfg.root_path)?,

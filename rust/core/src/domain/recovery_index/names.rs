@@ -2,7 +2,7 @@
 //!
 //! Every name is a single path segment made of ASCII letters, digits, `-` and
 //! `.`, so it is a valid file name for every storage adapter (S3, Google Drive,
-//! OneDrive, SFTP, local folder) and survives a web download unchanged. The full
+//! OneDrive, Dropbox, SFTP, local folder) and survives a web download unchanged. The full
 //! object key is `{user_id}/{name}`, the same shape as chunk objects, so no
 //! adapter needs to change.
 //!

@@ -58,6 +58,7 @@ const PROVIDERS: &[(&str, &str)] = &[
     ("s3", "Amazon S3"),
     ("gdrive", "Google Drive"),
     ("onedrive", "OneDrive"),
+    ("dropbox", "Dropbox (preview)"),
     ("sftp", "SFTP Server"),
     ("local", "External Folder"),
 ];
@@ -72,6 +73,7 @@ fn oauth_provider_names(provider: &str) -> Option<(&'static str, &'static str)> 
     match provider {
         "gdrive" => Some(("Google", "Google Drive")),
         "onedrive" => Some(("Microsoft", "OneDrive")),
+        "dropbox" => Some(("Dropbox", "Dropbox")),
         _ => None,
     }
 }
@@ -138,6 +140,9 @@ pub fn RemoteStorageConfig() -> impl IntoView {
 
     // Microsoft OneDrive fields
     let (onedrive_name, set_onedrive_name) = signal(String::new());
+
+    // Dropbox fields (preview)
+    let (dropbox_name, set_dropbox_name) = signal(String::new());
 
     // Local filesystem fields
     let (local_name, set_local_name) = signal(String::new());
@@ -362,6 +367,16 @@ pub fn RemoteStorageConfig() -> impl IntoView {
             onedrive_name.get_untracked(),
             "OneDrive",
             "Couldn't connect OneDrive",
+        );
+    };
+
+    let on_submit_dropbox = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        run_oauth_connect(
+            "add_dropbox_storage",
+            dropbox_name.get_untracked(),
+            "Dropbox",
+            "Couldn't connect Dropbox",
         );
     };
 
@@ -682,6 +697,37 @@ pub fn RemoteStorageConfig() -> impl IntoView {
                 </form>
             })}
 
+            // ── Dropbox form (preview) ─────────────────────────────
+            {move || (provider.get() == "dropbox" && !oauth_awaiting.get()).then(|| view! {
+                <form on:submit=on_submit_dropbox>
+                    <div class="mb-4">
+                        <label class=label_class for="dropbox-storage-name">"Storage Name"</label>
+                        <input type="text" id="dropbox-storage-name" aria-label="Dropbox Storage Name" class=input_class placeholder="My Dropbox"
+                            on:input=move |ev| set_dropbox_name.set(event_target_value(&ev)) required />
+                    </div>
+
+                    <p class="text-text-secondary text-sm mb-2">
+                        "Clicking Connect will open Dropbox's consent screen in your browser. "
+                        "CloudLess only requests access to its own app folder in your Dropbox Apps folder."
+                    </p>
+                    <p class="text-text-secondary text-sm mb-5">
+                        "Dropbox support is a preview."
+                    </p>
+
+                    {move || error.try_get().flatten().map(|e| view! {
+                        <ErrorAlert message=e />
+                    })}
+
+                    <button
+                        type="submit"
+                        class="w-full btn-gradient text-white py-3 rounded-xl font-semibold text-lg shadow-lg shadow-primary-tint hover:shadow-xl hover:shadow-primary-glow hover:-translate-y-0.5 active:translate-y-0 transition-all disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none"
+                        disabled=move || loading.try_get().unwrap_or(false)
+                    >
+                        {move || if loading.try_get().unwrap_or(false) { "Connecting..." } else { "Connect Dropbox" }}
+                    </button>
+                </form>
+            })}
+
             // ── SFTP form ────────────────────────────────────────────
             {move || (provider.get() == "sftp").then(|| view! {
                 <SftpStorageForm
@@ -801,7 +847,7 @@ mod tests {
         assert_eq!(connected_storage_text(None), "Connected: your storage");
     }
 
-    /// Only Google Drive and OneDrive use the browser waiting view.
+    /// Only Google Drive, OneDrive and Dropbox use the browser waiting view.
     #[test]
     fn only_browser_providers_wait_for_oauth() {
         assert_eq!(
@@ -812,6 +858,12 @@ mod tests {
             oauth_provider_names("onedrive"),
             Some(("Microsoft", "OneDrive"))
         );
+        assert_eq!(
+            oauth_provider_names("dropbox"),
+            Some(("Dropbox", "Dropbox"))
+        );
+        // Dropbox is offered in setup and labelled as a preview.
+        assert!(PROVIDERS.contains(&("dropbox", "Dropbox (preview)")));
         assert_eq!(oauth_provider_names("s3"), None);
         assert_eq!(oauth_provider_names("sftp"), None);
         // Every provider in the selector has a unique key.

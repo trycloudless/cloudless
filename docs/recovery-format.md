@@ -7,8 +7,8 @@ accept version 1 forever.
 This document describes everything a program needs to restore files from a CloudLess
 backup folder using only:
 
-1. a copy of the backup folder from the user's storage (Google Drive, OneDrive, S3, SFTP
-   or a local folder), and
+1. a copy of the backup folder from the user's storage (Google Drive, OneDrive, Dropbox,
+   S3, SFTP or a local folder), and
 2. the user's recovery key (`CLRK-...`).
 
 No CloudLess server, account, app or OAuth client is needed. The reference

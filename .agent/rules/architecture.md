@@ -401,6 +401,22 @@ There are no snapshots or DAGs.
 - OAuth2 via Microsoft Graph API v1.0, `Files.ReadWrite.AppFolder` scope only (app can only access its own app folder)
 - Automatic token refresh, mirrors the Google Drive adapter's consent model
 
+### Dropbox (preview)
+- User-owned storage, `core/src/adapters/dropbox_storage_adaptor.rs` (plain `reqwest`, no SDK)
+- Dropbox API v2 with an App folder app (`Apps/<app name>/` is the app's root); scopes
+  `account_info.read files.metadata.read files.content.read files.content.write`
+- OAuth2 PKCE public client (no secret) with `token_access_type=offline`; the app key comes
+  from `DROPBOX_APP_KEY` (runtime env, then build-time `option_env!`), the loopback redirect
+  from `DROPBOX_REDIRECT_URI` (default `http://localhost:3000/api/storage/dropbox/callback`,
+  fixed port because Dropbox matches redirect URIs exactly). Desktop flow: `tauri/src/dropbox_auth.rs`
+- Access token refreshed once on 401; a refused refresh token becomes `AuthTokenExpired`
+  (reconnect card). 429 and 503 honour `Retry-After` (capped), 5xx and dropped connections
+  are retried with the shared transient policy
+- Uploads are single `files/upload` calls (`mode=overwrite`, `content_hash` checked by
+  Dropbox); chunk objects stay below the 150 MiB single-call limit. Design notes:
+  [`docs/engineering/dropbox-design.md`](../../docs/engineering/dropbox-design.md)
+- Tests run against an in-process fake server (`core/src/adapters/fake_dropbox.rs`)
+
 ### SFTP
 - User-owned storage (user provides host, port, and credentials: password or private key)
 - Host key fingerprint verified on connection; no OAuth flow, trust is established directly with the user's server

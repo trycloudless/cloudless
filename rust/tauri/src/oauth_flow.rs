@@ -1,6 +1,6 @@
 //! One browser OAuth flow at a time (UX-SETUP-05 / N7).
 //!
-//! Google Drive and OneDrive connect through a loopback listener that waits for
+//! Google Drive, OneDrive and Dropbox connect through a loopback listener that waits for
 //! the browser redirect. Before this module, "Open browser again" started a
 //! whole new flow (and a new listener) each time, the Google wait had no
 //! deadline, and nothing could stop a wait the user had given up on.
@@ -10,6 +10,9 @@
 //! one, `reopen_oauth_url` reopens the same URL instead of starting over, and
 //! `cancel_oauth` stops the wait. [`accept_callback`] is the shared accept loop
 //! with a deadline and cancellation.
+//!
+//! The PKCE loopback helpers below (redirect URI validation, PKCE challenge,
+//! callback parsing) are shared by OneDrive and Dropbox.
 
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -188,9 +191,264 @@ pub fn accept_callback(
     }
 }
 
+// ── Shared PKCE loopback helpers (OneDrive, Dropbox) ─────────────────
+
+/// A validated `http://localhost[:port]/path` redirect URI.
+#[derive(Debug)]
+pub struct LoopbackRedirectUri {
+    pub scheme: String,
+    pub host: String,
+    pub path: String,
+    /// The port registered with the provider; `None` means bind any free port
+    /// (only for providers that accept any loopback port).
+    pub registered_port: Option<u16>,
+}
+
+impl LoopbackRedirectUri {
+    /// Builds the redirect URI used in the authorize request for the bound port.
+    pub fn runtime_uri(&self, runtime_port: u16) -> TauriResult<String> {
+        let port = self.registered_port.unwrap_or(runtime_port);
+        Ok(format!(
+            "{}://{}:{}{}",
+            self.scheme, self.host, port, self.path
+        ))
+    }
+}
+
+/// Validates a loopback redirect URI: plain `http`, host `localhost` or
+/// `127.0.0.1`, and exactly `expected_path`. `env_name` names the setting in
+/// error messages (e.g. `DROPBOX_REDIRECT_URI`).
+pub fn parse_loopback_redirect_uri(
+    raw: &str,
+    env_name: &str,
+    expected_path: &str,
+) -> TauriResult<LoopbackRedirectUri> {
+    let url = url::Url::parse(raw)
+        .map_err(|e| TauriError::from(format!("Invalid {}: {}", env_name, e)))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| TauriError::from(format!("{} must include a host", env_name)))?;
+    if url.scheme() != "http" || (host != "localhost" && host != "127.0.0.1") {
+        return Err(TauriError::from(format!(
+            "{} must be an http localhost loopback URI.",
+            env_name
+        )));
+    }
+    if url.path() != expected_path {
+        return Err(TauriError::from(format!(
+            "{} path must be {}",
+            env_name, expected_path
+        )));
+    }
+    Ok(LoopbackRedirectUri {
+        scheme: url.scheme().to_string(),
+        host: host.to_string(),
+        path: url.path().to_string(),
+        registered_port: url.port(),
+    })
+}
+
+/// Generates a cryptographically random URL-safe string from `len` random bytes.
+pub fn random_url_safe(len: usize) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use rand::Rng;
+    let bytes: Vec<u8> = rand::rng().random_iter::<u8>().take(len).collect();
+    URL_SAFE_NO_PAD.encode(&bytes)
+}
+
+/// The PKCE S256 challenge of `verifier` (base64url of its SHA-256, no padding).
+pub fn pkce_challenge(verifier: &str) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use sha2::{Digest, Sha256};
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+/// Percent-encodes one URL query parameter value.
+pub fn urlencoded(s: &str) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("v", s)
+        .finish()
+        .strip_prefix("v=")
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// Percent-decodes one URL query parameter value.
+pub fn urldecoded(s: &str) -> String {
+    url::form_urlencoded::parse(s.as_bytes())
+        .next()
+        .map(|(k, v)| {
+            if v.is_empty() {
+                k.into_owned()
+            } else {
+                format!("{}={}", k, v)
+            }
+        })
+        .unwrap_or_else(|| s.to_owned())
+}
+
+/// Parses the redirect path and returns `(code, state)`. An `error=` parameter
+/// (the user pressed Cancel on the consent page) is reported as
+/// "`<provider>` authorization denied"; a missing code or state, or a state
+/// that differs from `expected_state` (CSRF), is an error too.
+pub fn parse_callback_path(
+    path: &str,
+    expected_state: &str,
+    provider: &str,
+) -> TauriResult<(String, String)> {
+    let query = path
+        .split('?')
+        .nth(1)
+        .ok_or_else(|| TauriError::from("No query parameters in callback"))?;
+
+    let mut code = None;
+    let mut received_state = None;
+    let mut error = None;
+
+    for param in query.split('&') {
+        let mut kv = param.splitn(2, '=');
+        match (kv.next(), kv.next()) {
+            (Some("code"), Some(v)) => code = Some(urldecoded(v)),
+            (Some("state"), Some(v)) => received_state = Some(urldecoded(v)),
+            (Some("error"), Some(v)) => error = Some(urldecoded(v)),
+            _ => {}
+        }
+    }
+
+    if let Some(error) = error {
+        return Err(TauriError::from(format!(
+            "{} authorization denied: {}",
+            provider, error
+        )));
+    }
+
+    let code = code.ok_or_else(|| TauriError::from("No authorization code in callback"))?;
+    let received_state = received_state.ok_or_else(|| TauriError::from("No state in callback"))?;
+    if received_state != expected_state {
+        return Err(TauriError::from("OAuth state mismatch — possible CSRF"));
+    }
+
+    Ok((code, received_state))
+}
+
+/// Waits for the loopback redirect, answers the browser and returns
+/// `(code, state)` (see [`parse_callback_path`]). Gives up after `timeout` or
+/// when `cancel` fires. Blocking: run it with `spawn_blocking`.
+pub fn wait_for_oauth_callback(
+    listener: TcpListener,
+    expected_state: &str,
+    provider: &str,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> TauriResult<(String, String)> {
+    use std::io::{BufRead, BufReader};
+
+    let stream = accept_callback(&listener, timeout, cancel)?;
+    drop(listener);
+
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| TauriError::from(e.to_string()))?;
+
+    let mut reader = BufReader::new(&stream);
+    let mut request_line = String::new();
+    reader
+        .read_line(&mut request_line)
+        .map_err(|e| TauriError::from(format!("Failed to read request: {}", e)))?;
+
+    let path = request_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| TauriError::from("Invalid HTTP request"))?
+        .to_owned();
+
+    let callback = parse_callback_path(&path, expected_state, provider);
+    write_callback_response(&stream, callback.is_ok())?;
+    stream.shutdown(std::net::Shutdown::Both).ok();
+    callback
+}
+
+/// Writes a small browser response so the user can return to CloudLess.
+fn write_callback_response(mut stream: &TcpStream, success: bool) -> TauriResult<()> {
+    use std::io::Write;
+    let html = if success {
+        "<html><body><h2>Authorization successful!</h2><p>You can close this tab and return to CloudLess.</p></body></html>"
+    } else {
+        "<html><body><h2>Authorization failed</h2><p>Return to CloudLess and try again.</p></body></html>"
+    };
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        html.len(),
+        html
+    );
+    stream
+        .write_all(response.as_bytes())
+        .map_err(|e| TauriError::from(format!("Failed to send response: {}", e)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The PKCE challenge is base64url(SHA-256(verifier)) without padding
+    /// (RFC 7636 appendix B example).
+    #[test]
+    fn pkce_challenge_matches_rfc_example() {
+        assert_eq!(
+            pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+        assert_eq!(random_url_safe(32).len(), 43);
+    }
+
+    /// Query values survive an encode/decode roundtrip.
+    #[test]
+    fn urlencode_roundtrip() {
+        let raw = "a b&c=d/é";
+        assert_eq!(urldecoded(&urlencoded(raw)), raw);
+    }
+
+    /// Cancel on the consent page (`error=access_denied`) names the provider.
+    #[test]
+    fn callback_with_error_is_denied() {
+        let err = parse_callback_path(
+            "/cb?error=access_denied&error_description=x&state=s",
+            "s",
+            "Dropbox",
+        )
+        .expect_err("denied");
+        assert!(err.to_string().contains("Dropbox authorization denied"));
+    }
+
+    /// Missing code, missing state, missing query and a CSRF state mismatch
+    /// are all rejected before any token exchange.
+    #[test]
+    fn callback_without_code_or_state_is_rejected() {
+        assert!(parse_callback_path("/cb?state=s", "s", "P").is_err());
+        assert!(parse_callback_path("/cb?code=c", "s", "P").is_err());
+        assert!(parse_callback_path("/cb", "s", "P").is_err());
+        assert!(parse_callback_path("/cb?code=c&state=other", "s", "P").is_err());
+        let (code, state) = parse_callback_path("/cb?code=c%2B1&state=s", "s", "P").expect("ok");
+        assert_eq!((code.as_str(), state.as_str()), ("c+1", "s"));
+    }
+
+    /// Loopback redirect URIs must be http + localhost + the exact path; the
+    /// error names the setting.
+    #[test]
+    fn loopback_redirect_uri_validation() {
+        let ok =
+            parse_loopback_redirect_uri("http://localhost:3000/cb", "X_URI", "/cb").expect("ok");
+        assert_eq!(ok.runtime_uri(9).expect("uri"), "http://localhost:3000/cb");
+        for bad in [
+            "https://localhost:3000/cb",
+            "http://example.com/cb",
+            "http://localhost:3000/other",
+            "nope",
+        ] {
+            let err = parse_loopback_redirect_uri(bad, "X_URI", "/cb").expect_err(bad);
+            assert!(err.to_string().contains("X_URI"), "{bad}: {err}");
+        }
+    }
 
     /// With nobody connecting, the accept loop gives up after the (short,
     /// injected) timeout with the user-facing "within 5 minutes" message,

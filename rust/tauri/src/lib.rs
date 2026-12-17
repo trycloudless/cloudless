@@ -6,6 +6,7 @@ mod capabilities_lint;
 #[cfg(test)]
 mod command_args_lint;
 pub mod commands;
+pub mod dropbox_auth;
 pub mod error;
 pub mod google_auth;
 pub mod logging;
@@ -130,6 +131,8 @@ pub fn run() {
             reauth_google_drive_storage,
             add_onedrive_storage,
             reauth_onedrive_storage,
+            add_dropbox_storage,
+            reauth_dropbox_storage,
             reopen_oauth_url,
             cancel_oauth,
             start_backup_command,

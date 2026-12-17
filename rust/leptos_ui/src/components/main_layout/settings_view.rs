@@ -170,6 +170,20 @@ fn short_path(path: &str) -> String {
     }
 }
 
+/// The Tauri reconnect command and provider label for storages that sign in
+/// through a browser OAuth flow (Google Drive, OneDrive, Dropbox); `None`
+/// for the others, which have no Reconnect button.
+fn oauth_reauth_target(storage_type: &RemoteStorageType) -> Option<(&'static str, &'static str)> {
+    match storage_type {
+        RemoteStorageType::GoogleDrive => Some(("reauth_google_drive_storage", "Google Drive")),
+        RemoteStorageType::OneDrive => Some(("reauth_onedrive_storage", "OneDrive")),
+        RemoteStorageType::Dropbox => Some(("reauth_dropbox_storage", "Dropbox")),
+        RemoteStorageType::Aws | RemoteStorageType::LocalFilesystem | RemoteStorageType::Sftp => {
+            None
+        }
+    }
+}
+
 fn storage_type_icon(storage_type: &RemoteStorageType) -> &'static str {
     match storage_type {
         RemoteStorageType::Aws => {
@@ -180,6 +194,9 @@ fn storage_type_icon(storage_type: &RemoteStorageType) -> &'static str {
         }
         RemoteStorageType::OneDrive => {
             r#"<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18.5h9.5a4.5 4.5 0 10-1.08-8.87A6 6 0 004 11.5a3.5 3.5 0 003 7z"/><path d="M8.5 13.5h7"/><path d="M12 10v7"/></svg>"#
+        }
+        RemoteStorageType::Dropbox => {
+            r#"<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8l-9-5-9 5v8l9 5 9-5z"/><path d="M3 8l9 5 9-5"/><path d="M12 13v8"/></svg>"#
         }
         RemoteStorageType::LocalFilesystem => {
             r#"<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12H2"/><path d="M5.45 5.11L2 12v6a2 2 0 002 2h16a2 2 0 002-2v-6l-3.45-6.89A2 2 0 0016.76 4H7.24a2 2 0 00-1.79 1.11z"/><line x1="6" y1="16" x2="6.01" y2="16"/><line x1="10" y1="16" x2="10.01" y2="16"/></svg>"#
@@ -2619,6 +2636,7 @@ fn StorageSection() -> impl IntoView {
     // the name of that attempt, instead of the red form error.
     let gdrive_permission = RwSignal::new(Option::<PermissionRetry<String>>::None);
     let (onedrive_name, set_onedrive_name) = signal(String::new());
+    let (dropbox_name, set_dropbox_name) = signal(String::new());
 
     // Local filesystem form fields
     let (local_name, set_local_name) = signal(String::new());
@@ -2740,31 +2758,47 @@ fn StorageSection() -> impl IntoView {
     });
     let dismiss_gdrive_permission = Callback::new(move |_: ()| gdrive_permission.set(None));
 
+    // Connects a browser-OAuth storage (OneDrive, Dropbox) through its Tauri
+    // command and clears that form's name field on success.
+    let start_oauth_add =
+        move |command: &'static str, name: String, clear_name: WriteSignal<String>| {
+            set_form_loading.set(true);
+            set_form_error.set(None);
+
+            spawn_local(async move {
+                match tauri_invoke::<_, CreateRemoteStorageResponse>(command, "storage_name", name)
+                    .await
+                {
+                    Ok(_) => {
+                        let _ = set_show_form.try_set(false);
+                        let _ = clear_name.try_set(String::new());
+                        // Shows LoadError with Retry if the refresh fails (UX-FAIL-01).
+                        refresh_storages();
+                    }
+                    Err(e) => {
+                        let _ = set_form_error.try_set(Some(e.user_message().to_string()));
+                    }
+                }
+                let _ = set_form_loading.try_set(false);
+            });
+        };
+
     let on_add_onedrive = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
-        set_form_loading.set(true);
-        set_form_error.set(None);
+        start_oauth_add(
+            "add_onedrive_storage",
+            onedrive_name.get_untracked(),
+            set_onedrive_name,
+        );
+    };
 
-        spawn_local(async move {
-            match tauri_invoke::<_, CreateRemoteStorageResponse>(
-                "add_onedrive_storage",
-                "storage_name",
-                onedrive_name.get_untracked(),
-            )
-            .await
-            {
-                Ok(_) => {
-                    let _ = set_show_form.try_set(false);
-                    let _ = set_onedrive_name.try_set(String::new());
-                    // Shows LoadError with Retry if the refresh fails (UX-FAIL-01).
-                    refresh_storages();
-                }
-                Err(e) => {
-                    let _ = set_form_error.try_set(Some(e.user_message().to_string()));
-                }
-            }
-            let _ = set_form_loading.try_set(false);
-        });
+    let on_add_dropbox = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        start_oauth_add(
+            "add_dropbox_storage",
+            dropbox_name.get_untracked(),
+            set_dropbox_name,
+        );
     };
 
     let browse_local_path = move |_| {
@@ -2957,6 +2991,22 @@ fn StorageSection() -> impl IntoView {
                                 </button>
                                 <button
                                     type="button"
+                                    class=move || if provider.get() == "dropbox" {
+                                        "flex-1 py-2 px-3 rounded-lg bg-primary-tint text-primary-light font-medium text-sm border border-primary-glow transition-all"
+                                    } else {
+                                        "flex-1 py-2 px-3 rounded-lg text-text-secondary text-sm border border-border hover:border-primary-glow transition-all"
+                                    }
+                                    on:click=move |_| {
+                                        set_provider.set("dropbox".to_string());
+                                        set_form_error.set(None);
+                                        gdrive_permission.set(None);
+                                        set_test_status.set(None);
+                                    }
+                                >
+                                    "Dropbox (preview)"
+                                </button>
+                                <button
+                                    type="button"
                                     class=move || if provider.get() == "sftp" {
                                         "flex-1 py-2 px-3 rounded-lg bg-primary-tint text-primary-light font-medium text-sm border border-primary-glow transition-all"
                                     } else {
@@ -3126,6 +3176,34 @@ fn StorageSection() -> impl IntoView {
                             </form>
                         })}
 
+                        // Dropbox form (preview)
+                        {(current_provider == "dropbox").then(|| view! {
+                            <form on:submit=on_add_dropbox class="space-y-3">
+                                <div>
+                                    <label class=label_class for="settings-dropbox-name">"Storage Name"</label>
+                                    <input type="text" id="settings-dropbox-name" class=input_class placeholder="My Dropbox"
+                                        on:input=move |ev| set_dropbox_name.set(event_target_value(&ev)) required />
+                                </div>
+
+                                <p class="text-xs text-text-secondary">
+                                    "Clicking Connect will open Dropbox's consent screen in your browser. "
+                                    "CloudLess will only request access to its own app folder in your Dropbox Apps folder. "
+                                    "Dropbox support is a preview."
+                                </p>
+
+                                {move || form_error.try_get().flatten().map(|e| view! {
+                                    <ErrorAlert message=e class="mb-0" />
+                                })}
+
+                                <button type="submit"
+                                    class="btn-gradient text-white px-6 py-2 rounded-xl font-medium text-sm shadow-lg shadow-primary-tint disabled:opacity-50"
+                                    disabled=move || form_loading.try_get().unwrap_or(false)
+                                >
+                                    {move || if form_loading.try_get().unwrap_or(false) { "Connecting..." } else { "Connect Dropbox" }}
+                                </button>
+                            </form>
+                        })}
+
                         // SFTP form
                         {(current_provider == "sftp").then(|| view! {
                             <SftpStorageForm
@@ -3236,8 +3314,8 @@ fn StorageSection() -> impl IntoView {
                                     let created_full = format_local_datetime_sec(&s.created_at);
                                     let is_expired = s.status == RemoteStorageStatus::AuthTokenExpired;
                                     let is_google_drive = matches!(s.storage_type, RemoteStorageType::GoogleDrive);
-                                    let is_onedrive = matches!(s.storage_type, RemoteStorageType::OneDrive);
-                                    let is_oauth_storage = is_google_drive || is_onedrive;
+                                    let reauth_target = oauth_reauth_target(&s.storage_type);
+                                    let is_oauth_storage = reauth_target.is_some();
                                     let is_s3 = matches!(s.storage_type, RemoteStorageType::Aws);
                                     let storage_id = s.id;
 
@@ -3294,16 +3372,8 @@ fn StorageSection() -> impl IntoView {
                                                 let (reauth_error, set_reauth_error) = signal(Option::<String>::None);
                                                 // Google answered without the Drive permission (ONB-1).
                                                 let reauth_permission = RwSignal::new(Option::<PermissionRetry<Uuid>>::None);
-                                                let command_name = if is_onedrive {
-                                                    "reauth_onedrive_storage"
-                                                } else {
-                                                    "reauth_google_drive_storage"
-                                                };
-                                                let provider_label = if is_onedrive {
-                                                    "OneDrive"
-                                                } else {
-                                                    "Google Drive"
-                                                };
+                                                let (command_name, provider_label) = reauth_target
+                                                    .unwrap_or(("reauth_google_drive_storage", "Google Drive"));
 
                                                 // Runs one Reconnect for `id`. `reauth_loading` is the
                                                 // one-attempt guard (set first, cleared at the end), so a
@@ -5508,5 +5578,35 @@ mod auto_backup_tests {
         assert!(shows_schedule_details(true, PlanGate::Unknown));
         assert!(!shows_schedule_details(false, PlanGate::Allowed));
         assert!(!shows_schedule_details(false, PlanGate::Unknown));
+    }
+}
+
+#[cfg(test)]
+mod oauth_reauth_tests {
+    use super::*;
+
+    /// Each browser-OAuth storage reconnects through its own Tauri command
+    /// (a Dropbox card must never start the Google flow); S3, SFTP and local
+    /// folders have no Reconnect button.
+    #[test]
+    fn reauth_command_matches_provider() {
+        assert_eq!(
+            oauth_reauth_target(&RemoteStorageType::Dropbox),
+            Some(("reauth_dropbox_storage", "Dropbox"))
+        );
+        assert_eq!(
+            oauth_reauth_target(&RemoteStorageType::OneDrive),
+            Some(("reauth_onedrive_storage", "OneDrive"))
+        );
+        assert_eq!(
+            oauth_reauth_target(&RemoteStorageType::GoogleDrive),
+            Some(("reauth_google_drive_storage", "Google Drive"))
+        );
+        assert_eq!(oauth_reauth_target(&RemoteStorageType::Aws), None);
+        assert_eq!(oauth_reauth_target(&RemoteStorageType::Sftp), None);
+        assert_eq!(
+            oauth_reauth_target(&RemoteStorageType::LocalFilesystem),
+            None
+        );
     }
 }
