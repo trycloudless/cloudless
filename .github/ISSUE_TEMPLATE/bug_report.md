@@ -30,7 +30,7 @@ What actually happened. Include any error messages or logs (redact real user dat
 
 - CloudLess version/commit:
 - OS:
-- Storage backend (S3 / Google Drive / OneDrive / SFTP / local):
+- Storage backend (S3 / Google Drive / OneDrive / Dropbox / SFTP / local):
 - Self-hosted or hosted:
 
 ## Additional context

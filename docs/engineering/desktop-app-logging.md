@@ -67,7 +67,7 @@ If the file fails, there is a **WARN** or **ERROR** line instead. It has `job_fi
 `adapter_ms`).
 
 At **DEBUG** each file also adds the `backup_file` span line and `Backing up file`. Building a
-Google Drive or OneDrive adaptor (once per job) also adds the token refresh lines.
+Google Drive, OneDrive or Dropbox adaptor (once per job) also adds the token refresh lines.
 
 At **TRACE** (not written to the file by default) there are the per-chunk lines (`Chunk uploaded`,
 `Chunk registered`, `Chunk deduplicated (exists in storage)` and others) and `File version created`.
@@ -81,7 +81,7 @@ All timings are whole milliseconds measured with `std::time::Instant` on the dev
 | Field | Covers |
 |---|---|
 | `elapsed_ms` | The whole file, from the start of its job file step until it is marked backed up |
-| `adapter_ms` | Building the storage adaptor. The job builds it once, so this is the build time (with the OAuth token request for Google Drive and OneDrive) on the first file and close to 0 after that |
+| `adapter_ms` | Building the storage adaptor. The job builds it once, so this is the build time (with the OAuth token request for Google Drive, OneDrive and Dropbox) on the first file and close to 0 after that |
 | `job_file_ms` | Creating the backup job file row on the server |
 | `version_ms` | Creating the file version (and a second one if the file moves to a new version) and its status updates |
 | `upload_ms` | Checking storage for each chunk and uploading the ones that are missing |
@@ -94,8 +94,8 @@ index update.
 file, and every file uses it. That means one OAuth token request, one HTTP connection pool and one
 lookup of the backup folders per job, not per file. If the build fails at the start, the job tries
 again after 2 s and 5 s (cancel stops the wait at once), then fails before any file is started. The
-Google Drive and OneDrive adaptors keep the access token until about 60 s before it expires
-(`expires_in` from the token response), or until Google or Microsoft answer 401. Then they refresh it
+Google Drive, OneDrive and Dropbox adaptors keep the access token until about 60 s before it expires
+(`expires_in` from the token response), or until Google, Microsoft or Dropbox answer 401. Then they refresh it
 once, behind a lock so parallel requests share one refresh, and retry the request once. A job that
 runs longer than the token lives keeps working. After a file fails, the next file builds a fresh
 adaptor, so a revoked refresh token still fails the job with the reconnect prompt.

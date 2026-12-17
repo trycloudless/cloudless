@@ -1,4 +1,4 @@
-//! The OAuth access token an OAuth storage adapter (Google Drive, OneDrive) holds
+//! The OAuth access token an OAuth storage adapter (Google Drive, OneDrive, Dropbox) holds
 //! for its whole life, which since PERF-1 is a whole backup job.
 //!
 //! Before, an adapter lived for one file, so it simply refreshed the token when it

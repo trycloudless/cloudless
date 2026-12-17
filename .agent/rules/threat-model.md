@@ -18,7 +18,7 @@ This document defines trust boundaries, threats, and mitigations for the CloudLe
 | **Device (client)** | Untrusted but authenticated | Runs encryption/decryption, holds DEK in memory |
 | **API Server (control plane)** | Trusted, must be hardened | Stateless, never sees plaintext data |
 | **PostgreSQL** | Trusted, single source of truth | Stores all metadata, encrypted DEKs, audit trail |
-| **Object Storage (S3/Google Drive/OneDrive/SFTP)** | Untrusted, eventually consistent | Stores encrypted chunks and, for server-free recovery, an encrypted recovery index and the recovery-key-wrapped DEK. No metadata authority: the index is a derived, write-only copy for the offline recovery tool |
+| **Object Storage (S3/Google Drive/OneDrive/Dropbox/SFTP)** | Untrusted, eventually consistent | Stores encrypted chunks and, for server-free recovery, an encrypted recovery index and the recovery-key-wrapped DEK. No metadata authority: the index is a derived, write-only copy for the offline recovery tool |
 | **Network** | Untrusted | All communication over TLS, JWT-authenticated |
 
 ---
@@ -73,10 +73,10 @@ This document defines trust boundaries, threats, and mitigations for the CloudLe
 - GC re-verifies chunk orphan status before database deletion (two-phase)
 
 ### 2. OAuth token compromise
-**Threat**: Stolen OAuth refresh token grants access to user's Google Drive or OneDrive storage.
+**Threat**: Stolen OAuth refresh token grants access to user's Google Drive, OneDrive or Dropbox storage.
 **Mitigation**:
 - Refresh tokens encrypted at rest in PostgreSQL
-- OAuth scope limited to `drive.file` (Google Drive) or `Files.ReadWrite.AppFolder` (OneDrive) so the app can only access files it created
+- OAuth scope limited to `drive.file` (Google Drive) or `Files.ReadWrite.AppFolder` (OneDrive), or a Dropbox App folder app with `files.content.read/write`, `files.metadata.read` and `account_info.read` (Dropbox), so the app can only access files it created
 - Token revocation support: hard-stops storage access immediately
 - Short-lived access tokens with automatic refresh on 401
 
@@ -182,7 +182,7 @@ OAuth scope is needed.
    infeasible (256-bit random secret), so the risk is where users keep the recovery key.
    The recovery kit text and the UI must tell users not to keep it in the same storage
    account.
-3. **Rotating the recovery key does not revoke old copies.** Google Drive and OneDrive keep
+3. **Rotating the recovery key does not revoke old copies.** Google Drive, OneDrive and Dropbox keep
    file revisions, and the DEK itself does not rotate (rotation is not implemented). A
    leaked recovery key stays dangerous for that backup. This was already true with server
    access; it now also holds with storage access.

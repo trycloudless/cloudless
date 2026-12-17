@@ -66,6 +66,7 @@ with the **same build variables** (README, "Building from Source › Tauri deskt
 | `GOOGLE_CLIENT_ID` | compile or run time | Needed only for the Google Drive run. Use your own OAuth "Desktop app" client (README explains how). |
 | `GOOGLE_CLIENT_SECRET` | compile time | README is inconsistent: one place says "no client secret needed", the build block says "required by Google for Desktop app clients". Set it if your Google client has one. |
 | `ONEDRIVE_CLIENT_ID` | compile time | Not used by this checklist. |
+| `DROPBOX_APP_KEY` | compile or run time | Not used by this checklist (Dropbox is a preview). |
 
 Do not commit these values. Put them in your shell or in `rust/tauri/.env` (git-ignored).
 

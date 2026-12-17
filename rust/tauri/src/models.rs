@@ -74,7 +74,7 @@ pub struct AppState {
     pub active_backups: ActiveJobs,
     /// Restores running right now (new and resumed), for the same reasons.
     pub active_restores: ActiveJobs,
-    /// The one browser OAuth flow (Google Drive / OneDrive) waiting for its
+    /// The one browser OAuth flow (Google Drive / OneDrive / Dropbox) waiting for its
     /// redirect, so the UI can reopen its URL or cancel it (UX-SETUP-05).
     pub oauth: crate::oauth_flow::OAuthFlows,
     /// Recovery exports running right now, so one storage is never exported

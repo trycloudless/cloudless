@@ -195,6 +195,33 @@ The account's limits come from `GET /api/account/capabilities` (see
   the account ends up above it: nothing is deleted, and new folders are refused until
   it is back under the limit.
 
+## Dropbox Storage Is a Preview (DBX)
+
+Dropbox (`adapters/dropbox_storage_adaptor.rs`, `tauri/src/dropbox_auth.rs`) is offered as
+"Dropbox (preview)". Design notes: `docs/engineering/dropbox-design.md`.
+
+- **No live Dropbox test.** The adaptor is tested only against the in-process fake
+  (`adapters/fake_dropbox.rs`). The real sign-in, App folder access, rate limits and
+  upload behaviour still need a manual run with a registered app (design doc, section 8).
+- **A build needs `DROPBOX_APP_KEY`.** Without it the Connect button fails with a clear
+  error. The app must be registered by hand (design doc, section 7).
+- **Fixed redirect port.** Dropbox matches redirect URIs exactly, so the sign-in listens
+  on `localhost:3000` (`DROPBOX_REDIRECT_URI`). If another program holds port 3000, Connect
+  fails until it is freed.
+- **Revoked-token detection is by status code.** Dropbox does not document the error body
+  for a revoked refresh token, so any 400 or 401 from the token endpoint is treated as
+  revoked and shows the Reconnect card. A different 400 (for example a wrong app key)
+  shows the same card.
+- **Names that differ only in case collide.** Dropbox paths are case-insensitive, so two
+  keys such as `A.txt` and `a.txt` in the restored-files layout map to one Dropbox file
+  and the later write replaces the earlier (`case_insensitive_paths_collide`). Chunk and
+  recovery objects use lowercase hex or fixed names and are not affected.
+- **No "open in Dropbox" for restored files.** Opening a restored file in the provider's
+  web page is not supported for Dropbox yet.
+- **Removing the storage does not revoke the token.** The refresh token is deleted from
+  CloudLess but stays valid at Dropbox until the user removes the app under Dropbox
+  Settings › Connected apps.
+
 ## Not Yet Covered by E2E Integration Tests
 
 The following scenarios are acknowledged gaps in the end-to-end test suite.
