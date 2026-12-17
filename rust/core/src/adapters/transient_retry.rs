@@ -103,8 +103,25 @@ where
     Op: Fn() -> OpFut,
     OpFut: Future<Output = Result<T, E>>,
 {
+    retry_with_policy(&RetryPolicy::CLOUD_DRIVE, is_transient, op).await
+}
+
+/// [`retry_transient`] with `rand` jitter and tokio's sleep but a caller-chosen
+/// policy. Adapters keep [`RetryPolicy::CLOUD_DRIVE`] in production; their
+/// end-to-end tests (against a local fake server) pass a zero-delay policy so a
+/// run of 503s is retried the same number of times without waiting ~15 s.
+pub async fn retry_with_policy<T, E, Op, OpFut>(
+    policy: &RetryPolicy,
+    is_transient: impl Fn(&E) -> bool,
+    op: Op,
+) -> Result<T, E>
+where
+    E: std::fmt::Display,
+    Op: Fn() -> OpFut,
+    OpFut: Future<Output = Result<T, E>>,
+{
     retry_transient(
-        &RetryPolicy::CLOUD_DRIVE,
+        policy,
         is_transient,
         rand::random::<f64>,
         tokio::time::sleep,
@@ -231,6 +248,30 @@ mod tests {
         assert_eq!(result, Err(TestErr { transient: true }));
         assert_eq!(attempts, POLICY.max_attempts);
         assert_eq!(sleeps.len(), (POLICY.max_attempts - 1) as usize);
+    }
+
+    /// `retry_with_policy` honours the policy it is given: with a zero delay it
+    /// still makes exactly `max_attempts` tries on a run of transient errors and
+    /// returns the last one (the seam adapter tests use to skip real backoff).
+    #[tokio::test]
+    async fn retry_with_policy_uses_the_given_policy() {
+        let policy = RetryPolicy {
+            max_attempts: 3,
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        };
+        let attempts = AtomicU32::new(0);
+        let result: Result<(), TestErr> = retry_with_policy(
+            &policy,
+            |e: &TestErr| e.transient,
+            || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async { Err(TestErr { transient: true }) }
+            },
+        )
+        .await;
+        assert_eq!(result, Err(TestErr { transient: true }));
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
     }
 
     /// The production policy's worst-case total wait stays bounded (~15s), so a real

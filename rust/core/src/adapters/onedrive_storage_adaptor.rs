@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::adapters::oauth_access_token::{OAuthAccessToken, system_clock};
 use crate::adapters::transfer_deadline::{max_object_deadline, transfer_deadline_for_len};
-use crate::adapters::transient_retry::retry_cloud_drive;
+use crate::adapters::transient_retry::{RetryPolicy, retry_with_policy};
 use crate::model::app_error::AppError;
 use crate::model::base::AppResult;
 use crate::model::file::ObjectKey;
@@ -153,6 +153,9 @@ pub struct OneDriveStorageAdaptor {
     graph_api: String,
     token_base: String,
     layout: OneDriveStorageLayout,
+    /// Backoff for transient failures. Always [`RetryPolicy::CLOUD_DRIVE`] in
+    /// production; tests against the local fake set a zero-delay policy.
+    retry_policy: RetryPolicy,
 }
 
 #[derive(Clone, Copy)]
@@ -200,6 +203,7 @@ impl OneDriveStorageAdaptor {
             graph_api: graph_api.trim_end_matches('/').to_string(),
             token_base: token_base.trim_end_matches('/').to_string(),
             layout: OneDriveStorageLayout::BackupChunks,
+            retry_policy: RetryPolicy::CLOUD_DRIVE,
         };
 
         if let Err(e) = adaptor.do_refresh_access_token().await {
@@ -343,9 +347,11 @@ impl OneDriveStorageAdaptor {
         F: Fn(String) -> Fut,
         Fut: std::future::Future<Output = Result<T, OneDriveBackendError>>,
     {
-        retry_cloud_drive(OneDriveBackendError::is_transient, || {
-            self.with_auth_refresh(&f)
-        })
+        retry_with_policy(
+            &self.retry_policy,
+            OneDriveBackendError::is_transient,
+            || self.with_auth_refresh(&f),
+        )
         .await
     }
 
@@ -773,6 +779,7 @@ mod tests {
             graph_api: "https://graph.example.test/v1.0".to_string(),
             token_base: "https://login.example.test".to_string(),
             layout: OneDriveStorageLayout::BackupChunks,
+            retry_policy: RetryPolicy::CLOUD_DRIVE,
         }
     }
 
@@ -964,5 +971,362 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, first);
         fake.with_state(|s| assert_eq!(s.token_requests, 2, "one refresh for two 401s"));
+    }
+
+    // ── End-to-end retry / 401 regressions against the local fake ────────────
+    //
+    // These drive the real adaptor (real reqwest, real Graph URL building, real
+    // status-code mapping) against `FakeGoogleDrive`, which also answers the
+    // Microsoft identity token endpoint and the Graph app-folder calls. Nothing
+    // here touches a real Microsoft account. Backoff delays are zero so the
+    // tests are fast, but the attempt count is the production one.
+
+    use crate::adapters::fake_google_drive::{FakeGoogleDrive, ScriptedReply};
+
+    /// Production attempt count, no waiting between attempts.
+    const NO_BACKOFF: RetryPolicy = RetryPolicy {
+        max_attempts: RetryPolicy::CLOUD_DRIVE.max_attempts,
+        base_delay: std::time::Duration::ZERO,
+        max_delay: std::time::Duration::ZERO,
+    };
+
+    /// Credentials the fake accepts (it never checks the values).
+    fn fake_creds() -> OneDriveCredentials {
+        OneDriveCredentials {
+            client_id: "fake-client".to_string(),
+            refresh_token: "fake-refresh".to_string(),
+            tenant: "common".to_string(),
+            microsoft_user_id: None,
+            microsoft_user_email: None,
+        }
+    }
+
+    /// Builds the adaptor against `fake` (one token request) with zero backoff.
+    async fn adaptor_against(fake: &FakeGoogleDrive) -> OneDriveStorageAdaptor {
+        let mut adaptor = OneDriveStorageAdaptor::new_with_base_urls(
+            fake_creds(),
+            Uuid::now_v7(),
+            fake.base_url(),
+            fake.base_url(),
+        )
+        .await
+        .expect("adaptor builds against the fake");
+        adaptor.retry_policy = NO_BACKOFF;
+        adaptor
+    }
+
+    /// A valid `{user_id}/{hash}` chunk key.
+    fn chunk_key() -> ObjectKey {
+        ObjectKey::new("user-1/chunk-abc".to_string())
+    }
+
+    /// A 429 and a 503 on upload, then a dropped connection on download, are all
+    /// ridden out by the backoff loop: the chunk is stored and read back intact,
+    /// and no token refresh happens (transient errors are not auth errors).
+    #[tokio::test]
+    async fn put_and_get_recover_from_rate_limit_outage_and_dropped_connection() {
+        let fake = FakeGoogleDrive::start().await;
+        let adaptor = adaptor_against(&fake).await;
+        fake.with_state(|s| {
+            s.scripted_replies.extend([
+                ScriptedReply::Status(429, r#"{"error":{"code":"activityLimitReached"}}"#),
+                ScriptedReply::Status(503, "<html>Service Unavailable</html>"),
+            ])
+        });
+
+        adaptor
+            .put(&chunk_key(), b"encrypted-chunk".to_vec())
+            .await
+            .expect("upload succeeds on the third attempt");
+        fake.with_state(|s| assert_eq!(s.graph_requests, 3, "429 + 503 + success"));
+
+        fake.with_state(|s| s.scripted_replies.push_back(ScriptedReply::DropConnection));
+        let bytes = adaptor
+            .get(&chunk_key())
+            .await
+            .expect("download succeeds after the dropped connection");
+        assert_eq!(bytes, b"encrypted-chunk");
+        fake.with_state(|s| {
+            assert_eq!(s.graph_requests, 5, "drop + success");
+            assert_eq!(
+                s.token_requests, 1,
+                "transient errors never refresh the token"
+            );
+            assert_eq!(s.unauthorized, 0);
+        });
+    }
+
+    /// When OneDrive stays unavailable, the adaptor stops after exactly the
+    /// policy's attempts and fails loudly with the short, report-safe message
+    /// (no HTML), instead of retrying forever or reporting success.
+    #[tokio::test]
+    async fn persistent_service_unavailable_fails_after_max_attempts() {
+        let fake = FakeGoogleDrive::start().await;
+        let adaptor = adaptor_against(&fake).await;
+        let attempts = NO_BACKOFF.max_attempts as usize;
+        fake.with_state(|s| {
+            for _ in 0..attempts {
+                s.scripted_replies
+                    .push_back(ScriptedReply::Status(503, "<!DOCTYPE html><html></html>"));
+            }
+        });
+
+        let err = adaptor
+            .get(&chunk_key())
+            .await
+            .expect_err("a persistent outage must fail the download");
+
+        match err {
+            AppError::Network { message, .. } => assert_eq!(
+                message,
+                "Microsoft OneDrive is temporarily unavailable. Try again in a few minutes."
+            ),
+            other => panic!("expected a Network error, got {other:?}"),
+        }
+        fake.with_state(|s| {
+            assert_eq!(s.graph_requests, attempts, "exactly max_attempts tries");
+            assert!(s.scripted_replies.is_empty());
+        });
+    }
+
+    /// The access token is revoked mid-job (Graph answers 401): the adaptor
+    /// refreshes once and the same request succeeds with the new token.
+    #[tokio::test]
+    async fn graph_401_mid_job_refreshes_once_and_succeeds() {
+        let fake = FakeGoogleDrive::start().await;
+        let adaptor = adaptor_against(&fake).await;
+        // The first Graph request is accepted; the second one finds every token
+        // issued so far revoked.
+        fake.with_state(|s| s.revoke_tokens_after_drive_requests = Some(1));
+
+        adaptor
+            .put(&chunk_key(), b"data".to_vec())
+            .await
+            .expect("upload with the first token");
+        let exists = adaptor
+            .exists(&chunk_key())
+            .await
+            .expect("exists succeeds after one refresh");
+
+        assert!(exists);
+        fake.with_state(|s| {
+            assert_eq!(s.unauthorized, 1);
+            assert_eq!(s.token_requests, 2, "build + one refresh on 401");
+            assert_eq!(
+                s.graph_requests, 3,
+                "put + rejected exists + retried exists"
+            );
+        });
+    }
+
+    /// A 401 whose refresh is then refused (`invalid_grant`: the user revoked
+    /// CloudLess in their Microsoft account) surfaces as PermissionDenied at once.
+    /// The backoff loop must not retry it: six more refresh attempts would only
+    /// delay the reauth prompt.
+    #[tokio::test]
+    async fn revoked_refresh_token_after_401_fails_without_backoff() {
+        let fake = FakeGoogleDrive::start().await;
+        let adaptor = adaptor_against(&fake).await;
+        fake.with_state(|s| {
+            s.max_tokens_issued = Some(1);
+            s.scripted_replies.push_back(ScriptedReply::Status(
+                401,
+                r#"{"error":"InvalidAuthenticationToken"}"#,
+            ));
+        });
+
+        let err = adaptor
+            .exists(&chunk_key())
+            .await
+            .expect_err("a revoked refresh token must fail the request");
+
+        assert!(
+            matches!(err, AppError::PermissionDenied { .. }),
+            "expected PermissionDenied, got {err:?}"
+        );
+        fake.with_state(|s| {
+            assert_eq!(s.token_requests, 2, "build + exactly one refused refresh");
+            assert_eq!(s.graph_requests, 1, "the request is not repeated");
+        });
+    }
+
+    /// Graph rejects the freshly refreshed token too (e.g. the app lost its
+    /// app-folder permission): one refresh, one retry, then PermissionDenied.
+    /// No refresh loop and no backoff retries.
+    #[tokio::test]
+    async fn second_401_after_refresh_is_returned_not_looped() {
+        let fake = FakeGoogleDrive::start().await;
+        let adaptor = adaptor_against(&fake).await;
+        fake.with_state(|s| {
+            s.scripted_replies.extend([
+                ScriptedReply::Status(401, r#"{"error":"unauthorized"}"#),
+                ScriptedReply::Status(401, r#"{"error":"unauthorized"}"#),
+            ])
+        });
+
+        let err = adaptor
+            .put(&chunk_key(), b"data".to_vec())
+            .await
+            .expect_err("two 401s in a row must fail");
+
+        assert!(
+            matches!(err, AppError::PermissionDenied { .. }),
+            "expected PermissionDenied, got {err:?}"
+        );
+        fake.with_state(|s| {
+            assert_eq!(s.token_requests, 2, "build + one refresh");
+            assert_eq!(s.graph_requests, 2, "original + one retry");
+            assert_eq!(s.unauthorized, 2);
+        });
+    }
+
+    /// The token is due for refresh before a request and the identity endpoint
+    /// has a 500 hiccup: the refresh failure is transient, so the backoff loop
+    /// retries the attempt (refresh included) and the upload goes through.
+    #[tokio::test]
+    async fn transient_token_refresh_failure_is_retried() {
+        let fake = FakeGoogleDrive::start().await;
+        // `expires_in: 0` makes every token due for refresh at once, so each
+        // attempt starts with a token request.
+        fake.with_state(|s| s.expires_in = 0);
+        let adaptor = adaptor_against(&fake).await;
+        fake.with_state(|s| s.fail_token_requests = 1);
+
+        adaptor
+            .put(&chunk_key(), b"data".to_vec())
+            .await
+            .expect("upload succeeds after the token endpoint recovers");
+
+        fake.with_state(|s| {
+            assert_eq!(s.token_requests, 3, "build + failed refresh + good refresh");
+            assert_eq!(s.graph_requests, 1, "the upload itself is sent once");
+        });
+    }
+
+    /// Building the adaptor with a revoked refresh token returns
+    /// `AuthTokenExpired` for that storage, which callers turn into "reconnect
+    /// OneDrive"; it is never a generic error.
+    #[tokio::test]
+    async fn build_with_revoked_refresh_token_is_auth_token_expired() {
+        let fake = FakeGoogleDrive::start().await;
+        fake.with_state(|s| s.reject_refresh_token = true);
+        let storage_id = Uuid::now_v7();
+
+        let result = OneDriveStorageAdaptor::new_with_base_urls(
+            fake_creds(),
+            storage_id,
+            fake.base_url(),
+            fake.base_url(),
+        )
+        .await;
+
+        match result {
+            Err(AppError::AuthTokenExpired { storage_id: got }) => assert_eq!(got, storage_id),
+            Err(other) => panic!("expected AuthTokenExpired, got {other:?}"),
+            Ok(_) => panic!("a revoked refresh token must not build an adaptor"),
+        }
+    }
+
+    /// A Microsoft identity outage (500) while building is a temporary network
+    /// error, not `AuthTokenExpired`: an outage must not ask the user to reconnect.
+    #[tokio::test]
+    async fn build_during_token_endpoint_outage_is_network_not_reauth() {
+        let fake = FakeGoogleDrive::start().await;
+        fake.with_state(|s| s.fail_token_requests = 1);
+
+        let result = OneDriveStorageAdaptor::new_with_base_urls(
+            fake_creds(),
+            Uuid::now_v7(),
+            fake.base_url(),
+            fake.base_url(),
+        )
+        .await;
+
+        match result {
+            Err(AppError::Network { message, .. }) => assert_eq!(
+                message,
+                "Microsoft OneDrive is temporarily unavailable. Try again in a few minutes."
+            ),
+            Err(other) => panic!("expected Network, got {other:?}"),
+            Ok(_) => panic!("a failed token request must not build an adaptor"),
+        }
+    }
+
+    /// A missing chunk is reported at once (NotFound on download, `false` from
+    /// exists, success for delete) and never retried: restore must surface a
+    /// missing chunk, not hide it behind 15 s of backoff.
+    #[tokio::test]
+    async fn missing_object_is_reported_without_retry() {
+        let fake = FakeGoogleDrive::start().await;
+        let adaptor = adaptor_against(&fake).await;
+
+        let err = adaptor
+            .get(&chunk_key())
+            .await
+            .expect_err("missing chunk must fail the download");
+        assert!(
+            matches!(err, AppError::NotFound { .. }),
+            "expected NotFound, got {err:?}"
+        );
+        fake.with_state(|s| assert_eq!(s.graph_requests, 1, "404 is not retried"));
+
+        assert!(!adaptor.exists(&chunk_key()).await.expect("exists"));
+        adaptor
+            .delete(&chunk_key())
+            .await
+            .expect("deleting a missing chunk is already done");
+        fake.with_state(|s| assert_eq!(s.graph_requests, 3));
+    }
+
+    /// Upload, delete, then the chunk is gone: the delete really removes it and a
+    /// later download is NotFound (guards the fake as much as the adaptor).
+    #[tokio::test]
+    async fn delete_removes_uploaded_object() {
+        let fake = FakeGoogleDrive::start().await;
+        let adaptor = adaptor_against(&fake).await;
+
+        adaptor
+            .put(&chunk_key(), b"data".to_vec())
+            .await
+            .expect("upload");
+        assert!(adaptor.exists(&chunk_key()).await.expect("exists"));
+        adaptor.delete(&chunk_key()).await.expect("delete");
+
+        assert!(!adaptor.exists(&chunk_key()).await.expect("exists"));
+        assert!(matches!(
+            adaptor.get(&chunk_key()).await,
+            Err(AppError::NotFound { .. })
+        ));
+    }
+
+    /// A 403 (not a rate limit) is a real error: one attempt, then an Internal
+    /// error carrying Graph's detail so the failure is explainable.
+    #[tokio::test]
+    async fn forbidden_is_not_retried_and_keeps_detail() {
+        let fake = FakeGoogleDrive::start().await;
+        let adaptor = adaptor_against(&fake).await;
+        fake.with_state(|s| {
+            s.scripted_replies.push_back(ScriptedReply::Status(
+                403,
+                r#"{"error":{"code":"accessDenied"}}"#,
+            ))
+        });
+
+        let err = adaptor
+            .put(&chunk_key(), b"data".to_vec())
+            .await
+            .expect_err("403 must fail the upload");
+
+        match err {
+            AppError::Internal { message, .. } => {
+                assert!(message.contains("403"), "status in message: {message}");
+                assert!(
+                    message.contains("accessDenied"),
+                    "detail in message: {message}"
+                );
+            }
+            other => panic!("expected Internal, got {other:?}"),
+        }
+        fake.with_state(|s| assert_eq!(s.graph_requests, 1, "403 is not retried"));
     }
 }

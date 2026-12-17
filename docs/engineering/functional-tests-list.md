@@ -2,6 +2,7 @@
 
 > Last updated: 2026-12-17 (S3-010 reconnect: S3 `InvalidAccessKeyId` / `SignatureDoesNotMatch` on a storage-bound `S3StorageAdaptor` are `AuthTokenExpired` (storage marked for reconnect), `AccessDenied` and other 403 codes stay `Internal`; a body-less HEAD 403 is classified by a one-byte ranged GET; a mid-file `AuthTokenExpired` now stops the backup job. New tests: `fake_s3_denial.rs` stub, five credential tests in `s3_storage_adaptor.rs` (replacing `denied_credentials_fail_every_storage_call_loudly`), four S3 job tests in `backup_job.rs`; `s3_regressions.rs` fakes return the new error)
 > Last updated: 2026-12-17 (S3-010, v0.10.0 S3 regression slice: deterministic credential-denial -> reconnect -> resume -> byte-identical restore and two-devices-one-bucket tests on the `backup_file` fakes (`backup_file/tests/s3_regressions.rs`); the real `S3StorageAdaptor` against a local 403 stub (`denied_credentials_fail_every_storage_call_loudly`); `FakeVersionServer` now keys files by `(backup_config_id, name_blind_index)` like the server; new "S3 regression audit (v0.10.0)" section lists what is proven locally and what still needs a live run)
+> Last updated: 2026-12-17 (OneDrive recovery regressions: `onedrive_storage_adaptor.rs` drives the real adaptor against the local fake (`fake_google_drive.rs` now also answers Graph app-folder calls and plays back scripted 429/503/403/401 replies and dropped connections) for 429/503/drop recovery, giving up after the policy's attempts, one refresh per 401, revoked refresh token without backoff, no refresh loop on a second 401, transient token-endpoint failure, `AuthTokenExpired` vs Network at build, missing objects and 403; the adaptor takes its retry policy as a field so tests use zero delays (`retry_with_policy_uses_the_given_policy`); `onedrive_auth.rs` callback denial, missing code/state, code decoding and a token response without a refresh token).
 > Last updated: 2026-12-15 (CLI-FIX: `how_to_text_is_static_instructions` also checks that HOW-TO-RECOVER.txt links the docs page `docs/recovery-without-cloudless.md` on a line of its own instead of the bare Releases page).
 > Last updated: 2026-12-15 (LOG-2: the test log capture (`core/src/test_log_capture.rs`) uses one process-wide router dispatcher instead of a per-test `set_default`, so `backup_file_logs_no_info_line_and_chunk_lines_only_at_trace` and `one_backed_up_file_writes_exactly_one_info_line_with_timings` no longer lose the span or TRACE lines at random; new unit tests in `test_log_capture.rs` cover a callsite first hit on an uncaptured thread, per-thread isolation, guard drop and nesting, and recorded fields)
 > Last updated: 2026-12-15 (UI-TABS-1: the Backup page has one tab row `Backups | Backup reports | Restore reports` (tablist/tab/tabpanel, `aria-selected`) instead of "Backups | Reports" plus a second "Backup reports | Restore reports" row; the status chips show only on the two report tabs, each list keeps its own chip state; an interrupted restore's "View report" opens Restore reports (`backup_view.rs`, `interrupted_restore_banner.rs`, `sidebar.rs` tests; e2e `restore.e2e.ts` one-tab-row and 960 px checks, `backup-reports.e2e.ts` deep links to Backup reports; `backup.e2e.ts`, `backup-progress-views.e2e.ts` use `openBackupTab`)
@@ -35,6 +36,7 @@ This section maps supported product features to the tests that currently protect
 | Two devices sharing one S3 bucket (separate version histories, shared chunks) | Partial | `two_devices_sharing_a_bucket_keep_separate_version_histories_and_restore_own_bytes` (client on fakes keyed like the server), `e2e_concurrent_backup_jobs_share_storage_then_restore_both` and `e2e_concurrent_devices_restore_other_device_backup` (live server, local filesystem storage); no run on real S3 with two devices |
 | Local filesystem storage | Covered | `local-storage-wizard.e2e.ts`, local filesystem adapter tests |
 | Google Drive storage and reauth | Partial | Nightly `e2e_gdrive_restore.rs` (`nightly-google-drive.yml`) backs up, restores and restores on a new computer through the real Drive adaptor with a stored refresh token; the desktop OAuth sign-in and reauth flow are covered by `google_auth.rs` unit tests only |
+| Microsoft OneDrive storage and reauth | Partial | `onedrive_storage_adaptor.rs` tests run the real adaptor against a local fake (token refresh on 401, revoked refresh token, 429/503/dropped-connection retry, give-up after max attempts, missing objects); `onedrive_auth.rs` unit tests cover the callback and token response parsing; no run against a real Microsoft account and no desktop OAuth E2E |
 | Backup config creation | Covered | signup wizard E2E, config application tests, API backup config limit tests |
 | Backup config rename | Covered | `backup-config-management.e2e.ts` |
 | Backup config enable and disable | Covered | `backup-config-management.e2e.ts`, config application tests |
@@ -692,11 +694,24 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **transient_errors_are_retried_until_success**: transient errors retried with growing delays until success
 - **non_transient_error_fails_immediately**: non-transient errors fail on the first attempt
 - **gives_up_after_max_attempts**: returns the last error after exactly `max_attempts` tries
+- **retry_with_policy_uses_the_given_policy**: the production wiring honours a caller-chosen policy (adapter tests pass zero delays, same attempt count)
 - **cloud_drive_policy_total_wait_is_bounded**: production policy worst-case total wait stays at or under ~16 s
 
 #### Cloud-Drive Error Classification
 - **google_drive_is_transient_classifies_errors** (`google_drive_storage_adaptor.rs`): only 429/5xx and network errors are retried
 - **onedrive_is_transient_classifies_errors** (`onedrive_storage_adaptor.rs`): only 429/5xx and network errors are retried
+
+#### OneDrive Adaptor Against the Local Fake (`rust/core/src/adapters/onedrive_storage_adaptor.rs`, fake in `fake_google_drive.rs`)
+- **access_token_is_reused_and_refreshed_once_per_401**: one token request when built, the token is reused while fresh, two concurrent 401s refresh once
+- **put_and_get_recover_from_rate_limit_outage_and_dropped_connection**: a 429 and a 503 on upload and a dropped connection on download are retried; the chunk round-trips and no token refresh happens
+- **persistent_service_unavailable_fails_after_max_attempts**: a lasting 503 stops after exactly the policy's attempts with the short "temporarily unavailable" message (no HTML)
+- **graph_401_mid_job_refreshes_once_and_succeeds**: tokens revoked mid-job: one refresh, the same request succeeds
+- **revoked_refresh_token_after_401_fails_without_backoff**: a 401 whose refresh gets `invalid_grant` is PermissionDenied after one refresh attempt, with no backoff retries
+- **second_401_after_refresh_is_returned_not_looped**: a 401 for the refreshed token too is PermissionDenied after one refresh and one retry
+- **transient_token_refresh_failure_is_retried**: a 500 from the token endpoint before a request is retried and the upload goes through
+- **build_with_revoked_refresh_token_is_auth_token_expired / build_during_token_endpoint_outage_is_network_not_reauth**: building with a revoked refresh token is `AuthTokenExpired` for that storage; a token-endpoint outage is a Network error, not a reconnect prompt
+- **missing_object_is_reported_without_retry / delete_removes_uploaded_object**: a missing chunk is NotFound on download, `false` from exists, success for delete, all in one request; delete really removes the object
+- **forbidden_is_not_retried_and_keeps_detail**: a 403 is one attempt and an Internal error with the status and Graph's detail
 
 #### Transfer Deadlines (`rust/core/src/adapters/transfer_deadline.rs`)
 - **empty_payload_gets_the_base_allowance / deadline_adds_one_second_per_min_rate_bytes_rounded_up**: deadline = 60 s + bytes / 32 KiB/s, rounded up to whole seconds
@@ -1385,6 +1400,16 @@ The real job loop (`run_backup_job_with_storage`) with real `S3StorageAdaptor`s 
 - **drive_scope_absent_field_is_not_missing**: a token response with no `scope` field is not blocked
 - **drive_scope_only_openid_email_is_missing / drive_scope_among_others_is_not_missing / drive_scope_empty_is_missing** (ONB-1): only `openid email` or an empty list is refused; the Drive scope anywhere in the list passes
 - **missing_drive_scope_is_permission_not_granted / present_or_absent_drive_scope_passes / not_granted_text_is_plain** (ONB-1): the unticked box becomes the typed "permission not granted" error with the retry text (no jargon) for both add and Reconnect
+
+#### Microsoft OneDrive OAuth (`rust/tauri/src/onedrive_auth.rs`)
+- **authorization_url_contains_required_parameters**: the consent URL uses the tenant, PKCE and the app-folder scope, with no client secret
+- **callback_parser_rejects_state_mismatch / callback_parser_returns_authorization_code**: the state must match; a good redirect yields the code
+- **callback_parser_reports_provider_denial**: `error=access_denied` (consent cancelled) stops the flow with a denial message
+- **callback_parser_rejects_missing_code_or_state**: a redirect without a code, a state or any query is refused before a token request
+- **callback_parser_decodes_authorization_code**: a percent-encoded code is decoded before the token exchange
+- **loopback_redirect_uri_supports_explicit_port / loopback_redirect_uri_supports_ephemeral_port**: the redirect URI must be http loopback on the callback path; with no port an OS-assigned one is used
+- **microsoft_userinfo_parses_oidc_claims**: the OIDC UserInfo `sub` and email are read
+- **token_response_without_refresh_token_parses_as_none**: a token response without `refresh_token` parses to `None`, which the flow turns into a clear error
 
 ### Desktop UI (Leptos)
 
