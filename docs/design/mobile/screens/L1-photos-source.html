@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>L1 Photos and videos source | CloudLess mobile wireframes</title>
+<link rel="stylesheet" href="../assets/wireframe.css">
+</head>
+<body>
+<header class="page-head">
+<p class="crumbs"><a href="../index.html">All screens</a> &middot; <a href="../specs/later.md#sl1">Spec</a> &middot; <a href="36-about.html">&larr; 36</a> &middot; <a href="L2-schedule.html">L2 &rarr;</a></p>
+<h1>L1. Photos and videos source <span class="badge-later">Later</span></h1>
+<p>Back up the photo library as a source: PhotoKit on iOS, MediaStore on Android. Needs a new source type next to folder configs (no command today).</p>
+</header>
+<main class="frames">
+<figure class="frame-wrap"><figcaption class="state-label main">Main (iOS)</figcaption><div class="phone" data-platform="ios"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn" aria-hidden="true">&#8249; Back</span><span class="title">Add photos</span><span class="icon-btn"></span></header><div class="content"><div class="rel"><span class="co" aria-label="Callout 1">1</span><div class="opt on" role="radio" aria-checked="true"><span>All photos and videos<br><span class="muted small">4,210 items</span></span></div><div class="opt" role="radio" aria-checked="false"><span>Selected albums</span></div></div><div class="rel"><span class="co" aria-label="Callout 2">2</span><p class="list-head">Albums</p><div class="list"><div class="item"><span class="grow"><span class="t">Camera Roll</span><br><span class="s">3,980</span></span><span class="toggle on" role="switch" aria-checked="true"></span></div><div class="item"><span class="grow"><span class="t">Screenshots</span><br><span class="s">230</span></span><span class="toggle" role="switch" aria-checked="false"></span></div></div></div><p class="muted small">Originals are backed up, including Live Photo videos and edits.</p><span class="chip">proposed copy</span><p class="gap-note">Later: not in v1. Shown to keep v1 layouts from blocking it.</p></div><div class="bottom-actions"><span class="co" aria-label="Callout 3">3</span><button class="btn primary" type="button">Back up photos</button></div><nav class="tabbar" aria-label="Tabs"><span><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Limited access</figcaption><div class="phone" data-platform="ios"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn" aria-hidden="true">&#8249; Back</span><span class="title">Add photos</span><span class="icon-btn"></span></header><div class="content"><div class="banner alert-warn" role="status"><span class="co" aria-label="Callout 4">4</span><p>CloudLess can see only the photos you selected. New photos won't be backed up until you allow full access.</p><span class="chip">proposed copy</span><button class="btn inline" type="button">Change access</button></div></div><nav class="tabbar" aria-label="Tabs"><span><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Access denied</figcaption><div class="phone" data-platform="ios"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn" aria-hidden="true">&#8249; Back</span><span class="title">Add photos</span><span class="icon-btn"></span></header><div class="content"><div class="empty rel"><span class="big" aria-hidden="true">&#128247;</span><h3 class="h">Photo access is off</h3><p class="muted">Turn on photo access in Settings to back up your photos.</p><button class="btn primary inline" type="button">Open Settings</button></div><span class="chip">proposed copy</span></div><nav class="tabbar" aria-label="Tabs"><span><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+</main>
+<section class="notes">
+<h2>Callouts</h2>
+<ol><li><span class="co" aria-label="Callout 1">1</span><span>Whole library or selected albums.</span></li><li><span class="co" aria-label="Callout 2">2</span><span>Album picker.</span></li><li><span class="co" aria-label="Callout 3">3</span><span>Start.</span></li><li><span class="co" aria-label="Callout 4">4</span><span>iOS limited-library state.</span></li></ol>
+<h2>Checks</h2>
+<dl><dt>Primary action</dt><dd>Back up photos.</dd><dt>Thumb reach</dt><dd>Bottom.</dd><dt>Offline / error</dt><dd>Works offline for picking; upload waits for network.</dd><dt>Locked / session</dt><dd>Locked shows 05.</dd></dl>
+<h2>Gaps</h2><ul><li>New source type, plugin and storage format questions (open questions, Later).</li></ul>
+</section>
+</body>
+</html>

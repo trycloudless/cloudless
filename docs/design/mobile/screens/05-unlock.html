@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>05 Unlock | CloudLess mobile wireframes</title>
+<link rel="stylesheet" href="../assets/wireframe.css">
+</head>
+<body>
+<header class="page-head">
+<p class="crumbs"><a href="../index.html">All screens</a> &middot; <a href="../specs/auth.md#s05">Spec</a> &middot; <a href="04-policy-acceptance.html">&larr; 04</a> &middot; <a href="06-recovery-key-unlock.html">06 &rarr;</a></p>
+<h1>05. Unlock <span class="badge-v1">v1</span></h1>
+<p>Every app start with a saved session, and after Lock. <code>unlock_encryption</code> (or <code>biometric_unlock</code>), then <code>resolve_mobile_device</code> decides where to go: Home, 08 Device pick, 12b Device limit, or restore-only Home. Unlock never registers a device by itself.</p>
+</header>
+<main class="frames">
+<figure class="frame-wrap"><figcaption class="state-label main">Main: biometrics enrolled</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><div class="content center"><div class="rel" style="text-align:center"><span class="co" aria-label="Callout 1">1</span><h2 class="h">Unlock Encryption</h2><p class="muted">Enter your encryption password to access your data</p></div><div class="rel"><span class="co" aria-label="Callout 2">2</span><label class="field">Encryption Password<span class="input"><span class="ph">Enter your encryption password</span><span class="small">Show</span></span></label></div><p class="rel"><span class="co" aria-label="Callout 3">3</span><a href="06-recovery-key-unlock.html">Forgot password? Use Recovery Key</a></p><div class="spacer"></div><p class="muted rel" style="text-align:center"><span class="co" aria-label="Callout 5">5</span><a href="#">Sign in with a different account</a></p></div><div class="bottom-actions"><span class="co" aria-label="Callout 4">4</span><button class="btn primary" type="button">Unlock with Biometrics</button><button class="btn" type="button">Unlock</button></div><div class="home-indicator"></div></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">No biometrics, keyboard</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><div class="content"><h2 class="h">Unlock Encryption</h2><p class="muted">Enter your encryption password to access your data</p><label class="field">Encryption Password<span class="input focus">&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;</span></label><div class="spacer"></div><div class="keyboard">Keyboard</div></div><div class="bottom-actions"><button class="btn primary" type="button">Unlock</button></div><div class="home-indicator"></div></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Error: wrong password</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><div class="content"><h2 class="h">Unlock Encryption</h2><div class="banner alert-error" role="alert"><p>Wrong encryption password.</p><span class="chip">proposed copy</span></div><label class="field">Encryption Password<span class="input"><span class="ph">Enter your encryption password</span></span></label></div><div class="bottom-actions"><button class="btn primary" type="button">Unlock</button></div><div class="home-indicator"></div></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Error: backups didn't load</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><div class="content"><h2 class="h">Unlock Encryption</h2><div class="banner alert-error" role="alert"><p>Unlocked, but couldn't load this device's backups. Network error. Press Unlock to try again.</p></div><label class="field">Encryption Password<span class="input">&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;</span></label></div><div class="bottom-actions"><button class="btn primary" type="button">Unlock</button></div><div class="home-indicator"></div></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">In progress: resolving device</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><div class="content center"><h2 class="h">Unlock Encryption</h2><div class="spinner"></div><p class="muted" style="text-align:center">Looking up your device...</p></div><div class="home-indicator"></div></div></figure>
+</main>
+<section class="notes">
+<h2>Callouts</h2>
+<ol><li><span class="co" aria-label="Callout 1">1</span><span>Heading and prompt, desktop wording.</span></li><li><span class="co" aria-label="Callout 2">2</span><span>Password with Show toggle. Return key submits.</span></li><li><span class="co" aria-label="Callout 3">3</span><span>Opens 06 Recovery key unlock.</span></li><li><span class="co" aria-label="Callout 4">4</span><span>Biometric button first when <code>is_biometric_available</code> and <code>is_biometric_enabled</code> are both true; the prompt starts automatically once per launch (proposed).</span></li><li><span class="co" aria-label="Callout 5">5</span><span>Signs out and returns to 01.</span></li></ol>
+<h2>Checks</h2>
+<dl><dt>Primary action</dt><dd>Unlock with Biometrics, or Unlock.</dd><dt>Thumb reach</dt><dd>Both unlock buttons at the bottom.</dd><dt>Offline / error</dt><dd>Unlock itself works from the saved key slot; device lookup and backup list need the network and show the desktop error with "Press Unlock to try again".</dd><dt>Locked / session</dt><dd>This is the locked state. Lock (33) and app restart land here.</dd></dl>
+
+</section>
+</body>
+</html>

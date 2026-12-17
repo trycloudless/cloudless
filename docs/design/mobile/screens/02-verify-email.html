@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>02 Verify email | CloudLess mobile wireframes</title>
+<link rel="stylesheet" href="../assets/wireframe.css">
+</head>
+<body>
+<header class="page-head">
+<p class="crumbs"><a href="../index.html">All screens</a> &middot; <a href="../specs/auth.md#s02">Spec</a> &middot; <a href="01-welcome-login.html">&larr; 01</a> &middot; <a href="03-forgot-password.html">03 &rarr;</a></p>
+<h1>02. Verify email <span class="badge-v1">v1</span></h1>
+<p>Shown after sign-up, or when login returns a validation error for an unverified email. <code>verify_email</code> then an automatic <code>login</code>; <code>resend_verification</code>.</p>
+</header>
+<main class="frames">
+<figure class="frame-wrap"><figcaption class="state-label main">Main</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn" aria-hidden="true">&#8249; Back</span><span class="title">Verify email</span><span class="icon-btn"></span></header><div class="content"><div class="rel"><span class="co" aria-label="Callout 1">1</span><h2 class="h">Verify Your Email</h2><p class="muted">We sent a 6-digit code to user@example.com</p></div><div class="rel"><span class="co" aria-label="Callout 2">2</span><label class="field">Verification Code<span class="input focus"><span class="ph">6-digit code</span></span><span class="help">Numeric keypad; the code from the email can be autofilled.</span></label></div><p class="muted rel"><span class="co" aria-label="Callout 3">3</span>Didn't receive the code? <a href="#">Resend Code</a></p><div class="spacer"></div><div class="keyboard">Number pad</div></div><div class="bottom-actions"><span class="co" aria-label="Callout 4">4</span><button class="btn primary" type="button">Verify Email</button></div><div class="home-indicator"></div></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Error: wrong code</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn" aria-hidden="true">&#8249; Back</span><span class="title">Verify email</span><span class="icon-btn"></span></header><div class="content"><h2 class="h">Verify Your Email</h2><div class="banner alert-error" role="alert"><p>Verification failed. Try again.</p></div><label class="field">Verification Code<span class="input">123455</span></label></div><div class="bottom-actions"><button class="btn primary" type="button">Verify Email</button></div><div class="home-indicator"></div></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Resending</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn" aria-hidden="true">&#8249; Back</span><span class="title">Verify email</span><span class="icon-btn"></span></header><div class="content"><h2 class="h">Verify Your Email</h2><label class="field">Verification Code<span class="input"><span class="ph">6-digit code</span></span></label><p class="muted">Didn't receive the code? <span class="btn text inline disabled">Sending...</span></p></div><div class="bottom-actions"><button class="btn primary" type="button">Verify Email</button></div><div class="home-indicator"></div></div></figure>
+</main>
+<section class="notes">
+<h2>Callouts</h2>
+<ol><li><span class="co" aria-label="Callout 1">1</span><span>Heading and the address the code went to.</span></li><li><span class="co" aria-label="Callout 2">2</span><span>One code field, <code>inputmode=numeric</code>, one-time-code autofill (iOS) / SMS-style autofill is not used; the code comes by email.</span></li><li><span class="co" aria-label="Callout 3">3</span><span>Resend link, at least 44 pt tall.</span></li><li><span class="co" aria-label="Callout 4">4</span><span>Verify, pinned above the keyboard.</span></li></ol>
+<h2>Checks</h2>
+<dl><dt>Primary action</dt><dd>Verify Email.</dd><dt>Thumb reach</dt><dd>Button above the keyboard; Back in the app bar returns to 01.</dd><dt>Offline / error</dt><dd>Network error shows in the error box; code is kept.</dd><dt>Locked / session</dt><dd>Not signed in yet.</dd></dl>
+
+</section>
+</body>
+</html>

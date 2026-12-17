@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>07 Enable biometric prompt | CloudLess mobile wireframes</title>
+<link rel="stylesheet" href="../assets/wireframe.css">
+</head>
+<body>
+<header class="page-head">
+<p class="crumbs"><a href="../index.html">All screens</a> &middot; <a href="../specs/auth.md#s07">Spec</a> &middot; <a href="06-recovery-key-unlock.html">&larr; 06</a> &middot; <a href="08-device-pick.html">08 &rarr;</a></p>
+<h1>07. Enable biometric prompt <span class="badge-v1">v1</span></h1>
+<p>A one-time bottom sheet on Home after the first successful password unlock on a phone with biometrics (<code>is_biometric_available</code> true, <code>is_biometric_enabled</code> false). <code>enable_biometric_unlock</code>. Desktop only offers this in Settings &rsaquo; Security; that toggle stays (32).</p>
+</header>
+<main class="frames">
+<figure class="frame-wrap"><figcaption class="state-label main">Main (iOS)</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar large"><h1>Home</h1></header><div class="content"><div class="sk lg"></div><div class="sk lg"></div><div class="sk" style="width:90%"></div><div class="sk" style="width:75%"></div><div class="sk" style="width:60%"></div></div><div class="scrim"></div><div class="sheet" role="dialog" aria-modal="true"><span class="co" aria-label="Callout 1">1</span><h3>Unlock with Face ID?</h3><p class="muted">Use Face ID instead of typing your encryption password on this phone. Your password still works.</p><span class="chip">proposed copy</span><button class="btn primary" type="button">Turn on Face ID</button><button class="btn text" type="button">Not now</button></div><nav class="tabbar" aria-label="Tabs"><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Android</figcaption><div class="phone" data-platform="android"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar large"><h1>Home</h1></header><div class="content"><div class="sk lg"></div><div class="sk lg"></div><div class="sk" style="width:90%"></div><div class="sk" style="width:75%"></div><div class="sk" style="width:60%"></div></div><div class="scrim"></div><div class="sheet" role="dialog" aria-modal="true"><h3>Unlock with your fingerprint?</h3><p class="muted">Use biometrics instead of typing your encryption password on this phone. Your password still works.</p><span class="chip">proposed copy</span><div class="native">System biometric prompt appears after Turn on</div><button class="btn primary" type="button">Turn on</button><button class="btn text" type="button">Not now</button></div><nav class="tabbar" aria-label="Tabs"><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Error</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar large"><h1>Home</h1></header><div class="content"><div class="sk lg"></div><div class="sk lg"></div><div class="sk" style="width:90%"></div><div class="sk" style="width:75%"></div><div class="sk" style="width:60%"></div></div><div class="scrim"></div><div class="sheet" role="dialog" aria-modal="true"><h3>Unlock with Face ID?</h3><div class="banner alert-error" role="alert"><p>Failed to enable: biometric prompt was cancelled.</p></div><button class="btn primary" type="button">Try again</button><button class="btn text" type="button">Not now</button></div><nav class="tabbar" aria-label="Tabs"><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+</main>
+<section class="notes">
+<h2>Callouts</h2>
+<ol><li><span class="co" aria-label="Callout 1">1</span><span>Sheet over Home. Dismissed state is remembered per account on this phone (proposed: local storage flag).</span></li></ol>
+<h2>Checks</h2>
+<dl><dt>Primary action</dt><dd>Turn on.</dd><dt>Thumb reach</dt><dd>Sheet buttons at the bottom.</dd><dt>Offline / error</dt><dd>Enrolment is local (keychain/keystore); no network needed.</dd><dt>Locked / session</dt><dd>Shown only right after unlock.</dd></dl>
+<h2>Gaps</h2><ul><li>"Don't ask again" flag has no command; it can live in WebView local storage like the theme setting.</li></ul>
+</section>
+</body>
+</html>

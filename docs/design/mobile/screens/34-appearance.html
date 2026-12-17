@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>34 Appearance and date format | CloudLess mobile wireframes</title>
+<link rel="stylesheet" href="../assets/wireframe.css">
+</head>
+<body>
+<header class="page-head">
+<p class="crumbs"><a href="../index.html">All screens</a> &middot; <a href="../specs/settings.md#s34">Spec</a> &middot; <a href="33-account.html">&larr; 33</a> &middot; <a href="35-retention.html">35 &rarr;</a></p>
+<h1>34. Appearance and date format <span class="badge-v1">v1</span></h1>
+<p>Local preferences (WebView local storage, as on desktop): theme and 12h/24h. No commands. Display density is dropped on phones.</p>
+</header>
+<main class="frames">
+<figure class="frame-wrap"><figcaption class="state-label main">Main</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn" aria-hidden="true">&#8249; Back</span><span class="title">Appearance</span><span class="icon-btn"></span></header><div class="content"><p class="list-head">Theme</p><div class="seg rel"><span class="co" aria-label="Callout 1">1</span><span class="on">Auto</span><span>Light</span><span>Dark</span></div><p class="muted small">Choose your preferred color scheme</p><p class="list-head">Time format</p><div class="seg rel"><span class="co" aria-label="Callout 2">2</span><span>12h</span><span class="on">24h</span></div><p class="muted small">Choose 12-hour or 24-hour clock</p></div><nav class="tabbar" aria-label="Tabs"><span><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Dark</figcaption><div class="phone" data-theme="dark"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn" aria-hidden="true">&#8249; Back</span><span class="title">Appearance</span><span class="icon-btn"></span></header><div class="content"><p class="list-head">Theme</p><div class="seg"><span>Auto</span><span>Light</span><span class="on">Dark</span></div></div><nav class="tabbar" aria-label="Tabs"><span><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+</main>
+<section class="notes">
+<h2>Callouts</h2>
+<ol><li><span class="co" aria-label="Callout 1">1</span><span>Theme Auto / Light / Dark.</span></li><li><span class="co" aria-label="Callout 2">2</span><span>Time format 12h / 24h. Proposed: default from the phone's locale.</span></li></ol>
+<h2>Checks</h2>
+<dl><dt>Primary action</dt><dd>Pick an option.</dd><dt>Thumb reach</dt><dd>Segmented controls.</dd><dt>Offline / error</dt><dd>Local; works offline.</dd><dt>Locked / session</dt><dd>Locked shows 05.</dd></dl>
+
+</section>
+</body>
+</html>

@@ -1,0 +1,928 @@
+/*
+ * CloudLess mobile wireframes: shared styles.
+ *
+ * Colours, radii and shadows come from the app's own tokens
+ * (rust/shared_ui/tokens.css), so the wireframes follow the real theme.
+ * The tokens are switched by the data-theme attribute ("light" / "dark"),
+ * and by data-platform ("ios" / "android") for radii and shadows. Pages set
+ * data-theme="light" on <html>; a frame (or any wrapper) can set
+ * data-theme="dark" to preview the dark theme. The app resolves "auto" to
+ * prefers-color-scheme in JavaScript; these static pages use no JavaScript,
+ * so they show the attribute-driven themes only.
+ *
+ * Low fidelity on purpose: system font stack, no images, no icons beyond
+ * plain glyphs. Phone frame = 390 x 844 logical px (a 6.1" phone).
+ */
+@import url("../../../../rust/shared_ui/tokens.css");
+
+/* ── Page chrome (outside the phone) ─────────────────────────── */
+*,
+*::before,
+*::after {
+    box-sizing: border-box;
+}
+
+html {
+    font-family:
+        system-ui,
+        -apple-system,
+        "Segoe UI",
+        Roboto,
+        sans-serif;
+    font-size: 15px;
+    line-height: 1.4;
+}
+
+body {
+    margin: 0;
+    padding: 24px;
+    background: var(--color-bg);
+    color: var(--color-text-primary);
+}
+
+a {
+    color: var(--color-primary);
+}
+
+.page-head {
+    max-width: 1200px;
+    margin: 0 auto 16px;
+}
+
+.page-head h1 {
+    margin: 4px 0 8px;
+    font-size: 24px;
+}
+
+.page-head p {
+    margin: 4px 0;
+    color: var(--color-text-secondary);
+    max-width: 80ch;
+}
+
+.crumbs {
+    font-size: 13px;
+}
+
+.frames {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 32px;
+    max-width: 1800px;
+    margin: 0 auto;
+    align-items: flex-start;
+}
+
+.frame-wrap {
+    margin: 0;
+}
+
+.state-label {
+    display: inline-block;
+    margin-bottom: 8px;
+    padding: 2px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+    background: var(--color-surface-elevated);
+    border: 1px solid var(--color-border);
+    color: var(--color-text-secondary);
+}
+
+.state-label.main {
+    background: var(--color-primary-tint);
+    color: var(--color-primary);
+    border-color: var(--color-primary-ring);
+}
+
+.notes {
+    max-width: 1200px;
+    margin: 32px auto 0;
+}
+
+.notes h2 {
+    font-size: 18px;
+}
+
+.notes ol {
+    padding-left: 0;
+    list-style: none;
+}
+
+.notes li {
+    display: flex;
+    gap: 8px;
+    margin: 6px 0;
+    align-items: baseline;
+}
+
+/* v1 / Later badges */
+.badge-v1,
+.badge-later,
+.badge-gap {
+    display: inline-block;
+    padding: 1px 8px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 700;
+    vertical-align: middle;
+}
+
+.badge-v1 {
+    background: var(--color-success-tint);
+    color: var(--color-success);
+    border: 1px solid var(--color-success);
+}
+
+.badge-later {
+    background: var(--color-surface-elevated);
+    color: var(--color-text-secondary);
+    border: 1px dashed var(--color-text-secondary);
+}
+
+.badge-gap {
+    background: var(--color-warning-tint);
+    color: var(--color-warning);
+    border: 1px solid var(--color-warning-border);
+}
+
+/* Numbered annotation callout */
+.co {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: #e11d48;
+    color: #fff;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1;
+    vertical-align: middle;
+}
+
+.phone .co {
+    position: absolute;
+    top: -8px;
+    right: -8px;
+    z-index: 5;
+    box-shadow: 0 0 0 2px var(--color-bg);
+}
+
+/* Wrapper that anchors a callout without other styling */
+.rel {
+    position: relative;
+}
+
+/* Note that names work outside the app (plugin, backend) */
+.gap-note {
+    margin: 8px 0;
+    padding: 8px 10px;
+    border: 1px dashed var(--color-warning);
+    border-radius: var(--radius-sm);
+    background: var(--color-warning-tint);
+    color: var(--color-warning);
+    font-size: 12px;
+}
+
+/* ── Phone frame ─────────────────────────────────────────────── */
+.phone {
+    position: relative;
+    width: 390px;
+    height: 844px;
+    border: 10px solid #111827;
+    border-radius: 48px;
+    overflow: hidden;
+    background: var(--color-bg);
+    color: var(--color-text-primary);
+    display: flex;
+    flex-direction: column;
+    box-shadow: var(--shadow-elevated);
+}
+
+/* Status bar / notch area (top safe area, 47 pt on a notched iPhone) */
+.status-bar {
+    flex: none;
+    height: 47px;
+    padding: 14px 28px 0;
+    display: flex;
+    justify-content: space-between;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.status-bar::after {
+    content: "\25AE\25AE\25AE";
+    letter-spacing: -2px;
+    font-size: 10px;
+}
+
+/* Top app bar */
+.app-bar {
+    position: relative;
+    flex: none;
+    min-height: 52px;
+    padding: 4px 8px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    border-bottom: 1px solid var(--color-border);
+}
+
+.app-bar h1,
+.app-bar .title {
+    flex: 1;
+    margin: 0;
+    font-size: 17px;
+    font-weight: 600;
+    text-align: center;
+}
+
+.app-bar.large {
+    flex-direction: column;
+    align-items: flex-start;
+    border-bottom: none;
+    padding: 4px 16px;
+}
+
+.app-bar.large h1 {
+    font-size: 30px;
+    font-weight: 700;
+    text-align: left;
+}
+
+.icon-btn {
+    min-width: 44px;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    background: none;
+    color: var(--color-primary);
+    font: inherit;
+    font-size: 16px;
+}
+
+/* Scrollable body */
+.content {
+    position: relative;
+    flex: 1;
+    overflow: hidden;
+    padding: 12px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.content.center {
+    justify-content: center;
+}
+
+.spacer {
+    flex: 1;
+}
+
+/* Area pinned above the home indicator, for the primary action */
+.bottom-actions {
+    position: relative;
+    flex: none;
+    padding: 12px 16px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    border-top: 1px solid var(--color-border);
+    background: var(--color-bg);
+}
+
+/* Bottom tab bar (34 pt home indicator included) */
+.tabbar {
+    position: relative;
+    flex: none;
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    padding-bottom: 26px;
+    border-top: 1px solid var(--color-border);
+    background: var(--color-sidebar);
+}
+
+.tabbar a,
+.tabbar span {
+    min-height: 52px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    font-size: 11px;
+    color: var(--color-text-secondary);
+    text-decoration: none;
+}
+
+.tabbar .on {
+    color: var(--color-primary);
+    font-weight: 700;
+}
+
+.tabbar .glyph {
+    font-size: 18px;
+    line-height: 1;
+}
+
+.home-indicator {
+    flex: none;
+    height: 34px;
+    position: relative;
+}
+
+.home-indicator::after,
+.tabbar::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    bottom: 8px;
+    width: 134px;
+    height: 5px;
+    margin-left: -67px;
+    border-radius: 3px;
+    background: var(--color-text-primary);
+    opacity: 0.6;
+}
+
+/* ── Building blocks ─────────────────────────────────────────── */
+h2.h,
+h3.h {
+    margin: 0;
+    font-weight: 700;
+}
+
+h2.h {
+    font-size: 24px;
+}
+
+h3.h {
+    font-size: 16px;
+}
+
+.muted {
+    color: var(--color-text-secondary);
+    font-size: 13px;
+    margin: 0;
+}
+
+.small {
+    font-size: 12px;
+}
+
+.mono {
+    font-family: ui-monospace, Menlo, monospace;
+}
+
+p {
+    margin: 0;
+}
+
+.card {
+    position: relative;
+    padding: 14px;
+    border: 1px solid var(--elevation-2-border);
+    border-radius: var(--radius-base);
+    background: var(--elevation-2-bg);
+    box-shadow: var(--elevation-2-shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.card.primary {
+    border-color: var(--elevation-1-border);
+    background: var(--elevation-1-bg);
+    box-shadow: var(--elevation-1-shadow);
+}
+
+.row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.row.between {
+    justify-content: space-between;
+}
+
+.stack {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.btn {
+    min-height: 48px;
+    padding: 0 16px;
+    border-radius: var(--radius-base);
+    border: 1px solid var(--color-border);
+    background: var(--color-surface-elevated);
+    color: var(--color-text-primary);
+    font: inherit;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    text-decoration: none;
+    width: 100%;
+}
+
+.btn.primary {
+    background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%);
+    border-color: transparent;
+    color: #fff;
+}
+
+.btn.danger {
+    background: var(--color-error);
+    border-color: transparent;
+    color: #fff;
+}
+
+.btn.text {
+    background: none;
+    border-color: transparent;
+    color: var(--color-primary);
+    min-height: 44px;
+}
+
+.btn.inline {
+    width: auto;
+    min-height: 44px;
+}
+
+.btn[disabled],
+.btn.disabled {
+    opacity: 0.45;
+}
+
+.field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 13px;
+    color: var(--color-text-secondary);
+}
+
+.field .input,
+.input {
+    min-height: 48px;
+    padding: 0 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--color-border);
+    background: var(--color-input);
+    color: var(--color-text-primary);
+    font-size: 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.input.focus {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 1px;
+}
+
+.input .ph {
+    color: var(--color-text-secondary);
+}
+
+.help {
+    font-size: 12px;
+    color: var(--color-text-secondary);
+}
+
+.list {
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-base);
+    background: var(--elevation-2-bg);
+    overflow: hidden;
+}
+
+.list-head {
+    margin: 4px 4px -4px;
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--color-text-secondary);
+}
+
+.item {
+    position: relative;
+    min-height: 52px;
+    padding: 8px 14px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    border-bottom: 1px solid var(--color-border);
+}
+
+.item:last-child {
+    border-bottom: none;
+}
+
+.item .grow {
+    flex: 1;
+    min-width: 0;
+}
+
+.item .t {
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.item .s {
+    font-size: 12px;
+    color: var(--color-text-secondary);
+}
+
+.chev::after {
+    content: "\203A";
+    font-size: 20px;
+    color: var(--color-text-secondary);
+}
+
+.glyph-box {
+    flex: none;
+    width: 32px;
+    height: 32px;
+    border-radius: var(--radius-sm);
+    background: var(--color-primary-tint);
+    color: var(--color-primary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 15px;
+}
+
+.toggle {
+    flex: none;
+    width: 51px;
+    height: 31px;
+    border-radius: 16px;
+    background: var(--color-border);
+    position: relative;
+}
+
+.toggle::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 27px;
+    height: 27px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+}
+
+.toggle.on {
+    background: var(--color-success);
+}
+
+.toggle.on::after {
+    left: 22px;
+}
+
+.seg {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    padding: 2px;
+    border-radius: var(--radius-sm);
+    background: var(--color-surface-elevated);
+    border: 1px solid var(--color-border);
+}
+
+.seg span {
+    min-height: 36px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    font-weight: 600;
+    border-radius: 6px;
+    color: var(--color-text-secondary);
+}
+
+.seg .on {
+    background: var(--color-bg);
+    color: var(--color-text-primary);
+    box-shadow: var(--elevation-3-shadow);
+}
+
+.chip {
+    display: inline-flex;
+    align-items: center;
+    min-height: 24px;
+    padding: 0 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--color-surface-elevated);
+    border: 1px solid var(--color-border);
+    color: var(--color-text-secondary);
+    white-space: nowrap;
+}
+
+.chip.ok {
+    background: var(--color-success-tint);
+    color: var(--color-success);
+    border-color: transparent;
+}
+
+.chip.warn {
+    background: var(--color-warning-tint);
+    color: var(--color-warning);
+    border-color: transparent;
+}
+
+.chip.err {
+    background: var(--color-error-tint);
+    color: var(--color-error);
+    border-color: transparent;
+}
+
+.chip.info {
+    background: var(--color-info-tint);
+    color: var(--color-info);
+    border-color: transparent;
+}
+
+.progress {
+    height: 8px;
+    border-radius: 4px;
+    background: var(--color-surface-elevated);
+    border: 1px solid var(--color-border);
+    overflow: hidden;
+}
+
+.progress > i {
+    display: block;
+    height: 100%;
+    background: var(--color-accent);
+}
+
+/* Banners. .alert-error mirrors shared_ui ErrorAlert (the one error box). */
+.banner {
+    position: relative;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    font-size: 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    border: 1px solid var(--color-border);
+}
+
+.alert-error {
+    background: var(--color-error-tint);
+    border-color: var(--color-error-border);
+    color: var(--color-error);
+}
+
+.alert-warn {
+    background: var(--color-warning-tint);
+    border-color: var(--color-warning-border);
+    color: var(--color-warning);
+}
+
+.alert-ok {
+    background: var(--color-success-tint);
+    border-color: transparent;
+    color: var(--color-success);
+}
+
+.alert-info {
+    background: var(--color-info-tint);
+    border-color: transparent;
+    color: var(--color-info);
+}
+
+.banner .btn.inline {
+    min-height: 36px;
+    align-self: flex-start;
+}
+
+/* Empty state and load error (mirror shared_ui EmptyState / LoadError) */
+.empty {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    gap: 8px;
+    padding: 24px;
+    color: var(--color-text-secondary);
+}
+
+.empty .big {
+    font-size: 40px;
+}
+
+.empty .btn {
+    width: auto;
+}
+
+/* Loading skeleton */
+.sk {
+    border-radius: 6px;
+    background: var(--color-surface-elevated);
+    border: 1px solid var(--color-border);
+    height: 14px;
+}
+
+.sk.lg {
+    height: 64px;
+    border-radius: var(--radius-base);
+}
+
+.spinner {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    border: 3px solid var(--color-border);
+    border-top-color: var(--color-primary);
+    align-self: center;
+}
+
+/* Bottom sheet over a dimmed screen */
+.scrim {
+    position: absolute;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.45);
+    z-index: 3;
+}
+
+.sheet {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 4;
+    max-height: 88%;
+    padding: 8px 16px 34px;
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+    background: var(--color-bg);
+    border-top: 1px solid var(--color-border);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.sheet::before {
+    content: "";
+    align-self: center;
+    width: 36px;
+    height: 5px;
+    border-radius: 3px;
+    background: var(--color-border);
+    margin-bottom: 4px;
+}
+
+.sheet h3 {
+    margin: 0;
+    font-size: 17px;
+}
+
+/* Radio / option rows inside sheets */
+.opt {
+    position: relative;
+    min-height: 52px;
+    padding: 8px 12px;
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-sm);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.opt::before {
+    content: "";
+    flex: none;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    border: 2px solid var(--color-text-secondary);
+}
+
+.opt.on {
+    border-color: var(--color-primary);
+    background: var(--color-primary-tint);
+}
+
+.opt.on::before {
+    border: 6px solid var(--color-primary);
+}
+
+.opt.off {
+    opacity: 0.45;
+}
+
+/* Native system UI drawn in the frame (OS sheet, browser, keyboard) */
+.native {
+    border: 2px dashed var(--color-text-secondary);
+    border-radius: var(--radius-base);
+    padding: 12px;
+    color: var(--color-text-secondary);
+    font-size: 13px;
+    background: var(--color-surface-elevated);
+}
+
+.keyboard {
+    flex: none;
+    height: 260px;
+    border-top: 1px solid var(--color-border);
+    background: var(--color-surface-elevated);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--color-text-secondary);
+    font-size: 13px;
+}
+
+.lock-note {
+    display: flex;
+    gap: 8px;
+    align-items: flex-start;
+    font-size: 12px;
+    color: var(--color-text-secondary);
+}
+
+/* ── Gallery (index.html) ────────────────────────────────────── */
+.gallery-group {
+    max-width: 1800px;
+    margin: 32px auto 0;
+}
+
+.gallery-group > h2 {
+    font-size: 20px;
+    border-bottom: 1px solid var(--color-border);
+    padding-bottom: 6px;
+}
+
+.gallery {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 24px;
+}
+
+.thumb {
+    width: 214px;
+    margin: 0;
+}
+
+/* A 55% scale phone; the layout box is shrunk to match */
+.thumb .scale {
+    width: 214px;
+    height: 464px;
+    overflow: hidden;
+}
+
+.thumb .scale .phone {
+    transform: scale(0.55);
+    transform-origin: top left;
+}
+
+.thumb figcaption {
+    margin-top: 6px;
+    font-size: 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.thumb figcaption strong a {
+    color: inherit;
+}
+
+.toc {
+    columns: 2 280px;
+    font-size: 14px;
+}
+
+table.plain {
+    border-collapse: collapse;
+    font-size: 14px;
+}
+
+table.plain td,
+table.plain th {
+    border: 1px solid var(--color-border);
+    padding: 4px 8px;
+    text-align: left;
+}
