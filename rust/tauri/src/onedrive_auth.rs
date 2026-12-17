@@ -1,15 +1,11 @@
 use api_types::remote_storage::OneDriveCredentials;
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use rand::Rng;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
-use std::time::Duration;
 
 use crate::error::{TauriError, TauriResult};
-use crate::oauth_flow::{accept_callback, bind_loopback, OAuthFlowGuard, OAUTH_CALLBACK_TIMEOUT};
-use tokio_util::sync::CancellationToken;
+use crate::oauth_flow::{
+    bind_loopback, pkce_challenge, random_url_safe, urlencoded, wait_for_oauth_callback,
+    LoopbackRedirectUri, OAuthFlowGuard, OAUTH_CALLBACK_TIMEOUT,
+};
 
 const AUTH_BASE: &str = "https://login.microsoftonline.com";
 const TOKEN_BASE: &str = "https://login.microsoftonline.com";
@@ -48,10 +44,7 @@ pub async fn onedrive_oauth_flow(
     let tenant = normalize_tenant(tenant);
     let redirect_uri = parse_loopback_redirect_uri(redirect_uri)?;
     let code_verifier = random_url_safe(64);
-    let code_challenge = {
-        let digest = Sha256::digest(code_verifier.as_bytes());
-        URL_SAFE_NO_PAD.encode(digest)
-    };
+    let code_challenge = pkce_challenge(&code_verifier);
     let state = random_url_safe(32);
 
     let bind_port = redirect_uri.registered_port.unwrap_or(0);
@@ -77,7 +70,13 @@ pub async fn onedrive_oauth_flow(
     let expected_state = state.clone();
     let cancel = flow.cancel_token();
     let (auth_code, _) = tokio::task::spawn_blocking(move || {
-        wait_for_oauth_callback(listener, &expected_state, OAUTH_CALLBACK_TIMEOUT, &cancel)
+        wait_for_oauth_callback(
+            listener,
+            &expected_state,
+            "Microsoft",
+            OAUTH_CALLBACK_TIMEOUT,
+            &cancel,
+        )
     })
     .await
     .map_err(|e| TauriError::from(format!("OAuth callback task failed: {}", e)))??;
@@ -129,49 +128,13 @@ pub async fn onedrive_oauth_flow(
     })
 }
 
-struct LoopbackRedirectUri {
-    scheme: String,
-    host: String,
-    path: String,
-    registered_port: Option<u16>,
-}
-
-impl LoopbackRedirectUri {
-    /// Builds the redirect URI used in the authorize request for the bound port.
-    fn runtime_uri(&self, runtime_port: u16) -> TauriResult<String> {
-        let port = self.registered_port.unwrap_or(runtime_port);
-        Ok(format!(
-            "{}://{}:{}{}",
-            self.scheme, self.host, port, self.path
-        ))
-    }
-}
-
 /// Validates the registered OneDrive loopback redirect URI.
 fn parse_loopback_redirect_uri(raw: &str) -> TauriResult<LoopbackRedirectUri> {
-    let url = url::Url::parse(raw)
-        .map_err(|e| TauriError::from(format!("Invalid ONEDRIVE_REDIRECT_URI: {}", e)))?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| TauriError::from("ONEDRIVE_REDIRECT_URI must include a host"))?;
-    if url.scheme() != "http" || (host != "localhost" && host != "127.0.0.1") {
-        return Err(TauriError::from(
-            "ONEDRIVE_REDIRECT_URI must be an http localhost loopback URI.",
-        ));
-    }
-    if url.path() != LOOPBACK_CALLBACK_PATH {
-        return Err(TauriError::from(format!(
-            "ONEDRIVE_REDIRECT_URI path must be {}",
-            LOOPBACK_CALLBACK_PATH
-        )));
-    }
-
-    Ok(LoopbackRedirectUri {
-        scheme: url.scheme().to_string(),
-        host: host.to_string(),
-        path: url.path().to_string(),
-        registered_port: url.port(),
-    })
+    crate::oauth_flow::parse_loopback_redirect_uri(
+        raw,
+        "ONEDRIVE_REDIRECT_URI",
+        LOOPBACK_CALLBACK_PATH,
+    )
 }
 
 /// Builds the Microsoft authorization URL with PKCE parameters.
@@ -197,91 +160,10 @@ fn build_authorization_url(
     )
 }
 
-/// Waits for the loopback OAuth redirect and validates the CSRF state. Gives
-/// up after `timeout` or when `cancel` fires (shared accept loop, UX-SETUP-05).
-fn wait_for_oauth_callback(
-    listener: TcpListener,
-    expected_state: &str,
-    timeout: Duration,
-    cancel: &CancellationToken,
-) -> TauriResult<(String, String)> {
-    let stream = accept_callback(&listener, timeout, cancel)?;
-    drop(listener);
-
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|e| TauriError::from(e.to_string()))?;
-
-    let mut reader = BufReader::new(&stream);
-    let mut request_line = String::new();
-    reader
-        .read_line(&mut request_line)
-        .map_err(|e| TauriError::from(format!("Failed to read request: {}", e)))?;
-
-    let path = request_line
-        .split_whitespace()
-        .nth(1)
-        .ok_or_else(|| TauriError::from("Invalid HTTP request"))?
-        .to_owned();
-
-    let callback = parse_callback_path(&path, expected_state);
-    write_callback_response(&stream, callback.is_ok())?;
-    stream.shutdown(std::net::Shutdown::Both).ok();
-    callback
-}
-
 /// Parses the OAuth callback path and returns the authorization code.
+#[cfg(test)]
 fn parse_callback_path(path: &str, expected_state: &str) -> TauriResult<(String, String)> {
-    let query = path
-        .split('?')
-        .nth(1)
-        .ok_or_else(|| TauriError::from("No query parameters in callback"))?;
-
-    let mut code = None;
-    let mut received_state = None;
-    let mut error = None;
-
-    for param in query.split('&') {
-        let mut kv = param.splitn(2, '=');
-        match (kv.next(), kv.next()) {
-            (Some("code"), Some(v)) => code = Some(urldecoded(v)),
-            (Some("state"), Some(v)) => received_state = Some(urldecoded(v)),
-            (Some("error"), Some(v)) => error = Some(urldecoded(v)),
-            _ => {}
-        }
-    }
-
-    if let Some(error) = error {
-        return Err(TauriError::from(format!(
-            "Microsoft authorization denied: {}",
-            error
-        )));
-    }
-
-    let code = code.ok_or_else(|| TauriError::from("No authorization code in callback"))?;
-    let received_state = received_state.ok_or_else(|| TauriError::from("No state in callback"))?;
-    if received_state != expected_state {
-        return Err(TauriError::from("OAuth state mismatch — possible CSRF"));
-    }
-
-    Ok((code, received_state))
-}
-
-/// Writes a small browser response so the user can return to CloudLess.
-fn write_callback_response(mut stream: &std::net::TcpStream, success: bool) -> TauriResult<()> {
-    let html = if success {
-        "<html><body><h2>Authorization successful!</h2><p>You can close this tab and return to CloudLess.</p></body></html>"
-    } else {
-        "<html><body><h2>Authorization failed</h2><p>Return to CloudLess and try again.</p></body></html>"
-    };
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        html.len(),
-        html
-    );
-    stream
-        .write_all(response.as_bytes())
-        .map_err(|e| TauriError::from(format!("Failed to send response: {}", e)))
+    crate::oauth_flow::parse_callback_path(path, expected_state, "Microsoft")
 }
 
 /// Fetches the Microsoft account identity used for reauthorization checks.
@@ -328,12 +210,6 @@ async fn verify_onedrive_app_folder(http: &reqwest::Client, access_token: &str) 
     Ok(())
 }
 
-/// Generates a cryptographically random URL-safe string.
-fn random_url_safe(len: usize) -> String {
-    let bytes: Vec<u8> = rand::rng().random_iter::<u8>().take(len).collect();
-    URL_SAFE_NO_PAD.encode(&bytes)
-}
-
 /// Normalizes blank tenant config to the public Microsoft `common` authority.
 fn normalize_tenant(tenant: &str) -> String {
     let trimmed = tenant.trim();
@@ -342,30 +218,6 @@ fn normalize_tenant(tenant: &str) -> String {
     } else {
         trimmed.to_string()
     }
-}
-
-/// Minimal percent-encoding for URL query parameters.
-fn urlencoded(s: &str) -> String {
-    url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("v", s)
-        .finish()
-        .strip_prefix("v=")
-        .unwrap_or("")
-        .to_owned()
-}
-
-/// Minimal percent-decoding for URL query parameter values.
-fn urldecoded(s: &str) -> String {
-    url::form_urlencoded::parse(s.as_bytes())
-        .next()
-        .map(|(k, v)| {
-            if v.is_empty() {
-                k.into_owned()
-            } else {
-                format!("{}={}", k, v)
-            }
-        })
-        .unwrap_or_else(|| s.to_owned())
 }
 
 #[cfg(test)]
