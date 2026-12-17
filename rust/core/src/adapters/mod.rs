@@ -1,6 +1,9 @@
 pub mod account_local_index;
 pub mod aes_gcm_encryptor;
 pub mod api;
+pub mod dropbox_storage_adaptor;
+#[cfg(test)]
+pub(crate) mod fake_dropbox;
 #[cfg(test)]
 pub(crate) mod fake_google_drive;
 pub mod fixed_size_chunker;

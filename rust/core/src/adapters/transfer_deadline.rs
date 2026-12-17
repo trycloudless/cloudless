@@ -1,6 +1,6 @@
 //! Size-aware deadlines for transfers of object data to and from cloud storage.
 //!
-//! The HTTP storage adaptors (Google Drive, OneDrive) give every request a short
+//! The HTTP storage adaptors (Google Drive, OneDrive, Dropbox) give every request a short
 //! fixed timeout. That suits metadata calls, but an object upload or download
 //! moves up to [`MAX_CHUNK_OBJECT_LEN`] bytes, and on a slow link the fixed
 //! timeout would cut it off even though data is still flowing. Transfer requests

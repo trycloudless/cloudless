@@ -664,6 +664,7 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
         RemoteStorageConfig::Aws(_) => "S3",
         RemoteStorageConfig::GoogleDrive(_) => "GoogleDrive",
         RemoteStorageConfig::OneDrive(_) => "OneDrive",
+        RemoteStorageConfig::Dropbox(_) => "Dropbox",
         RemoteStorageConfig::LocalFilesystem(_) => "LocalFilesystem",
         RemoteStorageConfig::Sftp(_) => "Sftp",
     };
