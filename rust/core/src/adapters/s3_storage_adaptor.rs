@@ -4,7 +4,7 @@ use api_types::remote_storage::S3Credentials;
 use async_trait::async_trait;
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
-use aws_sdk_s3::error::SdkError;
+use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::operation::delete_object::DeleteObjectError;
 use aws_sdk_s3::operation::get_object::GetObjectError;
 use aws_sdk_s3::operation::head_object::HeadObjectError;
@@ -13,6 +13,7 @@ use aws_sdk_s3::operation::put_object::PutObjectError;
 use aws_sdk_s3::primitives::ByteStream;
 
 use aws_smithy_http_client::tls;
+use uuid::Uuid;
 
 use crate::model::app_error::AppError;
 use crate::model::base::AppResult;
@@ -58,10 +59,42 @@ fn build_http_client() -> impl aws_sdk_s3::config::HttpClient {
         .build_https()
 }
 
+/// S3 error codes that can only mean the access keys themselves are wrong or
+/// no longer valid: the key id is unknown (deleted or deactivated key) or the
+/// secret does not match it (rotated secret). Only a reconnect with new keys
+/// fixes these.
+///
+/// Deliberately short. `AccessDenied` is left out because it is also what a
+/// bucket policy, an IAM policy or a KMS key policy returns for valid keys;
+/// `ExpiredToken`/`InvalidToken` (temporary STS credentials, which the app does
+/// not store) and `RequestTimeTooSkewed` (device clock) are left out because a
+/// reconnect would not fix them. Those stay generic errors.
+const S3_CREDENTIAL_REJECTION_CODES: [&str; 2] = ["InvalidAccessKeyId", "SignatureDoesNotMatch"];
+
+/// Returns the matching credential-rejection code if `code` is one of
+/// [`S3_CREDENTIAL_REJECTION_CODES`], else `None` (unknown, missing or policy
+/// codes are never treated as a credential rejection).
+fn credential_rejection_code(code: Option<&str>) -> Option<&'static str> {
+    let code = code?;
+    S3_CREDENTIAL_REJECTION_CODES
+        .iter()
+        .copied()
+        .find(|known| *known == code)
+}
+
 #[derive(thiserror::Error, Debug)]
 enum S3BackendError {
     #[error("Network error")]
     Network {
+        #[source]
+        source: Option<Box<dyn Error + Send + Sync>>,
+    },
+
+    /// S3 rejected the access keys themselves (see
+    /// [`S3_CREDENTIAL_REJECTION_CODES`]).
+    #[error("S3 rejected the access keys ({code})")]
+    CredentialsRejected {
+        code: &'static str,
         #[source]
         source: Option<Box<dyn Error + Send + Sync>>,
     },
@@ -73,14 +106,25 @@ enum S3BackendError {
     },
 }
 
-impl From<S3BackendError> for AppError {
-    fn from(err: S3BackendError) -> Self {
-        match err {
+impl S3BackendError {
+    /// Converts to the app error. A credential rejection becomes
+    /// `AuthTokenExpired` when the adaptor knows which remote storage it serves,
+    /// so the backup/restore job marks that storage for reconnect; without a
+    /// storage id (connection probes, server media storage) it is
+    /// `PermissionDenied`. Every other service error stays `Internal`.
+    fn into_app_error(self, storage_id: Option<Uuid>) -> AppError {
+        match self {
             S3BackendError::Network { source } => AppError::Network {
                 message: "temporary s3 network failure".into(),
                 source,
             },
-
+            S3BackendError::CredentialsRejected { code, source } => match storage_id {
+                Some(storage_id) => AppError::AuthTokenExpired { storage_id },
+                None => AppError::PermissionDenied {
+                    message: format!("s3 rejected the access keys ({code})"),
+                    source,
+                },
+            },
             S3BackendError::Other { source } => AppError::Internal {
                 message: "unexpected s3 error".into(),
                 source,
@@ -89,11 +133,24 @@ impl From<S3BackendError> for AppError {
     }
 }
 
-fn map_s3_error<E: Error + Send + Sync + 'static>(err: SdkError<E>) -> S3BackendError {
-    tracing::error!("S3 error: {err}");
+/// Classifies an SDK error: a service error with a credential-rejection code
+/// is `CredentialsRejected`, any other service error is `Other`, and anything
+/// that never got a service response (timeout, connection, dispatch) is
+/// `Network`.
+fn map_s3_error<E>(err: SdkError<E>) -> S3BackendError
+where
+    E: ProvideErrorMetadata + Error + Send + Sync + 'static,
+{
+    tracing::error!(code = ?err.code(), "S3 error: {err}");
     match err {
-        SdkError::ServiceError(_) => S3BackendError::Other {
-            source: err.into_source().ok(),
+        SdkError::ServiceError(_) => match credential_rejection_code(err.code()) {
+            Some(code) => S3BackendError::CredentialsRejected {
+                code,
+                source: err.into_source().ok(),
+            },
+            None => S3BackendError::Other {
+                source: err.into_source().ok(),
+            },
         },
         _ => S3BackendError::Network {
             source: err.into_source().ok(),
@@ -134,6 +191,10 @@ impl From<SdkError<HeadObjectError>> for S3BackendError {
 pub struct S3StorageAdaptor {
     client: Client,
     bucket: String,
+    /// The remote storage this adaptor serves, if any. When set, S3 rejecting
+    /// the access keys is reported as `AuthTokenExpired { storage_id }` so the
+    /// job marks the storage for reconnect (see [`S3BackendError::into_app_error`]).
+    storage_id: Option<Uuid>,
 }
 
 impl S3StorageAdaptor {
@@ -142,7 +203,50 @@ impl S3StorageAdaptor {
     /// Use this when the client is configured via the default AWS credential
     /// chain (e.g. `~/.aws/credentials`, `AWS_PROFILE`, instance metadata).
     pub fn from_client(client: Client, bucket: String) -> Self {
-        Self { client, bucket }
+        Self {
+            client,
+            bucket,
+            storage_id: None,
+        }
+    }
+
+    /// Binds the adaptor to the remote storage `storage_id`, so rejected access
+    /// keys (`InvalidAccessKeyId`, `SignatureDoesNotMatch`) surface as
+    /// `AppError::AuthTokenExpired { storage_id }` and the backup/restore job
+    /// marks that storage for reconnect. Policy denials (`AccessDenied`) are
+    /// unaffected.
+    pub fn with_storage_id(mut self, storage_id: Uuid) -> Self {
+        self.storage_id = Some(storage_id);
+        self
+    }
+
+    /// Converts a classified S3 error into the app error for this adaptor.
+    fn app_error(&self, err: S3BackendError) -> AppError {
+        err.into_app_error(self.storage_id)
+    }
+
+    /// Classifies a `HeadObject` 403. S3 answers HEAD without a body, so the
+    /// error carries no code and a rejected key cannot be told apart from a
+    /// policy denial. A one-byte ranged GET of the same key returns the code;
+    /// its error is used only if it is a credential rejection. Anything else
+    /// (success, `NoSuchKey`, `AccessDenied`, network error) keeps the HEAD's
+    /// own error, so an ambiguous 403 is never reported as a rejected key.
+    async fn classify_head_denial(&self, key: &ObjectKey, head: S3BackendError) -> S3BackendError {
+        let probe = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key.as_str())
+            .range("bytes=0-0")
+            .send()
+            .await;
+        match probe {
+            Err(e @ SdkError::ServiceError(_)) => match map_s3_error(e) {
+                rejected @ S3BackendError::CredentialsRejected { .. } => rejected,
+                _ => head,
+            },
+            _ => head,
+        }
     }
 
     /// Creates an adaptor using explicit static credentials.
@@ -177,6 +281,7 @@ impl S3StorageAdaptor {
         Ok(Self {
             client,
             bucket: s3_creds.bucket,
+            storage_id: None,
         })
     }
 }
@@ -191,7 +296,7 @@ impl StoragePort for S3StorageAdaptor {
             .body(ByteStream::from(data))
             .send()
             .await
-            .map_err(S3BackendError::from)?;
+            .map_err(|e| self.app_error(e.into()))?;
         Ok(())
     }
 
@@ -203,14 +308,16 @@ impl StoragePort for S3StorageAdaptor {
             .key(key.as_str())
             .send()
             .await
-            .map_err(S3BackendError::from)?;
+            .map_err(|e| self.app_error(e.into()))?;
 
         let data = resp
             .body
             .collect()
             .await
-            .map_err(|e| S3BackendError::Network {
-                source: Some(e.into()),
+            .map_err(|e| {
+                self.app_error(S3BackendError::Network {
+                    source: Some(e.into()),
+                })
             })?
             .to_vec();
         Ok(data)
@@ -223,7 +330,7 @@ impl StoragePort for S3StorageAdaptor {
             .key(key.as_str())
             .send()
             .await
-            .map_err(S3BackendError::from)?;
+            .map_err(|e| self.app_error(e.into()))?;
         Ok(())
     }
 
@@ -237,7 +344,7 @@ impl StoragePort for S3StorageAdaptor {
             .prefix(prefix.as_str())
             .send()
             .await
-            .map_err(S3BackendError::from)?;
+            .map_err(|e| self.app_error(e.into()))?;
 
         if let Some(contents) = resp.contents {
             for obj in contents {
@@ -257,19 +364,21 @@ impl StoragePort for S3StorageAdaptor {
             .key(key.as_str())
             .send()
             .await;
-        match resp {
-            Ok(_) => Ok(true),
-            Err(e) => match &e {
-                SdkError::ServiceError(err) => {
-                    if err.err().is_not_found() {
-                        Ok(false)
-                    } else {
-                        Err(map_s3_error(e).into())
-                    }
-                }
-                _ => Err(map_s3_error(e).into()),
-            },
-        }
+        let err = match resp {
+            Ok(_) => return Ok(true),
+            Err(SdkError::ServiceError(ref e)) if e.err().is_not_found() => return Ok(false),
+            Err(e) => e,
+        };
+        let forbidden = matches!(&err, SdkError::ServiceError(service)
+            if service.raw().status().as_u16() == 403
+                && credential_rejection_code(err.code()).is_none());
+        let mapped = map_s3_error(err);
+        let mapped = if forbidden {
+            self.classify_head_denial(key, mapped).await
+        } else {
+            mapped
+        };
+        Err(self.app_error(mapped))
     }
 }
 
@@ -282,16 +391,17 @@ mod tests {
     //! opens a TLS connection after AWS SDK / aws-smithy-http-client upgrades, without
     //! any network access or real credentials: the endpoint is a local TCP listener.
     //!
-    //! The `denied_*` tests run the real SDK against a local plain-HTTP stub that
-    //! answers 403, to pin how revoked or wrong S3 keys reach the app.
+    //! The credential tests run the real SDK against a local plain-HTTP stub that
+    //! answers 403 (`fake_s3_denial`), to pin which S3 denials mark a storage for
+    //! reconnect (rejected keys) and which stay generic errors (policy denials).
 
-    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
     use super::*;
+    use crate::adapters::fake_s3_denial::{adaptor_for, start_denying_s3};
 
     /// First byte of a TLS record carrying a handshake message (ClientHello).
     const TLS_HANDSHAKE_RECORD: u8 = 0x16;
@@ -345,190 +455,166 @@ mod tests {
     // Credential denial (403) through the real SDK and error mapping
     // -----------------------------------------------------------------------
 
-    /// One request the stub received: method and path.
-    type SeenRequest = (String, String);
-
-    /// Body of an S3 error response with the given code.
-    fn s3_error_xml(code: &str) -> String {
-        format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{code}</Code>\
-             <Message>denied by stub</Message><RequestId>STUB</RequestId></Error>"
-        )
-    }
-
-    /// Reads one HTTP/1.1 request (headers and body) from `socket`.
-    ///
-    /// The body is read by `Content-Length`, or up to the closing empty line of a
-    /// chunked body, so the stub never answers before the client finished sending
-    /// (which would show up as a network error instead of a 403).
-    async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<SeenRequest> {
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 8192];
-        let header_end = loop {
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-            let n = socket.read(&mut tmp).await.ok()?;
-            if n == 0 {
-                return None;
-            }
-            buf.extend_from_slice(&tmp[..n]);
-        };
-        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
-        let mut lines = head.lines();
-        let mut first = lines.next()?.split_whitespace();
-        let method = first.next()?.to_string();
-        let path = first.next()?.to_string();
-        let header = |name: &str| {
-            head.lines().find_map(|line| {
-                let (k, v) = line.split_once(':')?;
-                k.trim()
-                    .eq_ignore_ascii_case(name)
-                    .then(|| v.trim().to_ascii_lowercase())
-            })
-        };
-        let content_length: Option<usize> = header("content-length").and_then(|v| v.parse().ok());
-        let chunked = header("transfer-encoding").is_some_and(|v| v.contains("chunked"));
-        let body_done = |body: &[u8]| match content_length {
-            Some(len) => body.len() >= len,
-            None if chunked => body.ends_with(b"\r\n\r\n") && body.len() >= 5,
-            None => true,
-        };
-        while !body_done(&buf[header_end..]) {
-            let n = socket.read(&mut tmp).await.ok()?;
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&tmp[..n]);
-        }
-        Some((method, path))
-    }
-
-    /// Starts a plain-HTTP stub on 127.0.0.1 that answers every request with
-    /// 403 and the S3 error `code` (HEAD gets no body, as from real S3). Returns
-    /// the endpoint URL and the requests seen so far.
-    async fn start_denying_stub(code: &'static str) -> (String, Arc<Mutex<Vec<SeenRequest>>>) {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind local listener");
-        let addr = listener.local_addr().expect("listener address");
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&seen);
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let log = Arc::clone(&log);
-                tokio::spawn(async move {
-                    let Some((method, path)) = read_request(&mut socket).await else {
-                        return;
-                    };
-                    let body = if method == "HEAD" {
-                        String::new()
-                    } else {
-                        s3_error_xml(code)
-                    };
-                    log.lock().expect("stub log").push((method, path));
-                    let response = format!(
-                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/xml\r\n\
-                         Content-Length: {}\r\nx-amz-request-id: STUB\r\n\
-                         Connection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = socket.write_all(response.as_bytes()).await;
-                    let _ = socket.shutdown().await;
-                });
-            }
-        });
-        (format!("http://{addr}"), seen)
-    }
-
-    /// An adaptor built like `S3StorageAdaptor::new` (pinned BehaviorVersion,
-    /// static keys) but on the SDK's default HTTP client, pointed at `endpoint`
-    /// with path-style addressing and retries off, so each call is one request.
-    fn adaptor_for(endpoint: &str) -> S3StorageAdaptor {
-        #[allow(deprecated)]
-        let s3_config = aws_sdk_s3::Config::builder()
-            .behavior_version(BehaviorVersion::v2025_08_07())
-            .region(Region::new("eu-west-1"))
-            .credentials_provider(Credentials::new(
-                "AKIDREVOKEDTEST",
-                "test-secret-only",
-                None,
-                None,
-                "static",
-            ))
-            .endpoint_url(endpoint)
-            .force_path_style(true)
-            .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
-            .build();
-        S3StorageAdaptor::from_client(Client::from_conf(s3_config), "family-backups".into())
-    }
-
-    /// Asserts `result` is the adaptor's service-error mapping for a 403:
-    /// `AppError::Internal` ("unexpected s3 error"), never a success, a
-    /// `NotFound` or a `Network` error that a retry loop would keep retrying.
-    fn assert_denied<T: std::fmt::Debug>(op: &str, result: AppResult<T>) {
-        match result {
-            Err(AppError::Internal { message, .. }) => {
-                assert_eq!(message, "unexpected s3 error", "{op}");
-            }
-            other => panic!("{op}: expected the 403 as AppError::Internal, got {other:?}"),
-        }
-    }
-
-    /// Revoked or wrong access keys: S3 answers 403 `InvalidAccessKeyId` (or
-    /// `AccessDenied`, `SignatureDoesNotMatch`). Every storage call the backup and
-    /// restore pipelines make fails with an error, through the real SDK
-    /// deserialisation and `map_s3_error`:
-    /// - `put` and `get` fail (nothing is written or read);
-    /// - `exists` fails too, instead of answering `false` (would only re-upload)
-    ///   or `true` (would skip the upload: a silent hole in the backup);
-    /// - `list` and `delete` fail (GC can't act on a denied bucket).
-    ///
-    /// The error is `Internal`, not `AuthTokenExpired`: S3 storage is not flagged
-    /// for reconnect automatically, which is why the S3 reconnect form is always
-    /// offered in Settings.
-    #[tokio::test]
-    async fn denied_credentials_fail_every_storage_call_loudly() {
-        for code in [
-            "InvalidAccessKeyId",
+    /// The classifier only knows the two codes that can only mean "these keys are
+    /// wrong or gone". Policy denials, temporary-credential codes, clock skew,
+    /// lookalikes and a missing code are never a credential rejection.
+    #[test]
+    fn only_key_rejection_codes_are_credential_rejections() {
+        assert_eq!(
+            credential_rejection_code(Some("InvalidAccessKeyId")),
+            Some("InvalidAccessKeyId")
+        );
+        assert_eq!(
+            credential_rejection_code(Some("SignatureDoesNotMatch")),
+            Some("SignatureDoesNotMatch")
+        );
+        for ambiguous in [
             "AccessDenied",
-            "SignatureDoesNotMatch",
+            "AllAccessDisabled",
+            "ExpiredToken",
+            "InvalidToken",
+            "TokenRefreshRequired",
+            "RequestTimeTooSkewed",
+            "AccountProblem",
+            "Forbidden",
+            "invalidaccesskeyid",
+            "",
         ] {
-            let (endpoint, seen) = start_denying_stub(code).await;
-            let storage = adaptor_for(&endpoint);
-            let key = ObjectKey::new("user/0123abcd".to_string());
-            let call = Duration::from_secs(10);
+            assert_eq!(
+                credential_rejection_code(Some(ambiguous)),
+                None,
+                "{ambiguous}"
+            );
+        }
+        assert_eq!(credential_rejection_code(None), None);
+    }
 
-            let put = tokio::time::timeout(call, storage.put(&key, b"sealed chunk".to_vec()))
-                .await
-                .expect("put finishes");
-            assert_denied(&format!("{code} put"), put);
-            let get = tokio::time::timeout(call, storage.get(&key))
-                .await
-                .expect("get finishes");
-            assert_denied(&format!("{code} get"), get);
-            let exists = tokio::time::timeout(call, storage.exists(&key))
-                .await
-                .expect("exists finishes");
-            assert_denied(&format!("{code} exists"), exists);
-            let list =
-                tokio::time::timeout(call, storage.list(&ObjectKey::new("user/".to_string())))
-                    .await
-                    .expect("list finishes");
-            assert_denied(&format!("{code} list"), list);
-            let delete = tokio::time::timeout(call, storage.delete(&key))
-                .await
-                .expect("delete finishes");
-            assert_denied(&format!("{code} delete"), delete);
+    /// Runs put, get, exists, list and delete against `storage` and returns the
+    /// five results as `Result<(), AppError>` in that order.
+    async fn every_storage_call(storage: &S3StorageAdaptor) -> Vec<(&'static str, AppResult<()>)> {
+        let key = ObjectKey::new("user/0123abcd".to_string());
+        let call = Duration::from_secs(10);
+        let put = tokio::time::timeout(call, storage.put(&key, b"sealed chunk".to_vec()))
+            .await
+            .expect("put finishes");
+        let get = tokio::time::timeout(call, storage.get(&key))
+            .await
+            .expect("get finishes")
+            .map(|_| ());
+        let exists = tokio::time::timeout(call, storage.exists(&key))
+            .await
+            .expect("exists finishes")
+            .map(|_| ());
+        let list = tokio::time::timeout(call, storage.list(&ObjectKey::new("user/".to_string())))
+            .await
+            .expect("list finishes")
+            .map(|_| ());
+        let delete = tokio::time::timeout(call, storage.delete(&key))
+            .await
+            .expect("delete finishes");
+        vec![
+            ("put", put),
+            ("get", get),
+            ("exists", exists),
+            ("list", list),
+            ("delete", delete),
+        ]
+    }
 
-            // One request per call (no retries), each to the configured bucket.
-            let seen = seen.lock().expect("stub log").clone();
-            let methods: Vec<&str> = seen.iter().map(|(m, _)| m.as_str()).collect();
-            assert_eq!(methods, ["PUT", "GET", "HEAD", "GET", "DELETE"], "{code}");
+    /// Keys rejected by S3 (`InvalidAccessKeyId` for a deleted or deactivated key,
+    /// `SignatureDoesNotMatch` for a wrong secret) on an adaptor bound to a
+    /// storage: every storage call fails with `AuthTokenExpired` for exactly that
+    /// storage, which is what makes the backup/restore job mark it for reconnect.
+    ///
+    /// `exists` matters most: S3 answers HEAD without a body, so the code comes
+    /// from the one-byte ranged GET the adaptor sends next (HEAD then GET below).
+    /// It must never answer `false` (would just re-upload) or `true` (would skip
+    /// the upload: a silent hole in the backup).
+    #[tokio::test]
+    async fn rejected_keys_on_a_bound_adaptor_are_auth_token_expired_for_that_storage() {
+        for code in ["InvalidAccessKeyId", "SignatureDoesNotMatch"] {
+            let stub = start_denying_s3(code, 0).await;
+            let storage_id = Uuid::now_v7();
+            let storage = adaptor_for(&stub.endpoint).with_storage_id(storage_id);
+
+            for (op, result) in every_storage_call(&storage).await {
+                match result {
+                    Err(AppError::AuthTokenExpired { storage_id: id }) => {
+                        assert_eq!(id, storage_id, "{code} {op}");
+                    }
+                    other => panic!("{code} {op}: expected AuthTokenExpired, got {other:?}"),
+                }
+            }
+            // One request per call (no retries), plus the ranged GET after the
+            // body-less HEAD 403; all to the configured bucket.
+            assert_eq!(
+                stub.methods(),
+                ["PUT", "GET", "HEAD", "GET", "GET", "DELETE"],
+                "{code}"
+            );
+            let seen = stub.seen.lock().expect("stub log").clone();
             assert!(
                 seen.iter().all(|(_, p)| p.starts_with("/family-backups")),
                 "{code}: {seen:?}"
             );
+        }
+    }
+
+    /// The same rejected keys on an adaptor with no storage id (the Settings
+    /// connection test, the server's media storage) are `PermissionDenied`
+    /// naming the S3 code, never `AuthTokenExpired`: there is no storage to mark.
+    #[tokio::test]
+    async fn rejected_keys_on_an_unbound_adaptor_are_permission_denied() {
+        let stub = start_denying_s3("InvalidAccessKeyId", 0).await;
+        let storage = adaptor_for(&stub.endpoint);
+        for (op, result) in every_storage_call(&storage).await {
+            match result {
+                Err(AppError::PermissionDenied { message, .. }) => {
+                    assert!(message.contains("InvalidAccessKeyId"), "{op}: {message}");
+                    assert!(!message.contains("AKIDREVOKEDTEST"), "{op}: key leaked");
+                }
+                other => panic!("{op}: expected PermissionDenied, got {other:?}"),
+            }
+        }
+    }
+
+    /// A policy denial (`AccessDenied`: bucket policy, IAM policy, KMS key
+    /// policy, all with valid keys) is NOT a credential rejection, even on a bound
+    /// adaptor: every call still fails loudly, as `Internal` ("unexpected s3
+    /// error"), so the storage is not marked for reconnect (new keys would not
+    /// help). For `exists` the ranged GET also says `AccessDenied`, so the HEAD's
+    /// own error is kept.
+    #[tokio::test]
+    async fn access_denied_on_a_bound_adaptor_stays_internal_and_is_not_a_reconnect() {
+        let stub = start_denying_s3("AccessDenied", 0).await;
+        let storage = adaptor_for(&stub.endpoint).with_storage_id(Uuid::now_v7());
+        for (op, result) in every_storage_call(&storage).await {
+            match result {
+                Err(AppError::Internal { message, .. }) => {
+                    assert_eq!(message, "unexpected s3 error", "{op}");
+                }
+                other => panic!("{op}: expected Internal, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            stub.methods(),
+            ["PUT", "GET", "HEAD", "GET", "GET", "DELETE"]
+        );
+    }
+
+    /// Ambiguous codes stay generic too: temporary-credential expiry and clock
+    /// skew are not fixed by entering new keys, so they never mark reconnect.
+    #[tokio::test]
+    async fn ambiguous_403_codes_stay_internal() {
+        for code in ["ExpiredToken", "RequestTimeTooSkewed", "AllAccessDisabled"] {
+            let stub = start_denying_s3(code, 0).await;
+            let storage = adaptor_for(&stub.endpoint).with_storage_id(Uuid::now_v7());
+            for (op, result) in every_storage_call(&storage).await {
+                assert!(
+                    matches!(result, Err(AppError::Internal { .. })),
+                    "{code} {op}: expected Internal, got {result:?}"
+                );
+            }
         }
     }
 }

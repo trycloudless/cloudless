@@ -3,7 +3,8 @@
 //!
 //! 1. **Credential denial -> reconnect -> resume -> byte-identical restore.** The
 //!    access keys of an S3 storage are revoked in the middle of a backup. The
-//!    run must fail loudly and never mark the version complete. The user then
+//!    run must fail loudly with `AuthTokenExpired` for that storage (what the
+//!    job uses to mark it for reconnect) and never mark the version complete. The user then
 //!    reconnects with new keys (the real `rekey_s3_credentials`, which keeps the
 //!    bucket and region). The next run resumes the same server version, uploads
 //!    the missing chunks, completes, and restores the exact original bytes.
@@ -17,9 +18,10 @@
 //!    and storage, CLAUDE.md 2.3) without merging the version histories.
 //!
 //! What these tests do not prove (see `docs/engineering/functional-tests-list.md`):
-//! the denial error here is the `AppError` the real `S3StorageAdaptor` returns for
-//! a 403 (checked against a local HTTP stub in `s3_storage_adaptor.rs`), not a
-//! live AWS response; and the per-device version isolation of the real PostgreSQL
+//! the denial error here is the `AppError` the real storage-bound
+//! `S3StorageAdaptor` returns for a 403 `InvalidAccessKeyId` (checked against a
+//! local HTTP stub in `s3_storage_adaptor.rs`, and through the job loop in
+//! `backup_job.rs`), not a live AWS response; and the per-device version isolation of the real PostgreSQL
 //! server is modelled by `FakeVersionServer` (keyed by `(backup_config_id,
 //! name_blind_index)` like the server), not run against it.
 
@@ -34,10 +36,17 @@ use crate::applications::config::application::rekey_s3_credentials;
 // Fake S3 account: buckets plus the access keys IAM currently accepts
 // -------------------------------------------------------------------------
 
-/// The error `S3StorageAdaptor` returns for any S3 service error, including a
-/// 403 `AccessDenied` / `InvalidAccessKeyId` (see `S3BackendError::Other` and the
-/// `denied_*` tests in `s3_storage_adaptor.rs`).
-fn s3_denied_error() -> AppError {
+/// The error a storage-bound `S3StorageAdaptor` returns when S3 rejects the
+/// access keys themselves (403 `InvalidAccessKeyId`: deleted or deactivated key):
+/// `AuthTokenExpired` for that storage, which the job turns into "mark storage
+/// for reconnect" (see the credential tests in `s3_storage_adaptor.rs`).
+fn s3_keys_rejected_error(storage_id: Uuid) -> AppError {
+    AppError::AuthTokenExpired { storage_id }
+}
+
+/// The error the real adaptor returns for any other S3 service error, here a
+/// missing bucket (`NoSuchBucket`).
+fn s3_service_error() -> AppError {
     AppError::Internal {
         message: "unexpected s3 error".into(),
         source: None,
@@ -95,30 +104,34 @@ impl FakeS3Account {
         self.state.lock().unwrap().revoke_after_puts = Some((access_key.to_string(), n));
     }
 
-    /// A client for these credentials, like `S3StorageAdaptor::new(creds)`:
-    /// building it never contacts S3, so wrong keys only show on first use.
-    fn connect(&self, creds: &S3Credentials) -> FakeS3Client {
+    /// A client for these credentials, like
+    /// `S3StorageAdaptor::new(creds).with_storage_id(storage_id)` in the backup
+    /// job: building it never contacts S3, so wrong keys only show on first use.
+    fn connect(&self, creds: &S3Credentials, storage_id: Uuid) -> FakeS3Client {
         FakeS3Client {
             account: self.clone(),
             access_key: creds.access_key.clone(),
             bucket: creds.bucket.clone(),
+            storage_id,
         }
     }
 }
 
 /// A `StoragePort` bound to one access key and one bucket of a [`FakeS3Account`].
 /// Every call first checks the key with "IAM"; a rejected key returns the error
-/// the real adaptor returns for a 403.
+/// the real storage-bound adaptor returns for a 403 `InvalidAccessKeyId`.
 #[derive(Clone)]
 struct FakeS3Client {
     account: FakeS3Account,
     access_key: String,
     bucket: String,
+    /// The remote storage the client serves (named in the rejection error).
+    storage_id: Uuid,
 }
 
 impl FakeS3Client {
-    /// The bucket to use, or the 403 error when IAM no longer accepts the key.
-    /// A missing bucket is also a service error in the real adaptor.
+    /// The bucket to use, or the rejected-keys error when IAM no longer accepts
+    /// the key. A missing bucket is a generic service error, as in the real adaptor.
     fn authorised_bucket(&self) -> AppResult<MockStorage> {
         if !self
             .account
@@ -128,7 +141,7 @@ impl FakeS3Client {
             .valid_keys
             .contains(&self.access_key)
         {
-            return Err(s3_denied_error());
+            return Err(s3_keys_rejected_error(self.storage_id));
         }
         self.account
             .buckets
@@ -136,7 +149,7 @@ impl FakeS3Client {
             .unwrap()
             .get(&self.bucket)
             .cloned()
-            .ok_or_else(s3_denied_error)
+            .ok_or_else(s3_service_error)
     }
 
     /// Counts a successful upload and revokes the key when its budget runs out.
@@ -216,7 +229,8 @@ fn uploaded_keys(bucket: &MockStorage) -> Vec<String> {
 // -------------------------------------------------------------------------
 
 /// The S3 keys are revoked after the first chunk of a three-chunk file is
-/// uploaded. The run ends with the 403 error and the version is not marked
+/// uploaded. The run ends with the rejected-keys error (`AuthTokenExpired` for
+/// the storage) and the version is not marked
 /// complete. After reconnecting with new keys (same bucket and region, through
 /// the real `rekey_s3_credentials`), the next run:
 /// - replays the same server version (version 1, same id; no second version);
@@ -225,7 +239,7 @@ fn uploaded_keys(bucket: &MockStorage) -> Vec<String> {
 /// - marks the version complete;
 /// - restores byte-identical with the new keys.
 ///
-/// A restore with the revoked keys fails with the 403 error and yields no bytes.
+/// A restore with the revoked keys fails with the same error and yields no bytes.
 #[tokio::test]
 async fn s3_keys_revoked_mid_backup_then_reconnect_resumes_and_restores_byte_identical() {
     let data = multi_chunk_data(); // 4 MiB + 4 MiB + tail: three chunks
@@ -250,7 +264,7 @@ async fn s3_keys_revoked_mid_backup_then_reconnect_resumes_and_restores_byte_ide
     account.allow_key(&old_creds.access_key);
     // The user deletes the old key in IAM while the first chunk is in flight.
     account.revoke_after_puts(&old_creds.access_key, 1);
-    let old_client = account.connect(&old_creds);
+    let old_client = account.connect(&old_creds, storage_id);
 
     // --- Run 1: denied part-way ---------------------------------------------
     let first = collect_events(backup_file(
@@ -270,8 +284,9 @@ async fn s3_keys_revoked_mid_backup_then_reconnect_resumes_and_restores_byte_ide
         .error
         .expect("the 403 must surface, never be swallowed");
     assert!(
-        matches!(error, AppError::Internal { ref message, .. } if message.contains("s3")),
-        "the adaptor's S3 error reaches the caller unchanged, got {error:?}"
+        matches!(error, AppError::AuthTokenExpired { storage_id: id } if id == storage_id),
+        "the rejected-keys error reaches the caller unchanged (so the job marks \
+         this storage for reconnect), got {error:?}"
     );
     assert_eq!(
         first.versions.len(),
@@ -305,7 +320,7 @@ async fn s3_keys_revoked_mid_backup_then_reconnect_resumes_and_restores_byte_ide
     assert_eq!(new_creds.region, old_creds.region);
     assert_eq!(new_creds.access_key, "AKIANEWKEY", "keys are trimmed");
     account.allow_key(&new_creds.access_key);
-    let new_client = account.connect(&new_creds);
+    let new_client = account.connect(&new_creds, storage_id);
 
     // --- Run 2: resume with the new keys ------------------------------------
     let puts_before_resume = uploaded_keys(&bucket).len();
@@ -380,7 +395,7 @@ async fn s3_keys_revoked_mid_backup_then_reconnect_resumes_and_restores_byte_ide
     // --- Restore -------------------------------------------------------------
     let denied = try_restore_version(&env, &old_client, &dek, version_id).await;
     assert!(
-        matches!(denied, Err(AppError::Internal { .. })),
+        matches!(denied, Err(AppError::AuthTokenExpired { storage_id: id }) if id == storage_id),
         "restoring with revoked keys fails loudly, never with partial bytes"
     );
     let restored = try_restore_version(&env, &new_client, &dek, version_id)
@@ -391,7 +406,7 @@ async fn s3_keys_revoked_mid_backup_then_reconnect_resumes_and_restores_byte_ide
 }
 
 /// Keys that are wrong from the start (e.g. pasted with a typo): the very first
-/// storage call is refused, the run fails with the 403 error, nothing is
+/// storage call is refused, the run fails with the rejected-keys error, nothing is
 /// uploaded and the version stays incomplete. After reconnecting, the same
 /// version completes and restores.
 #[tokio::test]
@@ -417,7 +432,7 @@ async fn s3_keys_denied_from_the_start_upload_nothing_then_reconnect_completes()
 
     let first = collect_events(start_backup_with(
         &env,
-        account.connect(&bad),
+        account.connect(&bad, storage_id),
         &candidate,
         storage_id,
         user_id,
@@ -425,14 +440,18 @@ async fn s3_keys_denied_from_the_start_upload_nothing_then_reconnect_completes()
     ))
     .await;
     assert!(!first.completed);
-    assert!(matches!(first.error, Some(AppError::Internal { .. })));
+    assert!(
+        matches!(first.error, Some(AppError::AuthTokenExpired { storage_id: id }) if id == storage_id),
+        "{:?}",
+        first.error
+    );
     assert!(account.bucket("b").stored_keys().is_empty());
     let (version_id, _) = first.versions[0];
     assert!(statuses_of(&env, version_id).is_empty());
 
     let good = rekey_s3_credentials(RemoteStorageConfig::Aws(bad), "AKIAGOOD", "s2").unwrap();
     account.allow_key("AKIAGOOD");
-    let client = account.connect(&good);
+    let client = account.connect(&good, storage_id);
     let second = collect_events(start_backup_with(
         &env,
         client.clone(),
