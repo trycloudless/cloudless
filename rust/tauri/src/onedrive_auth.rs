@@ -304,4 +304,56 @@ mod tests {
         assert_eq!(info.sub, "account-subject");
         assert_eq!(info.email.as_deref(), Some("person@example.com"));
     }
+
+    /// When the user clicks "Cancel" on Microsoft's consent screen, the redirect
+    /// carries `error=access_denied` and no code: the flow must stop with a
+    /// denial message instead of attempting a token exchange.
+    #[test]
+    fn callback_parser_reports_provider_denial() {
+        let err = parse_callback_path(
+            "/api/storage/onedrive/callback?error=access_denied&error_description=user%20cancelled&state=expected",
+            "expected",
+        )
+        .expect_err("denied consent must fail");
+
+        assert!(
+            err.to_string()
+                .contains("Microsoft authorization denied: access_denied"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// A redirect without a code, or without a state, is rejected before any
+    /// token request (a stray hit on the loopback port must not proceed).
+    #[test]
+    fn callback_parser_rejects_missing_code_or_state() {
+        assert!(parse_callback_path("/callback?state=expected", "expected").is_err());
+        assert!(parse_callback_path("/callback?code=abc", "expected").is_err());
+        assert!(parse_callback_path("/callback", "expected").is_err());
+    }
+
+    /// The code is URL-decoded before the token exchange: Microsoft codes can
+    /// contain characters that arrive percent-encoded in the redirect.
+    #[test]
+    fn callback_parser_decodes_authorization_code() {
+        let (code, _) =
+            parse_callback_path("/callback?code=M.R3%2BAB%3D&state=expected", "expected")
+                .expect("valid callback");
+
+        assert_eq!(code, "M.R3+AB=");
+    }
+
+    /// A token response without `refresh_token` (offline_access not granted)
+    /// still parses, leaving `None`, which `onedrive_oauth_flow` turns into a
+    /// clear error instead of saving credentials that cannot refresh.
+    #[test]
+    fn token_response_without_refresh_token_parses_as_none() {
+        let tokens: TokenResponse = serde_json::from_str(
+            r#"{"access_token":"at","token_type":"Bearer","expires_in":3600}"#,
+        )
+        .expect("token response parses");
+
+        assert_eq!(tokens.access_token, "at");
+        assert!(tokens.refresh_token.is_none());
+    }
 }

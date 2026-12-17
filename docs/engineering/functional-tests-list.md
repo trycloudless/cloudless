@@ -1,6 +1,9 @@
 # Functional Test Cases
 
 > Last updated: 2026-12-17 (DBX: Dropbox storage (preview): `dropbox_storage_adaptor_tests.rs` runs the adaptor against an in-process fake Dropbox (`fake_dropbox.rs`) with a zero-delay retry policy: roundtrip and paging, 401 refresh once, revoked refresh token as `AuthTokenExpired`, 429 `Retry-After`, 503, dropped connections, case-insensitive paths, odd and long names; Tauri `dropbox_auth.rs` and shared `oauth_flow.rs` helpers; UI provider and reconnect mapping; `api_types` Dropbox variant)
+> Last updated: 2026-12-17 (S3-010 reconnect: S3 `InvalidAccessKeyId` / `SignatureDoesNotMatch` on a storage-bound `S3StorageAdaptor` are `AuthTokenExpired` (storage marked for reconnect), `AccessDenied` and other 403 codes stay `Internal`; a body-less HEAD 403 is classified by a one-byte ranged GET; a mid-file `AuthTokenExpired` now stops the backup job. New tests: `fake_s3_denial.rs` stub, five credential tests in `s3_storage_adaptor.rs` (replacing `denied_credentials_fail_every_storage_call_loudly`), four S3 job tests in `backup_job.rs`; `s3_regressions.rs` fakes return the new error)
+> Last updated: 2026-12-17 (S3-010, v0.10.0 S3 regression slice: deterministic credential-denial -> reconnect -> resume -> byte-identical restore and two-devices-one-bucket tests on the `backup_file` fakes (`backup_file/tests/s3_regressions.rs`); the real `S3StorageAdaptor` against a local 403 stub (`denied_credentials_fail_every_storage_call_loudly`); `FakeVersionServer` now keys files by `(backup_config_id, name_blind_index)` like the server; new "S3 regression audit (v0.10.0)" section lists what is proven locally and what still needs a live run)
+> Last updated: 2026-12-17 (OneDrive recovery regressions: `onedrive_storage_adaptor.rs` drives the real adaptor against the local fake (`fake_google_drive.rs` now also answers Graph app-folder calls and plays back scripted 429/503/403/401 replies and dropped connections) for 429/503/drop recovery, giving up after the policy's attempts, one refresh per 401, revoked refresh token without backoff, no refresh loop on a second 401, transient token-endpoint failure, `AuthTokenExpired` vs Network at build, missing objects and 403; the adaptor takes its retry policy as a field so tests use zero delays (`retry_with_policy_uses_the_given_policy`); `onedrive_auth.rs` callback denial, missing code/state, code decoding and a token response without a refresh token).
 > Last updated: 2026-12-15 (CLI-FIX: `how_to_text_is_static_instructions` also checks that HOW-TO-RECOVER.txt links the docs page `docs/recovery-without-cloudless.md` on a line of its own instead of the bare Releases page).
 > Last updated: 2026-12-15 (LOG-2: the test log capture (`core/src/test_log_capture.rs`) uses one process-wide router dispatcher instead of a per-test `set_default`, so `backup_file_logs_no_info_line_and_chunk_lines_only_at_trace` and `one_backed_up_file_writes_exactly_one_info_line_with_timings` no longer lose the span or TRACE lines at random; new unit tests in `test_log_capture.rs` cover a callsite first hit on an uncaptured thread, per-thread isolation, guard drop and nesting, and recorded fields)
 > Last updated: 2026-12-15 (UI-TABS-1: the Backup page has one tab row `Backups | Backup reports | Restore reports` (tablist/tab/tabpanel, `aria-selected`) instead of "Backups | Reports" plus a second "Backup reports | Restore reports" row; the status chips show only on the two report tabs, each list keeps its own chip state; an interrupted restore's "View report" opens Restore reports (`backup_view.rs`, `interrupted_restore_banner.rs`, `sidebar.rs` tests; e2e `restore.e2e.ts` one-tab-row and 960 px checks, `backup-reports.e2e.ts` deep links to Backup reports; `backup.e2e.ts`, `backup-progress-views.e2e.ts` use `openBackupTab`)
@@ -30,9 +33,11 @@ This section maps supported product features to the tests that currently protect
 | Mobile device resolution and confirmation | Not covered | Tauri commands exist; no automated tests listed |
 | Remote storage registration | Covered | signup wizard E2E, config application tests |
 | AWS S3 storage | Covered | full Rust backup and restore integration flow uses S3 when configured; S3 connection is exposed through Tauri |
-| AWS S3 reconnect (new access keys) | Partial | core `rekey_s3_credentials` / `reconnect_remote_storage` unit tests (bucket and region kept, blank and non-S3 rejected), redacted request Debug, leptos_ui reconnect form tests; the probe-then-save Tauri command needs real S3, so no integration or WebDriver test |
+| AWS S3 reconnect (new access keys) | Partial | core `rekey_s3_credentials` / `reconnect_remote_storage` unit tests (bucket and region kept, blank and non-S3 rejected), redacted request Debug, leptos_ui reconnect form tests; denied keys -> reconnect -> resume -> byte-identical restore on fakes (`s3_regressions.rs`) the real adaptor's 403 classification against a local stub (rejected keys mark the storage for reconnect, `AccessDenied` does not) and through the real backup job loop (`backup_job.rs`); the probe-then-save Tauri command and a live AWS 403 are not automated (see "S3 regression audit (v0.10.0)") |
+| Two devices sharing one S3 bucket (separate version histories, shared chunks) | Partial | `two_devices_sharing_a_bucket_keep_separate_version_histories_and_restore_own_bytes` (client on fakes keyed like the server), `e2e_concurrent_backup_jobs_share_storage_then_restore_both` and `e2e_concurrent_devices_restore_other_device_backup` (live server, local filesystem storage); no run on real S3 with two devices |
 | Local filesystem storage | Covered | `local-storage-wizard.e2e.ts`, local filesystem adapter tests |
 | Google Drive storage and reauth | Partial | Nightly `e2e_gdrive_restore.rs` (`nightly-google-drive.yml`) backs up, restores and restores on a new computer through the real Drive adaptor with a stored refresh token; the desktop OAuth sign-in and reauth flow are covered by `google_auth.rs` unit tests only |
+| Microsoft OneDrive storage and reauth | Partial | `onedrive_storage_adaptor.rs` tests run the real adaptor against a local fake (token refresh on 401, revoked refresh token, 429/503/dropped-connection retry, give-up after max attempts, missing objects); `onedrive_auth.rs` unit tests cover the callback and token response parsing; no run against a real Microsoft account and no desktop OAuth E2E |
 | Backup config creation | Covered | signup wizard E2E, config application tests, API backup config limit tests |
 | Backup config rename | Covered | `backup-config-management.e2e.ts` |
 | Backup config enable and disable | Covered | `backup-config-management.e2e.ts`, config application tests |
@@ -610,6 +615,30 @@ The test creates its own database (`cl_rec_e2e_*`) next to the one in `DATABASE_
 - **existing_account_index_also_retires_the_shared_index**: a sign-in with an existing account index also renames a shared index left beside it
 - **listing_failure_creates_nothing_and_retry_copies / unreadable_shared_index_fails / rows_still_in_shared_wal_are_copied** (extended): a failed copy, an unreadable file, or a shared index still open elsewhere is not renamed
 
+#### S3 Storage (`rust/core/src/adapters/s3_storage_adaptor.rs`)
+- **custom_http_client_speaks_tls**: the bundled-roots rustls client still builds and sends a TLS ClientHello to a local listener
+- **only_key_rejection_codes_are_credential_rejections**: only `InvalidAccessKeyId` and `SignatureDoesNotMatch` count as rejected keys; `AccessDenied`, `AllAccessDisabled`, `ExpiredToken`, `InvalidToken`, `TokenRefreshRequired`, `RequestTimeTooSkewed`, `AccountProblem`, `Forbidden`, wrong case, empty and missing codes do not
+- **rejected_keys_on_a_bound_adaptor_are_auth_token_expired_for_that_storage**: the real SDK against a local plain-HTTP 403 stub (`adapters/fake_s3_denial.rs`); for both key-rejection codes `put`, `get`, `exists`, `list` and `delete` fail with `AuthTokenExpired` carrying the bound storage id; `exists` sends HEAD (403, no body) then a one-byte ranged GET that reads the code; one request per call otherwise, all to the configured bucket
+- **rejected_keys_on_an_unbound_adaptor_are_permission_denied**: without a storage id (connection probe, server media storage) the same 403 is `PermissionDenied` naming the code, never the access key
+- **access_denied_on_a_bound_adaptor_stays_internal_and_is_not_a_reconnect**: a policy `AccessDenied` stays `Internal` ("unexpected s3 error") on every call, `exists` included (its ranged GET also says `AccessDenied`, so the HEAD error is kept)
+- **ambiguous_403_codes_stay_internal**: `ExpiredToken`, `RequestTimeTooSkewed` and `AllAccessDisabled` stay `Internal` on a bound adaptor
+
+#### S3 Regressions on the Backup Fakes (`rust/core/src/applications/backup/backup_file/tests/s3_regressions.rs`)
+A fake S3 account (buckets plus the access keys "IAM" accepts) gives each client the real storage-bound adaptor's rejected-keys error (`AuthTokenExpired` for the storage) once its key is not accepted.
+- **s3_keys_revoked_mid_backup_then_reconnect_resumes_and_restores_byte_identical**: a three-chunk file; the key is revoked right after the first chunk upload
+  - run 1 ends with `AuthTokenExpired` for the storage, no `Completed`; version 1 exists but is never marked complete; exactly one object in the bucket
+  - reconnect through the real `rekey_s3_credentials` (keys trimmed, bucket and region kept)
+  - run 2 replays the same version (id and number 1, no version 2), uploads both missing chunks, no chunk twice, marks the version `UploadCompleted` then `VerifiedOnRemoteStorage`
+  - pinned known cost: the chunk registered before the denial is rewritten once on resume, because the replayed registration says `existed_in_db: false` (see "S3 regression audit (v0.10.0)")
+  - restore with the revoked keys fails with the same error; restore with the new keys is byte-identical
+- **s3_keys_denied_from_the_start_upload_nothing_then_reconnect_completes**: wrong keys from the start: the run fails, nothing is uploaded, the version stays incomplete; after reconnect the same version completes and restores
+- **two_devices_sharing_a_bucket_keep_separate_version_histories_and_restore_own_bytes**: laptop and desktop of one user, one bucket and storage, same path (same blind index)
+  - both start at version 1 with no base version (no 409, nothing adopted from the other device); the laptop's version 2 leaves the desktop at 1
+  - each version restores its own device's bytes
+  - the desktop saving the laptop's version-1 bytes is a new desktop version 2 that shares the chunk row and object (no new upload) and leaves the laptop's history at 2
+  - every object is a chunk under `{user_id}/`; three distinct contents, three objects
+- **same_request_from_two_devices_never_replays_the_other_devices_version**: the file-version idempotency key includes the backup config, so the same path and base on two devices never share a replayed response
+
 #### Local Filesystem Storage (`rust/core/src/adapters/local_fs_storage_adaptor.rs`)
 - **test_put_and_get**: round-trip write/read
 - **test_exists_true_false**: exists returns true/false correctly
@@ -667,6 +696,7 @@ Run against a small fake HTTP server on a local port. Like the real API, it rota
 - **transient_errors_are_retried_until_success**: transient errors retried with growing delays until success
 - **non_transient_error_fails_immediately**: non-transient errors fail on the first attempt
 - **gives_up_after_max_attempts**: returns the last error after exactly `max_attempts` tries
+- **retry_with_policy_uses_the_given_policy**: the production wiring honours a caller-chosen policy (adapter tests pass zero delays, same attempt count)
 - **cloud_drive_policy_total_wait_is_bounded**: production policy worst-case total wait stays at or under ~16 s
 
 #### Dropbox Storage Adaptor (`rust/core/src/adapters/dropbox_storage_adaptor_tests.rs`, fake server `fake_dropbox.rs`)
@@ -691,6 +721,18 @@ All fake-backed tests use a zero-delay retry policy, so they never sleep.
 
 - **google_drive_is_transient_classifies_errors** (`google_drive_storage_adaptor.rs`): only 429/5xx and network errors are retried
 - **onedrive_is_transient_classifies_errors** (`onedrive_storage_adaptor.rs`): only 429/5xx and network errors are retried
+
+#### OneDrive Adaptor Against the Local Fake (`rust/core/src/adapters/onedrive_storage_adaptor.rs`, fake in `fake_google_drive.rs`)
+- **access_token_is_reused_and_refreshed_once_per_401**: one token request when built, the token is reused while fresh, two concurrent 401s refresh once
+- **put_and_get_recover_from_rate_limit_outage_and_dropped_connection**: a 429 and a 503 on upload and a dropped connection on download are retried; the chunk round-trips and no token refresh happens
+- **persistent_service_unavailable_fails_after_max_attempts**: a lasting 503 stops after exactly the policy's attempts with the short "temporarily unavailable" message (no HTML)
+- **graph_401_mid_job_refreshes_once_and_succeeds**: tokens revoked mid-job: one refresh, the same request succeeds
+- **revoked_refresh_token_after_401_fails_without_backoff**: a 401 whose refresh gets `invalid_grant` is PermissionDenied after one refresh attempt, with no backoff retries
+- **second_401_after_refresh_is_returned_not_looped**: a 401 for the refreshed token too is PermissionDenied after one refresh and one retry
+- **transient_token_refresh_failure_is_retried**: a 500 from the token endpoint before a request is retried and the upload goes through
+- **build_with_revoked_refresh_token_is_auth_token_expired / build_during_token_endpoint_outage_is_network_not_reauth**: building with a revoked refresh token is `AuthTokenExpired` for that storage; a token-endpoint outage is a Network error, not a reconnect prompt
+- **missing_object_is_reported_without_retry / delete_removes_uploaded_object**: a missing chunk is NotFound on download, `false` from exists, success for delete, all in one request; delete really removes the object
+- **forbidden_is_not_retried_and_keeps_detail**: a 403 is one attempt and an Internal error with the status and Graph's detail
 
 #### Transfer Deadlines (`rust/core/src/adapters/transfer_deadline.rs`)
 - **empty_payload_gets_the_base_allowance / deadline_adds_one_second_per_min_rate_bytes_rounded_up**: deadline = 60 s + bytes / 32 KiB/s, rounded up to whole seconds
@@ -844,6 +886,7 @@ All fake-backed tests use a zero-delay retry policy, so they never sleep.
 - **test_recovery_keeps_latest_version**: only the newest version per file is kept
 
 #### File Backup (`rust/core/src/applications/backup/backup_file.rs`)
+- The fake file-version server (`FakeVersionServer`) identifies a file by `(backup_config_id, name_blind_index)`, like the real server; single-device tests use one fixed config id (`FAKE_DEFAULT_CONFIG`)
 - **test_backup_small_file_single_chunk**: file ≤ 4 MiB produces one chunk
 - **test_backup_large_file_multiple_chunks**: file > 4 MiB is split into multiple chunks
 - **test_backup_deduplicates_existing_chunks**: matching S3 hash skips upload
@@ -915,6 +958,13 @@ All fake-backed tests use a zero-delay retry policy, so they never sleep.
 - **job_records_the_new_version_when_the_file_moves_to_one**: when a file moves to a new version during the run, the local index records the new version and the job file counts only that version's chunks
 - **file_stream_ending_without_completed_is_a_failed_file**: a file whose backup stream ends without the final `Completed` event (for example a panicked task) is recorded as failed with a clear message and is not marked backed up in the local index
 - **one_backed_up_file_writes_exactly_one_info_line_with_timings**: a backup job of one file through the local-folder storage writes exactly one INFO-or-above line (`File backed up` with version, size, chunk counts, uploaded bytes and the per-step timings), no DEBUG-or-above line starting with `Chunk`, and no line with the file name
+
+#### S3 Credential Rejection in the Backup Job (`rust/core/src/applications/backup/backup_job.rs`)
+The real job loop (`run_backup_job_with_storage`) with real `S3StorageAdaptor`s bound to the storage id, against the local 403 stub (`fake_s3_denial.rs`), followed by `start_backup`'s failure handling (`mark_storage_for_reconnect`).
+- **s3_keys_rejected_mid_job_fail_the_job_and_mark_the_storage_for_reconnect**: file 1 uploads, then `InvalidAccessKeyId`: file 2 fails, the job stops with `AuthTokenExpired` for the storage (files 3-4 never start), the storage gets exactly one `update_status(AuthTokenExpired)`, file 1 stays backed up in the local index
+- **s3_signature_mismatch_from_the_start_marks_the_storage_for_reconnect**: `SignatureDoesNotMatch` on the first request: one failed job file, job error `AuthTokenExpired`, storage marked
+- **s3_access_denied_fails_the_files_but_never_marks_the_storage**: a policy `AccessDenied` after file 1: every later file fails with "unexpected s3 error", the job ends `completed_with_errors`, and `update_status` is never called
+- **mark_storage_for_reconnect_only_marks_auth_token_expired**: `Internal`, `PermissionDenied` and `Network` leave the storage status alone; `AuthTokenExpired` marks exactly that storage
 
 #### Storage Probe (`rust/core/src/services/storage_probe.rs`, `rust/api_types/src/remote_storage.rs`)
 - **all_steps_pass_and_object_is_removed**: the connection test writes, reads back and deletes a test object
@@ -1380,6 +1430,16 @@ All fake-backed tests use a zero-delay retry policy, so they never sleep.
 - **drive_scope_only_openid_email_is_missing / drive_scope_among_others_is_not_missing / drive_scope_empty_is_missing** (ONB-1): only `openid email` or an empty list is refused; the Drive scope anywhere in the list passes
 - **missing_drive_scope_is_permission_not_granted / present_or_absent_drive_scope_passes / not_granted_text_is_plain** (ONB-1): the unticked box becomes the typed "permission not granted" error with the retry text (no jargon) for both add and Reconnect
 
+#### Microsoft OneDrive OAuth (`rust/tauri/src/onedrive_auth.rs`)
+- **authorization_url_contains_required_parameters**: the consent URL uses the tenant, PKCE and the app-folder scope, with no client secret
+- **callback_parser_rejects_state_mismatch / callback_parser_returns_authorization_code**: the state must match; a good redirect yields the code
+- **callback_parser_reports_provider_denial**: `error=access_denied` (consent cancelled) stops the flow with a denial message
+- **callback_parser_rejects_missing_code_or_state**: a redirect without a code, a state or any query is refused before a token request
+- **callback_parser_decodes_authorization_code**: a percent-encoded code is decoded before the token exchange
+- **loopback_redirect_uri_supports_explicit_port / loopback_redirect_uri_supports_ephemeral_port**: the redirect URI must be http loopback on the callback path; with no port an OS-assigned one is used
+- **microsoft_userinfo_parses_oidc_claims**: the OIDC UserInfo `sub` and email are read
+- **token_response_without_refresh_token_parses_as_none**: a token response without `refresh_token` parses to `None`, which the flow turns into a clear error
+
 ### Desktop UI (Leptos)
 
 #### Recovery Without CloudLess (`components/recovery_export_copy.rs`, `recovery_export_widgets.rs`, `recovery_export_notice.rs`)
@@ -1779,12 +1839,34 @@ No network, browser or `gh`: only the pure parts of `scripts/gdrive-ci-authorize
 
 ---
 
+## S3 Regression Audit (v0.10.0)
+
+What exists, what the v0.10.0 slice added, and what still needs a live run. "Locally" means `cargo test -p cloudless_core --lib` with no network, account or server.
+
+| Scenario | Proven locally | Proven elsewhere | Not proven yet |
+|---|---|---|---|
+| Real S3 backup and restore | the adaptor's TLS client builds (`custom_http_client_speaks_tls`) | `e2e_full_backup_and_restore_flow` against a live server and the `TEST_S3_*` bucket (CI) | - |
+| Credential denial (revoked, wrong or under-privileged keys) | the real SDK and `map_s3_error` classify a 403: `InvalidAccessKeyId` / `SignatureDoesNotMatch` are `AuthTokenExpired` for the bound storage (`PermissionDenied` when unbound), `AccessDenied` and ambiguous codes stay `Internal`; every call fails, `exists` included (HEAD then ranged GET) (`s3_storage_adaptor.rs` credential tests); the backup job stops on rejected keys and marks the storage for reconnect, but not on `AccessDenied` (`backup_job.rs` S3 job tests); the backup never marks the version complete; restore with denied keys errors (`s3_regressions.rs`) | - | a real AWS 403 (exact codes of a live key deleted or deactivated in IAM; a stub cannot prove it); restore marking is covered by the existing `flag_expired_storage` path, not an S3 end-to-end restore test |
+| Reconnect with new keys | `rekey_s3_credentials` keeps bucket and region; the new client reads the chunks uploaded before the denial; `reconnect_remote_storage` goes through reauth (config unit tests); reconnect form (leptos_ui) | - | the Tauri `reconnect_s3_storage` probe-then-save against real S3, and the Settings flow in WebDriver |
+| Resume after denial and byte-identical restore | same version replayed, missing chunks uploaded, completed, restore byte-identical (`s3_keys_revoked_mid_backup_then_reconnect_resumes_and_restores_byte_identical`) | network-drop resume on the live server with local storage (`e2e_network_drop_backup_rerun_and_restore_resume`) | a whole backup job (`run_backup_job`) denied mid-run and resumed against real S3 |
+| Two devices, one bucket | separate histories for the same path, own bytes on restore, shared chunk row and object (`two_devices_sharing_a_bucket_keep_separate_version_histories_and_restore_own_bytes`, client against a fake keyed like the server) | `e2e_concurrent_backup_jobs_share_storage_then_restore_both`, `e2e_concurrent_devices_restore_other_device_backup` (live server, local filesystem storage, `--ignored` on the unlimited server) | the same with two devices on real S3, and the PostgreSQL per-config version rule run directly (the fake models it) |
+
+Findings from the audit:
+- **S3 denial was not flagged for reconnect (fixed in S3-010 reconnect).** Before, every 403 became `AppError::Internal`. Now rejected keys (`InvalidAccessKeyId`, `SignatureDoesNotMatch`) on a storage-bound adaptor are `AuthTokenExpired`: the backup job stops and marks the storage, and Settings shows the red card with the existing S3 reconnect form. `AccessDenied` (bucket, IAM or KMS policy with valid keys) and ambiguous codes (`ExpiredToken`, `InvalidToken`, `RequestTimeTooSkewed`, missing code) deliberately stay `Internal`, since new keys would not fix them.
+- **Resume rewrites already-registered chunks once.** On resume, a chunk uploaded and registered by the interrupted run is found in storage, its registration is replayed, and the replayed response says `existed_in_db: false` (the row was new then). The client reads that as "object without a row" and uploads it again and patches the row. This is correct (the same plaintext, a valid v2 object) but costs one extra upload per chunk registered before the interruption. Fixing it changes the chunk API's replay response or the dedup rule, so it needs a decision.
+
+Exact remaining validation (manual or a future gated test, never with production keys):
+1. With a throwaway IAM user on the test bucket: start a backup of a multi-chunk folder, delete the user's access key mid-run; expect the job to fail, the in-flight file not marked backed up, and the storage card in Settings to turn red (status `AuthTokenExpired`). Separately, remove the user's `s3:PutObject` permission instead; expect file failures but no red card.
+2. In Settings, reconnect S3 with a new key for the same bucket; expect the connection test to pass and the storage to return to Active.
+3. Run the backup again; expect it to complete with no new version numbers for files that were in flight, then restore to a new folder and compare SHA-256 of every file.
+4. With two machines signed in to one account and the same bucket, back up the same relative path with different contents on each; expect version 1 on both in Files, each machine restoring its own content, and an identical file on both stored once (bucket object count).
+
 ## Remaining Coverage Gaps
 
 The following flows have no automated test coverage. Candidates for a future sprint:
 
 - **Replaced computer in the desktop UI**: the replaced-computer screen ("This computer was replaced") and restore-only mode have unit tests only; the replace step and dialog are covered by `replace-computer-b.e2e.ts`
-- **Multi-device dedup**: two devices sharing same S3 bucket, verify shared chunk references across devices
+- **Multi-device dedup on real S3**: proven on fakes and on the live server with local filesystem storage; see "S3 regression audit (v0.10.0)" for the remaining live run
 - **Interrupted-restore banner UI**: the Resume/Discard banner is covered only by its message unit tests; no WebDriver E2E clicks it
 - **Network drop inside one chunk download**: the network-drop E2E uses local storage, so a drop mid-chunk is covered only by the restore-writer unit tests
 - **Google Drive OAuth flow**: the desktop browser sign-in needs a person; the nightly test starts from a stored refresh token. The "permission needed" notice and its Try again (ONB-1) are covered by unit tests only: there is no e2e hook to inject a failed command result, so it is a manual check (untick the Drive box, see the notice, Try again, tick it, the storage appears)

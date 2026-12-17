@@ -32,9 +32,11 @@ pub async fn create_storage_port(
     layout: StorageLayout,
 ) -> AppResult<Box<dyn StoragePort>> {
     match config {
-        RemoteStorageConfig::Aws(s3_creds) => {
-            Ok(Box::new(S3StorageAdaptor::new(s3_creds.clone()).await?))
-        }
+        RemoteStorageConfig::Aws(s3_creds) => Ok(Box::new(
+            S3StorageAdaptor::new(s3_creds.clone())
+                .await?
+                .with_storage_id(storage_id),
+        )),
         RemoteStorageConfig::GoogleDrive(gdrive_creds) => match layout {
             StorageLayout::BackupChunks => Ok(Box::new(
                 GoogleDriveStorageAdaptor::new(gdrive_creds.clone(), storage_id).await?,

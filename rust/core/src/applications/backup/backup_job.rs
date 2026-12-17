@@ -87,21 +87,7 @@ pub fn start_backup<E: BackupEnv + Send + Sync + 'static>(
         {
             error!(config_id = %config_id, error = %reason, "Backup failed");
 
-            // If the token expired, mark the storage as AuthTokenExpired via the API
-            // so the UI can prompt the user to reauth.
-            if let AppError::AuthTokenExpired { storage_id } = &reason {
-                let update_req = UpdateRemoteStorageStatusRequest {
-                    id: *storage_id,
-                    status: RemoteStorageStatus::AuthTokenExpired,
-                };
-                if let Err(e) = env.remote_storage_api().update_status(update_req).await {
-                    error!(
-                        storage_id = %storage_id,
-                        error = %e,
-                        "Failed to mark storage as AuthTokenExpired"
-                    );
-                }
-            }
+            mark_storage_for_reconnect(env.remote_storage_api(), &reason).await;
 
             if tx
                 .send(BackupResult::Failed {
@@ -117,6 +103,32 @@ pub fn start_backup<E: BackupEnv + Send + Sync + 'static>(
     });
 
     rx
+}
+
+/// If the job failed because the storage rejected its credentials
+/// (`AuthTokenExpired`: a revoked OAuth token, or S3 keys S3 says are invalid),
+/// marks that storage `AuthTokenExpired` via the API so the UI prompts the user
+/// to reconnect. Any other error (including an S3 `AccessDenied` policy denial,
+/// which surfaces as `Internal`) leaves the storage status alone. A failure to
+/// mark is logged; the job's own failure is still reported by the caller.
+async fn mark_storage_for_reconnect<R: RemoteStorageApiPort + ?Sized>(
+    remote_storage_api: &R,
+    reason: &AppError,
+) {
+    let AppError::AuthTokenExpired { storage_id } = reason else {
+        return;
+    };
+    let update_req = UpdateRemoteStorageStatusRequest {
+        id: *storage_id,
+        status: RemoteStorageStatus::AuthTokenExpired,
+    };
+    if let Err(e) = remote_storage_api.update_status(update_req).await {
+        error!(
+            storage_id = %storage_id,
+            error = %e,
+            "Failed to mark storage as AuthTokenExpired"
+        );
+    }
 }
 
 /// Outer backup orchestrator. Handles setup up to job creation, then delegates to
@@ -286,9 +298,11 @@ async fn build_storage_adapter(
     storage_id: Uuid,
 ) -> AppResult<SharedStorage> {
     Ok(match storage_config {
-        RemoteStorageConfig::Aws(s3_creds) => {
-            Arc::new(S3StorageAdaptor::new(s3_creds.clone()).await?)
-        }
+        RemoteStorageConfig::Aws(s3_creds) => Arc::new(
+            S3StorageAdaptor::new(s3_creds.clone())
+                .await?
+                .with_storage_id(storage_id),
+        ),
         RemoteStorageConfig::GoogleDrive(gdrive_creds) => {
             Arc::new(GoogleDriveStorageAdaptor::new(gdrive_creds.clone(), storage_id).await?)
         }
@@ -639,6 +653,14 @@ async fn run_backup_job_with_storage<E: BackupEnv + Send + Sync + 'static>(
                             reason: e.to_string(),
                         })
                         .await;
+
+                    // The storage rejected the credentials themselves (e.g. S3
+                    // `InvalidAccessKeyId`): every later file would fail the
+                    // same way. Fail the job so `start_backup` marks the storage
+                    // for reconnect; files already backed up stay backed up.
+                    if matches!(e, AppError::AuthTokenExpired { .. }) {
+                        return Err(e);
+                    }
 
                     // Continue to the next file instead of aborting the job
                     file_failed = true;
@@ -2197,6 +2219,17 @@ mod tests {
                 Ok(Arc::new(adaptor) as SharedStorage)
             })
         };
+        run_job_with_builder(fixture, storage_id, &build, cancel).await
+    }
+
+    /// Runs the real job loop over `fixture`'s files for storage `storage_id`,
+    /// with storage adapters from `build`. Returns the job result and all events.
+    async fn run_job_with_builder(
+        fixture: &JobFixture,
+        storage_id: Uuid,
+        build: &StorageBuilder<'_>,
+        cancel: &CancellationToken,
+    ) -> (AppResult<()>, Vec<BackupResult>) {
         let dek = Dek::generate().unwrap();
         let derived_keys = DerivedKeys::derive(&dek).unwrap();
         let (tx, mut rx) = mpsc::channel(32);
@@ -2218,7 +2251,7 @@ mod tests {
             storage_id,
             Uuid::now_v7(),
             fixture.candidates.clone(),
-            &build,
+            build,
             &[Duration::from_millis(10), Duration::from_millis(10)],
             api_types::backup_config::CleanupType::NoCleanup,
             cancel,
@@ -2483,6 +2516,224 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, BackupResult::FileFailed { .. }))
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // S3 keys rejected vs. S3 policy denial, through the real job loop.
+    // -----------------------------------------------------------------------
+
+    use crate::adapters::fake_s3_denial::{DenyingS3, adaptor_for, start_denying_s3};
+
+    /// Records `update_status` calls; every other method is unused here.
+    #[derive(Default)]
+    struct RecordingRemoteStorageApi {
+        status_updates: Mutex<Vec<UpdateRemoteStorageStatusRequest>>,
+    }
+
+    #[async_trait]
+    impl RemoteStorageApiPort for RecordingRemoteStorageApi {
+        async fn create(
+            &self,
+            _: CreateRemoteStorageRequest,
+        ) -> ApiResult<CreateRemoteStorageResponse> {
+            unimplemented!()
+        }
+        async fn get_by_id(
+            &self,
+            _: GetRemoteStorageRequest,
+        ) -> ApiResult<GetRemoteStorageResponse> {
+            unimplemented!()
+        }
+        async fn list(&self) -> ApiResult<ListRemoteStoragesResponse> {
+            unimplemented!()
+        }
+        async fn update_status(
+            &self,
+            request: UpdateRemoteStorageStatusRequest,
+        ) -> ApiResult<UpdateRemoteStorageStatusResponse> {
+            self.status_updates.lock().unwrap().push(request);
+            Ok(UpdateRemoteStorageStatusResponse { success: true })
+        }
+        async fn reauth(
+            &self,
+            _: ReauthRemoteStorageRequest,
+        ) -> ApiResult<ReauthRemoteStorageResponse> {
+            unimplemented!()
+        }
+    }
+
+    /// Runs the real job loop over `fixture` against the S3 stub, with adaptors
+    /// bound to `storage_id` exactly as `build_storage_adapter` binds them, then
+    /// applies `start_backup`'s failure handling (`mark_storage_for_reconnect`)
+    /// to the job result. Returns the result, the events and the status updates
+    /// the remote storage API received.
+    async fn run_s3_job(
+        fixture: &JobFixture,
+        stub: &DenyingS3,
+        storage_id: Uuid,
+    ) -> (
+        AppResult<()>,
+        Vec<BackupResult>,
+        Vec<UpdateRemoteStorageStatusRequest>,
+    ) {
+        let endpoint = stub.endpoint.clone();
+        let build = || -> BoxFuture<'_, AppResult<SharedStorage>> {
+            let endpoint = endpoint.clone();
+            Box::pin(async move {
+                Ok(Arc::new(adaptor_for(&endpoint).with_storage_id(storage_id)) as SharedStorage)
+            })
+        };
+        let (result, events) =
+            run_job_with_builder(fixture, storage_id, &build, &CancellationToken::new()).await;
+        let api = RecordingRemoteStorageApi::default();
+        if let Err(reason) = &result {
+            mark_storage_for_reconnect(&api, reason).await;
+        }
+        let updates = api.status_updates.into_inner().unwrap();
+        (result, events, updates)
+    }
+
+    /// S3 keys deleted, deactivated or with a rotated secret mid-job: file 1 is
+    /// uploaded (HEAD 404 + PUT), then S3 answers `InvalidAccessKeyId`. The file
+    /// that hits it fails, the job stops there instead of failing every remaining
+    /// file one by one, and the storage is marked `AuthTokenExpired`: the
+    /// existing reconnect flow (red card + S3 reconnect form in Settings) takes
+    /// over. File 1 stays backed up.
+    #[tokio::test]
+    async fn s3_keys_rejected_mid_job_fail_the_job_and_mark_the_storage_for_reconnect() {
+        let stub = start_denying_s3("InvalidAccessKeyId", 2).await;
+        let fixture = job_fixture(4).await;
+        let storage_id = Uuid::now_v7();
+
+        let (result, events, updates) = run_s3_job(&fixture, &stub, storage_id).await;
+
+        assert!(
+            matches!(result, Err(AppError::AuthTokenExpired { storage_id: id }) if id == storage_id),
+            "expected AuthTokenExpired for this storage, got {result:?}"
+        );
+        assert_eq!(updates.len(), 1, "storage marked exactly once");
+        assert_eq!(updates[0].id, storage_id);
+        assert_eq!(updates[0].status, RemoteStorageStatus::AuthTokenExpired);
+        // File 1 completed, file 2 failed on the rejected keys, files 3-4 never
+        // started (no job files left 'uploading', no pointless requests).
+        assert_eq!(job_file_statuses(&fixture.env), vec!["completed", "failed"]);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, BackupResult::FileStarted { .. }))
+                .count(),
+            2
+        );
+        // File 1: HEAD + PUT. File 2: HEAD (403, no body) + the ranged GET that
+        // reads the code. Nothing after that.
+        assert_eq!(stub.methods(), ["HEAD", "PUT", "HEAD", "GET"]);
+        let entry = fixture
+            .env
+            .local_index
+            .get_by_path(fixture.config_id, &fixture.paths[0])
+            .await
+            .unwrap()
+            .expect("entry");
+        assert!(
+            entry.last_backed_up_version.is_some(),
+            "file 1 stays backed up"
+        );
+    }
+
+    /// Wrong secret from the very first request (`SignatureDoesNotMatch`): the
+    /// first file fails, the job stops and the storage is marked for reconnect.
+    #[tokio::test]
+    async fn s3_signature_mismatch_from_the_start_marks_the_storage_for_reconnect() {
+        let stub = start_denying_s3("SignatureDoesNotMatch", 0).await;
+        let fixture = job_fixture(3).await;
+        let storage_id = Uuid::now_v7();
+
+        let (result, _, updates) = run_s3_job(&fixture, &stub, storage_id).await;
+
+        assert!(matches!(result, Err(AppError::AuthTokenExpired { .. })));
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].id, storage_id);
+        assert_eq!(job_file_statuses(&fixture.env), vec!["failed"]);
+    }
+
+    /// A policy denial (`AccessDenied`) with valid keys, e.g. a bucket policy or
+    /// a KMS key policy, is NOT a reconnect: new keys would not fix it. Every
+    /// file still fails loudly with the error, the job ends
+    /// `completed_with_errors` as for any other per-file failure, and the
+    /// storage status is left alone (no `update_status` call).
+    #[tokio::test]
+    async fn s3_access_denied_fails_the_files_but_never_marks_the_storage() {
+        let stub = start_denying_s3("AccessDenied", 2).await;
+        let fixture = job_fixture(3).await;
+        let storage_id = Uuid::now_v7();
+
+        let (result, events, updates) = run_s3_job(&fixture, &stub, storage_id).await;
+
+        assert!(
+            result.is_ok(),
+            "per-file failures, not a job error: {result:?}"
+        );
+        assert!(
+            updates.is_empty(),
+            "storage must not be marked: {updates:?}"
+        );
+        assert_eq!(
+            job_file_statuses(&fixture.env),
+            vec!["completed", "failed", "failed"]
+        );
+        let jobs = fixture
+            .env
+            .backup_job_api
+            .completed_jobs
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].status, "completed_with_errors");
+        let reasons: Vec<&String> = events
+            .iter()
+            .filter_map(|e| match e {
+                BackupResult::FileFailed { reason, .. } => Some(reason),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasons.len(), 2);
+        assert!(
+            reasons.iter().all(|r| r.contains("unexpected s3 error")),
+            "{reasons:?}"
+        );
+    }
+
+    /// `mark_storage_for_reconnect` marks only on `AuthTokenExpired`, with that
+    /// error's storage id; `Internal` (S3 policy denial), `PermissionDenied`
+    /// and `Network` errors leave the status alone.
+    #[tokio::test]
+    async fn mark_storage_for_reconnect_only_marks_auth_token_expired() {
+        let api = RecordingRemoteStorageApi::default();
+        for reason in [
+            AppError::Internal {
+                message: "unexpected s3 error".into(),
+                source: None,
+            },
+            AppError::PermissionDenied {
+                message: "s3 rejected the access keys (InvalidAccessKeyId)".into(),
+                source: None,
+            },
+            AppError::Network {
+                message: "temporary s3 network failure".into(),
+                source: None,
+            },
+        ] {
+            mark_storage_for_reconnect(&api, &reason).await;
+        }
+        assert!(api.status_updates.lock().unwrap().is_empty());
+
+        let storage_id = Uuid::now_v7();
+        mark_storage_for_reconnect(&api, &AppError::AuthTokenExpired { storage_id }).await;
+        let updates = api.status_updates.lock().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].id, storage_id);
+        assert_eq!(updates[0].status, RemoteStorageStatus::AuthTokenExpired);
     }
 
     /// A job that runs longer than the access token lives (about one hour). The
