@@ -1069,10 +1069,15 @@ mod tests {
     /// retired device, then a plan limit, then `base_version` against the highest
     /// version of the file over *all* rows, deleted ones included. Messages are the
     /// server's exact texts, so the client's classification is tested for real.
+    ///
+    /// Like the real server, a file is identified by `(backup_config_id,
+    /// name_blind_index)`: the same path on two devices (two backup configs) has
+    /// two independent version histories. Helpers without a config id use
+    /// [`FAKE_DEFAULT_CONFIG`], the id `run_backup` and `start_backup` send.
     #[derive(Default)]
     struct FakeVersionServer {
-        /// Version rows per blind index, in creation order.
-        rows: HashMap<Vec<u8>, Vec<(u32, FakeRow)>>,
+        /// Version rows per `(backup_config_id, blind index)`, in creation order.
+        rows: HashMap<FakeFileKey, Vec<(u32, FakeRow)>>,
         /// idempotency key -> (request fingerprint, stored response).
         idempotency: HashMap<Uuid, (String, Uuid, u32)>,
         retired_device: bool,
@@ -1086,11 +1091,18 @@ mod tests {
         reports_conflict_details: bool,
     }
 
+    /// Identity of a file on the fake server: `(backup_config_id, name_blind_index)`.
+    type FakeFileKey = (Uuid, Vec<u8>);
+
+    /// Backup config id the single-device helpers (`run_backup`, `start_backup`,
+    /// `with_rows`, `max_version`) use.
+    const FAKE_DEFAULT_CONFIG: Uuid = Uuid::from_u128(1);
+
     impl FakeVersionServer {
         /// Adds existing version rows for one file, e.g. `&[(1, Live), (2, Bin)]`.
         fn with_rows(mut self, blind_index: &[u8], rows: &[(u32, FakeRow)]) -> Self {
             self.rows
-                .entry(blind_index.to_vec())
+                .entry((FAKE_DEFAULT_CONFIG, blind_index.to_vec()))
                 .or_default()
                 .extend_from_slice(rows);
             self
@@ -1114,6 +1126,7 @@ mod tests {
         fn version_conflict(
             &self,
             code: ConflictCode,
+            backup_config_id: Uuid,
             blind_index: &[u8],
         ) -> ApiResult<CreateFileVersionResponse> {
             let message = code.message().expect("known code").to_string();
@@ -1121,17 +1134,24 @@ mod tests {
                 Err(ApiClientError::Api(ApiError::Conflict {
                     message,
                     code: Some(code),
-                    latest_version: self.max_version(blind_index),
+                    latest_version: self.max_version_in(backup_config_id, blind_index),
                 }))
             } else {
                 Err(ApiClientError::Api(ApiError::conflict(message)))
             }
         }
 
-        /// Highest version number of a file over every row.
+        /// Highest version number of a file of the default backup config over
+        /// every row.
         fn max_version(&self, blind_index: &[u8]) -> Option<u32> {
+            self.max_version_in(FAKE_DEFAULT_CONFIG, blind_index)
+        }
+
+        /// Highest version number of the file `(backup_config_id, blind_index)`
+        /// over every row; other backup configs' rows never count.
+        fn max_version_in(&self, backup_config_id: Uuid, blind_index: &[u8]) -> Option<u32> {
             self.rows
-                .get(blind_index)
+                .get(&(backup_config_id, blind_index.to_vec()))
                 .and_then(|rows| rows.iter().map(|(v, _)| *v).max())
         }
 
@@ -1146,6 +1166,7 @@ mod tests {
                 if *stored != fingerprint {
                     return self.version_conflict(
                         ConflictCode::IdempotencyKeyReused,
+                        request.backup_config_id,
                         &request.name_blind_index,
                     );
                 }
@@ -1165,17 +1186,15 @@ mod tests {
                     upgrade_url: None,
                 }));
             }
-            let max = self.max_version(&request.name_blind_index);
+            let file = (request.backup_config_id, request.name_blind_index.clone());
+            let max = self.max_version_in(file.0, &file.1);
             if max != request.base_version {
-                return self.version_conflict(
-                    ConflictCode::BaseVersionMismatch,
-                    &request.name_blind_index,
-                );
+                return self.version_conflict(ConflictCode::BaseVersionMismatch, file.0, &file.1);
             }
             let version = max.map_or(1, |v| v + 1);
             let id = Uuid::now_v7();
             self.rows
-                .entry(request.name_blind_index.clone())
+                .entry(file)
                 .or_default()
                 .push((version, FakeRow::Live));
             self.idempotency
@@ -1187,7 +1206,7 @@ mod tests {
         fn rows_of(&self, kind: FakeRow) -> Vec<(Vec<u8>, u32)> {
             self.rows
                 .iter()
-                .flat_map(|(blind, rows)| {
+                .flat_map(|((_, blind), rows)| {
                     rows.iter()
                         .filter(move |(_, k)| *k == kind)
                         .map(move |(v, _)| (blind.clone(), *v))
@@ -2477,7 +2496,7 @@ mod tests {
         let server =
             FakeVersionServer::default().with_rows(&BLIND, &[(1, Live), (2, Live), (3, Live)]);
         let env = env_with_server(server).await;
-        let config_id = Uuid::now_v7();
+        let config_id = FAKE_DEFAULT_CONFIG; // the config `with_rows` seeds
 
         let mut rx = backup_file(
             env.clone(),
@@ -2518,7 +2537,7 @@ mod tests {
         // Versions 1..3 are still there, plus the new one.
         let server = env.file_version_api.server();
         assert_eq!(
-            server.rows[&BLIND.to_vec()],
+            server.rows[&(FAKE_DEFAULT_CONFIG, BLIND.to_vec())],
             vec![(1, Live), (2, Live), (3, Live), (4, Live)]
         );
     }
@@ -2536,7 +2555,7 @@ mod tests {
         let (_, version) = create_file_version(
             &env,
             &conflict_candidate("/unused", 10, Some(2)),
-            Uuid::now_v7(),
+            FAKE_DEFAULT_CONFIG,
             Uuid::now_v7(),
             Uuid::now_v7(),
             &ServerVersionCache::new(),
@@ -2562,7 +2581,7 @@ mod tests {
     async fn interrupted_upload_then_edit_recovers_instead_of_failing_every_run() {
         let server = FakeVersionServer::default().with_rows(&BLIND, &[(1, Live), (2, Live)]);
         let env = env_with_server(server).await;
-        let config_id = Uuid::now_v7();
+        let config_id = FAKE_DEFAULT_CONFIG; // the config `with_rows` seeds
         let device_id = Uuid::now_v7();
         let storage_id = Uuid::now_v7();
 
@@ -2618,7 +2637,7 @@ mod tests {
         .expect("recovered");
         assert_eq!(v4, 4);
         assert_eq!(
-            env.file_version_api.server().rows[&BLIND.to_vec()],
+            env.file_version_api.server().rows[&(FAKE_DEFAULT_CONFIG, BLIND.to_vec())],
             vec![(1, Live), (2, Live), (3, Live), (4, Live)],
             "the unfinished version 3 stays; nothing is overwritten or removed"
         );
@@ -2631,7 +2650,7 @@ mod tests {
     async fn interrupted_upload_without_edit_replays_without_reading_versions() {
         let server = FakeVersionServer::default().with_rows(&BLIND, &[(1, Live)]);
         let env = env_with_server(server).await;
-        let ids = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let ids = (FAKE_DEFAULT_CONFIG, Uuid::now_v7(), Uuid::now_v7());
         let candidate = conflict_candidate("/unused", 100, Some(1));
 
         let first = create_file_version(
@@ -2668,7 +2687,7 @@ mod tests {
     /// it is lower than the local number, and the new version is 4.
     #[tokio::test]
     async fn server_latest_lower_than_local_with_used_key_adopts_the_lower_version() {
-        let config_id = Uuid::now_v7();
+        let config_id = FAKE_DEFAULT_CONFIG; // the config `with_rows` seeds
         let used_key = file_version_idempotency_key(config_id, &BLIND, Some(7));
         let server = FakeVersionServer::default()
             .with_rows(&BLIND, &[(1, Live), (2, Live), (3, Live)])
@@ -2697,7 +2716,7 @@ mod tests {
     /// live versions end at 3 but the bin holds 4..6, so 6 is adopted, not 3.
     #[tokio::test]
     async fn versions_in_the_bin_count_for_the_adopted_version() {
-        let config_id = Uuid::now_v7();
+        let config_id = FAKE_DEFAULT_CONFIG; // the config `with_rows` seeds
         let server = FakeVersionServer::default()
             .with_rows(
                 &BLIND,
@@ -2736,7 +2755,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = b"unresolvable";
         let path = write_file(&dir, "b.txt", data);
-        let config_id = Uuid::now_v7();
+        let config_id = FAKE_DEFAULT_CONFIG; // the config `with_rows` seeds
         let server = FakeVersionServer::default()
             .with_rows(
                 &BLIND,
@@ -2778,7 +2797,7 @@ mod tests {
         );
         assert!(env.chunk_api.created.lock().unwrap().is_empty());
         assert_eq!(
-            env.file_version_api.server().rows[&BLIND.to_vec()].len(),
+            env.file_version_api.server().rows[&(FAKE_DEFAULT_CONFIG, BLIND.to_vec())].len(),
             6,
             "no version was added or removed"
         );
@@ -2795,7 +2814,7 @@ mod tests {
         let err = create_file_version(
             &env,
             &conflict_candidate("/unused", 10, None),
-            Uuid::now_v7(),
+            FAKE_DEFAULT_CONFIG,
             Uuid::now_v7(),
             Uuid::now_v7(),
             &ServerVersionCache::new(),
@@ -2819,7 +2838,7 @@ mod tests {
         let (_, version) = create_file_version(
             &env,
             &conflict_candidate("/unused", 10, Some(1)),
-            Uuid::now_v7(),
+            FAKE_DEFAULT_CONFIG,
             Uuid::now_v7(),
             Uuid::now_v7(),
             &ServerVersionCache::new(),
@@ -2849,7 +2868,7 @@ mod tests {
         let (_, version) = create_file_version(
             &env,
             &conflict_candidate("/unused", 10, Some(2)),
-            Uuid::now_v7(),
+            FAKE_DEFAULT_CONFIG,
             Uuid::now_v7(),
             Uuid::now_v7(),
             &ServerVersionCache::new(),
@@ -2871,7 +2890,7 @@ mod tests {
     /// version (3, lower than the local 7), which is adopted without listing.
     #[tokio::test]
     async fn new_server_reused_key_adopts_reported_version_without_listing() {
-        let config_id = Uuid::now_v7();
+        let config_id = FAKE_DEFAULT_CONFIG; // the config `with_rows` seeds
         let used_key = file_version_idempotency_key(config_id, &BLIND, Some(7));
         let server = FakeVersionServer::default()
             .with_rows(&BLIND, &[(1, Live), (2, Live), (3, Live)])
@@ -2905,7 +2924,7 @@ mod tests {
     /// are untouched.
     #[tokio::test]
     async fn new_server_reported_version_counts_versions_no_endpoint_lists() {
-        let config_id = Uuid::now_v7();
+        let config_id = FAKE_DEFAULT_CONFIG; // the config `with_rows` seeds
         let server = FakeVersionServer::default()
             .with_rows(
                 &BLIND,
@@ -2935,7 +2954,11 @@ mod tests {
 
         assert_eq!(version, 7);
         let server = env.file_version_api.server();
-        assert_eq!(server.rows[&BLIND.to_vec()].len(), 7, "only one row added");
+        assert_eq!(
+            server.rows[&(FAKE_DEFAULT_CONFIG, BLIND.to_vec())].len(),
+            7,
+            "only one row added"
+        );
         assert_eq!(server.list_all_calls, 0);
     }
 
@@ -2953,7 +2976,7 @@ mod tests {
         let err = create_file_version(
             &env,
             &conflict_candidate("/unused", 10, None),
-            Uuid::now_v7(),
+            FAKE_DEFAULT_CONFIG,
             Uuid::now_v7(),
             Uuid::now_v7(),
             &ServerVersionCache::new(),
@@ -2981,7 +3004,7 @@ mod tests {
         let err = create_file_version(
             &env,
             &conflict_candidate("/unused", 10, None),
-            Uuid::now_v7(),
+            FAKE_DEFAULT_CONFIG,
             Uuid::now_v7(),
             Uuid::now_v7(),
             &ServerVersionCache::new(),
@@ -3007,7 +3030,7 @@ mod tests {
         let err = create_file_version(
             &env,
             &conflict_candidate("/unused", 10, None),
-            Uuid::now_v7(),
+            FAKE_DEFAULT_CONFIG,
             Uuid::now_v7(),
             Uuid::now_v7(),
             &ServerVersionCache::new(),
@@ -3031,7 +3054,7 @@ mod tests {
         }
         let env = env_with_server(server).await;
         let cache = ServerVersionCache::new();
-        let config_id = Uuid::now_v7();
+        let config_id = FAKE_DEFAULT_CONFIG; // the config `with_rows` seeds
 
         for b in blinds {
             let mut candidate = conflict_candidate("/unused", 10, None);
@@ -3063,7 +3086,7 @@ mod tests {
         let env = env_with_server(server).await;
         let cache = ServerVersionCache::new();
         let candidate = conflict_candidate("/unused", 10, None);
-        let ids = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let ids = (FAKE_DEFAULT_CONFIG, Uuid::now_v7(), Uuid::now_v7());
 
         for _ in 0..2 {
             let err = create_file_version(&env, &candidate, ids.0, ids.1, ids.2, &cache)
@@ -4098,4 +4121,9 @@ mod tests {
         assert_eq!(empty.unwrap(), SlotState::Empty);
         assert_eq!(*env.chunk_api.version_reads.lock().unwrap(), 1);
     }
+
+    /// S3 regression scenarios (credential denial and reconnect, two devices on
+    /// one bucket) on this module's fakes. Lives in
+    /// `backup_file/tests/s3_regressions.rs`.
+    mod s3_regressions;
 }

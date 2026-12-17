@@ -3,6 +3,8 @@ pub mod aes_gcm_encryptor;
 pub mod api;
 #[cfg(test)]
 pub(crate) mod fake_google_drive;
+#[cfg(test)]
+pub(crate) mod fake_s3_denial;
 pub mod fixed_size_chunker;
 pub mod google_drive_storage_adaptor;
 pub mod json_file_recovery_export_state;
