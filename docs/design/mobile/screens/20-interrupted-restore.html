@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>20 Interrupted restore | CloudLess mobile wireframes</title>
+<link rel="stylesheet" href="../assets/wireframe.css">
+</head>
+<body>
+<header class="page-head">
+<p class="crumbs"><a href="../index.html">All screens</a> &middot; <a href="../specs/files-restore.md#s20">Spec</a> &middot; <a href="19-restore-progress.html">&larr; 19</a> &middot; <a href="21-bin.html">21 &rarr;</a></p>
+<h1>20. Interrupted restore <span class="badge-v1">v1</span></h1>
+<p>Banner on Files and Home after a restore stopped (app killed, cancelled, error). <code>check_interrupted_restore</code> on start and after a restore ends; <code>resume_restore_command</code>, <code>discard_interrupted_restore_command</code>.</p>
+</header>
+<main class="frames">
+<figure class="frame-wrap"><figcaption class="state-label main">Main</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar large"><h1>Files</h1></header><div class="content"><div class="banner alert-warn" role="status"><span class="co" aria-label="Callout 1">1</span><p>A restore was interrupted: 28 files (210 MB) left to restore.</p><div class="row"><button class="btn primary inline" type="button">Resume</button><button class="btn inline" type="button">View report</button></div><button class="btn text inline" type="button">Discard</button></div><p class="list-head">Backed-up folders</p><div class="list"><div class="item"><span class="glyph-box" aria-hidden="true">&#128193;</span><span class="grow"><span class="t">Documents</span><br><span class="s">This device</span></span><span class="chev" aria-hidden="true"></span></div></div></div><nav class="tabbar" aria-label="Tabs"><span><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Confirm discard</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar large"><h1>Files</h1></header><div class="content"><div class="sk lg"></div><div class="sk lg"></div><div class="sk lg"></div></div><div class="scrim"></div><div class="sheet" role="dialog" aria-modal="true"><span class="co" aria-label="Callout 2">2</span><h3>Discard interrupted restore?</h3><p class="muted">The 28 files that haven't been restored yet won't be restored, and this restore can't be resumed later. Files already restored stay where they are, and your backup is not changed.</p><button class="btn danger" type="button">Discard</button><button class="btn text" type="button">Cancel</button></div><nav class="tabbar" aria-label="Tabs"><span><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Check failed</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar large"><h1>Files</h1></header><div class="content"><div class="banner alert-error" role="alert"><p>Couldn't check for an unfinished restore. Network error.</p><button class="btn inline" type="button">Retry</button></div></div><nav class="tabbar" aria-label="Tabs"><span><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Resume failed</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar large"><h1>Files</h1></header><div class="content"><div class="banner alert-error" role="alert"><p>Couldn't resume the restore. The folder you restored to is no longer available.</p><span class="chip">proposed copy</span></div></div><nav class="tabbar" aria-label="Tabs"><span><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+</main>
+<section class="notes">
+<h2>Callouts</h2>
+<ol><li><span class="co" aria-label="Callout 1">1</span><span>Desktop banner text and buttons; buttons 44 pt and stacked so they fit one-handed.</span></li><li><span class="co" aria-label="Callout 2">2</span><span>Discard confirmation, desktop wording.</span></li></ol>
+<h2>Checks</h2>
+<dl><dt>Primary action</dt><dd>Resume.</dd><dt>Thumb reach</dt><dd>Banner buttons are in the upper half; acceptable because the banner is rare, and Resume also appears on Home.</dd><dt>Offline / error</dt><dd>Check failure shows the error with Retry.</dd><dt>Locked / session</dt><dd>Hidden while locked.</dd></dl>
+<h2>Gaps</h2><ul><li>iOS: resume after reinstall loses the bookmark for the picked folder; the restore must ask for the folder again (open questions 5).</li></ul>
+</section>
+</body>
+</html>

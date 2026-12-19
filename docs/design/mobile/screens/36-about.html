@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>36 About and logs | CloudLess mobile wireframes</title>
+<link rel="stylesheet" href="../assets/wireframe.css">
+</head>
+<body>
+<header class="page-head">
+<p class="crumbs"><a href="../index.html">All screens</a> &middot; <a href="../specs/settings.md#s36">Spec</a> &middot; <a href="35-retention.html">&larr; 35</a> &middot; <a href="L1-photos-source.html">L1 &rarr;</a></p>
+<h1>36. About and logs <span class="badge-v1">v1</span></h1>
+<p>Version, platform, legal links, diagnostic logs. Replaces the desktop Software Update section, which is not gated off phones today.</p>
+</header>
+<main class="frames">
+<figure class="frame-wrap"><figcaption class="state-label main">Main</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn" aria-hidden="true">&#8249; Back</span><span class="title">About</span><span class="icon-btn"></span></header><div class="content"><div class="rel"><span class="co" aria-label="Callout 1">1</span><div class="list"><div class="item"><span class="grow"><span class="t">Version</span><br><span class="s">CloudLess 0.9.3 (build 412)</span></span></div><div class="item"><span class="grow"><span class="t">Platform</span><br><span class="s">iOS 26.1</span></span></div></div></div><div class="rel"><span class="co" aria-label="Callout 2">2</span><div class="list"><div class="item"><span class="grow"><span class="t">Share diagnostic logs</span><br><span class="s">Logs never contain file contents or passwords</span></span><span class="chev" aria-hidden="true"></span></div></div></div><span class="chip">proposed copy</span><div class="rel"><span class="co" aria-label="Callout 3">3</span><div class="list"><div class="item"><span class="grow"><span class="t">Privacy Policy</span><br></span><span class="chev" aria-hidden="true"></span></div><div class="item"><span class="grow"><span class="t">Terms of Service</span><br></span><span class="chev" aria-hidden="true"></span></div><div class="item"><span class="grow"><span class="t">Open-source licences</span><br></span><span class="chev" aria-hidden="true"></span></div></div></div><p class="muted small">Updates come from the App Store / the signed APK; there is no in-app updater.</p><span class="chip">proposed copy</span></div><nav class="tabbar" aria-label="Tabs"><span><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Gap today</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn" aria-hidden="true">&#8249; Back</span><span class="title">About</span><span class="icon-btn"></span></header><div class="content"><div class="list"><div class="item"><span class="grow"><span class="t">Version</span><br><span class="s">CloudLess 0.9.3</span></span></div></div><p class="gap-note"><strong>Needs work outside the UI:</strong> No command exports logs. The version can come from Tauri's app API; log sharing needs a new command plus the share sheet.</p></div><nav class="tabbar" aria-label="Tabs"><span><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+</main>
+<section class="notes">
+<h2>Callouts</h2>
+<ol><li><span class="co" aria-label="Callout 1">1</span><span>Version and platform.</span></li><li><span class="co" aria-label="Callout 2">2</span><span>Share diagnostic logs (gap).</span></li><li><span class="co" aria-label="Callout 3">3</span><span>Legal links open the browser.</span></li></ol>
+<h2>Checks</h2>
+<dl><dt>Primary action</dt><dd>Share logs.</dd><dt>Thumb reach</dt><dd>Rows.</dd><dt>Offline / error</dt><dd>Local; works offline.</dd><dt>Locked / session</dt><dd>Locked shows 05.</dd></dl>
+<h2>Gaps</h2><ul><li>Log export command and share sheet (open questions 15).</li></ul>
+</section>
+</body>
+</html>

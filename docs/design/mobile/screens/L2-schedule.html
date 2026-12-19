@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>L2 Schedule and conditions | CloudLess mobile wireframes</title>
+<link rel="stylesheet" href="../assets/wireframe.css">
+</head>
+<body>
+<header class="page-head">
+<p class="crumbs"><a href="../index.html">All screens</a> &middot; <a href="../specs/later.md#sl2">Spec</a> &middot; <a href="L1-photos-source.html">&larr; L1</a> &middot; <a href="L3-background-status.html">L3 &rarr;</a></p>
+<h1>L2. Schedule and conditions <span class="badge-later">Later</span></h1>
+<p>Background scheduling: BGTaskScheduler on iOS, WorkManager on Android. Interval floor from <code>get_capabilities</code> (<code>scheduled_backups</code>, <code>min_schedule_interval_secs</code>).</p>
+</header>
+<main class="frames">
+<figure class="frame-wrap"><figcaption class="state-label main">Main</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn" aria-hidden="true">&#8249; Back</span><span class="title">Schedule</span><span class="icon-btn"></span></header><div class="content"><div class="rel"><span class="co" aria-label="Callout 1">1</span><div class="list"><div class="item"><span class="grow"><span class="t">Back up automatically</span><br></span><span class="toggle on" role="switch" aria-checked="true"></span></div><div class="item"><span class="grow"><span class="t">How often</span><br><span class="s">Every day</span></span><span class="chev" aria-hidden="true"></span></div></div></div><div class="rel"><span class="co" aria-label="Callout 2">2</span><p class="list-head">Conditions</p><div class="list"><div class="item"><span class="grow"><span class="t">Wi-Fi only</span><br></span><span class="toggle on" role="switch" aria-checked="true"></span></div><div class="item"><span class="grow"><span class="t">Only while charging</span><br></span><span class="toggle" role="switch" aria-checked="false"></span></div><div class="item"><span class="grow"><span class="t">Mobile data allowance</span><br><span class="s">Up to 500 MB a day</span></span><span class="chev" aria-hidden="true"></span></div></div></div><p class="muted small rel"><span class="co" aria-label="Callout 3">3</span>iOS decides when background work runs. CloudLess asks for a slot; the backup may start hours later.</p><span class="chip">proposed copy</span><p class="gap-note">Later: not in v1. Shown to keep v1 layouts from blocking it.</p></div><nav class="tabbar" aria-label="Tabs"><span><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Not on plan</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn" aria-hidden="true">&#8249; Back</span><span class="title">Schedule</span><span class="icon-btn"></span></header><div class="content"><div class="banner alert-info" role="status"><p>Automatic backups are part of paid plans.</p><button class="btn inline" type="button">Upgrade</button></div><div class="list"><div class="item"><span class="grow"><span class="t">Back up automatically</span><br><span class="s">Not on your plan</span></span><span class="toggle" role="switch" aria-checked="false"></span></div></div></div><nav class="tabbar" aria-label="Tabs"><span><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+</main>
+<section class="notes">
+<h2>Callouts</h2>
+<ol><li><span class="co" aria-label="Callout 1">1</span><span>On/off and interval.</span></li><li><span class="co" aria-label="Callout 2">2</span><span>Conditions.</span></li><li><span class="co" aria-label="Callout 3">3</span><span>Honest note about OS scheduling.</span></li></ol>
+<h2>Checks</h2>
+<dl><dt>Primary action</dt><dd>Turn on automatic backups.</dd><dt>Thumb reach</dt><dd>Switches full width.</dd><dt>Offline / error</dt><dd>Settings are local; runs wait for network.</dd><dt>Locked / session</dt><dd>Background runs need the key while locked (open questions, Later).</dd></dl>
+
+</section>
+</body>
+</html>

@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>33 Account | CloudLess mobile wireframes</title>
+<link rel="stylesheet" href="../assets/wireframe.css">
+</head>
+<body>
+<header class="page-head">
+<p class="crumbs"><a href="../index.html">All screens</a> &middot; <a href="../specs/settings.md#s33">Spec</a> &middot; <a href="32-security.html">&larr; 32</a> &middot; <a href="34-appearance.html">34 &rarr;</a></p>
+<h1>33. Account <span class="badge-v1">v1</span></h1>
+<p>Account facts, plan, Lock and Sign out. <code>get_capabilities</code> + <code>open_plan_page</code> (plan), <code>lock_app</code>, <code>sign_out</code>. User ID row dropped on phones (proposed).</p>
+</header>
+<main class="frames">
+<figure class="frame-wrap"><figcaption class="state-label main">Main</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn" aria-hidden="true">&#8249; Back</span><span class="title">Account</span><span class="icon-btn"></span></header><div class="content"><div class="rel"><span class="co" aria-label="Callout 1">1</span><div class="list"><div class="item"><span class="grow"><span class="t">Name</span><br><span class="s">Alex Example</span></span></div><div class="item"><span class="grow"><span class="t">Email</span><br><span class="s">user@example.com</span></span></div><div class="item"><span class="grow"><span class="t">Plan</span><br><span class="s">Free</span></span><button class="btn inline" type="button">Upgrade</button></div></div></div><div class="rel"><span class="co" aria-label="Callout 2">2</span><div class="list"><div class="item"><span class="grow"><span class="t">Lock</span><br><span class="s">Asks for your encryption password or Face ID next time</span></span></div><div class="item"><span class="grow"><span class="t"><span style="color:var(--color-error)">Sign Out</span></span><br></span></div></div></div></div><nav class="tabbar" aria-label="Tabs"><span><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Sign out</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn" aria-hidden="true">&#8249; Back</span><span class="title">Account</span><span class="icon-btn"></span></header><div class="content"><div class="sk lg"></div><div class="sk lg"></div></div><div class="scrim"></div><div class="sheet" role="dialog" aria-modal="true"><span class="co" aria-label="Callout 3">3</span><h3>Sign out?</h3><p class="muted">CloudLess will stop backing up this device until you sign in again. Your backups stay safe in your storage.</p><button class="btn danger" type="button">Sign out</button><button class="btn text" type="button">Cancel</button></div><nav class="tabbar" aria-label="Tabs"><span><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Plan load error</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn" aria-hidden="true">&#8249; Back</span><span class="title">Account</span><span class="icon-btn"></span></header><div class="content"><div class="banner alert-error" role="alert"><p>Couldn't load your plan. Network error.</p><button class="btn inline" type="button">Retry</button></div><span class="chip">proposed copy</span><div class="list"><div class="item"><span class="grow"><span class="t">Lock</span><br></span></div><div class="item"><span class="grow"><span class="t">Sign Out</span><br></span></div></div></div><nav class="tabbar" aria-label="Tabs"><span><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+</main>
+<section class="notes">
+<h2>Callouts</h2>
+<ol><li><span class="co" aria-label="Callout 1">1</span><span>Name, email, plan with Upgrade / Manage plan (opens the browser).</span></li><li><span class="co" aria-label="Callout 2">2</span><span>Lock (no confirmation, as on desktop) and Sign Out (destructive colour).</span></li><li><span class="co" aria-label="Callout 3">3</span><span>Sign-out confirmation, wording of the desktop mobile top bar.</span></li></ol>
+<h2>Checks</h2>
+<dl><dt>Primary action</dt><dd>Lock / Sign Out.</dd><dt>Thumb reach</dt><dd>Bottom of the list.</dd><dt>Offline / error</dt><dd>Lock and Sign out work offline (local session).</dd><dt>Locked / session</dt><dd>Lock lands on 05.</dd></dl>
+<h2>Gaps</h2><ul><li>Plan purchase inside a store app may be restricted by store rules (open questions 13).</li></ul>
+</section>
+</body>
+</html>

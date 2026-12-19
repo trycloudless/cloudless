@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>28 Unreadable folders | CloudLess mobile wireframes</title>
+<link rel="stylesheet" href="../assets/wireframe.css">
+</head>
+<body>
+<header class="page-head">
+<p class="crumbs"><a href="../index.html">All screens</a> &middot; <a href="../specs/backups.md#s28">Spec</a> &middot; <a href="27-report-detail.html">&larr; 27</a> &middot; <a href="29-settings.html">29 &rarr;</a></p>
+<h1>28. Unreadable folders <span class="badge-v1">v1</span></h1>
+<p>Folders encrypted with another key (for example after an account reset). <code>list_unreadable_backup_configs</code>, <code>toggle_backup_config</code>. Entry: banner on 22; hidden when the list is empty.</p>
+</header>
+<main class="frames">
+<figure class="frame-wrap"><figcaption class="state-label main">Main</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn" aria-hidden="true">&#8249; Back</span><span class="title">Folders that can't be read</span><span class="icon-btn"></span></header><div class="content"><div class="rel"><span class="co" aria-label="Callout 1">1</span><p>This backup folder can't be read with your account's encryption key, so it isn't backed up. You can turn it off in Settings. They still count towards your folder limit.</p></div><div class="rel"><span class="co" aria-label="Callout 2">2</span><div class="list"><div class="item"><span class="glyph-box" aria-hidden="true">&#128193;</span><span class="grow"><span class="t">Projects</span><br><span class="s">Work laptop</span></span><button class="btn inline" type="button">Turn off</button></div><div class="item"><span class="glyph-box" aria-hidden="true">&#128193;</span><span class="grow"><span class="t">Old phone</span><br><span class="s">Pixel 6</span></span><span class="chip ">Off</span></div></div></div></div><nav class="tabbar" aria-label="Tabs"><span><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Turn-off error</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn" aria-hidden="true">&#8249; Back</span><span class="title">Folders that can't be read</span><span class="icon-btn"></span></header><div class="content"><div class="banner alert-error" role="alert"><p>Couldn't turn off this folder. Network error.</p></div><div class="list"><div class="item"><span class="glyph-box" aria-hidden="true">&#128193;</span><span class="grow"><span class="t">Projects</span><br><span class="s">Work laptop</span></span><button class="btn inline" type="button">Turn off</button></div></div></div><nav class="tabbar" aria-label="Tabs"><span><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Load error</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn" aria-hidden="true">&#8249; Back</span><span class="title">Folders that can't be read</span><span class="icon-btn"></span></header><div class="content"><div class="banner alert-error" role="alert"><p>Couldn't load the folders that can't be read. Network error.</p><button class="btn inline" type="button">Retry</button></div><span class="chip">proposed copy</span></div><nav class="tabbar" aria-label="Tabs"><span><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+</main>
+<section class="notes">
+<h2>Callouts</h2>
+<ol><li><span class="co" aria-label="Callout 1">1</span><span>Explanation, desktop constant plus the folder-limit sentence.</span></li><li><span class="co" aria-label="Callout 2">2</span><span>Rows with Turn off / Off.</span></li></ol>
+<h2>Checks</h2>
+<dl><dt>Primary action</dt><dd>Turn off.</dd><dt>Thumb reach</dt><dd>Row buttons.</dd><dt>Offline / error</dt><dd>Errors in the error box.</dd><dt>Locked / session</dt><dd>Locked shows 05.</dd></dl>
+<h2>Gaps</h2><ul><li>Desktop has no visible load error for this list (it renders nothing); a phone screen needs one (proposed copy).</li></ul>
+</section>
+</body>
+</html>

@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>L3 Background status and notifications | CloudLess mobile wireframes</title>
+<link rel="stylesheet" href="../assets/wireframe.css">
+</head>
+<body>
+<header class="page-head">
+<p class="crumbs"><a href="../index.html">All screens</a> &middot; <a href="../specs/later.md#sl3">Spec</a> &middot; <a href="L2-schedule.html">&larr; L2</a> &middot; <a href="L4-overdue.html">L4 &rarr;</a></p>
+<h1>L3. Background status and notifications <span class="badge-later">Later</span></h1>
+<p>What background work did and will do, plus the notification permission.</p>
+</header>
+<main class="frames">
+<figure class="frame-wrap"><figcaption class="state-label main">Main</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn" aria-hidden="true">&#8249; Back</span><span class="title">Background backups</span><span class="icon-btn"></span></header><div class="content"><div class="rel"><span class="co" aria-label="Callout 1">1</span><div class="list"><div class="item"><span class="grow"><span class="t">Last background run</span><br><span class="s">Today 03:12 &middot; 12 files</span></span></div><div class="item"><span class="grow"><span class="t">Next run</span><br><span class="s">Tonight, when on Wi-Fi and charging</span></span></div></div></div><div class="rel"><span class="co" aria-label="Callout 2">2</span><div class="list"><div class="item"><span class="grow"><span class="t">Notify when a backup fails</span><br></span><span class="toggle on" role="switch" aria-checked="true"></span></div></div></div><span class="chip">proposed copy</span><p class="gap-note">Later: not in v1. Shown to keep v1 layouts from blocking it.</p></div><nav class="tabbar" aria-label="Tabs"><span><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Notifications off</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn" aria-hidden="true">&#8249; Back</span><span class="title">Background backups</span><span class="icon-btn"></span></header><div class="content"><div class="banner alert-warn" role="status"><span class="co" aria-label="Callout 3">3</span><p>Notifications are off, so CloudLess can't tell you when a backup fails.</p><span class="chip">proposed copy</span><button class="btn inline" type="button">Turn on</button></div></div><nav class="tabbar" aria-label="Tabs"><span><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+</main>
+<section class="notes">
+<h2>Callouts</h2>
+<ol><li><span class="co" aria-label="Callout 1">1</span><span>Last and next run.</span></li><li><span class="co" aria-label="Callout 2">2</span><span>Failure notifications.</span></li><li><span class="co" aria-label="Callout 3">3</span><span>Permission prompt.</span></li></ol>
+<h2>Checks</h2>
+<dl><dt>Primary action</dt><dd>Turn on notifications.</dd><dt>Thumb reach</dt><dd>Rows.</dd><dt>Offline / error</dt><dd>Shows the last known state.</dd><dt>Locked / session</dt><dd>Locked shows 05.</dd></dl>
+
+</section>
+</body>
+</html>

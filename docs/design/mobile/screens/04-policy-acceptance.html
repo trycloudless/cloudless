@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>04 Policy acceptance | CloudLess mobile wireframes</title>
+<link rel="stylesheet" href="../assets/wireframe.css">
+</head>
+<body>
+<header class="page-head">
+<p class="crumbs"><a href="../index.html">All screens</a> &middot; <a href="../specs/auth.md#s04">Spec</a> &middot; <a href="03-forgot-password.html">&larr; 03</a> &middot; <a href="05-unlock.html">05 &rarr;</a></p>
+<h1>04. Policy acceptance <span class="badge-v1">v1</span></h1>
+<p>Shown after login when the account has pending policies (<code>get_pending_policies</code>), one at a time. <code>accept_policy</code>, <code>skip_policy</code>.</p>
+</header>
+<main class="frames">
+<figure class="frame-wrap"><figcaption class="state-label main">Main</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><div class="content"><div class="rel"><span class="co" aria-label="Callout 1">1</span><h2 class="h">Before you continue</h2><p class="muted">To complete your account setup, please review and accept the following policies.</p></div><section class="card"><span class="co" aria-label="Callout 2">2</span><h3 class="h">Terms of Service</h3><p class="muted">Version 3</p><p><a href="#">View full policy &#8599;</a></p></section><section class="card"><h3 class="h">Privacy Policy</h3><p class="muted">Version 2</p><p><a href="#">View full policy &#8599;</a></p></section></div><div class="bottom-actions"><span class="co" aria-label="Callout 3">3</span><button class="btn primary" type="button">Accept</button><button class="btn text" type="button">Skip for now (2 left)</button><button class="btn text" type="button">Sign out</button></div><div class="home-indicator"></div></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Loading</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><div class="content"><h2 class="h">Before you continue</h2><div class="spinner"></div><p class="muted" style="text-align:center">Loading policies...</p><div class="sk lg"></div><div class="sk lg"></div><div class="sk" style="width:90%"></div><div class="sk" style="width:75%"></div></div><div class="home-indicator"></div></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Load error</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><div class="content"><h2 class="h">Before you continue</h2><div class="banner alert-error" role="alert"><p>Couldn't load the policies you need to review. Network error.</p><button class="btn inline" type="button">Retry</button></div></div><div class="bottom-actions"><button class="btn text" type="button">Sign out</button></div><div class="home-indicator"></div></div></figure>
+</main>
+<section class="notes">
+<h2>Callouts</h2>
+<ol><li><span class="co" aria-label="Callout 1">1</span><span>Heading. Updated-policy variant: "Our policies have been updated. Please review and accept them to continue using CloudLess."</span></li><li><span class="co" aria-label="Callout 2">2</span><span>One card per pending policy; "View full policy" opens the system browser.</span></li><li><span class="co" aria-label="Callout 3">3</span><span>Accept is the primary action. Skip only when the server allows it; Sign out is always there.</span></li></ol>
+<h2>Checks</h2>
+<dl><dt>Primary action</dt><dd>Accept.</dd><dt>Thumb reach</dt><dd>All actions in the bottom area.</dd><dt>Offline / error</dt><dd>Load error with Retry (never an empty list).</dd><dt>Locked / session</dt><dd>Shown before unlock; Sign out is the escape.</dd></dl>
+
+</section>
+</body>
+</html>

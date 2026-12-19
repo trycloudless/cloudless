@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>L4 Backup overdue | CloudLess mobile wireframes</title>
+<link rel="stylesheet" href="../assets/wireframe.css">
+</head>
+<body>
+<header class="page-head">
+<p class="crumbs"><a href="../index.html">All screens</a> &middot; <a href="../specs/later.md#sl4">Spec</a> &middot; <a href="L3-background-status.html">&larr; L3</a> &middot; <a href="L5-battery-guidance.html">L5 &rarr;</a></p>
+<h1>L4. Backup overdue <span class="badge-later">Later</span></h1>
+<p>Overdue state once scheduling exists; builds on the v1 stale state on 13.</p>
+</header>
+<main class="frames">
+<figure class="frame-wrap"><figcaption class="state-label main">Home card</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar large"><h1>Home</h1></header><div class="content"><section class="card primary"><span class="co" aria-label="Callout 1">1</span><h3 class="h">Backup overdue</h3><p>No backup for 9 days. Your phone hasn't had a chance to back up in the background.</p><button class="btn primary" type="button">Back up now</button></section><p class="muted small">Opening CloudLess while on Wi-Fi helps background backups run.</p><span class="chip">proposed copy</span><p class="gap-note">Later: not in v1. Shown to keep v1 layouts from blocking it.</p></div><nav class="tabbar" aria-label="Tabs"><span class="on" aria-current="page"><span class="glyph" aria-hidden="true">&#8962;</span>Home</span><span><span class="glyph" aria-hidden="true">&#128193;</span>Files</span><span><span class="glyph" aria-hidden="true">&#8635;</span>Backups</span><span><span class="glyph" aria-hidden="true">&#9881;</span>Settings</span></nav></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Notification</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><div class="content center"><div class="native">Lock-screen notification: "CloudLess: no backup for 9 days. Tap to back up."</div><span class="chip">proposed copy</span></div><div class="home-indicator"></div></div></figure>
+</main>
+<section class="notes">
+<h2>Callouts</h2>
+<ol><li><span class="co" aria-label="Callout 1">1</span><span>Overdue card with Back up now.</span></li></ol>
+<h2>Checks</h2>
+<dl><dt>Primary action</dt><dd>Back up now.</dd><dt>Thumb reach</dt><dd>Card button.</dd><dt>Offline / error</dt><dd>Shows from the last known backup time.</dd><dt>Locked / session</dt><dd>Locked shows 05 first.</dd></dl>
+
+</section>
+</body>
+</html>

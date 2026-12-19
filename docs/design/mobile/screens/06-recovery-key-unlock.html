@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>06 Unlock with recovery key | CloudLess mobile wireframes</title>
+<link rel="stylesheet" href="../assets/wireframe.css">
+</head>
+<body>
+<header class="page-head">
+<p class="crumbs"><a href="../index.html">All screens</a> &middot; <a href="../specs/auth.md#s06">Spec</a> &middot; <a href="05-unlock.html">&larr; 05</a> &middot; <a href="07-enable-biometric.html">07 &rarr;</a></p>
+<h1>06. Unlock with recovery key <span class="badge-v1">v1</span></h1>
+<p>From 05. <code>unlock_with_recovery_key</code>, then <code>change_password_after_recovery</code> forces a new encryption password before continuing to device resolution.</p>
+</header>
+<main class="frames">
+<figure class="frame-wrap"><figcaption class="state-label main">Main</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn" aria-hidden="true">&#8249; Back</span><span class="title">Recovery key</span><span class="icon-btn"></span></header><div class="content"><div class="rel"><span class="co" aria-label="Callout 1">1</span><h2 class="h">Recovery Key</h2><p class="muted">Enter your recovery key to unlock your encryption</p></div><div class="rel"><span class="co" aria-label="Callout 2">2</span><label class="field">Recovery key<span class="input"><span class="ph">CLRK-XXXX-XXXX-XXXX-...</span></span><span class="help">Paste is allowed. Upper case, no autocorrect.</span></label></div></div><div class="bottom-actions"><span class="co" aria-label="Callout 3">3</span><button class="btn primary" type="button">Recover</button><button class="btn text" type="button">Back to password unlock</button></div><div class="home-indicator"></div></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Set new password</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn"></span><span class="title">Set new password</span><span class="icon-btn"></span></header><div class="content"><div class="rel"><span class="co" aria-label="Callout 4">4</span><h2 class="h">Set New Password</h2><p class="muted">Recovery successful. Please set a new encryption password.</p></div><label class="field">New Password<span class="input"><span class="ph">Enter new encryption password</span></span></label><label class="field">Confirm Password<span class="input"><span class="ph">Confirm new encryption password</span></span></label></div><div class="bottom-actions"><button class="btn primary" type="button">Set Password &amp; Continue</button></div><div class="home-indicator"></div></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Error: passwords differ</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn"></span><span class="title">Set new password</span><span class="icon-btn"></span></header><div class="content"><h2 class="h">Set New Password</h2><div class="banner alert-error" role="alert"><p>Passwords do not match.</p></div><label class="field">New Password<span class="input">&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;</span></label><label class="field">Confirm Password<span class="input focus">&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;&amp;bull;</span></label></div><div class="bottom-actions"><button class="btn primary" type="button">Set Password &amp; Continue</button></div><div class="home-indicator"></div></div></figure>
+<figure class="frame-wrap"><figcaption class="state-label">Error: wrong key</figcaption><div class="phone"><div class="status-bar" aria-hidden="true"><span>9:41</span></div><header class="app-bar"><span class="icon-btn" aria-hidden="true">&#8249; Back</span><span class="title">Recovery key</span><span class="icon-btn"></span></header><div class="content"><h2 class="h">Recovery Key</h2><div class="banner alert-error" role="alert"><p>That recovery key doesn't unlock this account. Check it and try again.</p><span class="chip">proposed copy</span></div><label class="field">Recovery key<span class="input">CLRK-7Q2M-....</span></label><section class="card"><p class="small">Without your encryption password or recovery key, your backed-up files can't be decrypted &mdash; not even by CloudLess.</p></section></div><div class="bottom-actions"><button class="btn primary" type="button">Recover</button></div><div class="home-indicator"></div></div></figure>
+</main>
+<section class="notes">
+<h2>Callouts</h2>
+<ol><li><span class="co" aria-label="Callout 1">1</span><span>Heading and prompt.</span></li><li><span class="co" aria-label="Callout 2">2</span><span>Recovery key field: monospace, no autocorrect or autocapitalise changes, paste allowed.</span></li><li><span class="co" aria-label="Callout 3">3</span><span>Primary at the bottom, way back under it.</span></li><li><span class="co" aria-label="Callout 4">4</span><span>After recovery the user must set a new password; no back button.</span></li></ol>
+<h2>Checks</h2>
+<dl><dt>Primary action</dt><dd>Recover, then Set Password &amp; Continue.</dd><dt>Thumb reach</dt><dd>Bottom.</dd><dt>Offline / error</dt><dd>Needs the network to fetch the key slot; error box with the message.</dd><dt>Locked / session</dt><dd>Part of unlocking.</dd></dl>
+
+</section>
+</body>
+</html>
