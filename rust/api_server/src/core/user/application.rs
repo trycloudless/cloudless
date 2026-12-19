@@ -1,5 +1,7 @@
 use crate::core::{CoreError, CoreResult, ports::UserRepo, user::env::UserEnv};
-use api_types::user::{AdminUserListResponse, UserCreateRequest, UserCreateResponse, UserInfo};
+use api_types::user::{
+    AdminUserListResponse, UserCreateRequest, UserCreateResponse, UserInfo, UserRole,
+};
 use uuid::Uuid;
 
 /// Creates a user account. Nothing else is provisioned here: what the account
@@ -18,6 +20,29 @@ pub async fn create_user<E: UserEnv>(
 /// failure (401), not NotFound: the token no longer identifies an account, and 401
 /// is what clients already treat as "signed out". Other errors pass through.
 pub async fn get_me<E: UserEnv>(env: E, user_id: Uuid) -> CoreResult<UserInfo> {
+    find_signed_in_user(&env, user_id).await
+}
+
+/// Allows the call only when `user_id` is a super admin (`UserRole::SuperAdmin`).
+///
+/// The role is read from PostgreSQL on every call, never from the token or a
+/// cookie, so a role change applies to the next request. A regular user gets
+/// `Forbidden` (403); a token whose account no longer exists gets
+/// `Authentication` (401), the same answer as [`get_me`]. Any other error (for
+/// example the database being unreachable) is passed through, so a failed
+/// lookup never lets the call through.
+pub async fn require_super_admin<E: UserEnv>(env: &E, user_id: Uuid) -> CoreResult<()> {
+    let user = find_signed_in_user(env, user_id).await?;
+    if user.role == UserRole::SuperAdmin {
+        Ok(())
+    } else {
+        Err(CoreError::forbidden("Super admin access required"))
+    }
+}
+
+/// Loads the user a valid token points at. A missing row is reported as an
+/// authentication failure (see [`get_me`] for why); other errors pass through.
+async fn find_signed_in_user<E: UserEnv>(env: &E, user_id: Uuid) -> CoreResult<UserInfo> {
     match env.user_repo().find_by_id(user_id).await {
         Err(CoreError::NotFound { .. }) => Err(CoreError::authentication(
             "the account for this token no longer exists",
@@ -42,7 +67,8 @@ pub async fn list_all_users<E: UserEnv>(
 
 #[cfg(test)]
 mod tests {
-    //! Tests for `get_me`: how a missing user row is reported to the caller.
+    //! Tests for `get_me` (how a missing user row is reported to the caller) and
+    //! `require_super_admin` (who may call admin routes).
     use super::*;
     use api_types::user::{AdminUserInfo, UserRole};
     use async_trait::async_trait;
@@ -51,6 +77,8 @@ mod tests {
     #[derive(Clone, Copy)]
     enum FindResult {
         Found,
+        /// The user exists and is a super admin.
+        FoundAdmin,
         Missing,
         DbDown,
     }
@@ -71,6 +99,12 @@ mod tests {
                     name: "Ada".into(),
                     email: "ada@example.com".into(),
                     role: UserRole::User,
+                }),
+                FindResult::FoundAdmin => Ok(UserInfo {
+                    id,
+                    name: "Grace".into(),
+                    email: "grace@example.com".into(),
+                    role: UserRole::SuperAdmin,
                 }),
                 // What `require_row` produces in the PostgreSQL repo.
                 FindResult::Missing => Err(CoreError::not_found("user not found")),
@@ -128,6 +162,51 @@ mod tests {
     #[tokio::test]
     async fn get_me_passes_other_errors_through() {
         let err = get_me(MockEnv(MockUserRepo(FindResult::DbDown)), Uuid::now_v7())
+            .await
+            .expect_err("database down");
+        assert!(matches!(err, CoreError::Internal { .. }), "got {err:?}");
+    }
+
+    /// A super admin passes the admin check.
+    #[tokio::test]
+    async fn require_super_admin_allows_a_super_admin() {
+        let env = MockEnv(MockUserRepo(FindResult::FoundAdmin));
+        require_super_admin(&env, Uuid::now_v7())
+            .await
+            .expect("super admin is allowed");
+    }
+
+    /// A regular signed-in user is refused with Forbidden (403), not a 401:
+    /// the token is valid, the role is not enough.
+    #[tokio::test]
+    async fn require_super_admin_forbids_a_regular_user() {
+        let env = MockEnv(MockUserRepo(FindResult::Found));
+        let err = require_super_admin(&env, Uuid::now_v7())
+            .await
+            .expect_err("regular user is refused");
+        assert!(matches!(err, CoreError::Forbidden { .. }), "got {err:?}");
+    }
+
+    /// A token for a deleted account is an authentication failure (401), the
+    /// same answer `get_me` gives, so clients sign out.
+    #[tokio::test]
+    async fn require_super_admin_for_a_deleted_user_is_an_authentication_error() {
+        let env = MockEnv(MockUserRepo(FindResult::Missing));
+        let err = require_super_admin(&env, Uuid::now_v7())
+            .await
+            .expect_err("user is gone");
+        assert!(
+            matches!(err, CoreError::Authentication { .. }),
+            "got {err:?}"
+        );
+    }
+
+    /// If the role cannot be read, the error is passed through and the call is
+    /// not allowed: a failed lookup must never count as "admin".
+    #[tokio::test]
+    async fn require_super_admin_passes_lookup_errors_through() {
+        let env = MockEnv(MockUserRepo(FindResult::DbDown));
+        let err = require_super_admin(&env, Uuid::now_v7())
             .await
             .expect_err("database down");
         assert!(matches!(err, CoreError::Internal { .. }), "got {err:?}");

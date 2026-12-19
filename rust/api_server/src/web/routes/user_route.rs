@@ -11,10 +11,16 @@ use axum::{
     routing::{get, post},
 };
 
+/// Routes for any signed-in user (behind `jwt_auth`).
 pub fn create_router() -> Router<AppEnv> {
+    Router::new().route("/me", get(get_me))
+}
+
+/// Admin-only routes. Mounted behind `jwt_auth` and the super admin check
+/// (`require_admin` in `web::routes`). Self sign-up is `/auth/signup`.
+pub fn admin_router() -> Router<AppEnv> {
     Router::new()
         .route("/create", post(create_user))
-        .route("/me", get(get_me))
         .route("/list", get(list_all_users))
 }
 
