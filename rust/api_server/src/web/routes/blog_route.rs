@@ -10,22 +10,24 @@ use axum::{
     routing::{delete, get, post, put},
 };
 
-// Public routes (no auth required)
+/// Public routes (no auth required): published posts only.
 pub fn public_router() -> Router<AppEnv> {
     Router::new()
         .route("/", get(list_published_handler))
         .route("/{slug}", get(get_by_slug_handler))
 }
 
-// Protected routes (behind jwt_auth middleware)
-pub fn protected_router() -> Router<AppEnv> {
+/// Admin-only routes. Mounted behind `jwt_auth` and the super admin check
+/// (`require_admin` in `web::routes`), so every route here needs a
+/// `SUPER_ADMIN` caller.
+pub fn admin_router() -> Router<AppEnv> {
     Router::new()
         .route("/", post(create_post_handler))
         .route("/{id}", put(update_post_handler))
         .route("/{id}", delete(delete_post_handler))
-        // Admin-only: fetch a post by slug regardless of published status
+        // Fetch a post by slug regardless of published status
         .route("/slug/{slug}", get(get_by_slug_admin_handler))
-        // Admin-only: list all posts including drafts
+        // List all posts including drafts
         .route("/all", get(list_all_admin_handler))
 }
 

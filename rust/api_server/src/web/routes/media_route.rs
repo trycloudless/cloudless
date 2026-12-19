@@ -18,8 +18,9 @@ use axum::{
 use cloudless_core::model::file::ObjectKey;
 use cloudless_core::ports::storage::StoragePort;
 
-/// Protected route: requires JWT auth.
-pub fn protected_router() -> Router<AppEnv> {
+/// Admin-only route. Mounted behind `jwt_auth` and the super admin check
+/// (`require_admin` in `web::routes`).
+pub fn admin_router() -> Router<AppEnv> {
     Router::new().route("/upload", post(upload_handler))
 }
 

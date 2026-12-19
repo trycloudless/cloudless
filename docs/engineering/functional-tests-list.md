@@ -1,5 +1,6 @@
 # Functional Test Cases
 
+> Last updated: 2026-12-19 (Admin routes: `require_super_admin` in `core/user/application.rs` (four tests) and route access tests in `web/routes/mod.rs` (401 without token, 403 for a regular user, allowed for a super admin on every admin-only route; public and per-user routes unchanged))
 > Last updated: 2026-12-17 (DBX: Dropbox storage (preview): `dropbox_storage_adaptor_tests.rs` runs the adaptor against an in-process fake Dropbox (`fake_dropbox.rs`) with a zero-delay retry policy: roundtrip and paging, 401 refresh once, revoked refresh token as `AuthTokenExpired`, 429 `Retry-After`, 503, dropped connections, case-insensitive paths, odd and long names; Tauri `dropbox_auth.rs` and shared `oauth_flow.rs` helpers; UI provider and reconnect mapping; `api_types` Dropbox variant)
 > Last updated: 2026-12-17 (S3-010 reconnect: S3 `InvalidAccessKeyId` / `SignatureDoesNotMatch` on a storage-bound `S3StorageAdaptor` are `AuthTokenExpired` (storage marked for reconnect), `AccessDenied` and other 403 codes stay `Internal`; a body-less HEAD 403 is classified by a one-byte ranged GET; a mid-file `AuthTokenExpired` now stops the backup job. New tests: `fake_s3_denial.rs` stub, five credential tests in `s3_storage_adaptor.rs` (replacing `denied_credentials_fail_every_storage_call_loudly`), four S3 job tests in `backup_job.rs`; `s3_regressions.rs` fakes return the new error)
 > Last updated: 2026-12-17 (S3-010, v0.10.0 S3 regression slice: deterministic credential-denial -> reconnect -> resume -> byte-identical restore and two-devices-one-bucket tests on the `backup_file` fakes (`backup_file/tests/s3_regressions.rs`); the real `S3StorageAdaptor` against a local 403 stub (`denied_credentials_fail_every_storage_call_loudly`); `FakeVersionServer` now keys files by `(backup_config_id, name_blind_index)` like the server; new "S3 regression audit (v0.10.0)" section lists what is proven locally and what still needs a live run)
@@ -92,8 +93,8 @@ This section maps supported product features to the tests that currently protect
 | Public website home, download, and auth pages | Partial | Website pages exist; no automated website route E2E listed in this document |
 | Blog publishing and blog rendering | Partial | Website blog pages and blog API exist; markdown renderer has unit tests |
 | Legal policy pages and admin policy management | Partial | Policy API tests exist; no public website E2E listed |
-| Email template admin | Not covered | API and website admin pages exist; no automated tests listed |
-| Media upload for blog images | Not covered | API and website upload handler exist; no automated tests listed |
+| Email template admin | Partial | Admin-only access covered by `rust/api_server/src/web/routes/mod.rs` route access tests; CRUD behaviour and website admin pages have no automated tests |
+| Media upload for blog images | Partial | Admin-only access covered by `rust/api_server/src/web/routes/mod.rs` route access tests; upload behaviour and the website handler have no automated tests |
 | Markdown sanitization | Covered | `rust/website/src/markdown.rs` |
 | Desktop layout fits its cards and dialogs (no content outside a card or dialog, no horizontal page overflow) at the default 1280x800 and minimum 960x600 window | Covered (screens the e2e suite visits) | `assertLayoutFits` in `e2e/helpers/layout.ts`, called from the login, signup-wizard, local-storage-wizard, dashboard, backup, files, restore, settings, a11y-modals and navigation specs; leptos_ui setup stepper class tests |
 
@@ -1255,6 +1256,17 @@ The real job loop (`run_backup_job_with_storage`) with real `S3StorageAdaptor`s 
 - **get_me_returns_the_existing_user**: an existing user gets their profile
 - **get_me_for_a_deleted_user_is_an_authentication_error**: a token for an account that no longer exists is an authentication failure (401), not NotFound or 500
 - **get_me_passes_other_errors_through**: other failures are returned unchanged, never turned into 401
+- **require_super_admin_allows_a_super_admin**: a `SUPER_ADMIN` user passes the admin check
+- **require_super_admin_forbids_a_regular_user**: a regular signed-in user is Forbidden (403)
+- **require_super_admin_for_a_deleted_user_is_an_authentication_error**: a token for an account that no longer exists is 401, as in `get_me`
+- **require_super_admin_passes_lookup_errors_through**: if the role cannot be read the error is returned and the call is not allowed
+
+#### Route Access (`rust/api_server/src/web/routes/mod.rs`, real router, unreachable database, fake role lookup)
+- **admin_routes_without_token_are_unauthorized**: every admin-only route (blog writes, `/api/blog/slug/{slug}`, `/api/blog/all`, media upload, email templates, policy management, `/api/user/create`, `/api/user/list`) answers 401 without a token
+- **non_admin_is_forbidden_on_admin_routes**: a regular signed-in user gets 403 on every admin-only route
+- **admin_is_allowed_on_admin_routes**: a super admin gets past authentication and the role check on every admin-only route (and the route exists with that method)
+- **public_routes_need_no_token**: published blog list and post, public policy page, media files and `/health` need no token
+- **regular_user_routes_stay_open_to_regular_users**: `/api/user/me`, the policy pending/accept/skip routes, `GET /api/policy/version/{id}` and dashboard stats still work for a regular user and still need a token
 
 #### Policy Repository (`rust/api_server/src/infra/psql/pg_policy_repo.rs`)
 - **skip_blocked_when_max_skips_zero**: cannot skip when max_skips is 0

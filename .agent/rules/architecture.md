@@ -516,11 +516,19 @@ There are no snapshots or DAGs.
 | `/api/recovery_export/*` | 3 | Recovery index export pages and setting |
 | `/api/security_event/*` | 2 | Audit trail |
 | `/api/dashboard/*` | 1 | Stats |
-| `/api/policy/*` | 8 | Policy management and acceptance |
+| `/api/policy/*` | 12 | Public policy page (no auth); policy acceptance (signed in); policy management (super admin) |
 | `/api/account/capabilities` | 1 | What the signed-in account may do (see "Capabilities and limits" below) |
-| `/api/blog/*` | 3 | Blog CRUD (admin) |
-| `/api/email_template/*` | 5 | Email template CRUD |
-| `/blog/*` | 2 | Public blog (no auth) |
+| `/api/blog/*` | 5 | Blog create, update, delete, draft lookup, list all (super admin) |
+| `/api/email_template/*` | 5 | Email template CRUD (super admin) |
+| `/api/media/upload` | 1 | Blog image upload (super admin) |
+| `/api/user/*` | 3 | `me` (signed in); `create`, `list` (super admin) |
+| `/blog/*` | 2 | Public blog, published posts only (no auth) |
+
+All `/api/*` routes need a valid access token (`jwt_auth`, 401 otherwise).
+Routes marked "super admin" are also wrapped in `require_admin`
+(`web/routes/mod.rs`), which calls `core::user::application::require_super_admin`:
+the caller's role is read from PostgreSQL on every request and anyone who is not
+`SUPER_ADMIN` gets 403.
 
 ### Capabilities and limits
 The public server knows nothing about plans or prices. What an account may do is a

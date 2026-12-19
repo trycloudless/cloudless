@@ -25,7 +25,8 @@ pub fn authenticated_router() -> Router<AppEnv> {
         .route("/version/{id}", get(get_version_handler))
 }
 
-/// Routes that require admin role (behind jwt_auth middleware).
+/// Admin-only routes. Mounted behind `jwt_auth` and the super admin check
+/// (`require_admin` in `web::routes`).
 pub fn admin_router() -> Router<AppEnv> {
     Router::new()
         .route("/", get(list_policies_handler).post(create_policy_handler))
