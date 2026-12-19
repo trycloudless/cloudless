@@ -22,7 +22,6 @@ pub fn authenticated_router() -> Router<AppEnv> {
         .route("/pending", get(get_pending_policies_handler))
         .route("/accept", post(accept_policy_handler))
         .route("/skip", post(skip_policy_handler))
-        .route("/version/{id}", get(get_version_handler))
 }
 
 /// Admin-only routes. Mounted behind `jwt_auth` and the super admin check
@@ -33,7 +32,11 @@ pub fn admin_router() -> Router<AppEnv> {
         .route("/{id}", put(update_policy_handler))
         .route("/{id}/versions", get(list_versions_handler))
         .route("/version", post(create_version_handler))
-        .route("/version/{id}", put(update_version_handler))
+        // Reads any version, drafts included, so it is admin-only like the update.
+        .route(
+            "/version/{id}",
+            get(get_version_handler).put(update_version_handler),
+        )
         .route("/version/{id}/publish", post(publish_version_handler))
 }
 

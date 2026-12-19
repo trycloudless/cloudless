@@ -423,6 +423,7 @@ mod tests {
             (Method::POST, "/api/policy".into()),
             (Method::PUT, format!("/api/policy/{id}")),
             (Method::GET, format!("/api/policy/{id}/versions")),
+            (Method::GET, format!("/api/policy/version/{id}")),
             (Method::POST, "/api/policy/version".into()),
             (Method::PUT, format!("/api/policy/version/{id}")),
             (Method::POST, format!("/api/policy/version/{id}/publish")),
@@ -493,18 +494,15 @@ mod tests {
     }
 
     /// Signed-in routes that are not admin-only still work for a regular user,
-    /// including the policy routes the desktop app calls and the policy
-    /// version read that shares a path with an admin-only update.
+    /// including the policy routes the desktop app calls.
     #[tokio::test]
     async fn regular_user_routes_stay_open_to_regular_users() {
         let server = TestServer::start().await;
-        let id = Uuid::now_v7();
         let user_routes = [
             (Method::GET, "/api/user/me".to_string()),
             (Method::GET, "/api/policy/pending".to_string()),
             (Method::POST, "/api/policy/accept".to_string()),
             (Method::POST, "/api/policy/skip".to_string()),
-            (Method::GET, format!("/api/policy/version/{id}")),
             (Method::GET, "/api/dashboard/stats".to_string()),
         ];
         for (method, path) in user_routes {

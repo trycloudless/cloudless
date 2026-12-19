@@ -516,7 +516,7 @@ There are no snapshots or DAGs.
 | `/api/recovery_export/*` | 3 | Recovery index export pages and setting |
 | `/api/security_event/*` | 2 | Audit trail |
 | `/api/dashboard/*` | 1 | Stats |
-| `/api/policy/*` | 12 | Public policy page (no auth); policy acceptance (signed in); policy management (super admin) |
+| `/api/policy/*` | 12 | Public policy page (no auth); policy acceptance (signed in); policy management and version reads, drafts included (super admin) |
 | `/api/account/capabilities` | 1 | What the signed-in account may do (see "Capabilities and limits" below) |
 | `/api/blog/*` | 5 | Blog create, update, delete, draft lookup, list all (super admin) |
 | `/api/email_template/*` | 5 | Email template CRUD (super admin) |
