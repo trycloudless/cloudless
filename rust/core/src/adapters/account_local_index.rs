@@ -495,8 +495,16 @@ async fn remove_temp_files(temp_path: &Path) -> AppResult<()> {
 }
 
 /// Flushes a file's contents to disk before it is renamed into place.
+///
+/// Opens the file with write access (never creating or truncating it): on
+/// Windows, flushing (`FlushFileBuffers`) fails with "Access is denied" on a
+/// read-only handle. Unix accepts either.
 async fn sync_file(path: &Path) -> AppResult<()> {
-    let file = tokio::fs::File::open(path).await?;
+    let file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .await?;
     file.sync_all().await?;
     Ok(())
 }
@@ -1225,6 +1233,53 @@ mod tests {
                 .unwrap();
         assert_eq!(source, AccountIndexSource::Created { rows: 1 });
         index.close().await;
+    }
+
+    /// First sign-in on a fresh install: the data dir holds nothing (no shared
+    /// index, no `accounts/` dir). Opening must take the create path (build in a
+    /// temp file, flush it, rename into place) and return `Created`, leave the
+    /// index at its account path with no temp file behind, and a second open must
+    /// find it as `Existing`. Regression test for the Windows desktop app, where
+    /// this path failed and backups could not start; CI runs it on Windows.
+    #[tokio::test]
+    async fn first_open_on_fresh_data_dir_creates_then_reuses_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("fresh");
+        std::fs::create_dir_all(&data).unwrap();
+        let user = Uuid::now_v7();
+
+        let (index, source) = open_account_index(&data, user, must_not_list)
+            .await
+            .unwrap();
+        assert_eq!(source, AccountIndexSource::Created { rows: 0 });
+        index.close().await;
+        assert!(account_index_path(&data, user).exists());
+        assert!(
+            !account_dir(&data, user)
+                .join(IMPORT_TEMP_FILE_NAME)
+                .exists()
+        );
+
+        let (index, source) = open_account_index(&data, user, must_not_list)
+            .await
+            .unwrap();
+        assert_eq!(source, AccountIndexSource::Existing);
+        index.close().await;
+    }
+
+    /// `sync_file` flushes an existing file to disk without changing it. On
+    /// Windows, flushing needs a handle opened with write access, so this also
+    /// checks the handle `sync_file` opens is usable for that on every platform.
+    #[tokio::test]
+    async fn sync_file_flushes_an_existing_file_without_changing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("to-sync.db");
+        std::fs::write(&path, b"some index bytes").unwrap();
+
+        sync_file(&path).await.unwrap();
+
+        // Contents untouched (no truncation, nothing appended).
+        assert_eq!(std::fs::read(&path).unwrap(), b"some index bytes");
     }
 
     /// Opens `user`'s index under `data` into the handle (no shared index).

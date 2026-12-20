@@ -54,6 +54,31 @@ jobs:
         working-directory: rust
         run: cargo test -p api_server --lib
 
+  # The desktop app ships on Windows, where file APIs differ from unix (e.g.
+  # flushing a file needs a handle opened with write access). Runs only the
+  # local index tests (account index creation, SQLite index) to keep it cheap:
+  # no UI, no Tauri, no server.
+  windows-local-index-tests:
+    name: Local Index Tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      SQLX_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Run local index unit tests
+        working-directory: rust
+        run: cargo test -p cloudless_core --lib -- adapters::account_local_index adapters::sqlite_local_index
+
   integration-tests:
     name: Integration Tests (E2E)
     runs-on: ubuntu-latest
