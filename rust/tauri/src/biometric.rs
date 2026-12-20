@@ -427,6 +427,124 @@ impl<R: tauri::Runtime> EnrolmentStore for PluginStore<R> {
     }
 }
 
+/// Whether `tauri-plugin-biometry` has a real biometry backend on the target
+/// platform. Mirrors the plugin's own `cfg`: on desktop platforms other than
+/// macOS and Windows (Linux, the BSDs) the plugin compiles a stub whose every
+/// call, `status()` included, returns "Biometry is not supported on this
+/// platform".
+pub const PLATFORM_HAS_BIOMETRY: bool = !cfg!(all(
+    desktop,
+    not(target_os = "windows"),
+    not(target_os = "macos")
+));
+
+/// Turns the plugin's `status()` result into what the UI is told.
+///
+/// - `Ok(status)` passes through.
+/// - `Err` on a platform without a biometry backend (see
+///   [`PLATFORM_HAS_BIOMETRY`]) means the feature does not exist here: it is
+///   reported as not available, so the Security tab hides the controls instead
+///   of showing an error banner. The reason is logged at info level.
+/// - `Err` on a platform with a biometry backend is a real failure and stays an
+///   error, so the user sees it (UX-FAIL-01).
+///
+/// Pure so the decision is unit-tested for every platform on any host.
+pub fn status_response(
+    result: Result<tauri_plugin_biometry::Status, tauri_plugin_biometry::Error>,
+    platform_has_biometry: bool,
+) -> Result<crate::models::BiometricStatusResponse, crate::error::TauriError> {
+    match result {
+        Ok(status) => Ok(crate::models::BiometricStatusResponse {
+            is_available: status.is_available,
+            biometry_type: format!("{:?}", status.biometry_type),
+        }),
+        Err(e) if !platform_has_biometry => {
+            tracing::info!(reason = %e, "Biometric unlock not supported on this platform");
+            Ok(crate::models::BiometricStatusResponse {
+                is_available: false,
+                biometry_type: format!("{:?}", tauri_plugin_biometry::BiometryType::None),
+            })
+        }
+        Err(e) => Err(crate::error::TauriError::from(format!(
+            "Biometry status check failed: {e}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    //! How the plugin's status result is reported to the UI. Linux has no
+    //! biometry backend, so the plugin always errors there; that must read as
+    //! "not available", while the same error on macOS/Windows/mobile is real.
+    use super::*;
+    use tauri_plugin_biometry::{BiometryType, Error, Status};
+
+    /// The exact error the plugin's Linux stub returns from `status()`.
+    fn linux_stub_error() -> Error {
+        Error::from(std::io::Error::other(
+            "Biometry is not supported on this platform",
+        ))
+    }
+
+    /// A status the plugin reports on a machine with Touch ID set up.
+    fn touch_id_status() -> Status {
+        Status {
+            is_available: true,
+            biometry_type: BiometryType::TouchID,
+            error: None,
+            error_code: None,
+        }
+    }
+
+    /// Linux (no backend) + plugin error: not available, no error for the UI.
+    #[test]
+    fn error_without_backend_is_not_available() {
+        let response = status_response(Err(linux_stub_error()), false)
+            .expect("a platform without biometry must not report an error");
+        assert!(!response.is_available);
+        assert_eq!(response.biometry_type, "None");
+    }
+
+    /// macOS/Windows/mobile (backend present) + plugin error: still an error,
+    /// so a genuine failure is shown to the user.
+    #[test]
+    fn error_with_backend_stays_an_error() {
+        assert!(status_response(Err(linux_stub_error()), true).is_err());
+    }
+
+    /// A successful status passes through unchanged, whatever the platform.
+    #[test]
+    fn ok_status_passes_through() {
+        for has_backend in [true, false] {
+            let response = status_response(Ok(touch_id_status()), has_backend)
+                .expect("an Ok status is never turned into an error");
+            assert!(response.is_available);
+            assert_eq!(response.biometry_type, "TouchID");
+        }
+    }
+
+    /// An Ok status saying "not available" (e.g. no fingerprint enrolled on a
+    /// Mac) stays not available.
+    #[test]
+    fn ok_unavailable_status_stays_unavailable() {
+        let status = Status {
+            is_available: false,
+            biometry_type: BiometryType::None,
+            error: Some("No biometrics enrolled".into()),
+            error_code: Some("biometryNotEnrolled".into()),
+        };
+        let response = status_response(Ok(status), true).expect("Ok passes through");
+        assert!(!response.is_available);
+    }
+
+    /// The constant follows the plugin's cfg: Linux has no backend, macOS and
+    /// Windows do. Checked at compile time for the target being built.
+    #[cfg(target_os = "linux")]
+    const _: () = assert!(!PLATFORM_HAS_BIOMETRY);
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    const _: () = assert!(PLATFORM_HAS_BIOMETRY);
+}
+
 #[cfg(test)]
 mod tests {
     //! Biometric enrolment rules, with an in-memory keychain and store. The

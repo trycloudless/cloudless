@@ -3489,20 +3489,18 @@ fn open_biometric_store(
 }
 
 /// Check whether biometric hardware is available and enrolled on this device.
+///
+/// On a platform the biometry plugin doesn't support (Linux) this reports "not
+/// available" rather than an error; see [`crate::biometric::status_response`].
 #[tauri::command]
 #[tracing::instrument(skip(app_handle))]
 pub async fn is_biometric_available(app_handle: AppHandle) -> TauriResult<BiometricStatusResponse> {
     use tauri_plugin_biometry::BiometryExt;
 
-    let status = app_handle
-        .biometry()
-        .status()
-        .map_err(|e| TauriError::from(format!("Biometry status check failed: {}", e)))?;
-
-    Ok(BiometricStatusResponse {
-        is_available: status.is_available,
-        biometry_type: format!("{:?}", status.biometry_type),
-    })
+    crate::biometric::status_response(
+        app_handle.biometry().status(),
+        crate::biometric::PLATFORM_HAS_BIOMETRY,
+    )
 }
 
 /// Whether the signed-in account has biometric unlock set up in this app on
