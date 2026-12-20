@@ -474,7 +474,7 @@ pub fn RestoreModal(
                                                             })}
                                                             <select
                                                                 aria-label="Storage to restore to"
-                                                                class="w-full px-3 py-2 bg-input border border-border rounded-xl text-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                                                                class="w-full px-3 py-2 bg-input border border-border rounded-xl text-sm text-text-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                                                                 prop:value=move || selected_storage_id.get()
                                                                 on:change=move |ev| set_selected_storage_id.set(event_target_value(&ev))
                                                             >
