@@ -495,8 +495,16 @@ async fn remove_temp_files(temp_path: &Path) -> AppResult<()> {
 }
 
 /// Flushes a file's contents to disk before it is renamed into place.
+///
+/// Opens the file with write access (never creating or truncating it): on
+/// Windows, flushing (`FlushFileBuffers`) fails with "Access is denied" on a
+/// read-only handle. Unix accepts either.
 async fn sync_file(path: &Path) -> AppResult<()> {
-    let file = tokio::fs::File::open(path).await?;
+    let file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .await?;
     file.sync_all().await?;
     Ok(())
 }
