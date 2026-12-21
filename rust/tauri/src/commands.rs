@@ -54,6 +54,7 @@ use api_types::{
     },
     user::{UserCreateRequest, UserCreateResponse},
 };
+use cloudless_core::applications::restore::storage_factory::ensure_supported_storage_type;
 use cloudless_core::{
     adapters::aes_gcm_encryptor::AesGcmEncryptor,
     adapters::google_drive_storage_adaptor::GoogleDriveStorageAdaptor,
@@ -1215,6 +1216,8 @@ pub async fn reconnect_s3_storage(
         })
         .await
         .map_err(|e| TauriError::from(format!("Failed to fetch storage: {}", e)))?;
+    // Storage types added in a later version can't be opened or reconnected here.
+    ensure_supported_storage_type(&storage_response.storage.storage_type)?;
     let encrypted_data: cloudless_core::model::base::EncryptedData = storage_response
         .storage
         .config
@@ -1612,6 +1615,8 @@ pub async fn reauth_google_drive_storage(
         .await
         .map_err(|e| TauriError::from(format!("Failed to fetch storage: {}", e)))?;
 
+    // Storage types added in a later version can't be opened or reconnected here.
+    ensure_supported_storage_type(&storage_response.storage.storage_type)?;
     let encrypted_data: cloudless_core::model::base::EncryptedData = storage_response
         .storage
         .config
@@ -1794,6 +1799,8 @@ pub async fn reauth_onedrive_storage(
         .await
         .map_err(|e| TauriError::from(format!("Failed to fetch storage: {}", e)))?;
 
+    // Storage types added in a later version can't be opened or reconnected here.
+    ensure_supported_storage_type(&storage_response.storage.storage_type)?;
     let encrypted_data: cloudless_core::model::base::EncryptedData = storage_response
         .storage
         .config
@@ -1996,6 +2003,8 @@ pub async fn reauth_dropbox_storage(
         .await
         .map_err(|e| TauriError::from(format!("Failed to fetch storage: {}", e)))?;
 
+    // Storage types added in a later version can't be opened or reconnected here.
+    ensure_supported_storage_type(&storage_response.storage.storage_type)?;
     let encrypted_data: cloudless_core::model::base::EncryptedData = storage_response
         .storage
         .config
@@ -2725,6 +2734,8 @@ pub async fn open_restored_file(
         .get_by_id(GetRemoteStorageRequest { id: storage_id })
         .await
         .map_err(|e| TauriError::from(format!("Failed to fetch storage: {}", e)))?;
+    // Storage types added in a later version can't be opened or reconnected here.
+    ensure_supported_storage_type(&storage_response.storage.storage_type)?;
     let encrypted_data: cloudless_core::model::base::EncryptedData = storage_response
         .storage
         .config

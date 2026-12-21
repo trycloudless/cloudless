@@ -35,6 +35,7 @@ use crate::{
         filesystem_scan::{ScanOptions, sync_filesystem_to_index},
         version_conflict::ServerVersionCache,
     },
+    applications::restore::storage_factory::ensure_supported_storage_type,
     domain::{dek::Dek, derived_keys::DerivedKeys},
     model::app_error::AppError,
     model::base::{AppResult, BackupFileEvent, EncryptedData},
@@ -159,6 +160,9 @@ async fn run_backup<E: BackupEnv + Send + Sync + 'static>(
     };
     let storage_response = env.remote_storage_api().get_by_id(storage_request).await?;
     let remote_storage = storage_response.storage;
+    // A storage type added in a later version stops here, before any job, scan
+    // or upload: this build can't open it.
+    ensure_supported_storage_type(&remote_storage.storage_type)?;
 
     // Decrypt the storage config using DEK
     let encrypted_data: EncryptedData = remote_storage
