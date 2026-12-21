@@ -337,3 +337,28 @@ fn known_exceptions_are_still_needed() {
         );
     }
 }
+
+/// Form controls (`<select>`, text inputs) draw `text-primary` on `input`, and
+/// `input` is translucent in the dark theme, so it is composited over each
+/// backdrop a control sits on: the page, and a card (`surface` over the page).
+/// Open select options use `surface-elevated`, covered by
+/// [`text_tokens_meet_wcag_aa`]. Every pair must reach 4.5:1 in both themes.
+#[test]
+fn control_text_on_input_meets_wcag_aa() {
+    for theme in ["light", "dark"] {
+        let vars = theme_vars(TOKENS_CSS, theme);
+        let get = |name: &str| {
+            token(&vars, name).unwrap_or_else(|| panic!("{theme}: --color-{name} missing"))
+        };
+        let page = get("bg");
+        let card = over(get("surface"), page);
+        for (backdrop_name, backdrop) in [("bg", page), ("surface", card)] {
+            let field = over(get("input"), backdrop);
+            let ratio = contrast_ratio(over(get("text-primary"), field), field);
+            assert!(
+                ratio >= MIN_TEXT_CONTRAST,
+                "{theme}: text-primary on input over {backdrop_name} = {ratio:.2}:1"
+            );
+        }
+    }
+}

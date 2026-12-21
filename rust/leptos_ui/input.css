@@ -41,6 +41,31 @@
         outline-offset: 2px;
     }
 
+    /* Native form controls follow the app theme, not the OS theme. Without
+       this, WebKitGTK (Linux) paints a dark-theme <select> with the light
+       native look under light token text, which is unreadable. The website
+       shares tokens.css but not this file, so it is unaffected. */
+    [data-theme="light"] {
+        color-scheme: light;
+    }
+    [data-theme="dark"] {
+        color-scheme: dark;
+    }
+
+    /* Selects never rely on the native default colours. The closed control
+       uses the input tokens (the bg-input / text-text-primary classes set the
+       same values); options get an opaque surface, since the open list is
+       drawn without the card behind it. */
+    select {
+        background-color: var(--color-input);
+        color: var(--color-text-primary);
+    }
+    select option,
+    select optgroup {
+        background-color: var(--color-surface-elevated);
+        color: var(--color-text-primary);
+    }
+
     [data-theme="light"] body {
         background-image:
             radial-gradient(

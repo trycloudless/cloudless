@@ -50,6 +50,7 @@ use std::path::{Path, PathBuf};
 const SKIPPED_FILES: &[&str] = &[
     "ux_lint_tests.rs",
     "load_error_lint_tests.rs",
+    "native_controls_tests.rs",
     "token_contrast_tests.rs",
 ];
 
