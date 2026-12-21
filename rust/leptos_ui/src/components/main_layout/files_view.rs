@@ -10,7 +10,6 @@ use api_types::{
         BackedUpFile, DEFAULT_PAGE_SIZE, FileVersionSummary, ListBackedUpFilesResponse,
         ListBinVersionsResponse, display_version_status,
     },
-    remote_storage::RemoteStorageType,
 };
 use leptos::prelude::*;
 use serde::Serialize;
@@ -20,8 +19,8 @@ use wasm_bindgen_futures::spawn_local;
 use super::interrupted_restore_banner::InterruptedRestoreBanner;
 use super::restore_modal::{RestoreModal, RestoreSelection};
 use crate::components::common::{
-    abbrev_home_path, format_local_datetime_compact, format_local_datetime_sec, tauri_invoke,
-    tauri_invoke_no_args, tauri_invoke_with_args, use_ticking_now,
+    abbrev_home_path, format_local_datetime_compact, format_local_datetime_sec, storage_type_icon,
+    tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args, use_ticking_now,
 };
 use crate::components::device_card::{folder_device, folder_device_label, show_folder_in_files};
 use crate::state::*;
@@ -259,29 +258,6 @@ fn collect_files(node: &FileTreeNode) -> Vec<BackedUpFile> {
 
 fn collect_files_from_tree(children: &BTreeMap<String, FileTreeNode>) -> Vec<BackedUpFile> {
     children.values().flat_map(collect_files).collect()
-}
-
-fn storage_type_icon(storage_type: &RemoteStorageType) -> &'static str {
-    match storage_type {
-        RemoteStorageType::Aws => {
-            r#"<svg class="w-5 h-5 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/></svg>"#
-        }
-        RemoteStorageType::GoogleDrive => {
-            r#"<svg class="w-5 h-5 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 19.5h7.5L12 14l2.5 5.5H22L12 2z"/><path d="M2 19.5h20"/><path d="M7.5 12L12 2l4.5 10"/></svg>"#
-        }
-        RemoteStorageType::OneDrive => {
-            r#"<svg class="w-5 h-5 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18.5h9.5a4.5 4.5 0 10-1.08-8.87A6 6 0 004 11.5a3.5 3.5 0 003 7z"/><path d="M8.5 13.5h7"/><path d="M12 10v7"/></svg>"#
-        }
-        RemoteStorageType::Dropbox => {
-            r#"<svg class="w-5 h-5 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8l-9-5-9 5v8l9 5 9-5z"/><path d="M3 8l9 5 9-5"/><path d="M12 13v8"/></svg>"#
-        }
-        RemoteStorageType::LocalFilesystem => {
-            r#"<svg class="w-5 h-5 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12H2"/><path d="M5.45 5.11L2 12v6a2 2 0 002 2h16a2 2 0 002-2v-6l-3.45-6.89A2 2 0 0016.76 4H7.24a2 2 0 00-1.79 1.11z"/><line x1="6" y1="16" x2="6.01" y2="16"/><line x1="10" y1="16" x2="10.01" y2="16"/></svg>"#
-        }
-        RemoteStorageType::Sftp => {
-            r#"<svg class="w-5 h-5 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M7 20h10"/><path d="M12 18v2"/><path d="M7 8h.01"/><path d="M10 8h.01"/><path d="M13 8h4"/><path d="M7 12h10"/></svg>"#
-        }
-    }
 }
 
 /// Accessible name for a row's selection checkbox (UX-A11Y-04). Without it a

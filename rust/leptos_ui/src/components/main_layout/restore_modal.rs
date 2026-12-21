@@ -120,7 +120,11 @@ pub fn RestoreModal(
                     let active = resp
                         .list
                         .into_iter()
-                        .filter(|s| s.status == RemoteStorageStatus::Active)
+                        // Only storages this version can write to: active, and of a
+                        // known type (a type added later can't be opened here).
+                        .filter(|s| {
+                            s.status == RemoteStorageStatus::Active && s.storage_type.is_supported()
+                        })
                         .collect::<Vec<_>>();
                     if selected_storage_id.get_untracked().is_empty()
                         && let Some(first) = active.first()

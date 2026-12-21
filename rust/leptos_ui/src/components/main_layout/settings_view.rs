@@ -1,7 +1,8 @@
 use crate::components::common::{
     TauriClientError, copy_to_clipboard, format_bytes, format_local_date,
     format_local_datetime_compact, format_local_datetime_sec, masked_uuid, read_local_storage,
-    tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args, write_local_storage,
+    storage_option_label, tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args,
+    unsupported_storage_note, write_local_storage,
 };
 use crate::components::device_card::{
     DeviceCard, ReplaceComputerDialog, device_name, folder_device_name,
@@ -178,9 +179,10 @@ fn oauth_reauth_target(storage_type: &RemoteStorageType) -> Option<(&'static str
         RemoteStorageType::GoogleDrive => Some(("reauth_google_drive_storage", "Google Drive")),
         RemoteStorageType::OneDrive => Some(("reauth_onedrive_storage", "OneDrive")),
         RemoteStorageType::Dropbox => Some(("reauth_dropbox_storage", "Dropbox")),
-        RemoteStorageType::Aws | RemoteStorageType::LocalFilesystem | RemoteStorageType::Sftp => {
-            None
-        }
+        RemoteStorageType::Aws
+        | RemoteStorageType::LocalFilesystem
+        | RemoteStorageType::Sftp
+        | RemoteStorageType::Unknown(_) => None,
     }
 }
 
@@ -203,6 +205,9 @@ fn storage_type_icon(storage_type: &RemoteStorageType) -> &'static str {
         }
         RemoteStorageType::Sftp => {
             r#"<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M7 20h10"/><path d="M12 18v2"/><path d="M7 8h.01"/><path d="M10 8h.01"/><path d="M13 8h4"/><path d="M7 12h10"/></svg>"#
+        }
+        RemoteStorageType::Unknown(_) => {
+            r#"<svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 015.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>"#
         }
     }
 }
@@ -1487,7 +1492,13 @@ fn BackupConfigsSection() -> impl IntoView {
                                     </div>
                                 }.into_any()
                             } else if step == 2 {
-                                let storage_list = storages.get();
+                                // A new folder can't use a storage type this version
+                                // doesn't know, so such storages aren't offered.
+                                let storage_list: Vec<_> = storages
+                                    .get()
+                                    .into_iter()
+                                    .filter(|s| s.storage_type.is_supported())
+                                    .collect();
                                 view! {
                                     <div>
                                         <label class=label_class>"Remote Storage"</label>
@@ -1505,7 +1516,7 @@ fn BackupConfigsSection() -> impl IntoView {
                                                     <option value="" disabled selected>"Select a storage..."</option>
                                                     {storage_list.into_iter().map(|s| {
                                                         let id = s.id.to_string();
-                                                        let label = format!("{} ({})", s.name, s.storage_type);
+                                                        let label = storage_option_label(&s.name, &s.storage_type);
                                                         let selected = selected_storage_id.get() == id;
                                                         view! { <option value={id} selected=selected>{label}</option> }
                                                     }).collect_view()}
@@ -1751,7 +1762,7 @@ fn BackupConfigsSection() -> impl IntoView {
                                 let storage_val = {
                                     let sid = selected_storage_id.get();
                                     storages.get().into_iter().find(|s| s.id.to_string() == sid)
-                                        .map(|s| format!("{} ({})", s.name, s.storage_type))
+                                        .map(|s| storage_option_label(&s.name, &s.storage_type))
                                         .unwrap_or_else(|| "—".to_string())
                                 };
                                 let cleanup_val = if form_cleanup_enabled.get() {
@@ -3317,6 +3328,8 @@ fn StorageSection() -> impl IntoView {
                                     let reauth_target = oauth_reauth_target(&s.storage_type);
                                     let is_oauth_storage = reauth_target.is_some();
                                     let is_s3 = matches!(s.storage_type, RemoteStorageType::Aws);
+                                    // Set for a type added in a later version: shown, read-only.
+                                    let unsupported_note = unsupported_storage_note(&s.storage_type);
                                     let storage_id = s.id;
 
                                     // Border and icon styling changes for expired storages
@@ -3365,6 +3378,10 @@ fn StorageSection() -> impl IntoView {
                                                     <div class="text-xs font-medium" title=created_full data-testid="storage-created-date">{created}</div>
                                                 </div>
                                             </div>
+
+                                            {unsupported_note.map(|note| view! {
+                                                <p class="pl-11 text-xs text-text-secondary" data-testid="storage-unsupported-note">{note}</p>
+                                            })}
 
                                             // Expired storage: reconnect button + help text
                                             {(is_expired && is_oauth_storage).then(|| {
