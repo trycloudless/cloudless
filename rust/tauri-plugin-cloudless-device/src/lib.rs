@@ -1,5 +1,6 @@
 //! Phone features the app needs from the OS, with no third-party plugin:
-//! opening and sharing restored files and sharing the recovery key.
+//! opening and sharing restored files, sharing the recovery key, the network
+//! type (Wi-Fi or mobile data) and the device model and OS version.
 //!
 //! The Kotlin and Swift code stays thin: it only calls the OS and replies
 //! with a typed result. Everything that can be decided without a phone
@@ -14,10 +15,15 @@ use tauri::{
 #[cfg(mobile)]
 mod mobile;
 
+mod device_info;
 mod error;
 mod file_path;
 mod models;
 
+pub use device_info::{
+    interpret_device_info, sanitize_label, DeviceInfo, DeviceInfoReply, NetworkReply, NetworkType,
+    MAX_LABEL_CHARS,
+};
 pub use error::{Error, Result};
 pub use file_path::{validate_file, validate_share_text, FileProblem, MAX_SHARE_TEXT_BYTES};
 pub use models::{interpret_action, ActionProblem, ActionReply, Outcome, PathArgs, TextArgs};

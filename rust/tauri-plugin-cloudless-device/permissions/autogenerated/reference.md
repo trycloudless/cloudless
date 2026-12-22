@@ -10,6 +10,58 @@
 <tr>
 <td>
 
+`cloudless-device:allow-device-info`
+
+</td>
+<td>
+
+Enables the device_info command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`cloudless-device:deny-device-info`
+
+</td>
+<td>
+
+Denies the device_info command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`cloudless-device:allow-network-type`
+
+</td>
+<td>
+
+Enables the network_type command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`cloudless-device:deny-network-type`
+
+</td>
+<td>
+
+Denies the network_type command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `cloudless-device:allow-open-file`
 
 </td>

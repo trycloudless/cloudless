@@ -295,6 +295,30 @@
       "type": "string",
       "oneOf": [
         {
+          "description": "Enables the device_info command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-device-info",
+          "markdownDescription": "Enables the device_info command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the device_info command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-device-info",
+          "markdownDescription": "Denies the device_info command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the network_type command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-network-type",
+          "markdownDescription": "Enables the network_type command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the network_type command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-network-type",
+          "markdownDescription": "Denies the network_type command without any pre-configured scope."
+        },
+        {
           "description": "Enables the open_file command without any pre-configured scope.",
           "type": "string",
           "const": "allow-open-file",

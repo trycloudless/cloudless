@@ -1132,26 +1132,98 @@ pub async fn get_platform() -> TauriResult<String> {
     Ok(crate::platform::current())
 }
 
-/// Version, build channel and platform for the phone About screen. The OS
-/// version and device model are `None` until the native plugins can read them
-/// (no dependency in this crate reports them today).
+/// Version, build channel, platform, OS version and model for the phone
+/// About screen. On phones the OS version and model come from the device
+/// plugin; if it cannot answer they stay `None` and About says "unknown"
+/// (the failure is logged). Desktop leaves both `None`.
 #[tauri::command]
-pub async fn get_app_info() -> TauriResult<api_types::app_info::AppInfoResponse> {
-    Ok(app_info(crate::platform::current(), cfg!(debug_assertions)))
+pub async fn get_app_info(
+    app: tauri::AppHandle,
+) -> TauriResult<api_types::app_info::AppInfoResponse> {
+    Ok(current_app_info(phone_device_info(&app).await))
 }
 
-/// Builds the [`get_app_info`] answer from the platform name and whether this
-/// is a debug build. Separate from the command so tests can drive both inputs.
-fn app_info(platform: String, debug_assertions: bool) -> api_types::app_info::AppInfoResponse {
+/// The [`get_app_info`] answer for this build and platform, given what the
+/// device plugin reported.
+fn current_app_info(
+    device: Option<tauri_plugin_cloudless_device::DeviceInfo>,
+) -> api_types::app_info::AppInfoResponse {
+    app_info(crate::platform::current(), cfg!(debug_assertions), device)
+}
+
+/// The device plugin's model and OS version on phones, `None` elsewhere or
+/// when the plugin fails (logged, never fatal: About still opens).
+async fn phone_device_info(
+    app: &tauri::AppHandle,
+) -> Option<tauri_plugin_cloudless_device::DeviceInfo> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        use tauri::Manager;
+        let device = app.state::<crate::device_actions::Device>().inner().clone();
+        match tokio::task::spawn_blocking(move || device.device_info()).await {
+            Ok(Ok(info)) => Some(info),
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "Couldn't read the device model and OS version");
+                None
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Device info task failed");
+                None
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = app;
+        None
+    }
+}
+
+/// Builds the [`get_app_info`] answer from the platform name, whether this
+/// is a debug build and what the device plugin reported. Separate from the
+/// command so tests can drive every input.
+fn app_info(
+    platform: String,
+    debug_assertions: bool,
+    device: Option<tauri_plugin_cloudless_device::DeviceInfo>,
+) -> api_types::app_info::AppInfoResponse {
+    let device = device.unwrap_or_default();
     api_types::app_info::AppInfoResponse {
         version: env!("CARGO_PKG_VERSION").to_string(),
         channel: api_types::app_info::channel_for(debug_assertions).to_string(),
         platform,
-        // S7: fill from the native plugin once it reports OS version and model.
-        os_version: None,
-        model: None,
+        os_version: device.os_version,
+        model: device.model,
     }
 }
+
+/// The network in use: `wifi`, `cellular`, `other` or `none`, read once on
+/// phones through the device plugin. Desktop answers [`DESKTOP_NETWORK_TYPE`],
+/// so the informational mobile-data warning never shows there. A plugin
+/// failure is an error; the UI then starts without the warning.
+#[tauri::command]
+pub async fn get_network_type(app: tauri::AppHandle) -> TauriResult<String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        use tauri::Manager;
+        let device = app.state::<crate::device_actions::Device>().inner().clone();
+        let kind = tokio::task::spawn_blocking(move || device.network_type())
+            .await
+            .map_err(|e| TauriError::from(e.to_string()))?
+            .map_err(|e| TauriError::from(e.to_string()))?;
+        Ok(kind.as_str().to_string())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = app;
+        Ok(DESKTOP_NETWORK_TYPE.as_str().to_string())
+    }
+}
+
+/// What [`get_network_type`] answers on desktop: not a phone network.
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+const DESKTOP_NETWORK_TYPE: tauri_plugin_cloudless_device::NetworkType =
+    tauri_plugin_cloudless_device::NetworkType::Other;
 
 #[tauri::command]
 pub async fn list_remote_storages(
@@ -4571,23 +4643,47 @@ mod tests {
     /// channel for the build kind; OS version and model stay unknown until S7.
     #[test]
     fn app_info_reports_version_platform_and_channel() {
-        let release = app_info("android".to_string(), false);
+        let release = app_info("android".to_string(), false, None);
         assert_eq!(release.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(release.platform, "android");
         assert_eq!(release.channel, api_types::app_info::CHANNEL_RELEASE);
+        // Nothing reported by the plugin: both stay unknown.
         assert_eq!(release.os_version, None);
         assert_eq!(release.model, None);
 
-        let debug = app_info("macos".to_string(), true);
+        let debug = app_info("macos".to_string(), true, None);
         assert_eq!(debug.channel, api_types::app_info::CHANNEL_DEVELOPMENT);
         assert_eq!(debug.platform, "macos");
     }
 
+    /// What the device plugin reports goes into About unchanged (it is
+    /// already cleaned by the plugin).
+    #[test]
+    fn app_info_carries_the_reported_model_and_os() {
+        let info = app_info(
+            "ios".to_string(),
+            false,
+            Some(tauri_plugin_cloudless_device::DeviceInfo {
+                model: Some("iPhone".into()),
+                os_version: Some("iOS 18.2".into()),
+            }),
+        );
+        assert_eq!(info.model.as_deref(), Some("iPhone"));
+        assert_eq!(info.os_version.as_deref(), Some("iOS 18.2"));
+    }
+
     /// The command answers with the same platform `get_platform` reports.
-    #[tokio::test]
-    async fn get_app_info_uses_the_reported_platform() {
-        let info = get_app_info().await.expect("never fails");
+    #[test]
+    fn get_app_info_uses_the_reported_platform() {
+        let info = current_app_info(None);
         assert_eq!(info.platform, crate::platform::current());
+    }
+
+    /// Desktop answers `other`, which the UI treats as "no mobile-data
+    /// warning".
+    #[test]
+    fn desktop_network_type_is_other() {
+        assert_eq!(DESKTOP_NETWORK_TYPE.as_str(), "other");
     }
 
     /// Desktop pickers need no permission: the status is granted, so the

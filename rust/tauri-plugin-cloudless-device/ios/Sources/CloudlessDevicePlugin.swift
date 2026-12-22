@@ -1,3 +1,4 @@
+import Network
 import QuickLook
 import Tauri
 import UIKit
@@ -98,6 +99,45 @@ class CloudlessDevicePlugin: Plugin {
                     self.problem(invoke, "no_app")
                 }
             }
+        }
+    }
+
+    /// The current network, read once: `{type: "wifi" | "cellular" | "other" | "none"}`.
+    /// The monitor is cancelled after its first answer, or after two seconds
+    /// with "other" (no warning), so nothing keeps running.
+    @objc public func networkType(_ invoke: Invoke) {
+        let monitor = NWPathMonitor()
+        let queue = DispatchQueue(label: "app.cloudless.network-type")
+        var answered = false
+        // Runs on `queue` only, so `answered` needs no lock.
+        let answer: (String) -> Void = { kind in
+            if answered { return }
+            answered = true
+            monitor.cancel()
+            invoke.resolve(["type": kind])
+        }
+        monitor.pathUpdateHandler = { path in
+            if path.status != .satisfied {
+                answer("none")
+            } else if path.usesInterfaceType(.wifi) {
+                answer("wifi")
+            } else if path.usesInterfaceType(.cellular) {
+                answer("cellular")
+            } else {
+                answer("other")
+            }
+        }
+        monitor.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + 2) { answer("other") }
+    }
+
+    /// `{model, osVersion}`: "iPhone" or "iPad" from the interface idiom, and
+    /// "iOS <version>". Nothing that identifies this phone.
+    @objc public func deviceInfo(_ invoke: Invoke) {
+        DispatchQueue.main.async {
+            let device = UIDevice.current
+            let model = device.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
+            invoke.resolve(["model": model, "osVersion": "iOS " + device.systemVersion])
         }
     }
 

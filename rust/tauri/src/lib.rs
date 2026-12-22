@@ -130,6 +130,7 @@ pub fn run() {
             get_machine_id,
             get_platform,
             get_app_info,
+            get_network_type,
             list_remote_storages,
             add_remote_storage,
             complete_storage_setup,

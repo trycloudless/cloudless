@@ -3,8 +3,12 @@ package app.tauri.cloudlessdevice
 import android.app.Activity
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Build
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import app.tauri.Logger
@@ -107,6 +111,42 @@ class CloudlessDevicePlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun showFolder(invoke: Invoke) {
         start(invoke, Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
+    }
+
+    /**
+     * The active network, read once: `{type: "wifi" | "cellular" | "other" | "none"}`.
+     * No callback is registered, so nothing keeps running afterwards.
+     */
+    @Command
+    fun networkType(invoke: Invoke) {
+        val kind = try {
+            val cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val caps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            when {
+                caps == null -> "none"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+                else -> "other"
+            }
+        } catch (ex: Exception) {
+            Logger.error(ex.message ?: "Failed to read the network type")
+            "other"
+        }
+        val ret = JSObject()
+        ret.put("type", kind)
+        invoke.resolve(ret)
+    }
+
+    /**
+     * `{model, osVersion}`: `Build.MODEL` and "Android <release>". Nothing
+     * that identifies this phone (no serial, IMEI or advertising id).
+     */
+    @Command
+    fun deviceInfo(invoke: Invoke) {
+        val ret = JSObject()
+        ret.put("model", Build.MODEL ?: "")
+        ret.put("osVersion", "Android " + (Build.VERSION.RELEASE ?: ""))
+        invoke.resolve(ret)
     }
 
     /** Starts an activity and replies; no handler is `no_app`. */

@@ -8,6 +8,9 @@ use tauri::{
     AppHandle, Runtime,
 };
 
+use crate::device_info::{
+    interpret_device_info, DeviceInfo, DeviceInfoReply, NetworkReply, NetworkType,
+};
 use crate::models::{interpret_action, ActionReply, Outcome, PathArgs, TextArgs};
 
 #[cfg(target_os = "android")]
@@ -69,5 +72,24 @@ impl<R: Runtime> CloudlessDevice<R> {
     /// app restores to.
     pub fn show_folder(&self, path: String) -> crate::Result<Outcome> {
         self.action("showFolder", PathArgs { path })
+    }
+
+    /// The kind of network in use right now, read once (no listener):
+    /// Android `ConnectivityManager`, iOS a one-shot `NWPathMonitor`.
+    pub fn network_type(&self) -> crate::Result<NetworkType> {
+        let reply = self
+            .0
+            .run_mobile_plugin::<NetworkReply>("networkType", ())?;
+        Ok(NetworkType::from_code(&reply.kind))
+    }
+
+    /// The device model and OS version, cleaned for display. Android sends
+    /// `Build.MODEL`; iOS sends only "iPhone" or "iPad". No serial number,
+    /// IMEI or advertising id is read.
+    pub fn device_info(&self) -> crate::Result<DeviceInfo> {
+        let reply = self
+            .0
+            .run_mobile_plugin::<DeviceInfoReply>("deviceInfo", ())?;
+        Ok(interpret_device_info(reply))
     }
 }
