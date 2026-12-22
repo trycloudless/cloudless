@@ -79,19 +79,30 @@ struct RowResult {
     blocks_update: bool,
 }
 
+/// Reads the recovery export status (`get_recovery_export_status`). `Err` is
+/// the message to show with Retry. Shared by this card and the phone Security
+/// screen.
+pub(crate) async fn load_recovery_export_status() -> Result<RecoveryExportStatusResponse, String> {
+    tauri_invoke_no_args::<RecoveryExportStatusResponse>("get_recovery_export_status")
+        .await
+        .map_err(|e| format!("Couldn't load the recovery status. {}", e.user_message()))
+}
+
+/// Saves the account setting (`set_recovery_export_enabled`). `Err` is the
+/// message to show; the caller re-reads the status either way, so a switch
+/// only ever shows the saved value. Shared with the phone Security screen.
+pub(crate) async fn save_recovery_export_enabled(enabled: bool) -> Result<(), String> {
+    tauri_invoke_with_args::<_, ()>("set_recovery_export_enabled", &SetEnabledArgs { enabled })
+        .await
+        .map_err(|e| format!("Couldn't change the setting. {}", e.user_message()))
+}
+
 /// Loads the status and the storage list. Both must succeed: without the list
 /// a row could only show an id, which the card never does.
 async fn load_card_state() -> CardState {
-    let status =
-        tauri_invoke_no_args::<RecoveryExportStatusResponse>("get_recovery_export_status").await;
-    let status = match status {
+    let status = match load_recovery_export_status().await {
         Ok(s) => s,
-        Err(e) => {
-            return CardState::Failed(format!(
-                "Couldn't load the recovery status. {}",
-                e.user_message()
-            ));
-        }
+        Err(message) => return CardState::Failed(message),
     };
     match tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await {
         Ok(list) => CardState::Loaded {
@@ -154,16 +165,8 @@ pub fn RecoveryExportCard(rk_saved_tick: RwSignal<u32>) -> impl IntoView {
         toggle_busy.set(true);
         toggle_error.set(None);
         spawn_local(async move {
-            let res = tauri_invoke_with_args::<_, ()>(
-                "set_recovery_export_enabled",
-                &SetEnabledArgs { enabled },
-            )
-            .await;
-            if let Err(e) = res {
-                let _ = toggle_error.try_set(Some(format!(
-                    "Couldn't change the setting. {}",
-                    e.user_message()
-                )));
+            if let Err(message) = save_recovery_export_enabled(enabled).await {
+                let _ = toggle_error.try_set(Some(message));
             }
             let _ = toggle_busy.try_set(false);
             refresh();

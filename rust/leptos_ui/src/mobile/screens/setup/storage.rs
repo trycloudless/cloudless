@@ -30,6 +30,7 @@ use super::{setup_back, setup_step_text, sign_out_action};
 use crate::components::common::tauri_invoke_no_args;
 use crate::components::setup::remote_storage_config::{
     DEFAULT_S3_REGION, S3Fields, add_s3_storage, probe_s3, record_connected_storage,
+    save_s3_storage,
 };
 use crate::components::storage::connection_probe::ConnectionProbeResult;
 use crate::components::storage::sftp_storage_form::{
@@ -40,7 +41,7 @@ use crate::mobile::flow::{FlowActions, FlowError, FlowField, FlowScreen, SecretF
 use crate::state::*;
 
 /// Id of the S3 form, so the submit button in the action bar can submit it.
-const S3_FORM_ID: &str = "mobile-storage-s3-form";
+pub(crate) const S3_FORM_ID: &str = "mobile-storage-s3-form";
 
 /// Label recorded for a new SFTP storage, as on the desktop.
 const SFTP_CONNECTED_LABEL: &str = "SFTP server";
@@ -281,7 +282,7 @@ pub fn StorageScreen() -> impl IntoView {
             <p class="mob-hint">{STORAGE_OAUTH_ON_DESKTOP}</p>
             {move || match mode.get() {
                 StorageMode::Existing => ().into_any(),
-                StorageMode::S3 => S3Form().into_any(),
+                StorageMode::S3 => view! { <S3Form /> }.into_any(),
                 StorageMode::Sftp => view! {
                     <SftpStorageForm
                         id_prefix="mobile-sftp"
@@ -334,11 +335,15 @@ pub fn StorageScreen() -> impl IntoView {
     }
 }
 
-/// The new S3 storage form: Test Connection, then save and go to the folder
-/// step. The secret only passes through to the Tauri command, which stores it
-/// encrypted.
+/// The new S3 storage form: Test Connection, then save. The secret only passes
+/// through to the Tauri command, which stores it encrypted.
+///
+/// In setup (`on_saved` is `None`) the new storage becomes this setup's storage
+/// ([`add_s3_storage`]) and the wizard goes to the folder step. Settings →
+/// Storage passes `on_saved`: the storage is only saved ([`save_s3_storage`]),
+/// so the session's setup storage, which Add folder reads, is left alone.
 #[component]
-fn S3Form() -> impl IntoView {
+pub(crate) fn S3Form(#[prop(optional)] on_saved: Option<Callback<()>>) -> impl IntoView {
     let (_, set_session) = use_context::<SessionSignal>().unwrap();
     let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
 
@@ -383,10 +388,20 @@ fn S3Form() -> impl IntoView {
         error.set(None);
         let fields = fields();
         spawn_local(async move {
-            match add_s3_storage(fields, set_session).await {
-                Ok(()) => {
-                    let _ = set_phase.try_set(AppPhase::Setup(SetupStep::BackupConfig));
-                }
+            let saved = match on_saved {
+                Some(_) => save_s3_storage(fields).await.map(|_| ()),
+                None => add_s3_storage(fields, set_session).await,
+            };
+            match saved {
+                Ok(()) => match on_saved {
+                    Some(done) => {
+                        let _ = saving.try_set(false);
+                        done.run(());
+                    }
+                    None => {
+                        let _ = set_phase.try_set(AppPhase::Setup(SetupStep::BackupConfig));
+                    }
+                },
                 Err(message) => {
                     let _ = error.try_set(Some(message));
                     let _ = saving.try_set(false);

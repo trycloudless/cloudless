@@ -7,11 +7,11 @@
 //! ([`wizard_steps`], [`back_target`], [`show_back`]); every action calls the
 //! same shared functions as the desktop steps, so only the layout differs.
 
-mod device;
+pub(crate) mod device;
 mod encryption;
 mod folder;
 mod recovery;
-mod storage;
+pub(crate) mod storage;
 
 use leptos::prelude::*;
 

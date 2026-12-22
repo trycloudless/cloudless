@@ -444,7 +444,7 @@ pub fn choose_texts(allow_new: bool) -> (&'static str, &'static str, &'static st
 
 /// A device on the account: name, platform and last backup, with actions.
 #[component]
-fn PhoneDeviceCard(device: DeviceSummary, children: Children) -> impl IntoView {
+pub(crate) fn PhoneDeviceCard(device: DeviceSummary, children: Children) -> impl IntoView {
     let name = phone_device_name(device.display_name.as_deref(), &device.platform);
     let last_backup = last_backup_text(
         device
@@ -498,7 +498,7 @@ fn ExistingPhoneSheet(
 /// replace cooldown, a device that is already active) is shown as the server
 /// words it and the sheet stays open.
 #[component]
-fn ReplaceSheet(
+pub(crate) fn ReplaceSheet(
     replaced: DeviceSummary,
     /// The name this phone gets (or keeps).
     #[prop(into)]

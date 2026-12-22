@@ -59,6 +59,9 @@ struct ChangeEncryptionPasswordRequest {
 #[derive(Debug, Clone, Deserialize)]
 struct BiometricStatusResponse {
     pub is_available: bool,
+    /// Debug name of the plugin's biometry type; absent on older builds.
+    #[serde(default)]
+    pub biometry_type: String,
 }
 
 /// localStorage key holding when `user_id` last confirmed a recovery key. Per
@@ -103,11 +106,27 @@ pub(crate) fn rk_verified_at(user_id: Option<Uuid>) -> Option<chrono::DateTime<c
         .and_then(|iso| parse_rk_verified_at(&iso))
 }
 
+/// Heading of the encryption card (desktop Security tab, phone Security screen).
+pub(crate) const ENCRYPTION_TITLE: &str = "End-to-End Encryption";
+/// The security promise under [`ENCRYPTION_TITLE`].
+pub(crate) const ENCRYPTION_LEAD: &str =
+    "Your data is encrypted before it leaves this device. The server never sees your plaintext.";
+/// Warning shown while the account has no recovery key.
+pub(crate) const RECOVERY_KEY_MISSING_WARNING: &str = "Recovery key not saved. If you forget your password and lose this device, your backup cannot be unlocked.";
+/// Title of the confirmation before a recovery key is replaced.
+pub(crate) const REPLACE_RECOVERY_KEY_TITLE: &str = "Replace recovery key?";
+/// What replacing a recovery key does, asked before it starts.
+pub(crate) const REPLACE_RECOVERY_KEY_BODY: &str = "You will get a new recovery key. Your current key keeps working until you confirm the new one, then it stops working. Your backups are not affected.";
+
 /// What the app says about biometric unlock on this device.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct BiometricState {
     /// The hardware is there and enrolled (`is_biometric_available`).
     pub available: bool,
+    /// The kind of hardware the platform reports (`TouchID`, `FaceID`,
+    /// `Iris`, `None`, ...), or empty when it said nothing. Lets the phone
+    /// name the switch after the hardware.
+    pub biometry_type: String,
     /// Biometric unlock is turned on (`is_biometric_enabled`); `false` when
     /// not available.
     pub enabled: bool,
@@ -120,7 +139,10 @@ pub(crate) struct BiometricState {
 pub(crate) async fn load_biometric_state() -> BiometricState {
     let mut state = BiometricState::default();
     match tauri_invoke_no_args::<BiometricStatusResponse>("is_biometric_available").await {
-        Ok(status) => state.available = status.is_available,
+        Ok(status) => {
+            state.available = status.is_available;
+            state.biometry_type = status.biometry_type;
+        }
         Err(e) => {
             state.error = Some(format!(
                 "Couldn't check biometric unlock. {}",
@@ -241,8 +263,8 @@ pub(super) fn EncryptionSection(rk_saved_tick: RwSignal<u32>) -> impl IntoView {
                     inner_html=ICON_LOCK_LARGE
                 ></div>
                 <div>
-                    <h3 class="text-lg font-semibold">"End-to-End Encryption"</h3>
-                    <p class="text-sm text-text-secondary">"Your data is encrypted before it leaves this device. The server never sees your plaintext."</p>
+                    <h3 class="text-lg font-semibold">{ENCRYPTION_TITLE}</h3>
+                    <p class="text-sm text-text-secondary">{ENCRYPTION_LEAD}</p>
                 </div>
             </div>
 
@@ -441,7 +463,7 @@ pub(super) fn EncryptionSection(rk_saved_tick: RwSignal<u32>) -> impl IntoView {
                         <line x1="12" y1="9" x2="12" y2="13"/>
                         <line x1="12" y1="17" x2="12.01" y2="17"/>
                     </svg>
-                    <p class="text-xs text-warning">"Recovery key not saved. If you forget your password and lose this device, your backup cannot be unlocked."</p>
+                    <p class="text-xs text-warning">{RECOVERY_KEY_MISSING_WARNING}</p>
                 </div>
             })}
         </div>
@@ -453,8 +475,8 @@ pub(super) fn EncryptionSection(rk_saved_tick: RwSignal<u32>) -> impl IntoView {
             }.into_any(),
             EncryptionModal::ConfirmReplaceRecoveryKey => view! {
                 <ConfirmDialog
-                    title="Replace recovery key?"
-                    body="You will get a new recovery key. Your current key keeps working until you confirm the new one, then it stops working. Your backups are not affected."
+                    title=REPLACE_RECOVERY_KEY_TITLE
+                    body=REPLACE_RECOVERY_KEY_BODY
                     confirm_label="Continue"
                     on_confirm=Callback::new(move |_| set_active_modal.set(EncryptionModal::ReplaceRecoveryKey))
                     on_cancel=Callback::new(move |_| set_active_modal.set(EncryptionModal::None))
