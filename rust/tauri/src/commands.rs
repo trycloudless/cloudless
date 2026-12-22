@@ -1125,9 +1125,11 @@ pub async fn get_machine_id(
     }
 }
 
+/// The platform name for the frontend (`macos`, `android`, ...). E2E builds
+/// may override it with `CLOUDLESS_E2E_PLATFORM`; see [`crate::platform`].
 #[tauri::command]
 pub async fn get_platform() -> TauriResult<String> {
-    Ok(std::env::consts::OS.to_string())
+    Ok(crate::platform::current())
 }
 
 #[tauri::command]

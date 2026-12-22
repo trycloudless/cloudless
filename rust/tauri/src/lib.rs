@@ -15,6 +15,7 @@ pub mod machine_id;
 pub mod models;
 pub mod oauth_flow;
 pub mod onedrive_auth;
+pub mod platform;
 pub mod recovery_export;
 pub mod recovery_notice;
 pub mod session_keys;
