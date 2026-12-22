@@ -1,6 +1,7 @@
 //! Phone features the app needs from the OS, with no third-party plugin:
 //! opening and sharing restored files, sharing the recovery key, the network
-//! type (Wi-Fi or mobile data) and the device model and OS version.
+//! type (Wi-Fi or mobile data), the device model and OS version, and the
+//! privacy screen and sensitive clipboard used while the recovery key shows.
 //!
 //! The Kotlin and Swift code stays thin: it only calls the OS and replies
 //! with a typed result. Everything that can be decided without a phone
@@ -19,6 +20,7 @@ mod device_info;
 mod error;
 mod file_path;
 mod models;
+mod sensitive;
 
 pub use device_info::{
     interpret_device_info, sanitize_label, DeviceInfo, DeviceInfoReply, NetworkReply, NetworkType,
@@ -27,6 +29,10 @@ pub use device_info::{
 pub use error::{Error, Result};
 pub use file_path::{validate_file, validate_share_text, FileProblem, MAX_SHARE_TEXT_BYTES};
 pub use models::{interpret_action, ActionProblem, ActionReply, Outcome, PathArgs, TextArgs};
+pub use sensitive::{
+    clear_delay_secs, ClearArgs, ClearReply, ClipArgs, PrivacyArgs, CLIPBOARD_LABEL,
+    DEFAULT_CLEAR_SECS, MAX_CLEAR_SECS, MIN_CLEAR_SECS,
+};
 
 #[cfg(mobile)]
 pub use mobile::CloudlessDevice;

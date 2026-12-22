@@ -295,6 +295,30 @@
       "type": "string",
       "oneOf": [
         {
+          "description": "Enables the clear_sensitive_clipboard command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-clear-sensitive-clipboard",
+          "markdownDescription": "Enables the clear_sensitive_clipboard command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the clear_sensitive_clipboard command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-clear-sensitive-clipboard",
+          "markdownDescription": "Denies the clear_sensitive_clipboard command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the copy_sensitive command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-copy-sensitive",
+          "markdownDescription": "Enables the copy_sensitive command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the copy_sensitive command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-copy-sensitive",
+          "markdownDescription": "Denies the copy_sensitive command without any pre-configured scope."
+        },
+        {
           "description": "Enables the device_info command without any pre-configured scope.",
           "type": "string",
           "const": "allow-device-info",
@@ -329,6 +353,18 @@
           "type": "string",
           "const": "deny-open-file",
           "markdownDescription": "Denies the open_file command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_privacy_screen command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-privacy-screen",
+          "markdownDescription": "Enables the set_privacy_screen command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_privacy_screen command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-privacy-screen",
+          "markdownDescription": "Denies the set_privacy_screen command without any pre-configured scope."
         },
         {
           "description": "Enables the share_file command without any pre-configured scope.",

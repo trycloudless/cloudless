@@ -20,6 +20,7 @@ pub mod platform;
 pub mod recovery_export;
 pub mod recovery_notice;
 pub mod restore_dir;
+mod sensitive_clipboard;
 pub mod session_keys;
 
 pub use commands::*;
@@ -183,6 +184,8 @@ pub fn run() {
             open_file,
             share_file,
             share_text,
+            set_privacy_screen,
+            copy_sensitive_text,
             show_restore_folder,
             open_restored_file,
             enable_auto_backup,

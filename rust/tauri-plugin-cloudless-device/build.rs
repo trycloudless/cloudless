@@ -8,6 +8,9 @@ const COMMANDS: &[&str] = &[
     "show_folder",
     "network_type",
     "device_info",
+    "set_privacy_screen",
+    "copy_sensitive",
+    "clear_sensitive_clipboard",
 ];
 
 fn main() {

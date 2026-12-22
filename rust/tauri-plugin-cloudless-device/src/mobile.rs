@@ -12,6 +12,7 @@ use crate::device_info::{
     interpret_device_info, DeviceInfo, DeviceInfoReply, NetworkReply, NetworkType,
 };
 use crate::models::{interpret_action, ActionReply, Outcome, PathArgs, TextArgs};
+use crate::sensitive::{ClearArgs, ClearReply, ClipArgs, PrivacyArgs, CLIPBOARD_LABEL};
 
 #[cfg(target_os = "android")]
 const PLUGIN_IDENTIFIER: &str = "app.tauri.cloudlessdevice";
@@ -91,5 +92,41 @@ impl<R: Runtime> CloudlessDevice<R> {
             .0
             .run_mobile_plugin::<DeviceInfoReply>("deviceInfo", ())?;
         Ok(interpret_device_info(reply))
+    }
+
+    /// Turns the privacy screen on or off: Android `FLAG_SECURE` (no
+    /// screenshots, blank in recents), iOS a blur over the app while it is
+    /// not active (iOS cannot block screenshots).
+    pub fn set_privacy_screen(&self, enabled: bool) -> crate::Result<()> {
+        self.0
+            .run_mobile_plugin::<serde_json::Value>("setPrivacyScreen", PrivacyArgs { enabled })?;
+        Ok(())
+    }
+
+    /// Copies text marked as sensitive: Android `EXTRA_IS_SENSITIVE` (API 33+,
+    /// hides the preview), iOS local-only with an expiry of `expiry_secs`.
+    pub fn copy_sensitive(&self, text: String, expiry_secs: u64) -> crate::Result<()> {
+        self.0.run_mobile_plugin::<serde_json::Value>(
+            "copySensitive",
+            ClipArgs {
+                text,
+                expiry_secs,
+                label: CLIPBOARD_LABEL.to_string(),
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Clears the clipboard if it still holds what [`Self::copy_sensitive`]
+    /// put there; something the user copied since is left alone. Returns
+    /// whether it was cleared.
+    pub fn clear_sensitive_clipboard(&self) -> crate::Result<bool> {
+        let reply = self.0.run_mobile_plugin::<ClearReply>(
+            "clearSensitiveClipboard",
+            ClearArgs {
+                label: CLIPBOARD_LABEL.to_string(),
+            },
+        )?;
+        Ok(reply.cleared)
     }
 }

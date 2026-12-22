@@ -2,6 +2,9 @@ package app.tauri.cloudlessdevice
 
 import android.app.Activity
 import android.app.DownloadManager
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -9,6 +12,8 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
+import android.os.PersistableBundle
+import android.view.WindowManager
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import app.tauri.Logger
@@ -30,6 +35,26 @@ class PathArgs {
 @InvokeArg
 class TextArgs {
     lateinit var text: String
+}
+
+/** `{enabled}` for the privacy screen. */
+@InvokeArg
+class PrivacyArgs {
+    var enabled: Boolean = false
+}
+
+/** `{text, expirySecs, label}` for a sensitive copy (expiry is iOS only). */
+@InvokeArg
+class ClipArgs {
+    lateinit var text: String
+    var expirySecs: Long = 60
+    lateinit var label: String
+}
+
+/** `{label}`: only a clip with this label is cleared. */
+@InvokeArg
+class ClearArgs {
+    lateinit var label: String
 }
 
 /**
@@ -147,6 +172,74 @@ class CloudlessDevicePlugin(private val activity: Activity) : Plugin(activity) {
         ret.put("model", Build.MODEL ?: "")
         ret.put("osVersion", "Android " + (Build.VERSION.RELEASE ?: ""))
         invoke.resolve(ret)
+    }
+
+    /**
+     * Turns FLAG_SECURE on or off for the app window while the recovery key
+     * is visible: no screenshots or screen recording, blank in recents.
+     */
+    @Command
+    fun setPrivacyScreen(invoke: Invoke) {
+        val args = invoke.parseArgs(PrivacyArgs::class.java)
+        activity.runOnUiThread {
+            if (args.enabled) {
+                activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            } else {
+                activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+            invoke.resolve(JSObject())
+        }
+    }
+
+    /**
+     * Copies text with the app's label, marked sensitive on Android 13+ so
+     * the system hides its preview. Older versions ignore the flag; the Rust
+     * side clears the clip after the delay on every version.
+     */
+    @Command
+    fun copySensitive(invoke: Invoke) {
+        val args = invoke.parseArgs(ClipArgs::class.java)
+        activity.runOnUiThread {
+            try {
+                val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val clip = ClipData.newPlainText(args.label, args.text)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val extras = PersistableBundle()
+                    extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                    clip.description.extras = extras
+                }
+                cm.setPrimaryClip(clip)
+                invoke.resolve(JSObject())
+            } catch (ex: Exception) {
+                val message = ex.message ?: "Failed to copy"
+                Logger.error(message)
+                invoke.reject(message)
+            }
+        }
+    }
+
+    /**
+     * Clears the clipboard only if it still holds the app's labelled clip,
+     * so something the user copied since is kept. Replies `{cleared}`.
+     */
+    @Command
+    fun clearSensitiveClipboard(invoke: Invoke) {
+        val args = invoke.parseArgs(ClearArgs::class.java)
+        activity.runOnUiThread {
+            var cleared = false
+            try {
+                val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                if (cm.primaryClipDescription?.label?.toString() == args.label) {
+                    cm.clearPrimaryClip()
+                    cleared = true
+                }
+            } catch (ex: Exception) {
+                Logger.error(ex.message ?: "Failed to clear the clipboard")
+            }
+            val ret = JSObject()
+            ret.put("cleared", cleared)
+            invoke.resolve(ret)
+        }
     }
 
     /** Starts an activity and replies; no handler is `no_app`. */

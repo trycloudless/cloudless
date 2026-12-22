@@ -3120,6 +3120,45 @@ pub async fn share_text(app: tauri::AppHandle, text: String) -> TauriResult<()> 
     }
 }
 
+/// Turns the privacy screen on or off while the recovery key is visible:
+/// Android `FLAG_SECURE`, iOS a blur in the app switcher. A no-op on
+/// desktop, which has no such screen (the desktop preview still works).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_privacy_screen(app: tauri::AppHandle, enabled: bool) -> TauriResult<()> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        use tauri::Manager;
+        let device = app.state::<crate::device_actions::Device>().inner().clone();
+        tokio::task::spawn_blocking(move || device.set_privacy_screen(enabled))
+            .await
+            .map_err(|e| TauriError::from(e.to_string()))?
+            .map_err(|e| TauriError::from(e.to_string()))
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = (app, enabled);
+        Ok(())
+    }
+}
+
+/// Copies the recovery key as sensitive (phones only) and clears it after
+/// a delay; returns that delay in seconds for the "Clears in 60 s" note.
+/// Android marks the clip sensitive on 13+; iOS keeps it local-only with an
+/// expiry. Desktop refuses: it keeps the web clipboard copy.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn copy_sensitive_text(app: tauri::AppHandle, text: String) -> TauriResult<u64> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let text = crate::device_actions::checked_share_text(&text)?;
+        crate::sensitive_clipboard::copy_and_schedule_clear(&app, text).await
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = (app, text);
+        Err(TauriError::user_facing(PHONE_ONLY_MESSAGE))
+    }
+}
+
 /// Shows the phone's default restore folder in the system files app:
 /// "Show in Downloads" on Android, "Open in Files" on iOS. Takes no path
 /// from the webview: the folder is always [`default_restore_dir`].

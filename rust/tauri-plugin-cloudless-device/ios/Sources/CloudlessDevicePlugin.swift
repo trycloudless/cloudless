@@ -2,6 +2,7 @@ import Network
 import QuickLook
 import Tauri
 import UIKit
+import UniformTypeIdentifiers
 
 /// `{path}`: an absolute file path, already checked on the Rust side.
 struct PathArgs: Decodable {
@@ -11,6 +12,18 @@ struct PathArgs: Decodable {
 /// `{text}`: text for the share sheet, already checked on the Rust side.
 struct TextArgs: Decodable {
     let text: String
+}
+
+/// `{enabled}` for the privacy screen.
+struct PrivacyArgs: Decodable {
+    let enabled: Bool
+}
+
+/// `{text, expirySecs, label}` for a sensitive copy.
+struct ClipArgs: Decodable {
+    let text: String
+    let expirySecs: Double
+    let label: String
 }
 
 /// Feeds one file to Quick Look. Kept alive by the preview controller.
@@ -37,6 +50,15 @@ class PreviewSource: NSObject, QLPreviewControllerDataSource {
 /// `ActionProblem`). Path checks and messages live in Rust.
 @available(iOS 14.0, *)
 class CloudlessDevicePlugin: Plugin {
+
+    /// Whether the privacy screen is on (main thread only).
+    private var privacyOn = false
+    /// The blur shown over the app while it is not active.
+    private var blurView: UIVisualEffectView?
+    /// Observers for the app becoming inactive / active again.
+    private var observers: [NSObjectProtocol] = []
+    /// The pasteboard change count right after the app's own copy.
+    private var copiedChangeCount: Int?
 
     /// Replies with only a problem code.
     private func problem(_ invoke: Invoke, _ code: String) {
@@ -138,6 +160,89 @@ class CloudlessDevicePlugin: Plugin {
             let device = UIDevice.current
             let model = device.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
             invoke.resolve(["model": model, "osVersion": "iOS " + device.systemVersion])
+        }
+    }
+
+    /// Turns the privacy screen on or off. While on, the app is covered by a
+    /// blur whenever it resigns active, so the app switcher snapshot does not
+    /// show the recovery key. iOS cannot block screenshots.
+    @objc public func setPrivacyScreen(_ invoke: Invoke) {
+        guard let args = try? invoke.parseArgs(PrivacyArgs.self) else {
+            return invoke.reject("Invalid privacy screen arguments")
+        }
+        DispatchQueue.main.async {
+            self.privacyOn = args.enabled
+            if args.enabled {
+                if self.observers.isEmpty {
+                    let center = NotificationCenter.default
+                    self.observers = [
+                        center.addObserver(
+                            forName: UIApplication.willResignActiveNotification, object: nil,
+                            queue: .main
+                        ) { [weak self] _ in self?.showBlur() },
+                        center.addObserver(
+                            forName: UIApplication.didBecomeActiveNotification, object: nil,
+                            queue: .main
+                        ) { [weak self] _ in self?.hideBlur() },
+                    ]
+                }
+            } else {
+                self.observers.forEach { NotificationCenter.default.removeObserver($0) }
+                self.observers = []
+                self.hideBlur()
+            }
+            invoke.resolve()
+        }
+    }
+
+    /// Covers the window with a blur (main thread, privacy screen on only).
+    private func showBlur() {
+        guard privacyOn, blurView == nil, let window = manager.viewController?.view.window
+        else { return }
+        let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
+        blur.frame = window.bounds
+        blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        window.addSubview(blur)
+        blurView = blur
+    }
+
+    /// Removes the blur (main thread).
+    private func hideBlur() {
+        blurView?.removeFromSuperview()
+        blurView = nil
+    }
+
+    /// Copies text local-only (not to other devices through Universal
+    /// Clipboard) with an expiry, so iOS removes it after `expirySecs`.
+    @objc public func copySensitive(_ invoke: Invoke) {
+        guard let args = try? invoke.parseArgs(ClipArgs.self) else {
+            return invoke.reject("Invalid copy arguments")
+        }
+        DispatchQueue.main.async {
+            let board = UIPasteboard.general
+            board.setItems(
+                [[UTType.utf8PlainText.identifier: args.text]],
+                options: [
+                    .localOnly: true,
+                    .expirationDate: Date().addingTimeInterval(args.expirySecs),
+                ])
+            self.copiedChangeCount = board.changeCount
+            invoke.resolve()
+        }
+    }
+
+    /// Clears the pasteboard only if nothing was copied since the app's own
+    /// copy. Replies `{cleared}`.
+    @objc public func clearSensitiveClipboard(_ invoke: Invoke) {
+        DispatchQueue.main.async {
+            let board = UIPasteboard.general
+            var cleared = false
+            if let count = self.copiedChangeCount, board.changeCount == count {
+                board.items = []
+                cleared = true
+            }
+            self.copiedChangeCount = nil
+            invoke.resolve(["cleared": cleared])
         }
     }
 
