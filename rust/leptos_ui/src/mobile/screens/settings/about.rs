@@ -1,4 +1,5 @@
-//! Settings › About (wireframe 36): app version, build channel, platform and
+//! Settings › About (wireframe 36): app version, build channel, platform
+//! with the OS version and the device model (from the device plugin), and
 //! a short device id (`get_app_info` and the session), and the Terms and
 //! Privacy links, which open the website's legal pages like the policy
 //! screen does. There is no in-app updater on phones (decision 16).
@@ -17,12 +18,22 @@ use crate::mobile::copy::*;
 use crate::mobile::flow::FlowError;
 use crate::state::{LoadState, SessionSignal};
 
-/// "iOS 18.2" when the app reports the OS version, else just "iOS".
+/// The platform line (wireframe 36: "iOS 26.1 · iPhone"): the OS version
+/// when the app reports one, else just the platform name, then the device
+/// model when known. The device plugin already names the OS ("iOS 18.2",
+/// "Android 15"), so the name is only added to a bare version number.
 pub(crate) fn platform_text(info: &AppInfoResponse) -> String {
     let platform = platform_label(&info.platform);
-    match info.os_version.as_deref() {
-        Some(version) if !version.is_empty() => format!("{platform} {version}"),
-        _ => platform,
+    let os = match info.os_version.as_deref().map(str::trim) {
+        None | Some("") => platform,
+        Some(version) if version.to_lowercase().starts_with(&platform.to_lowercase()) => {
+            version.to_string()
+        }
+        Some(version) => format!("{platform} {version}"),
+    };
+    match info.model.as_deref().map(str::trim) {
+        Some(model) if !model.is_empty() => format!("{os} \u{b7} {model}"),
+        _ => os,
     }
 }
 
@@ -111,24 +122,49 @@ pub(super) fn AboutSettings() -> impl IntoView {
 mod tests {
     use super::*;
 
-    /// App details for a platform and OS version.
-    fn info(platform: &str, os_version: Option<&str>) -> AppInfoResponse {
+    /// App details for a platform, OS version and model.
+    fn info(platform: &str, os_version: Option<&str>, model: Option<&str>) -> AppInfoResponse {
         AppInfoResponse {
             version: "1.2.3".into(),
             channel: "release".into(),
             platform: platform.into(),
             os_version: os_version.map(str::to_string),
-            model: None,
+            model: model.map(str::to_string),
         }
     }
 
-    /// The platform line adds the OS version only when the app reports one
-    /// (it doesn't yet: S7), so it never shows a blank or "None".
+    /// The platform line adds the OS version only when the app reports one,
+    /// so it never shows a blank or "None". A bare version number gets the
+    /// platform name in front.
     #[test]
     fn platform_text_adds_the_os_version_when_known() {
-        assert_eq!(platform_text(&info("ios", Some("18.2"))), "iOS 18.2");
-        assert_eq!(platform_text(&info("android", None)), "Android");
-        assert_eq!(platform_text(&info("android", Some(""))), "Android");
+        assert_eq!(platform_text(&info("ios", Some("18.2"), None)), "iOS 18.2");
+        assert_eq!(platform_text(&info("android", None, None)), "Android");
+        assert_eq!(platform_text(&info("android", Some(""), None)), "Android");
+    }
+
+    /// The device plugin reports "iOS 18.2" / "Android 15" with the OS name
+    /// already in it: the name is not doubled ("iOS iOS 18.2"). The model
+    /// follows after a middle dot, as in the wireframe.
+    #[test]
+    fn platform_text_uses_the_plugin_answer_and_the_model() {
+        assert_eq!(
+            platform_text(&info("ios", Some("iOS 26.1"), Some("iPhone"))),
+            "iOS 26.1 \u{b7} iPhone"
+        );
+        assert_eq!(
+            platform_text(&info("android", Some("Android 15"), Some("Pixel 8"))),
+            "Android 15 \u{b7} Pixel 8"
+        );
+        // A model without an OS version, and a blank model.
+        assert_eq!(
+            platform_text(&info("android", None, Some("Pixel 8"))),
+            "Android \u{b7} Pixel 8"
+        );
+        assert_eq!(
+            platform_text(&info("ios", Some("iOS 26.1"), Some(" "))),
+            "iOS 26.1"
+        );
     }
 
     /// Both legal links have a page to open.

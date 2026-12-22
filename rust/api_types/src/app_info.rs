@@ -21,11 +21,13 @@ pub struct AppInfoResponse {
     pub channel: String,
     /// The platform name `get_platform` reports (`macos`, `android`, ...).
     pub platform: String,
-    /// The OS version, when the app can read it. `None` today: reading it on a
-    /// phone needs a native call that arrives with the native plugins.
+    /// The OS version with its name ("iOS 18.2", "Android 15"), as the phone
+    /// app's device plugin reports it. `None` on desktop and when the plugin
+    /// call fails.
     pub os_version: Option<String>,
-    /// The device model (for example "iPhone"), when known. `None` today, for
-    /// the same reason as `os_version`.
+    /// The device model ("iPhone", "iPad" or the Android model name), as the
+    /// phone app's device plugin reports it. `None` on desktop and when the
+    /// plugin call fails.
     pub model: Option<String>,
 }
 
