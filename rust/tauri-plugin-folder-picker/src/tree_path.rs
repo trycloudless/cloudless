@@ -33,7 +33,8 @@ pub const EXTERNAL_STORAGE_AUTHORITY: &str = "com.android.externalstorage.docume
 pub const DOWNLOADS_AUTHORITY: &str = "com.android.providers.downloads.documents";
 
 /// Why a picked folder cannot be used. The wire form is snake_case
-/// (`"denied"`, `"unsupported_provider"`, `"not_a_filesystem_path"`), the
+/// (`"denied"`, `"unsupported_provider"`, `"not_a_filesystem_path"`,
+/// `"access_not_kept"`), the
 /// same strings the native code sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,6 +46,9 @@ pub enum PickProblem {
     /// The result is not an absolute path to a folder the app can read
     /// (a document URI, a MediaStore id, a missing or unreadable folder).
     NotAFilesystemPath,
+    /// iOS could not save a bookmark for the folder, so access would be
+    /// lost at the next launch; the pick is refused.
+    AccessNotKept,
 }
 
 /// Where this phone's shared storage lives, as Android reports it
@@ -302,11 +306,17 @@ mod tests {
             PickProblem::Denied,
             PickProblem::UnsupportedProvider,
             PickProblem::NotAFilesystemPath,
+            PickProblem::AccessNotKept,
         ])
         .expect("serialises");
         assert_eq!(
             json,
-            serde_json::json!(["denied", "unsupported_provider", "not_a_filesystem_path"])
+            serde_json::json!([
+                "denied",
+                "unsupported_provider",
+                "not_a_filesystem_path",
+                "access_not_kept"
+            ])
         );
     }
 }

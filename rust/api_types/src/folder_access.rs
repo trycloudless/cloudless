@@ -27,6 +27,8 @@ pub enum PickFolderProblem {
     UnsupportedProvider,
     /// The pick is not a folder the app can read by path.
     NotAFilesystemPath,
+    /// iOS could not keep access to the folder after the next launch.
+    AccessNotKept,
 }
 
 /// Answer of the `pick_phone_folder` command. `path` set: a readable

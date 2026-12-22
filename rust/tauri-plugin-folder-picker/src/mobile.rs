@@ -58,10 +58,13 @@ impl<R: Runtime> FolderPicker<R> {
         Ok(())
     }
 
-    /// Restores security-scoped access to previously bookmarked folders (iOS only, no-op on Android).
-    pub fn restore_access(&self) -> crate::Result<()> {
-        self.0
-            .run_mobile_plugin::<serde_json::Value>("restoreAccess", ())?;
-        Ok(())
+    /// Restores security-scoped access to previously bookmarked folders
+    /// (iOS; Android has none). Returns the folders whose access could not
+    /// be restored; bookmarks that no longer resolve are removed natively.
+    pub fn restore_access(&self) -> crate::Result<Vec<String>> {
+        let reply = self
+            .0
+            .run_mobile_plugin::<crate::RestoreReply>("restoreAccess", ())?;
+        Ok(reply.failed)
     }
 }

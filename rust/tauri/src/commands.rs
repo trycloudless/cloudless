@@ -2848,6 +2848,7 @@ fn pick_phone_folder_response(
         PickProblem::Denied => PickFolderProblem::Denied,
         PickProblem::UnsupportedProvider => PickFolderProblem::UnsupportedProvider,
         PickProblem::NotAFilesystemPath => PickFolderProblem::NotAFilesystemPath,
+        PickProblem::AccessNotKept => PickFolderProblem::AccessNotKept,
     };
     match picked {
         PickedFolder::Picked(path) => PickPhoneFolderResponse {
@@ -4541,6 +4542,7 @@ mod tests {
                 PickProblem::NotAFilesystemPath,
                 PickFolderProblem::NotAFilesystemPath,
             ),
+            (PickProblem::AccessNotKept, PickFolderProblem::AccessNotKept),
         ] {
             let r = pick_phone_folder_response(PickedFolder::Problem(from));
             assert_eq!((r.path, r.problem), (None, Some(to)));
@@ -4564,6 +4566,7 @@ mod tests {
             PickProblem::Denied,
             PickProblem::UnsupportedProvider,
             PickProblem::NotAFilesystemPath,
+            PickProblem::AccessNotKept,
         ] {
             assert!(matches!(
                 picked_folder_as_directory(PickedFolder::Problem(p)),

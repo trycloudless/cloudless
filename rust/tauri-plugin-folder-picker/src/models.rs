@@ -18,6 +18,17 @@ pub struct AccessStatus {
     pub granted: bool,
 }
 
+/// The reply of the native `restoreAccess` command: the bookmarked folders
+/// whose access could not be restored (iOS). Android has no bookmarks and
+/// replies `{}`, which decodes as no failures.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct RestoreReply {
+    /// Folder paths (bookmark keys) that failed to resolve, to start
+    /// access, or to refresh.
+    #[serde(default)]
+    pub failed: Vec<String>,
+}
+
 /// The raw reply of the native `pickFolder` command. Exactly one field is
 /// set; none set means the user cancelled.
 ///
@@ -97,6 +108,25 @@ mod tests {
         let status: AccessStatus = serde_json::from_str(r#"{"granted":true}"#).expect("decodes");
         assert!(status.granted);
         assert!(serde_json::from_str::<AccessStatus>("{}").is_err());
+    }
+
+    /// The restore reply lists failures; Android's `{}` means none.
+    #[test]
+    fn restore_reply_lists_failures() {
+        let none: RestoreReply = serde_json::from_str("{}").expect("decodes");
+        assert!(none.failed.is_empty());
+        let some: RestoreReply =
+            serde_json::from_str(r#"{"failed":["/a","/b"]}"#).expect("decodes");
+        assert_eq!(some.failed, vec!["/a".to_string(), "/b".to_string()]);
+    }
+
+    /// iOS refusing to keep access is passed through as its own problem.
+    #[test]
+    fn access_not_kept_passes_through() {
+        assert_eq!(
+            pick(serde_json::json!({"problem": "access_not_kept"})),
+            PickedFolder::Problem(PickProblem::AccessNotKept)
+        );
     }
 
     /// Decodes a JSON reply and interprets it.

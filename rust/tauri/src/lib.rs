@@ -426,8 +426,15 @@ pub fn run() {
                 if let Some(picker) =
                     app.try_state::<tauri_plugin_folder_picker::FolderPicker<tauri::Wry>>()
                 {
-                    if let Err(e) = picker.restore_access() {
-                        tracing::warn!("Failed to restore folder access: {}", e);
+                    // Only counts are logged: folder paths are personal data.
+                    match picker.restore_access() {
+                        Ok(failed) if !failed.is_empty() => tracing::warn!(
+                            failed = failed.len(),
+                            "Could not restore access to some picked folders; \
+                             their backups will ask for the folder again"
+                        ),
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!("Failed to restore folder access: {}", e),
                     }
                 }
             }
