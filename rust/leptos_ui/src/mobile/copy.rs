@@ -9,7 +9,8 @@
 //! Text marked `proposed copy` is not in the design and waits for Rohit's
 //! review; everything else is copied from the phone wireframes.
 
-use api_types::local_device::RETIRED_DEVICE_MESSAGE;
+use api_types::file_filter::FileTypeGroup;
+use api_types::local_device::{DeviceSummary, RETIRED_DEVICE_MESSAGE};
 
 use crate::components::main_layout::main_layout::RESTORE_ONLY_HINT;
 
@@ -81,6 +82,84 @@ pub const FILES_EMPTY: &str = "No folders are being protected yet";
 /// Footer under the folder list (wireframe 15). proposed copy
 pub const FILES_ALL_DEVICES_NOTE: &str =
     "Folders from all your devices are listed. Each device keeps its own backups.";
+
+/// Chip on this phone's own folders in the folder list (wireframe 15).
+pub const FILES_THIS_DEVICE: &str = "This device";
+/// Error when the folder list can't load is built by the shared store
+/// ("Couldn't load your backups. {reason}"); this is the folder screen's
+/// way back to the list after its own error (wireframe 16).
+pub const FILES_BACK_TO_BACKUPS: &str = "Back to backups";
+
+// ── Folder browser (16) ──────────────────────────────────────────────
+
+/// Starts selection mode on a folder screen (wireframe 16).
+pub const FOLDER_SELECT: &str = "Select";
+/// Accessible name of the folder screen's overflow menu button. proposed copy
+pub const FOLDER_MENU_LABEL: &str = "More actions";
+/// Overflow menu: show system files (wireframe 16, desktop wording).
+pub const FOLDER_SHOW_SYSTEM: &str = "Show system files";
+/// Overflow menu: hide system files again. proposed copy
+pub const FOLDER_HIDE_SYSTEM: &str = "Hide system files";
+/// Overflow menu: select every file in the list (wireframe 16).
+pub const FOLDER_SELECT_ALL: &str = "Select all";
+/// Overflow menu entry and title of the Bin screen (wireframes 16, 21).
+pub const BIN_TITLE: &str = "Bin";
+/// The type filter chips (wireframe 16), in order.
+pub const FILE_TYPE_CHIPS: [(&str, FileTypeGroup); 6] = [
+    ("All", FileTypeGroup::All),
+    ("Documents", FileTypeGroup::Documents),
+    ("Images", FileTypeGroup::Images),
+    ("Videos", FileTypeGroup::Videos),
+    ("Audio", FileTypeGroup::Audio),
+    ("Archives", FileTypeGroup::Archives),
+];
+/// Accessible name of the chip row. proposed copy
+pub const FILE_TYPE_CHIPS_LABEL: &str = "File type";
+/// Clears the search after "No files matching" (wireframe 16).
+pub const FOLDER_CLEAR_SEARCH: &str = "Clear search";
+/// Empty folder (wireframe 16).
+pub const FOLDER_EMPTY: &str = "No backed up files found";
+/// Detail under [`FOLDER_EMPTY`] (wireframe 16).
+pub const FOLDER_EMPTY_DETAIL: &str = "Back up this folder to see its files here.";
+/// Shown when a sub-folder is gone from the tree (its last file moved to the
+/// Bin while it was open). proposed copy
+pub const FOLDER_GONE: &str = "This folder has no backed up files any more.";
+/// Bulk bar: restore the selected files (wireframe 16).
+pub const BULK_RESTORE: &str = "Restore";
+/// Bulk bar and file detail: move to the Bin (wireframe 16, desktop wording).
+pub const BULK_MOVE_TO_BIN: &str = "Move to Bin";
+/// Title of the bulk "Move to Bin?" confirmation (desktop wording).
+pub const BULK_BIN_CONFIRM_TITLE: &str = "Move to Bin?";
+
+// ── Bin (21) ─────────────────────────────────────────────────────────
+
+/// Empty Bin (wireframe 21).
+pub const BIN_EMPTY: &str = "Bin is empty";
+/// A Bin row's restore button (wireframe 21).
+pub const BIN_RESTORE: &str = "Restore";
+/// The same button while the version comes back (wireframe 21).
+pub const BIN_RESTORING: &str = "Restoring...";
+
+/// Label of a folder's device in the folder list: the device's name, or
+/// "Unnamed {platform} device" when it has none, plus "(replaced)" for a
+/// retired device. `None` for this phone's own folders (they carry
+/// [`FILES_THIS_DEVICE`]) and when the device is unknown. The phone version of
+/// the desktop's `folder_device_label`, whose fallback names a computer.
+pub fn phone_folder_device_label(
+    device: Option<&DeviceSummary>,
+    is_current: bool,
+) -> Option<String> {
+    if is_current {
+        return None;
+    }
+    let device = device?;
+    let name = phone_device_name(device.display_name.as_deref(), &device.platform);
+    Some(if device.retired_at.is_some() {
+        format!("{name} (replaced)")
+    } else {
+        name
+    })
+}
 
 // ── Backups (22) ─────────────────────────────────────────────────────
 
@@ -877,5 +956,33 @@ mod tests {
         assert_eq!(home_files_protected(-5), "0 files protected");
         assert_eq!(home_files_protected(1_000_000), "1,000,000 files protected");
         assert!(home_stored(0).ends_with(" stored"));
+    }
+
+    /// A device without a name is called a device, never a computer, and a
+    /// replaced one says so; this phone's own folders get no label.
+    #[test]
+    fn folder_device_label_uses_device_wording() {
+        let mut device = DeviceSummary {
+            id: uuid::Uuid::now_v7(),
+            physical_device_id: "phone-2".into(),
+            display_name: None,
+            platform: "android".into(),
+            created_at: chrono::Utc::now(),
+            retired_at: None,
+            replaced_by_device_id: None,
+            last_backup_at: None,
+        };
+        assert_eq!(
+            phone_folder_device_label(Some(&device), false).as_deref(),
+            Some("Unnamed android device")
+        );
+        device.display_name = Some("Pixel".into());
+        device.retired_at = Some(chrono::Utc::now());
+        assert_eq!(
+            phone_folder_device_label(Some(&device), false).as_deref(),
+            Some("Pixel (replaced)")
+        );
+        assert_eq!(phone_folder_device_label(Some(&device), true), None);
+        assert_eq!(phone_folder_device_label(None, false), None);
     }
 }

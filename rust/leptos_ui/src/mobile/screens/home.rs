@@ -872,7 +872,7 @@ fn HomeStats(
 /// its final title and back button, and the preview notice.
 #[component]
 pub fn HomePlaceholderScreen(route: Route) -> impl IntoView {
-    let (title, testid) = home_placeholder(route);
+    let (title, testid) = home_placeholder(&route);
     view! {
         <section class="mob-screen" data-testid=testid>
             <ScreenHeader title=title can_go_back=true />
@@ -884,7 +884,7 @@ pub fn HomePlaceholderScreen(route: Route) -> impl IntoView {
 }
 
 /// Title and test id of the placeholder for `route`.
-pub(crate) fn home_placeholder(route: Route) -> (&'static str, &'static str) {
+pub(crate) fn home_placeholder(route: &Route) -> (&'static str, &'static str) {
     match route {
         Route::BackupReport(_) => (BACKUP_REPORT_TITLE, "mobile-backup-report"),
         Route::RestoreReport(_) => (RESTORE_REPORT_TITLE, "mobile-restore-report"),
@@ -893,6 +893,8 @@ pub(crate) fn home_placeholder(route: Route) -> (&'static str, &'static str) {
         Route::InterruptedRestore => (INTERRUPTED_RESTORE_TITLE, "mobile-interrupted-restore"),
         // Settings pages have their own screen; listed so the match stays total.
         Route::Settings(_) => ("", "mobile-settings-page"),
+        // The Files tab's screens have their own components too.
+        Route::Folder { .. } | Route::Bin(_) => ("", "mobile-files-page"),
     }
 }
 
@@ -1162,7 +1164,7 @@ mod tests {
         ];
         let mut ids = std::collections::HashSet::new();
         for r in routes {
-            let (title, id) = home_placeholder(r);
+            let (title, id) = home_placeholder(&r);
             assert!(!title.is_empty(), "{r:?}");
             assert!(ids.insert(id), "duplicate test id {id}");
         }

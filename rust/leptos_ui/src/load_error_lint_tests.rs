@@ -67,6 +67,21 @@ const LOAD_SITES: &[(&str, &str, &str)] = &[
         include_str!("mobile/screens/home.rs"),
         "let check_restore = move",
     ),
+    (
+        "mobile files_store.rs folder list",
+        include_str!("mobile/files_store.rs"),
+        "let load_configs = move",
+    ),
+    (
+        "mobile files_store.rs folder files",
+        include_str!("mobile/files_store.rs"),
+        "let open_folder = move",
+    ),
+    (
+        "mobile files_store.rs bin",
+        include_str!("mobile/files_store.rs"),
+        "let load_bin = move",
+    ),
 ];
 
 /// Return the closure that starts at `marker`, up to the first line that closes it

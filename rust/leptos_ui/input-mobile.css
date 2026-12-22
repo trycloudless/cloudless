@@ -466,3 +466,117 @@
 .mob-skeleton-short {
     width: 60%;
 }
+
+/* ── Files (15, 16, 21) ────────────────────────────────────────── */
+
+/* Destructive confirm button (Move to Bin). */
+.mob-btn-danger {
+    min-height: 50px;
+    background: var(--color-error);
+    color: #fff;
+}
+
+/* A screen whose list scrolls inside it (the folder browser), so its tools
+ * stay on top and the footer and bulk bar stay at the bottom. */
+.mob-screen-fixed {
+    height: 100%;
+    min-height: 0;
+}
+
+.mob-folder-tools {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px 16px;
+}
+
+.mob-breadcrumb {
+    font-size: 13px;
+    color: var(--color-text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.mob-chips {
+    display: flex;
+    gap: 8px;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+}
+
+.mob-chip {
+    flex-shrink: 0;
+    min-height: var(--mob-touch);
+    padding: 0 14px;
+    border-radius: 999px;
+    border: 1px solid var(--color-border);
+    background: var(--color-surface);
+    color: var(--color-text-primary);
+    font-size: 14px;
+}
+
+.mob-chip[aria-pressed="true"] {
+    background: var(--color-primary);
+    border-color: var(--color-primary);
+    color: #fff;
+}
+
+/* Virtual list: a scroll box whose inner block is as tall as every row, with
+ * only the rows near the viewport placed in it. Rows have a fixed height
+ * (FILE_ROW_HEIGHT_PX in files_model.rs). */
+.mob-vlist {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+}
+
+.mob-vlist-inner {
+    position: relative;
+}
+
+.mob-vrow {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: var(--mob-row-tall-h);
+    min-height: 0;
+}
+
+.mob-vrow .mob-row-label,
+.mob-vrow .mob-row-detail {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.mob-check-box {
+    flex-shrink: 0;
+    width: 24px;
+    height: 24px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 2px solid var(--color-border);
+    border-radius: 6px;
+    color: var(--color-primary);
+    font-weight: 700;
+}
+
+.mob-folder-footer {
+    padding: 0 16px;
+}
+
+.mob-bulk-bar {
+    display: flex;
+    gap: 8px;
+    padding: 8px calc(16px + var(--mob-safe-right)) 8px calc(16px + var(--mob-safe-left));
+    border-top: 1px solid var(--color-border);
+    background: var(--color-bg);
+}
+
+.mob-bulk-bar .mob-btn {
+    flex: 1;
+}

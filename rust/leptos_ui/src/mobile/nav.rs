@@ -58,7 +58,9 @@ pub enum SettingsPage {
 
 /// A screen pushed on top of a tab's root. Tab roots themselves are not
 /// routes: an empty stack means the tab shows its root screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// Not `Copy`: a folder route carries the path of the opened sub-folder.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Route {
     /// A Settings group (Storage, Devices, ...).
     Settings(SettingsPage),
@@ -76,6 +78,15 @@ pub enum Route {
     /// The interrupted restore (wireframe 20), from Home's banner. A
     /// placeholder until S4.
     InterruptedRestore,
+    /// One level of a backed-up folder (wireframe 16), from the Files tab.
+    /// `path` names the opened sub-folders from the backup's root; each
+    /// level is its own screen, so back goes up one folder.
+    Folder {
+        config_id: uuid::Uuid,
+        path: Vec<String>,
+    },
+    /// A backed-up folder's Bin (wireframe 21).
+    Bin(uuid::Uuid),
 }
 
 /// Identity of an open sheet, handed out by the shell.
@@ -123,7 +134,7 @@ impl NavState {
 
     /// The screen on top of `tab`'s stack. `None` when the tab shows its root.
     pub fn top(&self, tab: Tab) -> Option<Route> {
-        self.stacks[tab.index()].last().copied()
+        self.stacks[tab.index()].last().cloned()
     }
 
     /// The screen shown in the active tab. `None` for its root.
@@ -437,5 +448,31 @@ mod tests {
         assert_eq!(nav.top(Tab::Home), Some(Route::BackupReport(id)));
         assert_eq!(nav.back(), BackAction::Pop);
         assert_eq!(nav.current(), None, "back on the Home root");
+    }
+
+    /// Each opened sub-folder is its own screen on the Files stack, so the
+    /// back gesture goes up one folder at a time, then to the folder list
+    /// (wireframe 16).
+    #[test]
+    fn back_goes_up_one_folder_at_a_time() {
+        let mut nav = NavState::default();
+        nav.select_tab(Tab::Files);
+        let config_id = uuid::Uuid::now_v7();
+        let root = Route::Folder {
+            config_id,
+            path: Vec::new(),
+        };
+        let scans = Route::Folder {
+            config_id,
+            path: vec!["Scans".to_string()],
+        };
+        nav.push(root.clone());
+        nav.push(scans.clone());
+        assert_eq!(nav.current(), Some(scans));
+        assert_eq!(nav.back(), BackAction::Pop);
+        assert_eq!(nav.current(), Some(root), "up one folder");
+        assert_eq!(nav.back(), BackAction::Pop);
+        assert_eq!(nav.current(), None, "the folder list");
+        assert_eq!(nav.active(), Tab::Files);
     }
 }

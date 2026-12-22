@@ -9,14 +9,18 @@
 //! left to go back to there are no entries, and the OS default applies.
 
 use leptos::prelude::*;
+use shared_ui::dialog::Sheet;
 use shared_ui::mobile::{TabBar, TabItem};
 
 use super::biometric_offer::BiometricOffer;
 use super::copy::{TAB_GLYPHS, TAB_LABELS, TAB_TEST_IDS};
+use super::files_store::FilesStore;
 use super::history;
 use super::nav::{BackAction, HistorySync, NavState, Route, SheetId, Tab};
 use super::screens::backups::BackupsScreen;
+use super::screens::bin::BinScreen;
 use super::screens::files::FilesScreen;
+use super::screens::folder::FolderScreen;
 use super::screens::home::{HomePlaceholderScreen, HomeScreen};
 use super::screens::settings::{SettingsPageScreen, SettingsScreen};
 use super::viewport;
@@ -98,6 +102,86 @@ impl MobileNav {
     }
 }
 
+/// A [`Sheet`] that the system back gesture closes: it registers with
+/// [`MobileNav`] while mounted. `on_close` must unmount it (the caller's
+/// "is open" signal); it runs for the close button, a drag, the backdrop and
+/// a back press alike.
+#[component]
+pub fn PhoneSheet(
+    /// Sheet title (every sheet has one, lint rule 15).
+    #[prop(into)]
+    title: String,
+    /// Unmounts the sheet.
+    on_close: Callback<()>,
+    /// Sheet body.
+    children: Children,
+) -> impl IntoView {
+    if let Some(nav) = use_context::<MobileNav>() {
+        let id = nav.sheet_opened(on_close);
+        // Closed by itself (or already by back): drop the registration.
+        on_cleanup(move || nav.sheet_closed(id));
+    } else {
+        leptos::logging::error!("PhoneSheet: MobileNav context missing");
+    }
+    view! {
+        <Sheet title=title on_close=on_close>
+            {children()}
+        </Sheet>
+    }
+}
+
+/// A confirmation in a [`PhoneSheet`]: the question, then the confirm and
+/// Cancel buttons stacked full width, as the phone wireframes show them.
+#[component]
+pub fn PhoneConfirmSheet(
+    /// The question ("Move to Bin?").
+    #[prop(into)]
+    title: String,
+    /// What will happen.
+    #[prop(into)]
+    body: String,
+    /// The confirm button's text.
+    confirm_label: &'static str,
+    /// Style the confirm button as dangerous.
+    #[prop(optional)]
+    destructive: bool,
+    /// Disables both buttons while the confirmed action runs.
+    #[prop(optional, into)]
+    busy: Signal<bool>,
+    on_confirm: Callback<()>,
+    on_cancel: Callback<()>,
+) -> impl IntoView {
+    let confirm_class = if destructive {
+        "mob-btn mob-btn-danger"
+    } else {
+        "mob-btn mob-btn-primary"
+    };
+    view! {
+        <PhoneSheet title=title on_close=on_cancel>
+            <div class="mob-sheet-stack">
+                <p class="mob-flow-lead">{body}</p>
+                <button
+                    type="button"
+                    class=confirm_class
+                    data-testid="mobile-confirm"
+                    disabled=move || busy.get()
+                    on:click=move |_| on_confirm.run(())
+                >
+                    {confirm_label}
+                </button>
+                <button
+                    type="button"
+                    class="mob-btn mob-btn-secondary"
+                    disabled=move || busy.get()
+                    on:click=move |_| on_cancel.run(())
+                >
+                    {super::copy::CANCEL_LABEL}
+                </button>
+            </div>
+        </PhoneSheet>
+    }
+}
+
 /// The tab bar entries, from the phone copy tables.
 fn tab_items() -> Vec<TabItem> {
     (0..TAB_LABELS.len())
@@ -146,6 +230,9 @@ pub fn MobileShell() -> impl IntoView {
 
     let nav = MobileNav::new();
     provide_context(nav);
+    // One Files store for the session, so drilling into sub-folders and
+    // coming back does not reload the folder.
+    FilesStore::new().provide();
 
     // Keep the browser history as deep as the navigation, so the next back
     // press always arrives as a popstate while the app can still go back.
@@ -176,14 +263,24 @@ pub fn MobileShell() -> impl IntoView {
         }
     });
 
+    let screen = Memo::new(move |_| nav.state.with(|s| (s.active(), s.current())));
+
     view! {
         <div class="mob-shell" data-testid="mobile-shell">
             <main class="mob-main">
                 {move || {
-                    let (tab, top) = nav.state.with(|s| (s.active(), s.current()));
+                    // Only a change of screen re-renders; opening or closing a
+                    // sheet changes the state too and must not remount it.
+                    let (tab, top) = screen.get();
                     match (tab, top) {
                         (_, Some(Route::Settings(page))) => {
                             view! { <SettingsPageScreen page=page /> }.into_any()
+                        }
+                        (_, Some(Route::Folder { config_id, path })) => {
+                            view! { <FolderScreen config_id=config_id path=path /> }.into_any()
+                        }
+                        (_, Some(Route::Bin(config_id))) => {
+                            view! { <BinScreen config_id=config_id /> }.into_any()
                         }
                         (_, Some(route)) => {
                             view! { <HomePlaceholderScreen route=route /> }.into_any()
