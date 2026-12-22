@@ -345,6 +345,13 @@ pub const FOLDER_ACCESS_RECHECK: &str = "Checked again when you come back from S
 pub const FOLDER_ACCESS_SETTINGS_UNAVAILABLE: &str = "Open Android Settings \u{203a} Apps \u{203a} CloudLess and allow \u{201c}All files access\u{201d}.";
 /// A picked folder that isn't on the phone's storage (wireframe 23).
 pub const FOLDER_UNUSABLE: &str = "This folder can\u{2019}t be backed up. It belongs to a cloud app, not to this phone\u{2019}s storage. Choose a folder on the phone.";
+/// A picked folder the app can't read by its path. proposed copy
+pub const FOLDER_UNREADABLE: &str =
+    "CloudLess can\u{2019}t read this folder. Choose another folder on this phone.";
+/// iOS would not let the app keep access to the folder. proposed copy
+pub const FOLDER_ACCESS_NOT_KEPT: &str = "This phone didn\u{2019}t let CloudLess keep access to this folder, so backups would stop after a restart. Choose the folder again.";
+/// Lead of a folder picker failure; the error's own message follows.
+pub const FOLDER_PICKER_ERROR: &str = "Couldn\u{2019}t open the folder picker.";
 
 // ── Folder settings (24) ─────────────────────────────────────────────
 
@@ -1585,6 +1592,9 @@ mod tests {
             FOLDER_ACCESS_DENIED,
             FOLDER_ACCESS_SETTINGS_UNAVAILABLE,
             FOLDER_UNUSABLE,
+            FOLDER_UNREADABLE,
+            FOLDER_ACCESS_NOT_KEPT,
+            FOLDER_PICKER_ERROR,
             FOLDER_SWITCH_HINT,
             FOLDER_SETTINGS_GONE,
             CLEANUP_AFTER,

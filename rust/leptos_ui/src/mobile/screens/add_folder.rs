@@ -145,7 +145,7 @@ pub fn AddFolderScreen() -> impl IntoView {
     let on_quick = move |dir: &'static str| {
         error.set(None);
         spawn_local(async move {
-            let gate = pick_gate(folder_access_status().await);
+            let gate = pick_gate(folder_access_status(false).await);
             if gate != PickGate::OpenPicker {
                 let _ = access_sheet.try_set(Some(gate));
                 return;
@@ -178,7 +178,8 @@ pub fn AddFolderScreen() -> impl IntoView {
         if should_recheck_access(awaiting_settings.get_untracked(), state) {
             awaiting_settings.set(false);
             spawn_local(async move {
-                let access = folder_access_status().await;
+                // Back from the system screen: still off means declined.
+                let access = folder_access_status(true).await;
                 let _ = access_sheet.try_set(match access {
                     FolderAccess::Allowed => None,
                     other => Some(pick_gate(other)),
