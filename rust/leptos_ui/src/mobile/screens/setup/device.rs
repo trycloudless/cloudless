@@ -19,6 +19,7 @@
 //! its replace cooldown) is shown as the server words it. Every action calls
 //! the shared device functions the desktop step uses.
 
+use api_types::app_info::AppInfoResponse;
 use api_types::local_device::{
     DeviceStep, DeviceSummary, GetLocalDeviceByPhysicalIdResponse, GetOrCreateLocalDeviceResponse,
     ReplaceLocalDeviceResponse,
@@ -29,7 +30,7 @@ use uuid::Uuid;
 use wasm_bindgen_futures::spawn_local;
 
 use super::{setup_step_text, sign_out_action};
-use crate::components::common::format_local_date;
+use crate::components::common::{format_local_date, tauri_invoke_no_args};
 use crate::components::device_card::{last_backup_text, replace_device};
 use crate::components::setup::device_registration::{
     confirm_existing_phone, continue_with_device, looked_up_device, navigate_after_registration,
@@ -43,6 +44,39 @@ use crate::state::*;
 /// Whether `name` can be sent as the phone's name: anything but blank.
 pub fn name_ready(name: &str) -> bool {
     !name.trim().is_empty()
+}
+
+/// The name a new phone's field starts with: the device model the device
+/// plugin reports ("iPhone", "Pixel 8"), or the per-platform fallback
+/// ([`default_phone_name`]) when the model is unknown, blank or the OS host
+/// name "mobile-device".
+pub fn suggested_phone_name(model: Option<&str>, platform: &str) -> String {
+    match model.map(str::trim) {
+        Some(model) if !model.is_empty() && model != "mobile-device" => model.to_string(),
+        _ => default_phone_name(platform).to_string(),
+    }
+}
+
+/// Fills the name field with the device model once `get_app_info` answers,
+/// but only while the field still holds the fallback name: a name the user
+/// has started typing is never replaced. A failed call keeps the fallback.
+fn prefill_model_name(name: RwSignal<String>, platform: String) {
+    spawn_local(async move {
+        let model = match tauri_invoke_no_args::<AppInfoResponse>("get_app_info").await {
+            Ok(info) => info.model,
+            Err(e) => {
+                leptos::logging::warn!("get_app_info failed: {}", e);
+                None
+            }
+        };
+        let fallback = default_phone_name(&platform);
+        let suggested = suggested_phone_name(model.as_deref(), &platform);
+        let _ = name.try_update(|current| {
+            if current == fallback {
+                *current = suggested;
+            }
+        });
+    });
 }
 
 /// The device step to show for the first render: the one the unlock flow
@@ -187,8 +221,9 @@ fn KnownPhone(device: GetLocalDeviceByPhysicalIdResponse, in_wizard: bool) -> im
     }
 }
 
-/// `RegisterNew`: a phone the account doesn't know. The name starts as
-/// "My iPhone" / "My Android phone" (never "mobile-device") and can't be blank.
+/// `RegisterNew`: a phone the account doesn't know. The name starts as the
+/// device model, or "My iPhone" / "My Android phone" when it is unknown
+/// (never "mobile-device"), stays editable and can't be blank.
 #[component]
 fn NewPhone(in_wizard: bool) -> impl IntoView {
     let (session, set_session) = use_context::<SessionSignal>().unwrap();
@@ -197,6 +232,7 @@ fn NewPhone(in_wizard: bool) -> impl IntoView {
     let returning_user = session.get_untracked().returning_user;
     let platform = session.get_untracked().device_platform;
     let name = RwSignal::new(default_phone_name(&platform).to_string());
+    prefill_model_name(name, platform.clone());
     let error = RwSignal::new(None::<String>);
     let loading = RwSignal::new(false);
 
@@ -277,6 +313,7 @@ fn ChooseDevice(
     let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
     let platform = session.get_untracked().device_platform;
     let name = RwSignal::new(default_phone_name(&platform).to_string());
+    prefill_model_name(name, platform.clone());
     let error = RwSignal::new(None::<String>);
     let loading = RwSignal::new(false);
     let confirming = RwSignal::new(None::<Confirming>);
@@ -676,6 +713,23 @@ mod tests {
         assert!(!name_ready("   "));
         assert!(name_ready("My iPhone"));
         assert!(name_ready(" Pixel "));
+    }
+
+    /// Screen 08's name starts as the device model; an unknown, blank or
+    /// host-name answer falls back to the per-platform name.
+    #[test]
+    fn suggested_name_is_the_model_or_the_fallback() {
+        assert_eq!(suggested_phone_name(Some("Pixel 8"), "android"), "Pixel 8");
+        assert_eq!(suggested_phone_name(Some(" iPhone "), "ios"), "iPhone");
+        assert_eq!(suggested_phone_name(None, "ios"), "My iPhone");
+        assert_eq!(
+            suggested_phone_name(Some("  "), "android"),
+            "My Android phone"
+        );
+        assert_eq!(
+            suggested_phone_name(Some("mobile-device"), "android"),
+            "My Android phone"
+        );
     }
 
     /// The wizard looks the phone up first; a step handed over by unlock is
