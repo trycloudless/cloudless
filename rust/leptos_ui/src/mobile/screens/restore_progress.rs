@@ -116,6 +116,20 @@ fn clear_on_done(rp: &mut RestoreProgress) {
     }
 }
 
+/// Classes of the folder button and of Done on a finished restore, as
+/// `(folder, done)`. Wireframe 19 makes "Open in Files" (iOS) / "Show in
+/// Downloads" (Android) the primary action; per-file Open and Share stay
+/// secondary. When the folder button is not shown (a file outside the restore
+/// folder, or not a phone), Done is the only, and primary, action. One primary
+/// button per screen either way.
+pub(crate) fn completion_button_classes(folder_shown: bool) -> (&'static str, &'static str) {
+    if folder_shown {
+        ("mob-btn mob-btn-primary", "mob-btn mob-btn-secondary")
+    } else {
+        ("mob-btn mob-btn-secondary", "mob-btn mob-btn-primary")
+    }
+}
+
 /// Restore progress screen (wireframe 19).
 #[component]
 pub fn RestoreProgressScreen() -> impl IntoView {
@@ -204,8 +218,9 @@ pub fn RestoreProgressScreen() -> impl IntoView {
             }
         });
     };
-    // The folder button, when every listed file is in the restore folder.
-    let folder_button = move || {
+    // The folder button's label, when every listed file is in the restore
+    // folder; `None` hides it.
+    let folder_label = Memo::new(move |_| {
         let label = restore_folder_label(platform)?;
         let dir = restore_dir.get()?;
         let fits = restored.with(|state| {
@@ -214,11 +229,14 @@ pub fn RestoreProgressScreen() -> impl IntoView {
                 can_open_restore_folder(platform, &dir, &paths)
             })
         });
-        fits.then(|| {
+        fits.then_some(label)
+    });
+    let folder_button = move || {
+        folder_label.get().map(|label| {
             view! {
                 <button
                     type="button"
-                    class="mob-btn mob-btn-secondary"
+                    class=completion_button_classes(true).0
                     data-testid="mobile-restore-show-folder"
                     on:click=move |_| show_folder()
                 >
@@ -348,7 +366,10 @@ pub fn RestoreProgressScreen() -> impl IntoView {
             })}
             <button
                 type="button"
-                class="mob-btn mob-btn-primary"
+                class=move || {
+                    let folder_shown = succeeded && folder_label.with(Option::is_some);
+                    completion_button_classes(folder_shown).1
+                }
                 data-testid="mobile-restore-done"
                 on:click=move |_| {
                     set_restore_progress.update(clear_on_done);
@@ -450,6 +471,21 @@ mod tests {
         };
         clear_on_done(&mut running);
         assert!(running.is_running);
+    }
+
+    /// Wireframe 19: when "Open in Files" / "Show in Downloads" is shown it is
+    /// the primary button and Done drops to secondary; without it, Done is
+    /// primary. Exactly one primary in both cases.
+    #[test]
+    fn folder_button_is_primary_when_shown() {
+        let (folder, done) = completion_button_classes(true);
+        assert!(folder.contains("mob-btn-primary"));
+        assert!(done.contains("mob-btn-secondary"));
+
+        // Hidden folder button: Done is the screen's only primary.
+        let (_, done) = completion_button_classes(false);
+        assert!(done.contains("mob-btn-primary"));
+        assert!(!done.contains("mob-btn-secondary"));
     }
 
     /// The count line stays hidden until the total is known.
