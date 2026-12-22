@@ -1,6 +1,7 @@
 pub mod dialog;
 pub mod display;
 pub mod forms;
+pub mod mobile;
 pub mod pagination;
 pub mod styles;
 #[cfg(feature = "theme")]

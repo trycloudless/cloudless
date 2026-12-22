@@ -1,0 +1,220 @@
+/*
+ * Phone shell design tokens and the styles of the shared phone components
+ * (shared_ui/src/mobile.rs and the Sheet in shared_ui/src/dialog.rs).
+ *
+ * Only the phone stylesheet (leptos_ui/input-mobile.css) imports this file,
+ * so none of it reaches the desktop app. Sizes follow the phone wireframes
+ * (390x844 frame): 52 px bars and rows, 56 px settings rows, 44 px touch
+ * targets, 36 px segmented control.
+ */
+
+/* ── Tokens ────────────────────────────────────────────────────── */
+:root {
+    --mob-bar-h: 52px;
+    --mob-row-h: 52px;
+    --mob-row-tall-h: 56px;
+    --mob-touch: 44px;
+    --mob-seg-h: 36px;
+    --mob-title-size: 17px;
+    --mob-large-title-size: 30px;
+    --mob-tab-label-size: 11px;
+    --mob-tab-glyph-size: 18px;
+    --mob-scrim: rgba(15, 23, 42, 0.45);
+    --mob-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+
+    /* Safe areas: CSS env() first. --sat / --sab are the fallback seam: a
+     * native plugin can publish the insets there if a WebView reports env()
+     * as 0 (plan K1). max() keeps whichever is larger. */
+    --mob-safe-top: max(env(safe-area-inset-top, 0px), var(--sat, 0px));
+    --mob-safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--sab, 0px));
+    --mob-safe-left: env(safe-area-inset-left, 0px);
+    --mob-safe-right: env(safe-area-inset-right, 0px);
+
+    /* On-screen keyboard height, set by leptos_ui/src/mobile/viewport.rs from
+     * visualViewport. 0 when the keyboard is closed. */
+    --mob-kb: var(--kb, 0px);
+}
+
+/* ── Tab bar ───────────────────────────────────────────────────── */
+.mob-tabbar {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    background: var(--color-sidebar);
+    border-top: 1px solid var(--color-border);
+    padding-bottom: var(--mob-safe-bottom);
+    padding-left: var(--mob-safe-left);
+    padding-right: var(--mob-safe-right);
+}
+
+.mob-tab {
+    min-height: var(--mob-bar-h);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    font-size: var(--mob-tab-label-size);
+    color: var(--color-text-secondary);
+    background: none;
+    border: 0;
+}
+
+.mob-tab[aria-current="page"] {
+    color: var(--color-primary);
+    font-weight: 700;
+}
+
+.mob-tab-glyph {
+    font-size: var(--mob-tab-glyph-size);
+    line-height: 1;
+}
+
+.mob-tab-label {
+    line-height: 1.2;
+}
+
+/* ── List rows ─────────────────────────────────────────────────── */
+.mob-row {
+    width: 100%;
+    min-height: var(--mob-row-h);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--color-border);
+    background: none;
+    color: var(--color-text-primary);
+    text-align: left;
+}
+
+.mob-row-tall {
+    min-height: var(--mob-row-tall-h);
+}
+
+.mob-row-text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.mob-row-label {
+    font-size: 15px;
+}
+
+.mob-row-detail {
+    font-size: 13px;
+    color: var(--color-text-secondary);
+}
+
+.mob-row-chevron {
+    color: var(--color-text-secondary);
+    font-size: 20px;
+}
+
+/* ── Segmented control ─────────────────────────────────────────── */
+.mob-seg {
+    display: grid;
+    grid-auto-columns: 1fr;
+    grid-auto-flow: column;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--radius-sm);
+    background: var(--color-input);
+}
+
+.mob-seg-item {
+    min-height: var(--mob-seg-h);
+    border-radius: var(--radius-sm);
+    font-size: 13px;
+    color: var(--color-text-secondary);
+    background: none;
+    border: 0;
+}
+
+.mob-seg-item[aria-selected="true"] {
+    background: var(--color-bg);
+    color: var(--color-text-primary);
+    font-weight: 600;
+    box-shadow: var(--elevation-3-shadow);
+}
+
+/* ── Bottom sheet ──────────────────────────────────────────────── */
+.mob-sheet-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    display: flex;
+    align-items: flex-end;
+    background: var(--mob-scrim);
+}
+
+.mob-sheet {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    background: var(--color-surface);
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+    padding: 0 16px calc(16px + var(--mob-safe-bottom) + var(--mob-kb));
+    outline: none;
+    transition: height var(--transition-fast);
+}
+
+.mob-sheet[data-snap="half"] {
+    height: 50%;
+}
+
+.mob-sheet[data-snap="full"] {
+    height: 88%;
+}
+
+/* The grab zone takes the drag gesture, so the browser must not scroll it. */
+.mob-sheet-grab {
+    display: flex;
+    justify-content: center;
+    padding: 8px 0;
+    touch-action: none;
+}
+
+.mob-sheet-handle {
+    width: 36px;
+    height: 5px;
+    border-radius: 3px;
+    background: var(--color-border);
+    border: 0;
+    /* Keep the visual bar small but the touch target 44 px tall. */
+    box-sizing: content-box;
+    padding: 19px 20px;
+    margin: -19px 0;
+    background-clip: content-box;
+}
+
+.mob-sheet-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.mob-sheet-title {
+    font-size: var(--mob-title-size);
+    font-weight: 600;
+}
+
+.mob-sheet-close {
+    width: var(--mob-touch);
+    height: var(--mob-touch);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--color-text-secondary);
+    background: none;
+    border: 0;
+}
+
+.mob-sheet-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding-top: 8px;
+}
