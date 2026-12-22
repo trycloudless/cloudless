@@ -9,6 +9,7 @@ pub mod capabilities;
 pub mod chunk;
 pub mod common;
 pub mod dashboard;
+pub mod diagnostics;
 pub mod email_template;
 pub mod email_verification;
 pub mod encrypted_dek;

@@ -1132,6 +1132,64 @@ pub async fn get_platform() -> TauriResult<String> {
     Ok(crate::platform::current())
 }
 
+/// The diagnostics report exactly as the app would send it: app facts, the
+/// first 8 characters of the device id, failed backups among the most
+/// recent jobs and the redacted INFO+ log tail (see [`crate::diagnostics`]).
+/// The UI previews this text and would send the same text; nothing is sent
+/// by this command. Parts that can't be read (job list offline, no log
+/// file) are stated in the report instead of failing it.
+#[tauri::command]
+pub async fn build_diagnostics_report(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    request: api_types::diagnostics::BuildDiagnosticsReportRequest,
+) -> TauriResult<api_types::diagnostics::DiagnosticsReportResponse> {
+    use crate::diagnostics::{self, FailedJobs, LogSource, ReportFacts};
+    let _timer = crate::logging::CommandTimer::start("build_diagnostics_report");
+
+    let app_info = current_app_info(phone_device_info(&app).await);
+    let jobs_request = ListBackupJobsRequest {
+        page: 1,
+        page_size: diagnostics::DIAGNOSTICS_JOBS_CHECKED,
+    };
+    let failed_jobs = match state.env.backup_job_api().list_jobs(jobs_request).await {
+        Ok(response) => FailedJobs::Listed(diagnostics::failed_jobs_from(&response.jobs)),
+        Err(e) => {
+            tracing::warn!(error = %e, "Couldn't list backup jobs for the diagnostics report");
+            FailedJobs::Unavailable
+        }
+    };
+
+    // Full device ids to strip from the log: the one the UI knows and the
+    // one this session resolved.
+    let mut known_ids: Vec<String> = request
+        .physical_device_id
+        .iter()
+        .filter(|id| !id.trim().is_empty())
+        .cloned()
+        .collect();
+    if let Some(local) = *state.device_id_cache.read().await {
+        known_ids.push(local.to_string());
+    }
+
+    let log = match diagnostics::log_dir(&app) {
+        Some(dir) => tokio::task::spawn_blocking(move || diagnostics::read_log_source(&dir))
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "Diagnostics log read task failed");
+                LogSource::Unreadable
+            }),
+        None => LogSource::Unreadable,
+    };
+
+    let facts = ReportFacts {
+        app: app_info,
+        device_id: request.physical_device_id.clone(),
+        failed_jobs,
+    };
+    Ok(diagnostics::build_report(&facts, &log, &known_ids))
+}
+
 /// Version, build channel, platform, OS version and model for the phone
 /// About screen. On phones the OS version and model come from the device
 /// plugin; if it cannot answer they stay `None` and About says "unknown"

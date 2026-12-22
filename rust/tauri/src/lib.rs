@@ -7,6 +7,7 @@ mod capabilities_lint;
 mod command_args_lint;
 pub mod commands;
 mod device_actions;
+pub mod diagnostics;
 pub mod dropbox_auth;
 pub mod error;
 pub mod google_auth;
@@ -71,28 +72,38 @@ pub fn run() {
         builder = builder.plugin(tauri_plugin_cloudless_device::init());
     }
 
+    // Explicit size and rotation: the plugin defaults (40 KB, KeepOne)
+    // delete the whole log on rotation. With CLOUDLESS_DATA_DIR set
+    // (e2e/dev) the log goes under that directory, never into the
+    // installed app's platform log folder. See `logging`.
+    let log_builder = tauri_plugin_log::Builder::new()
+        .targets(logging::log_targets(&logging::log_destination_for(
+            account_state::data_dir_env_value().as_deref(),
+        )))
+        .max_file_size(logging::LOG_MAX_FILE_SIZE_BYTES)
+        .rotation_strategy(logging::log_rotation_strategy())
+        .level(log::LevelFilter::Debug)
+        .level_for("tauri_lib", log::LevelFilter::Debug)
+        .level_for("cloudless_core", log::LevelFilter::Debug)
+        .level_for("hyper_util", log::LevelFilter::Warn)
+        .level_for("hyper", log::LevelFilter::Warn)
+        .level_for("reqwest", log::LevelFilter::Warn)
+        .level_for("h2", log::LevelFilter::Warn)
+        .level_for("sqlx", log::LevelFilter::Warn);
+    // Phones: the plugin's default line is `[target] message`, without the
+    // level, so the diagnostics report could not keep INFO and above. Add
+    // the level in the same place desktop has it. Desktop keeps its default.
+    #[cfg(mobile)]
+    let log_builder = log_builder.format(|out, message, record| {
+        out.finish(format_args!(
+            "{}{}",
+            logging::phone_record_header(record.target(), record.level()),
+            message
+        ))
+    });
+
     builder
-        .plugin(
-            // Explicit size and rotation: the plugin defaults (40 KB, KeepOne)
-            // delete the whole log on rotation. With CLOUDLESS_DATA_DIR set
-            // (e2e/dev) the log goes under that directory, never into the
-            // installed app's platform log folder. See `logging`.
-            tauri_plugin_log::Builder::new()
-                .targets(logging::log_targets(&logging::log_destination_for(
-                    account_state::data_dir_env_value().as_deref(),
-                )))
-                .max_file_size(logging::LOG_MAX_FILE_SIZE_BYTES)
-                .rotation_strategy(logging::log_rotation_strategy())
-                .level(log::LevelFilter::Debug)
-                .level_for("tauri_lib", log::LevelFilter::Debug)
-                .level_for("cloudless_core", log::LevelFilter::Debug)
-                .level_for("hyper_util", log::LevelFilter::Warn)
-                .level_for("hyper", log::LevelFilter::Warn)
-                .level_for("reqwest", log::LevelFilter::Warn)
-                .level_for("h2", log::LevelFilter::Warn)
-                .level_for("sqlx", log::LevelFilter::Warn)
-                .build(),
-        )
+        .plugin(log_builder.build())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_folder_picker::init())
@@ -131,6 +142,7 @@ pub fn run() {
             get_machine_id,
             get_platform,
             get_app_info,
+            build_diagnostics_report,
             get_network_type,
             list_remote_storages,
             add_remote_storage,
