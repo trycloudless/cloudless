@@ -4,9 +4,10 @@
 //! app-wide `restore-progress` listener keeps up to date, so the phone shows
 //! the same state as the desktop banner. Cancel goes through the desktop's
 //! shared request. When a restore succeeds, its files are offered with Open
-//! (`open_restored_file`); "Open in Files" / "Show in Downloads" and Share
-//! wait for the native open/share plugin (S7) behind
-//! `restore_model::can_open_restore_folder` and `can_share_restored_file`.
+//! (`open_restored_file`) and Share (`share_file`), and the restore folder
+//! with "Open in Files" (iOS) / "Show in Downloads" (Android) through
+//! `show_restore_folder`, when every file is in that folder
+//! (`restore_model::can_open_restore_folder` and `can_share_restored_file`).
 
 use api_types::restore_job::{
     DecryptedRestoreJobDetailResponse, GetLatestRestoreJobResponse, GetRestoreJobDetailRequest,
@@ -27,15 +28,19 @@ use crate::components::main_layout::file_browser_model::{
 use crate::mobile::copy::{
     RESTORE_CANCEL, RESTORE_DONE, RESTORE_FILES_HEAD, RESTORE_KEEP_OPEN, RESTORE_NONE,
     RESTORE_OPEN_FILE, RESTORE_OVERALL, RESTORE_PROGRESS_TITLE, RESTORE_RESUME_OR_DISCARD,
+    RESTORE_SHARE_FILE,
 };
 use crate::mobile::flow::FlowError;
 use crate::mobile::history;
 use crate::mobile::nav::Route;
 use crate::mobile::restore_model::{
-    containing_folder, is_this_restore, open_failed_message, openable_files,
+    PhonePlatform, can_open_restore_folder, can_share_restored_file, containing_folder,
+    is_this_restore, open_failed_message, openable_files, restore_folder_label,
 };
 use crate::mobile::shell::MobileNav;
-use crate::state::{LoadState, RestoreOutcome, RestoreProgress, RestoreProgressSignal};
+use crate::state::{
+    LoadState, RestoreOutcome, RestoreProgress, RestoreProgressSignal, SessionSignal,
+};
 
 /// A restored file the user can open: its name, where it was written and
 /// how the job wrote it (`open_restored_file` needs both).
@@ -83,6 +88,19 @@ async fn load_restored_files(
     .map_err(|e| format!("Couldn't load the restored files. {}", e.user_message()))
 }
 
+/// The CloudLess restore folder (`default_restore_dir`), for deciding
+/// whether the folder button applies. A failure hides the button and is
+/// logged: the files can still be opened and shared one by one.
+async fn load_restore_dir() -> Option<String> {
+    match tauri_invoke_no_args::<String>("default_restore_dir").await {
+        Ok(dir) => Some(dir),
+        Err(e) => {
+            leptos::logging::warn!("default_restore_dir failed: {}", e);
+            None
+        }
+    }
+}
+
 /// "12 restored · 40 total" under the bar, or `None` until the engine has
 /// reported the total (never "0 / 0").
 fn running_counts(rp: &RestoreProgress) -> Option<String> {
@@ -101,13 +119,15 @@ fn clear_on_done(rp: &mut RestoreProgress) {
 /// Restore progress screen (wireframe 19).
 #[component]
 pub fn RestoreProgressScreen() -> impl IntoView {
-    let (Some((restore_progress, set_restore_progress)), Some(nav)) = (
+    let (Some((restore_progress, set_restore_progress)), Some((session, _)), Some(nav)) = (
         use_context::<RestoreProgressSignal>(),
+        use_context::<SessionSignal>(),
         use_context::<MobileNav>(),
     ) else {
         leptos::logging::error!("RestoreProgressScreen: context missing");
         return ().into_any();
     };
+    let platform = PhonePlatform::from_name(&session.with_untracked(|s| s.device_platform.clone()));
     let cancelling = RwSignal::new(false);
     // A stopped restore can't be cancelled any more.
     Effect::new(move |_| {
@@ -117,6 +137,7 @@ pub fn RestoreProgressScreen() -> impl IntoView {
     });
 
     let restored: RwSignal<LoadState<Vec<OpenableFile>>> = RwSignal::new(LoadState::Loading);
+    let restore_dir = RwSignal::new(None::<String>);
     let load_restored = move || {
         restored.set(LoadState::Loading);
         let finished_at = restore_progress.with_untracked(|rp| rp.finished_at);
@@ -124,6 +145,12 @@ pub fn RestoreProgressScreen() -> impl IntoView {
             let result = load_restored_files(finished_at).await;
             let _ = restored.try_set(LoadState::from_result(result));
         });
+        if restore_folder_label(platform).is_some() && restore_dir.get_untracked().is_none() {
+            spawn_local(async move {
+                let dir = load_restore_dir().await;
+                let _ = restore_dir.try_set(dir);
+            });
+        }
     };
     // Load the files once per successful finish.
     let succeeded_at = Memo::new(move |_| {
@@ -154,6 +181,51 @@ pub fn RestoreProgressScreen() -> impl IntoView {
                     open_error.try_set(Some(open_failed_message(containing_folder(&file.path))));
             }
         });
+    };
+
+    // Share and the folder button: the plugin's message is shown as is (it
+    // already says what went wrong in plain words).
+    let action_error = RwSignal::new(None::<String>);
+    let share_file = move |path: String| {
+        action_error.set(None);
+        spawn_local(async move {
+            if let Err(e) = tauri_invoke::<_, ()>("share_file", "path", path).await {
+                leptos::logging::warn!("share_file failed: {}", e);
+                let _ = action_error.try_set(Some(e.user_message().to_string()));
+            }
+        });
+    };
+    let show_folder = move || {
+        action_error.set(None);
+        spawn_local(async move {
+            if let Err(e) = tauri_invoke_no_args::<()>("show_restore_folder").await {
+                leptos::logging::warn!("show_restore_folder failed: {}", e);
+                let _ = action_error.try_set(Some(e.user_message().to_string()));
+            }
+        });
+    };
+    // The folder button, when every listed file is in the restore folder.
+    let folder_button = move || {
+        let label = restore_folder_label(platform)?;
+        let dir = restore_dir.get()?;
+        let fits = restored.with(|state| {
+            state.ready().is_some_and(|files| {
+                let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+                can_open_restore_folder(platform, &dir, &paths)
+            })
+        });
+        fits.then(|| {
+            view! {
+                <button
+                    type="button"
+                    class="mob-btn mob-btn-secondary"
+                    data-testid="mobile-restore-show-folder"
+                    on:click=move |_| show_folder()
+                >
+                    {label}
+                </button>
+            }
+        })
     };
 
     let running_view = move || {
@@ -207,6 +279,20 @@ pub fn RestoreProgressScreen() -> impl IntoView {
                     .map(|file| {
                         let name = file.name.clone();
                         let path = file.path.clone();
+                        let share = can_share_restored_file(platform, &file.destination_type)
+                            .then(|| {
+                                let path = file.path.clone();
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="mob-btn mob-btn-secondary"
+                                        data-testid="mobile-restore-share"
+                                        on:click=move |_| share_file(path.clone())
+                                    >
+                                        {RESTORE_SHARE_FILE}
+                                    </button>
+                                }
+                            });
                         view! {
                             <div class="mob-row mob-row-tall" data-testid="mobile-restore-file">
                                 <span class="mob-row-text">
@@ -220,6 +306,7 @@ pub fn RestoreProgressScreen() -> impl IntoView {
                                 >
                                     {RESTORE_OPEN_FILE}
                                 </button>
+                                {share}
                             </div>
                         }
                     })
@@ -246,10 +333,9 @@ pub fn RestoreProgressScreen() -> impl IntoView {
             {succeeded.then(|| view! {
                 {restored_list}
                 {move || open_error.get().map(|e| view! { <FlowError message=e /> })}
+                {move || action_error.get().map(|e| view! { <FlowError message=e /> })}
+                {folder_button}
             })}
-            // S7 seam: "Open in Files" / "Show in Downloads" and Share need
-            // the native open/share plugin; both stay hidden until then.
-            // (restore_model::can_open_restore_folder / can_share_restored_file).
             {resumable.then(|| view! {
                 <button
                     type="button"

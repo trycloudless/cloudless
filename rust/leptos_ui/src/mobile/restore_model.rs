@@ -16,6 +16,7 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::components::main_layout::file_browser_model::format_size;
 use crate::components::main_layout::restore_modal::RestoreSelection;
+use crate::mobile::copy::{RESTORE_OPEN_IN_FILES, RESTORE_SHOW_IN_DOWNLOADS};
 
 /// The phone the app runs on, for the platform-specific restore choices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,19 +234,42 @@ pub fn open_failed_message(path: &str) -> String {
     format!("Couldn't open this file. It's saved in {path}")
 }
 
-/// Whether the phone can open the restore folder in the system Files app
-/// ("Open in Files" on iOS, "Show in Downloads" on Android, wireframe 19).
-///
-/// Seam: needs the native open/share plugin (S7). Hidden until then.
-pub fn can_open_restore_folder() -> bool {
-    false
+/// The `destination_type` a restore job records when it wrote into a
+/// configured storage instead of the phone (`restore_destination_metadata`
+/// in the core restore job). Such a job has no local file to open or share.
+pub const CONFIGURED_STORAGE_DESTINATION: &str = "configured_storage";
+
+/// The label of the folder button on the restore result (wireframe 19):
+/// "Open in Files" on iOS, "Show in Downloads" on Android, none elsewhere
+/// (the phone build on a desktop has no system Files app to open).
+pub fn restore_folder_label(platform: PhonePlatform) -> Option<&'static str> {
+    match platform {
+        PhonePlatform::Ios => Some(RESTORE_OPEN_IN_FILES),
+        PhonePlatform::Android => Some(RESTORE_SHOW_IN_DOWNLOADS),
+        PhonePlatform::Other => None,
+    }
 }
 
-/// Whether the phone can share a restored file (wireframe 19).
-///
-/// Seam: needs the native open/share plugin (S7). Hidden until then.
-pub fn can_share_restored_file() -> bool {
-    false
+/// Whether the folder button shows: on a phone, and only when every listed
+/// file was written under the CloudLess restore folder (`default_dir`), the
+/// only folder `show_restore_folder` opens. Files restored to the original
+/// location or a chosen folder would not be in the folder it shows.
+pub fn can_open_restore_folder(platform: PhonePlatform, default_dir: &str, paths: &[&str]) -> bool {
+    let dir = default_dir.trim_end_matches('/');
+    restore_folder_label(platform).is_some()
+        && !dir.is_empty()
+        && !paths.is_empty()
+        && paths.iter().all(|p| {
+            p.strip_prefix(dir)
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+}
+
+/// Whether a restored file can be shared (wireframe 19): on a phone, and
+/// only for files on the phone itself. A restore into a configured storage
+/// has no local file to hand to the share sheet.
+pub fn can_share_restored_file(platform: PhonePlatform, destination_type: &str) -> bool {
+    platform != PhonePlatform::Other && destination_type != CONFIGURED_STORAGE_DESTINATION
 }
 
 /// Whether a stopped restore's reason says the destination folder can't be
@@ -300,7 +324,7 @@ pub fn is_this_restore(job: &RestoreJobSummary, finished_at: Option<DateTime<Utc
     let (Some(finished), Some(completed)) = (finished_at, job.completed_at) else {
         return false;
     };
-    job.destination_type != "remote_storage"
+    job.destination_type != CONFIGURED_STORAGE_DESTINATION
         && (completed - finished).abs() <= Duration::minutes(SAME_RESTORE_WINDOW_MINUTES)
 }
 
@@ -571,9 +595,66 @@ mod tests {
             "Couldn't open this file. It's saved in Download/CloudLess/Scans"
         );
         assert_eq!(containing_folder("/a/b/c.pdf"), "/a/b");
-        // The native open/share plugin is S7: both stay hidden until then.
-        assert!(!can_open_restore_folder());
-        assert!(!can_share_restored_file());
+    }
+
+    /// The folder button is named per phone (design: "Open in Files" on iOS)
+    /// and never offered by the phone build on a desktop.
+    #[test]
+    fn folder_button_label_depends_on_platform() {
+        assert_eq!(
+            restore_folder_label(PhonePlatform::Ios),
+            Some("Open in Files")
+        );
+        assert_eq!(
+            restore_folder_label(PhonePlatform::Android),
+            Some("Show in Downloads")
+        );
+        assert_eq!(restore_folder_label(PhonePlatform::Other), None);
+    }
+
+    /// The folder button shows only when every file is inside the CloudLess
+    /// restore folder, because that is the only folder it can open. A
+    /// sibling folder that merely starts with the same name does not count.
+    #[test]
+    fn folder_button_needs_every_file_in_the_restore_folder() {
+        let dir = "/storage/emulated/0/Download/CloudLess";
+        let inside = "/storage/emulated/0/Download/CloudLess/Scans/a.pdf";
+        let elsewhere = "/storage/emulated/0/DCIM/b.jpg";
+        let lookalike = "/storage/emulated/0/Download/CloudLessOld/c.pdf";
+        let android = PhonePlatform::Android;
+        assert!(can_open_restore_folder(android, dir, &[inside]));
+        // A trailing slash on the folder changes nothing.
+        assert!(can_open_restore_folder(
+            android,
+            &format!("{dir}/"),
+            &[inside]
+        ));
+        assert!(!can_open_restore_folder(android, dir, &[inside, elsewhere]));
+        assert!(!can_open_restore_folder(android, dir, &[lookalike]));
+        // No files, no known folder, or no phone: hidden.
+        assert!(!can_open_restore_folder(android, dir, &[]));
+        assert!(!can_open_restore_folder(android, "", &[inside]));
+        assert!(!can_open_restore_folder(
+            PhonePlatform::Other,
+            dir,
+            &[inside]
+        ));
+    }
+
+    /// Share is offered for files on the phone, never for a restore into a
+    /// configured storage and never on the phone build on a desktop.
+    #[test]
+    fn share_needs_a_phone_and_a_local_file() {
+        assert!(can_share_restored_file(PhonePlatform::Ios, "custom_path"));
+        assert!(can_share_restored_file(PhonePlatform::Android, "original"));
+        assert!(!can_share_restored_file(
+            PhonePlatform::Android,
+            "configured_storage"
+        ));
+        assert!(!can_share_restored_file(
+            PhonePlatform::Other,
+            "custom_path"
+        ));
     }
 
     fn summary(destination_type: &str) -> InterruptedRestoreSummary {
@@ -649,7 +730,12 @@ mod tests {
             &job("custom_path", Some(t + Duration::minutes(10))),
             Some(t)
         ));
-        assert!(!is_this_restore(&job("remote_storage", Some(t)), Some(t)));
+        // A restore into a configured storage wrote no file on the phone.
+        // The core restore job records it as "configured_storage".
+        assert!(!is_this_restore(
+            &job("configured_storage", Some(t)),
+            Some(t)
+        ));
         assert!(!is_this_restore(&job("custom_path", None), Some(t)));
         assert!(!is_this_restore(&job("custom_path", Some(t)), None));
     }

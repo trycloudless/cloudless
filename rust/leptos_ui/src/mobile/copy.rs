@@ -186,6 +186,13 @@ pub const RESTORE_KEEP_OPEN: &str = "Keep CloudLess open until the restore finis
 pub const RESTORE_CANCEL: &str = "Cancel restore";
 /// Opens a restored file (wireframe 19).
 pub const RESTORE_OPEN_FILE: &str = "Open";
+/// Shares a restored file through the system share sheet (wireframe 19).
+pub const RESTORE_SHARE_FILE: &str = "Share";
+/// Opens the restore folder in the Files app on iOS (wireframe 19).
+pub const RESTORE_OPEN_IN_FILES: &str = "Open in Files";
+/// Opens the Downloads app on Android, where the restore folder lives.
+// proposed copy
+pub const RESTORE_SHOW_IN_DOWNLOADS: &str = "Show in Downloads";
 /// Closes a finished restore's result (wireframe 19).
 pub const RESTORE_DONE: &str = "Done";
 /// Closes a cancelled or failed restore's result (wireframe 19).
@@ -1564,6 +1571,9 @@ mod tests {
             RESTORE_KEEP_OPEN,
             RESTORE_CANCEL,
             RESTORE_OPEN_FILE,
+            RESTORE_SHARE_FILE,
+            RESTORE_OPEN_IN_FILES,
+            RESTORE_SHOW_IN_DOWNLOADS,
             RESTORE_DONE,
             RESTORE_DISMISS,
             RESTORE_NONE,
