@@ -12,8 +12,12 @@ pub mod bin;
 pub mod files;
 pub mod folder;
 pub mod home;
+pub mod interrupted_restore;
+pub mod restore;
+pub mod restore_progress;
 pub mod settings;
 pub mod setup;
+pub mod versions;
 
 use leptos::prelude::*;
 

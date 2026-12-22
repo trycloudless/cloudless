@@ -10,6 +10,8 @@ use shared_ui::display::EmptyState;
 use shared_ui::mobile::ListRow;
 
 use super::ScreenHeader;
+use super::home::HomeRestoreBanner;
+use super::restore_progress::FilesRestoreBanner;
 use crate::components::device_card::{folder_device, show_folder_in_files};
 use crate::mobile::copy::{
     FILES_ALL_DEVICES_NOTE, FILES_EMPTY, FILES_THIS_DEVICE, TAB_LABELS, phone_folder_device_label,
@@ -100,6 +102,8 @@ pub fn FilesScreen() -> impl IntoView {
         <section class="mob-screen" data-testid="mobile-files">
             <ScreenHeader title=TAB_LABELS[1] />
             <div class="mob-content">
+                <FilesRestoreBanner nav=nav />
+                <HomeRestoreBanner nav=nav />
                 {move || match rows.get() {
                     LoadState::Loading => view! {
                         <div class="mob-skeleton-card" aria-busy="true" data-testid="mobile-files-loading">

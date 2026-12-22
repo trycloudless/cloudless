@@ -75,9 +75,12 @@ pub enum Route {
     ActiveJob,
     /// Back up now (wireframe 25). A placeholder until S5.
     BackUpNow,
-    /// The interrupted restore (wireframe 20), from Home's banner. A
-    /// placeholder until S4.
+    /// The interrupted restore (wireframe 20), from the banner on Home and
+    /// on the Files tab.
     InterruptedRestore,
+    /// The running (or just finished) restore (wireframe 19), pushed after
+    /// "Confirm & Restore" and opened from the Files tab's restore banner.
+    RestoreProgress,
     /// One level of a backed-up folder (wireframe 16), from the Files tab.
     /// `path` names the opened sub-folders from the backup's root; each
     /// level is its own screen, so back goes up one folder.

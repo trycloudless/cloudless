@@ -140,6 +140,80 @@ pub const BIN_RESTORE: &str = "Restore";
 /// The same button while the version comes back (wireframe 21).
 pub const BIN_RESTORING: &str = "Restoring...";
 
+// ── Versions and restore (17-20) ─────────────────────────────────────
+
+/// A version's restore button (wireframe 17).
+pub const VERSION_RESTORE: &str = "Restore";
+/// A version that isn't restorable yet, stated in text (wireframe 17).
+pub const VERSION_NOT_BACKED_UP: &str = "Not fully backed up yet";
+/// The disabled restore button of such a version (wireframe 17).
+pub const VERSION_CANT_RESTORE: &str = "Can't restore";
+/// Moves one version to the Bin (wireframe 17).
+pub const VERSION_MOVE_TO_BIN: &str = "Move to Bin";
+/// Moves every version of the file to the Bin (wireframe 17).
+pub const VERSIONS_MOVE_ALL_TO_BIN: &str = "Move all versions to Bin";
+/// Title of the restore sheet (wireframe 18, desktop wording).
+pub const RESTORE_SHEET_TITLE: &str = "Restore Files";
+/// Heading of the destination list (wireframe 18).
+pub const RESTORE_DESTINATION_HEAD: &str = "Destination";
+/// Heading of the conflict policy (wireframe 18).
+pub const RESTORE_IF_EXISTS_HEAD: &str = "If file exists";
+/// Shown under the policy when Overwrite is chosen (desktop wording).
+pub const RESTORE_OVERWRITE_WARNING: &str =
+    "Existing files at the destination will be overwritten. This cannot be undone.";
+/// Goes to the confirm step (wireframe 18).
+pub const RESTORE_REVIEW: &str = "Review & Restore";
+/// Heading of the confirm step (desktop wording).
+pub const RESTORE_CONFIRM_HEAD: &str = "Confirm Restore";
+/// Confirm-step row labels (desktop wording).
+pub const RESTORE_ROW_FILES: &str = "Files";
+pub const RESTORE_ROW_SIZE: &str = "Total size";
+/// What happens on the phone during a restore (wireframe 18). proposed copy
+pub const RESTORE_DECRYPT_NOTE: &str = "CloudLess decrypts the files on this phone.";
+/// Starts the restore (desktop wording).
+pub const RESTORE_CONFIRM: &str = "Confirm & Restore";
+/// The confirm button while the start request runs (desktop wording).
+pub const RESTORE_CONFIRM_BUSY: &str = "Restoring...";
+/// Back from the confirm step (desktop wording).
+pub const RESTORE_BACK: &str = "Back";
+/// Title of the restore progress screen (wireframe 19).
+pub const RESTORE_PROGRESS_TITLE: &str = "Restore";
+/// Progress bar label (wireframe 19, desktop wording).
+pub const RESTORE_OVERALL: &str = "Overall";
+/// Note under a running restore (wireframe 19). proposed copy
+pub const RESTORE_KEEP_OPEN: &str = "Keep CloudLess open until the restore finishes. Locking stops it; it resumes after you unlock.";
+/// Stops the running restore (wireframe 19).
+pub const RESTORE_CANCEL: &str = "Cancel restore";
+/// Opens a restored file (wireframe 19).
+pub const RESTORE_OPEN_FILE: &str = "Open";
+/// Closes a finished restore's result (wireframe 19).
+pub const RESTORE_DONE: &str = "Done";
+/// Closes a cancelled or failed restore's result (wireframe 19).
+pub const RESTORE_DISMISS: &str = "Dismiss";
+/// No restore to show (opened after the result was dismissed). proposed copy
+pub const RESTORE_NONE: &str = "No restore is running.";
+/// Discards an interrupted restore (desktop wording).
+/// Progress screen link to screen 20 after a restore stopped. proposed copy
+pub const RESTORE_RESUME_OR_DISCARD: &str = "Resume or discard";
+/// Heading over the restored files offered with Open. proposed copy
+pub const RESTORE_FILES_HEAD: &str = "Restored files";
+/// Interrupted restore: resume button.
+pub const RESTORE_RESUME: &str = "Resume";
+/// Interrupted restore: resume button while the request runs.
+pub const RESTORE_RESUMING: &str = "Resuming...";
+pub const RESTORE_DISCARD: &str = "Discard";
+/// Title of the discard confirmation (desktop wording).
+pub const RESTORE_DISCARD_TITLE: &str = "Discard interrupted restore?";
+/// Nothing left to resume (screen 20 opened after it was dealt with).
+/// proposed copy
+pub const RESTORE_NOTHING_INTERRUPTED: &str = "There's no unfinished restore.";
+/// Heading of the folder-access-lost frame (wireframe 20). proposed copy
+pub const RESTORE_FOLDER_LOST_TITLE: &str = "Choose the folder again";
+/// Why the folder must be chosen again (wireframe 20). proposed copy
+pub const RESTORE_FOLDER_LOST_DETAIL: &str = "CloudLess no longer has access to the folder this restore was writing to. This happens after reinstalling the app or when the folder was moved. Choose it again to resume.";
+/// Re-picks the folder (wireframe 20).
+pub const RESTORE_CHOOSE_FOLDER: &str = "Choose folder…";
+
 /// Label of a folder's device in the folder list: the device's name, or
 /// "Unnamed {platform} device" when it has none, plus "(replaced)" for a
 /// retired device. `None` for this phone's own folders (they carry
@@ -848,6 +922,63 @@ mod tests {
             FIRST_BACKUP_START,
             FIRST_BACKUP_BUSY,
             FIRST_BACKUP_LATER,
+            FILES_SEARCH_PLACEHOLDER,
+            FILES_EMPTY,
+            FILES_ALL_DEVICES_NOTE,
+            FILES_THIS_DEVICE,
+            FILES_BACK_TO_BACKUPS,
+            FOLDER_SELECT,
+            FOLDER_MENU_LABEL,
+            FOLDER_SHOW_SYSTEM,
+            FOLDER_HIDE_SYSTEM,
+            FOLDER_SELECT_ALL,
+            BIN_TITLE,
+            FILE_TYPE_CHIPS_LABEL,
+            FOLDER_CLEAR_SEARCH,
+            FOLDER_EMPTY,
+            FOLDER_EMPTY_DETAIL,
+            FOLDER_GONE,
+            BULK_RESTORE,
+            BULK_MOVE_TO_BIN,
+            BULK_BIN_CONFIRM_TITLE,
+            BIN_EMPTY,
+            BIN_RESTORE,
+            BIN_RESTORING,
+            VERSION_RESTORE,
+            VERSION_NOT_BACKED_UP,
+            VERSION_CANT_RESTORE,
+            VERSION_MOVE_TO_BIN,
+            VERSIONS_MOVE_ALL_TO_BIN,
+            RESTORE_SHEET_TITLE,
+            RESTORE_DESTINATION_HEAD,
+            RESTORE_IF_EXISTS_HEAD,
+            RESTORE_OVERWRITE_WARNING,
+            RESTORE_REVIEW,
+            RESTORE_CONFIRM_HEAD,
+            RESTORE_ROW_FILES,
+            RESTORE_ROW_SIZE,
+            RESTORE_DECRYPT_NOTE,
+            RESTORE_CONFIRM,
+            RESTORE_CONFIRM_BUSY,
+            RESTORE_BACK,
+            RESTORE_PROGRESS_TITLE,
+            RESTORE_OVERALL,
+            RESTORE_KEEP_OPEN,
+            RESTORE_CANCEL,
+            RESTORE_OPEN_FILE,
+            RESTORE_DONE,
+            RESTORE_DISMISS,
+            RESTORE_NONE,
+            RESTORE_RESUME_OR_DISCARD,
+            RESTORE_FILES_HEAD,
+            RESTORE_RESUME,
+            RESTORE_RESUMING,
+            RESTORE_DISCARD,
+            RESTORE_DISCARD_TITLE,
+            RESTORE_NOTHING_INTERRUPTED,
+            RESTORE_FOLDER_LOST_TITLE,
+            RESTORE_FOLDER_LOST_DETAIL,
+            RESTORE_CHOOSE_FOLDER,
         ];
         for text in all.iter().chain(&BACKUPS_SEGMENTS).chain(&TAB_LABELS) {
             assert!(!text.to_lowercase().contains("computer"), "{text}");

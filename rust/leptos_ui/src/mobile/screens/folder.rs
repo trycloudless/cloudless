@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use api_types::file_filter::FileTypeGroup;
+use api_types::remote_file_version::BackedUpFile;
 use leptos::prelude::*;
 use uuid::Uuid;
 use wasm_bindgen_futures::spawn_local;
@@ -19,11 +20,12 @@ use crate::components::main_layout::file_browser_model::{
     BinRetentionDays, build_file_tree, bulk_bin_confirm_message, filter_files, list_count_label,
     move_files_to_bin,
 };
+use crate::components::main_layout::restore_modal::RestoreSelection;
 use crate::mobile::copy::{
-    BIN_TITLE, BULK_BIN_CONFIRM_TITLE, BULK_MOVE_TO_BIN, CANCEL_LABEL, FILE_TYPE_CHIPS,
-    FILE_TYPE_CHIPS_LABEL, FILES_BACK_TO_BACKUPS, FILES_SEARCH_PLACEHOLDER, FOLDER_CLEAR_SEARCH,
-    FOLDER_EMPTY, FOLDER_EMPTY_DETAIL, FOLDER_GONE, FOLDER_HIDE_SYSTEM, FOLDER_MENU_LABEL,
-    FOLDER_SELECT, FOLDER_SELECT_ALL, FOLDER_SHOW_SYSTEM, RETRY_LABEL,
+    BIN_TITLE, BULK_BIN_CONFIRM_TITLE, BULK_MOVE_TO_BIN, BULK_RESTORE, CANCEL_LABEL,
+    FILE_TYPE_CHIPS, FILE_TYPE_CHIPS_LABEL, FILES_BACK_TO_BACKUPS, FILES_SEARCH_PLACEHOLDER,
+    FOLDER_CLEAR_SEARCH, FOLDER_EMPTY, FOLDER_EMPTY_DETAIL, FOLDER_GONE, FOLDER_HIDE_SYSTEM,
+    FOLDER_MENU_LABEL, FOLDER_SELECT, FOLDER_SELECT_ALL, FOLDER_SHOW_SYSTEM, RETRY_LABEL,
 };
 use crate::mobile::files_model::{
     FILE_ROW_HEIGHT_PX, FolderEntry, breadcrumb, file_name, file_row_detail, folder_entries,
@@ -34,8 +36,10 @@ use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::FlowError;
 use crate::mobile::history;
 use crate::mobile::nav::Route;
+use crate::mobile::screens::restore::RestoreSheet;
+use crate::mobile::screens::versions::{VersionsSheet, selection_for};
 use crate::mobile::shell::{MobileNav, PhoneConfirmSheet, PhoneSheet};
-use crate::state::LoadState;
+use crate::state::{LoadState, SessionSignal};
 
 /// The rows of the level being shown, behind an `Arc` compared by pointer,
 /// so a memo of thousands of rows never deep-compares them.
@@ -67,10 +71,25 @@ fn file_ids(entries: &[FolderEntry]) -> BTreeSet<Uuid> {
         .collect()
 }
 
+/// What the bulk Restore button restores: the newest restorable version of
+/// each selected file. Files with no restorable version are left out (the
+/// button is disabled when none is left).
+fn bulk_selections(files: &[BackedUpFile], selected: &BTreeSet<Uuid>) -> Vec<RestoreSelection> {
+    files
+        .iter()
+        .filter(|f| selected.contains(&f.file_id))
+        .filter_map(|f| f.latest_restorable_version().map(|v| selection_for(f, v)))
+        .collect()
+}
+
 /// A folder level of backup `config_id`; `path` names the opened sub-folders.
 #[component]
 pub fn FolderScreen(config_id: Uuid, path: Vec<String>) -> impl IntoView {
-    let (Some(store), Some(nav)) = (FilesStore::from_context(), use_context::<MobileNav>()) else {
+    let (Some(store), Some(nav), Some((session, _))) = (
+        FilesStore::from_context(),
+        use_context::<MobileNav>(),
+        use_context::<SessionSignal>(),
+    ) else {
         leptos::logging::error!("FolderScreen: context missing");
         return ().into_any();
     };
@@ -100,6 +119,28 @@ pub fn FolderScreen(config_id: Uuid, path: Vec<String>) -> impl IntoView {
     let menu_open = RwSignal::new(false);
     let confirm_bin = RwSignal::new(false);
     let bulk_pending = RwSignal::new(false);
+    // The file whose versions sheet is open (17), and the selection the
+    // restore sheet (18) is open for. One sheet at a time.
+    let detail_file = RwSignal::new(None::<Uuid>);
+    let restore_with = RwSignal::new(None::<Vec<RestoreSelection>>);
+    // Original location is only offered for this phone's own folders (ON-17).
+    let is_current_device = Memo::new(move |_| {
+        let me = session.with(|s| s.physical_device_id.clone());
+        store
+            .config(config_id)
+            .and_then(|c| c.physical_device_id)
+            .is_some_and(|id| id == me)
+    });
+    let bulk_restorable = move || {
+        selected.with_untracked(|sel| {
+            store
+                .files
+                .with_untracked(|files| bulk_selections(files, sel))
+        })
+    };
+    let restorable_count = Memo::new(move |_| {
+        selected.with(|sel| store.files.with(|files| bulk_selections(files, sel).len()))
+    });
 
     // The rows: one level of the (filtered) tree, or flat search results.
     let rows = Memo::new(move |_| {
@@ -264,6 +305,8 @@ pub fn FolderScreen(config_id: Uuid, path: Vec<String>) -> impl IntoView {
                         on:click=move |_| {
                             if selecting.get_untracked() {
                                 toggle(id);
+                            } else {
+                                detail_file.set(Some(id));
                             }
                         }
                     >
@@ -395,6 +438,15 @@ pub fn FolderScreen(config_id: Uuid, path: Vec<String>) -> impl IntoView {
             let none = move || selected.with(BTreeSet::is_empty) || bulk_pending.get();
             view! {
                 <div class="mob-bulk-bar" data-testid="mobile-bulk-bar">
+                    <button
+                        type="button"
+                        class="mob-btn mob-btn-primary"
+                        disabled=move || restorable_count.get() == 0 || bulk_pending.get()
+                        data-testid="mobile-bulk-restore"
+                        on:click=move |_| restore_with.set(Some(bulk_restorable()))
+                    >
+                        {BULK_RESTORE}
+                    </button>
                     <button
                         type="button"
                         class="mob-btn mob-btn-secondary"
@@ -532,6 +584,27 @@ pub fn FolderScreen(config_id: Uuid, path: Vec<String>) -> impl IntoView {
                     />
                 }
             })}
+            {move || detail_file.get().map(|file_id| view! {
+                <VersionsSheet
+                    config_id=config_id
+                    file_id=file_id
+                    root_name=root_name.get_untracked()
+                    source_directory=source_directory.get_untracked()
+                    on_close=Callback::new(move |()| detail_file.set(None))
+                    on_restore=Callback::new(move |selection: RestoreSelection| {
+                        detail_file.set(None);
+                        restore_with.set(Some(vec![selection]));
+                    })
+                />
+            })}
+            {move || restore_with.get().map(|selections| view! {
+                <RestoreSheet
+                    config_id=config_id
+                    selections=selections
+                    is_current_device=is_current_device.get_untracked()
+                    on_close=Callback::new(move |()| restore_with.set(None))
+                />
+            })}
         </section>
     }
     .into_any()
@@ -566,5 +639,49 @@ mod tests {
             },
         ];
         assert_eq!(file_ids(&entries), BTreeSet::from([id]));
+    }
+
+    /// Bulk Restore takes the newest restorable version of each selected
+    /// file, skips unselected files and leaves out a file whose only
+    /// version is still uploading (nothing to restore yet).
+    #[test]
+    fn bulk_restore_takes_newest_restorable_versions_of_selected_files() {
+        use api_types::remote_file_version::{FileVersionStatus, FileVersionSummary};
+        let version = |n: u32, status: FileVersionStatus| FileVersionSummary {
+            version_id: Uuid::now_v7(),
+            version: n,
+            size: i64::from(n) * 10,
+            status,
+            created_at: chrono::Utc::now(),
+        };
+        let file = |path: &str, versions: Vec<FileVersionSummary>| BackedUpFile {
+            file_id: Uuid::now_v7(),
+            encrypted_name: Vec::new(),
+            name_nonce: Vec::new(),
+            blind_index: Vec::new(),
+            path: path.into(),
+            size: 1,
+            file_updated_at: chrono::Utc::now(),
+            versions,
+        };
+        let a = file(
+            "/a.txt",
+            vec![
+                version(1, FileVersionStatus::UploadCompleted),
+                version(2, FileVersionStatus::VerifiedOnRemoteStorage),
+                version(3, FileVersionStatus::Uploading),
+            ],
+        );
+        let uploading = file("/b.txt", vec![version(1, FileVersionStatus::Uploading)]);
+        let unselected = file(
+            "/c.txt",
+            vec![version(1, FileVersionStatus::UploadCompleted)],
+        );
+        let selected = BTreeSet::from([a.file_id, uploading.file_id]);
+        let picked = bulk_selections(&[a, uploading, unselected], &selected);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].file_path, "/a.txt");
+        assert_eq!(picked[0].version, 2);
+        assert_eq!(picked[0].size, 20);
     }
 }

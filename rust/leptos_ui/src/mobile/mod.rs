@@ -15,6 +15,7 @@ pub mod files_store;
 pub mod flow;
 pub mod history;
 pub mod nav;
+pub mod restore_model;
 pub mod screens;
 pub mod shell;
 pub mod viewport;

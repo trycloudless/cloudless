@@ -22,6 +22,8 @@ use super::screens::bin::BinScreen;
 use super::screens::files::FilesScreen;
 use super::screens::folder::FolderScreen;
 use super::screens::home::{HomePlaceholderScreen, HomeScreen};
+use super::screens::interrupted_restore::InterruptedRestoreScreen;
+use super::screens::restore_progress::RestoreProgressScreen;
 use super::screens::settings::{SettingsPageScreen, SettingsScreen};
 use super::viewport;
 use crate::state::SessionSignal;
@@ -281,6 +283,12 @@ pub fn MobileShell() -> impl IntoView {
                         }
                         (_, Some(Route::Bin(config_id))) => {
                             view! { <BinScreen config_id=config_id /> }.into_any()
+                        }
+                        (_, Some(Route::RestoreProgress)) => {
+                            view! { <RestoreProgressScreen /> }.into_any()
+                        }
+                        (_, Some(Route::InterruptedRestore)) => {
+                            view! { <InterruptedRestoreScreen /> }.into_any()
                         }
                         (_, Some(route)) => {
                             view! { <HomePlaceholderScreen route=route /> }.into_any()

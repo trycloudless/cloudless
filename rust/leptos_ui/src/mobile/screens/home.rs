@@ -13,8 +13,8 @@
 //!
 //! A failed load shows the error with Retry and never a made-up "not set up"
 //! or "protected". Back up now (25), the running backup's detail (14), the
-//! reports (27) and the interrupted restore (20) open placeholders until the
-//! slices that build them (S4, S5).
+//! reports (27) open placeholders until the slice that builds them (S5);
+//! the interrupted restore banner opens screen 20.
 
 use api_types::backup_config::DecryptedBackupConfigWithRemoteStorage;
 use api_types::backup_job::{
@@ -51,8 +51,8 @@ use crate::mobile::copy::{
     ACTIVE_JOB_TITLE, BACK_UP_NOW_LABEL, BACKUP_REPORT_TITLE, BROWSE_FILES_LABEL,
     HOME_ACTIVITY_HEAD, HOME_INTERRUPTED_TITLE, HOME_KEEP_OPEN, HOME_NO_ACTIVITY,
     HOME_OFFLINE_LAST_OK, HOME_RESTORE_OPEN, HOME_STALE_DETAIL, HOME_STALE_TITLE, HOME_STATS_LABEL,
-    INTERRUPTED_RESTORE_TITLE, OFFLINE_NOTICE, PHONE_RETIRED_MESSAGE, RESTORE_REPORT_TITLE,
-    RESUME_LABEL, TAB_LABELS, home_files_protected, home_interrupted_detail, home_stored,
+    OFFLINE_NOTICE, PHONE_RETIRED_MESSAGE, RESTORE_REPORT_TITLE, RESUME_LABEL, TAB_LABELS,
+    home_files_protected, home_interrupted_detail, home_stored,
 };
 use crate::mobile::flow::{FlowError, online_signal};
 use crate::mobile::nav::{Route, Tab};
@@ -693,19 +693,23 @@ fn HomeRunningCard(
     .into_any()
 }
 
-/// Overall progress bar in phone styling.
+/// Overall progress bar in phone styling. Shared by the backup cards and
+/// the restore progress screen (19).
 #[component]
-fn MobileProgressBar(
+pub(crate) fn MobileProgressBar(
     /// Percent done, 0-100.
     #[prop(into)]
     value: Signal<f64>,
+    /// Accessible name; "Backup progress" when not given.
+    #[prop(optional)]
+    label: Option<&'static str>,
 ) -> impl IntoView {
     let pct = move || value.get().clamp(0.0, 100.0);
     view! {
         <span
             class="mob-progress"
             role="progressbar"
-            aria-label="Backup progress"
+            aria-label=label.unwrap_or("Backup progress")
             aria-valuemin="0"
             aria-valuemax="100"
             aria-valuenow=move || format!("{}", pct().round() as u32)
@@ -718,9 +722,10 @@ fn MobileProgressBar(
 /// Banner for a restore that stopped before it finished (the entry to
 /// wireframe 20). Checks on mount and whenever a restore ends in a way that
 /// leaves it resumable; hidden while a restore runs. Resume and Discard live
-/// on screen 20 (S4), which "Open" leads to.
+/// on screen 20, which "Open" leads to. Shown on Home and on the Files
+/// tab's folder list (wireframe 20).
 #[component]
-fn HomeRestoreBanner(nav: MobileNav) -> impl IntoView {
+pub(crate) fn HomeRestoreBanner(nav: MobileNav) -> impl IntoView {
     let Some((restore_progress, _)) = use_context::<RestoreProgressSignal>() else {
         leptos::logging::error!("HomeRestoreBanner rendered without RestoreProgressSignal");
         return ().into_any();
@@ -890,11 +895,13 @@ pub(crate) fn home_placeholder(route: &Route) -> (&'static str, &'static str) {
         Route::RestoreReport(_) => (RESTORE_REPORT_TITLE, "mobile-restore-report"),
         Route::ActiveJob => (ACTIVE_JOB_TITLE, "mobile-active-job"),
         Route::BackUpNow => (BACK_UP_NOW_LABEL, "mobile-back-up-now"),
-        Route::InterruptedRestore => (INTERRUPTED_RESTORE_TITLE, "mobile-interrupted-restore"),
         // Settings pages have their own screen; listed so the match stays total.
         Route::Settings(_) => ("", "mobile-settings-page"),
-        // The Files tab's screens have their own components too.
-        Route::Folder { .. } | Route::Bin(_) => ("", "mobile-files-page"),
+        // The Files tab's and the restore screens have their own components too.
+        Route::Folder { .. }
+        | Route::Bin(_)
+        | Route::RestoreProgress
+        | Route::InterruptedRestore => ("", "mobile-files-page"),
     }
 }
 
@@ -1160,7 +1167,6 @@ mod tests {
             Route::RestoreReport(Uuid::now_v7()),
             Route::ActiveJob,
             Route::BackUpNow,
-            Route::InterruptedRestore,
         ];
         let mut ids = std::collections::HashSet::new();
         for r in routes {

@@ -580,3 +580,79 @@
 .mob-bulk-bar .mob-btn {
     flex: 1;
 }
+
+/* ── Versions, restore (wireframes 17-20) ─────────────────────────── */
+
+/* One version in the versions sheet: text, then Restore and Move to Bin. */
+.mob-version-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--color-border);
+}
+
+.mob-version-row .mob-row-text {
+    flex: 1;
+    min-width: 0;
+}
+
+.mob-version-actions {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 4px;
+}
+
+/* A warning note (Overwrite replaces files; a stopped restore). */
+.mob-status-warning {
+    background: var(--color-warning-tint);
+    border: 1px solid var(--color-warning-border);
+}
+
+/* The "Confirm Restore" summary: label left, value right. */
+.mob-summary {
+    display: flex;
+    flex-direction: column;
+    margin: 0;
+    border-radius: var(--radius-sm);
+    background: var(--color-surface);
+}
+
+.mob-summary > div {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--color-border);
+}
+
+.mob-summary > div:last-child {
+    border-bottom: 0;
+}
+
+.mob-summary dt {
+    color: var(--color-text-secondary);
+}
+
+.mob-summary dd {
+    margin: 0;
+    text-align: right;
+    overflow-wrap: anywhere;
+}
+
+/* The "If file exists" radiogroup uses the segmented look with radio
+   semantics (aria-checked instead of the tablist's aria-selected). */
+.mob-seg-item[aria-checked="true"] {
+    background: var(--color-bg);
+    color: var(--color-text-primary);
+    font-weight: 600;
+    box-shadow: var(--elevation-3-shadow);
+}
+
+/* One long line (the file being restored) cut with an ellipsis. */
+.mob-ellipsis {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
