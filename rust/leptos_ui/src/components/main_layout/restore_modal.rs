@@ -1,4 +1,4 @@
-use crate::components::common::{tauri_invoke, tauri_invoke_no_args};
+use crate::components::common::{TauriClientError, tauri_invoke, tauri_invoke_no_args};
 use crate::state::*;
 use api_types::remote_storage::{
     ListRemoteStoragesResponse, RemoteStorageStatus, RemoteStorageSummary,
@@ -67,6 +67,54 @@ pub(crate) fn can_start_restore(rp: &RestoreProgress, submitting: bool) -> bool 
     !rp.is_running && !submitting
 }
 
+/// The "if the file exists" policy for a choice key of the restore dialogs:
+/// "keep_both", "skip", anything else means overwrite. Shared by the desktop
+/// dialog and the phone restore sheet so both send the same policy.
+pub(crate) fn overwrite_behavior_for(choice: &str) -> OverwriteBehavior {
+    match choice {
+        "keep_both" => OverwriteBehavior::KeepBoth,
+        "skip" => OverwriteBehavior::SkipIfExists,
+        _ => OverwriteBehavior::Overwrite,
+    }
+}
+
+/// Progress state right after a restore of `total_files` files was accepted:
+/// running, "Starting...", and nothing left over from the previous restore.
+pub(crate) fn restore_started_progress(total_files: usize) -> RestoreProgress {
+    RestoreProgress {
+        is_running: true,
+        phase: "Starting...".to_string(),
+        total_files,
+        ..RestoreProgress::default()
+    }
+}
+
+/// Ask the Rust side to start restoring `selections` of `config_id` to
+/// `destination`. Shared by the desktop dialog and the phone restore sheet; the
+/// caller shows the error and sets the progress state on success.
+pub(crate) async fn request_start_restore(
+    config_id: Uuid,
+    selections: &[RestoreSelection],
+    destination: RestoreDestination,
+    overwrite_behavior: OverwriteBehavior,
+) -> Result<(), TauriClientError> {
+    let req = StartRestoreRequest {
+        config_id,
+        file_selections: selections
+            .iter()
+            .map(|s| RestoreFileSelectionDto {
+                version_id: s.version_id,
+                file_path: s.file_path.clone(),
+                size: s.size,
+                version: s.version,
+            })
+            .collect(),
+        destination,
+        overwrite_behavior,
+    };
+    tauri_invoke::<_, ()>("start_restore_command", "request", req).await
+}
+
 /// Two-step restore dialog: choose destination and conflict policy, then confirm.
 /// Built on the shared accessible `Modal` (UX-A11Y-01). Closing (X, Escape,
 /// backdrop or Cancel) calls `on_close(false)`; a started restore calls `on_close(true)`.
@@ -101,17 +149,8 @@ pub fn RestoreModal(
     // StoredValue (Copy) so the portal children closure can be re-run.
     let total_size_str = StoredValue::new(format_bytes(total_size as u64));
 
-    // Build DTOs once, store for reuse across reactive closures
-    let file_selection_dtos: Vec<RestoreFileSelectionDto> = selections
-        .iter()
-        .map(|s| RestoreFileSelectionDto {
-            version_id: s.version_id,
-            file_path: s.file_path.clone(),
-            size: s.size,
-            version: s.version,
-        })
-        .collect();
-    let stored_dtos = StoredValue::new(file_selection_dtos);
+    // Stored once for reuse across reactive closures.
+    let stored_selections = StoredValue::new(selections);
 
     Effect::new(move |_| {
         spawn_local(async move {
@@ -179,34 +218,17 @@ pub fn RestoreModal(
             _ => RestoreDestination::OriginalPath,
         };
 
-        let overwrite_behavior = match overwrite.get_untracked().as_str() {
-            "keep_both" => OverwriteBehavior::KeepBoth,
-            "skip" => OverwriteBehavior::SkipIfExists,
-            _ => OverwriteBehavior::Overwrite,
-        };
-
-        let req = StartRestoreRequest {
-            config_id,
-            file_selections: stored_dtos.get_value(),
-            destination: dest,
-            overwrite_behavior,
-        };
+        let overwrite_behavior = overwrite_behavior_for(&overwrite.get_untracked());
+        let selections = stored_selections.get_value();
 
         let set_rp = set_restore_progress;
 
         spawn_local(async move {
-            match tauri_invoke::<_, ()>("start_restore_command", "request", req).await {
+            match request_start_restore(config_id, &selections, dest, overwrite_behavior).await {
                 Ok(_) => {
                     // Start from a clean slate so the previous outcome and counts
                     // don't show while the new restore runs.
-                    set_rp.update(|rp| {
-                        *rp = RestoreProgress {
-                            is_running: true,
-                            phase: "Starting...".to_string(),
-                            total_files,
-                            ..RestoreProgress::default()
-                        };
-                    });
+                    set_rp.update(|rp| *rp = restore_started_progress(total_files));
                     on_close.run(true);
                 }
                 Err(e) => {
@@ -637,5 +659,36 @@ mod tests {
         for current in [true, false] {
             assert_ne!(default_restore_options(current).1, "overwrite");
         }
+    }
+
+    /// The choice keys the dialogs use map to the policies the engine knows;
+    /// an unknown key falls back to Overwrite, as the desktop dialog always did.
+    #[test]
+    fn overwrite_choice_keys_map_to_policies() {
+        assert_eq!(
+            overwrite_behavior_for("keep_both"),
+            OverwriteBehavior::KeepBoth
+        );
+        assert_eq!(
+            overwrite_behavior_for("skip"),
+            OverwriteBehavior::SkipIfExists
+        );
+        assert_eq!(
+            overwrite_behavior_for("overwrite"),
+            OverwriteBehavior::Overwrite
+        );
+    }
+
+    /// A started restore shows as running from a clean slate: no outcome or
+    /// counts from the previous restore leak into the new one.
+    #[test]
+    fn started_progress_is_running_and_clean() {
+        let rp = restore_started_progress(4);
+        assert!(rp.is_running);
+        assert_eq!(rp.phase, "Starting...");
+        assert_eq!(rp.total_files, 4);
+        assert_eq!(rp.completed_files, 0);
+        assert!(rp.outcome.is_none());
+        assert!(!rp.seen_on_files);
     }
 }
