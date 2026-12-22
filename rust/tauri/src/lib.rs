@@ -121,6 +121,7 @@ pub fn run() {
             get_hostname,
             get_machine_id,
             get_platform,
+            get_app_info,
             list_remote_storages,
             add_remote_storage,
             complete_storage_setup,

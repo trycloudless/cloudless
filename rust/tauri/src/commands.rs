@@ -1132,6 +1132,27 @@ pub async fn get_platform() -> TauriResult<String> {
     Ok(crate::platform::current())
 }
 
+/// Version, build channel and platform for the phone About screen. The OS
+/// version and device model are `None` until the native plugins can read them
+/// (no dependency in this crate reports them today).
+#[tauri::command]
+pub async fn get_app_info() -> TauriResult<api_types::app_info::AppInfoResponse> {
+    Ok(app_info(crate::platform::current(), cfg!(debug_assertions)))
+}
+
+/// Builds the [`get_app_info`] answer from the platform name and whether this
+/// is a debug build. Separate from the command so tests can drive both inputs.
+fn app_info(platform: String, debug_assertions: bool) -> api_types::app_info::AppInfoResponse {
+    api_types::app_info::AppInfoResponse {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        channel: api_types::app_info::channel_for(debug_assertions).to_string(),
+        platform,
+        // S7: fill from the native plugin once it reports OS version and model.
+        os_version: None,
+        model: None,
+    }
+}
+
 #[tauri::command]
 pub async fn list_remote_storages(
     state: State<'_, AppState>,
@@ -4305,6 +4326,29 @@ pub async fn is_start_at_login_enabled(app_handle: AppHandle) -> TauriResult<boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The About facts carry this crate's version, the given platform and the
+    /// channel for the build kind; OS version and model stay unknown until S7.
+    #[test]
+    fn app_info_reports_version_platform_and_channel() {
+        let release = app_info("android".to_string(), false);
+        assert_eq!(release.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(release.platform, "android");
+        assert_eq!(release.channel, api_types::app_info::CHANNEL_RELEASE);
+        assert_eq!(release.os_version, None);
+        assert_eq!(release.model, None);
+
+        let debug = app_info("macos".to_string(), true);
+        assert_eq!(debug.channel, api_types::app_info::CHANNEL_DEVELOPMENT);
+        assert_eq!(debug.platform, "macos");
+    }
+
+    /// The command answers with the same platform `get_platform` reports.
+    #[tokio::test]
+    async fn get_app_info_uses_the_reported_platform() {
+        let info = get_app_info().await.expect("never fails");
+        assert_eq!(info.platform, crate::platform::current());
+    }
 
     /// Dropbox credentials for the account-check tests (fake token).
     fn dropbox_creds(account: Option<&str>, email: Option<&str>) -> DropboxCredentials {

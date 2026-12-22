@@ -1,3 +1,4 @@
+pub mod app_info;
 pub mod auth;
 pub mod backup;
 pub mod backup_config;
