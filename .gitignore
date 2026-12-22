@@ -16,6 +16,8 @@ rust/leptos_ui/dist/
 rust/leptos_ui/dist
 rust/leptos_ui/node_modules/
 rust/leptos_ui/output.css
+rust/leptos_ui/dist-mobile/
+rust/leptos_ui/output-mobile.css
 rust/website/node_modules/
 
 # E2E tests

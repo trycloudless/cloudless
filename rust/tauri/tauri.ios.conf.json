@@ -1,0 +1,6 @@
+{
+  "build": {
+    "beforeBuildCommand": "sh leptos_ui/build-mobile.sh --release",
+    "frontendDist": "../leptos_ui/dist-mobile"
+  }
+}

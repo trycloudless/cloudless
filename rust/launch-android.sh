@@ -76,9 +76,9 @@ if ! rustup target list --installed | grep -q "wasm32-unknown-unknown"; then
     rustup target add wasm32-unknown-unknown
 fi
 
-npm install --prefer-offline
-npx tailwindcss -i ./input.css -o ./output.css --minify
-trunk build
+# The phone frontend: leptos_ui `mobile` feature, phone stylesheet, dist-mobile
+# (tauri.{android,ios}.conf.json point frontendDist there).
+sh "$DIR/leptos_ui/build-mobile.sh"
 
 # 2. Target device or emulator
 ADB="$ANDROID_HOME/platform-tools/adb"
