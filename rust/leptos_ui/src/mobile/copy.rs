@@ -466,6 +466,9 @@ pub const RUN_KEEP_SCREEN_ON_HINT: &str =
 /// The running backup's detail has nothing to show (it ended and was seen). proposed copy
 pub const RUN_NOTHING_RUNNING: &str = "No backup is running on this phone.";
 /// Outcome of a run that found nothing new (desktop outcome panel wording).
+/// Opens Storage settings from a backup that failed on an expired storage
+/// login (matches the desktop button).
+pub const RUN_RECONNECT_STORAGE: &str = "Reconnect storage";
 pub const RUN_UP_TO_DATE_TITLE: &str = "All files are up to date";
 /// Detail of the up-to-date outcome (desktop wording).
 pub const RUN_UP_TO_DATE_DETAIL: &str = "No new or modified files found since the last backup.";
@@ -541,6 +544,213 @@ pub const SETTINGS_GROUP_BACKUP: &str = "Backup";
 pub const SETTINGS_GROUP_ACCOUNT: &str = "Account";
 /// See [`SETTINGS_GROUP_BACKUP`].
 pub const SETTINGS_GROUP_APP: &str = "App";
+
+// ── Settings screens (30–36) ─────────────────────────────────────────
+//
+// Wording follows the desktop Settings where it has the same thing; lines the
+// design doesn't give are marked proposed copy.
+
+/// Settings › Storage: the list is empty. proposed copy
+pub const SETTINGS_STORAGE_EMPTY: &str = "No storage connected yet.";
+/// Settings › Storage: add buttons. proposed copy
+pub const SETTINGS_STORAGE_ADD_S3: &str = "Add Amazon S3 storage";
+/// See [`SETTINGS_STORAGE_ADD_S3`]. proposed copy
+pub const SETTINGS_STORAGE_ADD_SFTP: &str = "Add SFTP storage";
+/// Settings › Storage: saves the new S3 storage. proposed copy
+pub const SETTINGS_STORAGE_SAVE: &str = "Save storage";
+/// Toast after a new storage was saved. proposed copy
+pub const SETTINGS_STORAGE_ADDED: &str = "Storage connected.";
+/// An S3 storage whose keys stopped working: new keys can be entered here.
+/// proposed copy
+pub const SETTINGS_STORAGE_S3_EXPIRED: &str =
+    "These access keys stopped working. Enter new keys below.";
+/// Load error of the storage list (the desktop step's wording).
+pub const SETTINGS_STORAGE_LOAD_FAILED: &str = "Couldn't load your storage";
+
+/// Settings › Devices: tag of this phone's row. proposed copy
+pub const SETTINGS_DEVICE_THIS_PHONE: &str = "This phone";
+/// Settings › Devices: tag of a replaced device (the desktop wording).
+pub const SETTINGS_DEVICE_REPLACED: &str = "Replaced";
+/// Settings › Devices: the take-over action (wireframe 31).
+pub const SETTINGS_DEVICE_REPLACE_ACTION: &str = "Replace with this phone";
+/// Toast after this phone took over again. proposed copy
+pub const SETTINGS_DEVICE_TAKEN_OVER: &str = "This phone is your active device again.";
+/// Settings › Devices: empty list (the desktop wording).
+pub const SETTINGS_DEVICES_EMPTY: &str = "No devices registered yet.";
+
+/// Settings › Security: rows of the encryption facts card (the desktop's).
+pub const SECURITY_FACT_ALGORITHM: (&str, &str) = ("Algorithm", "AES-256-GCM");
+/// See [`SECURITY_FACT_ALGORITHM`].
+pub const SECURITY_FACT_KDF: (&str, &str) = ("Key Derivation", "Argon2id");
+/// See [`SECURITY_FACT_ALGORITHM`]; the value is the shared key storage fact.
+pub const SECURITY_FACT_KEY_LABEL: &str = "Encryption key";
+/// See [`SECURITY_FACT_ALGORITHM`].
+pub const SECURITY_FACT_STATUS: (&str, &str) = ("Key Status", "Active");
+/// Under the biometric switch. proposed copy
+pub const SECURITY_BIOMETRIC_DETAIL: &str =
+    "Unlock CloudLess without typing your encryption password. Your password keeps working.";
+/// Shown instead of the switch when the phone has no biometrics set up.
+/// proposed copy
+pub const SECURITY_BIOMETRIC_UNAVAILABLE: &str =
+    "Biometric unlock isn't available. Set up a fingerprint or face in the phone's settings first.";
+/// The recovery key row. proposed copy
+pub const SECURITY_RECOVERY_KEY_LABEL: &str = "Recovery key";
+/// Recovery key status when the account has none. proposed copy
+pub const SECURITY_RECOVERY_KEY_MISSING: &str = "Not created";
+/// Recovery key status while the check runs. proposed copy
+pub const SECURITY_RECOVERY_KEY_CHECKING: &str = "Checking\u{2026}";
+/// Recovery key actions (the desktop modal titles).
+pub const SECURITY_RECOVERY_KEY_CREATE: &str = "Create Recovery Key";
+/// See [`SECURITY_RECOVERY_KEY_CREATE`].
+pub const SECURITY_RECOVERY_KEY_REPLACE: &str = "Replace Recovery Key";
+/// Confirm button of the replace question. proposed copy
+pub const SECURITY_RECOVERY_KEY_REPLACE_CONFIRM: &str = "Replace";
+/// Opens the change password dialog (the desktop wording).
+pub const SECURITY_CHANGE_PASSWORD: &str = "Change Password";
+/// Under the recovery export switch: the per-storage status and its actions
+/// stay on the desktop. proposed copy
+pub const SECURITY_RECOVERY_EXPORT_DESKTOP_NOTE: &str = "The status of each storage, Update now and removing the recovery files are in the desktop app.";
+/// Switch state words. proposed copy
+pub const SWITCH_ON: &str = "On";
+/// See [`SWITCH_ON`].
+pub const SWITCH_OFF: &str = "Off";
+
+/// Settings › Account rows (the desktop labels).
+pub const ACCOUNT_NAME_LABEL: &str = "Name";
+/// See [`ACCOUNT_NAME_LABEL`].
+pub const ACCOUNT_EMAIL_LABEL: &str = "Email";
+/// See [`ACCOUNT_NAME_LABEL`].
+pub const ACCOUNT_PLAN_LABEL: &str = "Plan";
+/// Shown with the plan: it is read-only here. proposed copy
+pub const ACCOUNT_PLAN_NOTE: &str = "Your plan is shown here for reference.";
+/// The lock action (the desktop wording).
+pub const ACCOUNT_LOCK_LABEL: &str = "Lock";
+/// Lock confirmation while a backup or restore runs (wireframe 33).
+pub const ACCOUNT_LOCK_CONFIRM_TITLE: &str = "Lock now?";
+/// See [`ACCOUNT_LOCK_CONFIRM_TITLE`]; the design's line for a backup.
+pub const ACCOUNT_LOCK_BACKUP_BODY: &str = "The backup stops and resumes when you unlock.";
+/// See [`ACCOUNT_LOCK_CONFIRM_TITLE`]: a restore is running. proposed copy
+pub const ACCOUNT_LOCK_RESTORE_BODY: &str =
+    "The restore stops. You can resume it after you unlock.";
+/// Confirm button of the lock question. proposed copy
+pub const ACCOUNT_LOCK_CONFIRM: &str = "Lock";
+
+/// Settings › Appearance (the desktop labels).
+pub const APPEARANCE_THEME_LABEL: &str = "Theme";
+/// See [`APPEARANCE_THEME_LABEL`].
+pub const APPEARANCE_CLOCK_LABEL: &str = "Time format";
+/// The 12/24-hour choice, in that order.
+pub const APPEARANCE_CLOCK_OPTIONS: [&str; 2] = ["12-hour", "24-hour"];
+
+/// Settings › Data retention: the Bin row. proposed copy
+pub const RETENTION_BIN_LABEL: &str = "Keep deleted versions in the Bin for";
+/// What the Bin period means (the desktop's explanation).
+pub const RETENTION_BIN_EXPLAIN: &str = "Versions moved to the Bin are permanently deleted after this period, the next time cleanup runs.";
+/// Cleanup is a desktop job (wireframe 35).
+pub const RETENTION_DESKTOP_NOTE: &str = "Cleanup runs from the desktop app.";
+
+/// Settings › About rows. proposed copy
+pub const ABOUT_VERSION_LABEL: &str = "Version";
+/// See [`ABOUT_VERSION_LABEL`].
+pub const ABOUT_CHANNEL_LABEL: &str = "Build";
+/// See [`ABOUT_VERSION_LABEL`].
+pub const ABOUT_PLATFORM_LABEL: &str = "Platform";
+/// See [`ABOUT_VERSION_LABEL`]. A short form of the id, for support.
+pub const ABOUT_DEVICE_LABEL: &str = "Device";
+/// Link titles (the policy names).
+pub const ABOUT_TERMS: &str = "Terms of Service";
+/// See [`ABOUT_TERMS`].
+pub const ABOUT_PRIVACY: &str = "Privacy Policy";
+/// Load error of the app details. proposed copy
+pub const ABOUT_LOAD_FAILED: &str = "Couldn't read the app details";
+
+/// "30 days" for a retention period. proposed copy
+pub fn days_text(days: i64) -> String {
+    if days == 1 {
+        "1 day".to_string()
+    } else {
+        format!("{days} days")
+    }
+}
+
+/// The plan limits line from the account's capabilities: devices and how far
+/// back version history goes. Read-only, never an offer. proposed copy
+pub fn plan_limits_text(max_devices: Option<u32>, history_days: Option<u32>) -> String {
+    let devices = match max_devices {
+        Some(1) => "1 device".to_string(),
+        Some(n) => format!("Up to {n} devices"),
+        None => "Unlimited devices".to_string(),
+    };
+    let history = match history_days {
+        Some(d) => format!("{} of history", days_text(i64::from(d))),
+        None => "Full history".to_string(),
+    };
+    format!("{devices} \u{00b7} {history}")
+}
+
+/// Name of a storage type as the phone lists it.
+pub fn storage_type_label(
+    storage_type: &api_types::remote_storage::RemoteStorageType,
+) -> &'static str {
+    use api_types::remote_storage::RemoteStorageType as T;
+    match storage_type {
+        T::Aws => STORAGE_S3_LABEL,
+        T::Sftp => STORAGE_SFTP_LABEL,
+        T::GoogleDrive => "Google Drive",
+        T::OneDrive => "OneDrive",
+        T::Dropbox => "Dropbox",
+        T::LocalFilesystem => "External folder",
+        T::Unknown(_) => "Storage",
+    }
+}
+
+/// Name of the biometric switch, after the hardware when the platform says
+/// what it is. `biometry_type` is the plugin's type name (`TouchID`,
+/// `FaceID`, `Iris`, ...); Android reports a fingerprint sensor as `TouchID`.
+pub fn biometric_switch_label(biometry_type: &str, platform: &str) -> &'static str {
+    match (biometry_type, platform) {
+        ("FaceID", "ios") => "Face ID unlock",
+        ("FaceID", _) => "Face unlock",
+        ("TouchID", "ios") => "Touch ID unlock",
+        ("TouchID", _) => "Fingerprint unlock",
+        ("Iris", _) => "Iris unlock",
+        _ => "Biometric unlock",
+    }
+}
+
+/// Platform name for About.
+pub fn platform_label(platform: &str) -> String {
+    match platform {
+        "ios" => "iOS".to_string(),
+        "android" => "Android".to_string(),
+        "macos" => "macOS".to_string(),
+        "windows" => "Windows".to_string(),
+        "linux" => "Linux".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Build channel name for About (see `api_types::app_info::channel_for`).
+pub fn channel_label(channel: &str) -> &'static str {
+    match channel {
+        api_types::app_info::CHANNEL_RELEASE => "Release",
+        api_types::app_info::CHANNEL_DEVELOPMENT => "Development",
+        _ => "Unknown",
+    }
+}
+
+/// Short form of a device id for About: the first and last four characters
+/// ("a1b2\u{2026}c3d4"), or the id itself when it is short. Enough to tell
+/// devices apart in a support conversation without showing the whole id.
+pub fn short_device_id(id: &str) -> String {
+    let chars: Vec<char> = id.chars().collect();
+    if chars.len() <= 12 {
+        return id.to_string();
+    }
+    let head: String = chars.iter().take(4).collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}\u{2026}{tail}")
+}
 
 // ── Restore-only (decision 9) ────────────────────────────────────────
 
@@ -1040,6 +1250,74 @@ mod tests {
         }
     }
 
+    /// The plan limits line is read-only text: device count and history,
+    /// "Unlimited"/"Full history" when the plan sets no limit, and singular
+    /// wording for one.
+    #[test]
+    fn plan_limits_text_reads_the_capabilities() {
+        assert_eq!(
+            plan_limits_text(Some(3), Some(30)),
+            "Up to 3 devices \u{00b7} 30 days of history"
+        );
+        assert_eq!(
+            plan_limits_text(Some(1), Some(1)),
+            "1 device \u{00b7} 1 day of history"
+        );
+        assert_eq!(
+            plan_limits_text(None, None),
+            "Unlimited devices \u{00b7} Full history"
+        );
+    }
+
+    /// The biometric switch is named after the hardware the platform reports,
+    /// with the platform's own word for it; anything unknown is "Biometric
+    /// unlock" rather than a guess.
+    #[test]
+    fn biometric_label_follows_the_hardware() {
+        assert_eq!(biometric_switch_label("FaceID", "ios"), "Face ID unlock");
+        assert_eq!(biometric_switch_label("TouchID", "ios"), "Touch ID unlock");
+        assert_eq!(
+            biometric_switch_label("TouchID", "android"),
+            "Fingerprint unlock"
+        );
+        assert_eq!(biometric_switch_label("FaceID", "android"), "Face unlock");
+        assert_eq!(biometric_switch_label("Iris", "android"), "Iris unlock");
+        assert_eq!(biometric_switch_label("None", "ios"), "Biometric unlock");
+        assert_eq!(biometric_switch_label("", "android"), "Biometric unlock");
+    }
+
+    /// About shows the first and last four characters of a long device id,
+    /// and a short id unchanged.
+    #[test]
+    fn short_device_id_keeps_both_ends() {
+        assert_eq!(short_device_id("0123456789abcdef0123"), "0123\u{2026}0123");
+        assert_eq!(short_device_id("abc"), "abc");
+        assert_eq!(short_device_id(""), "");
+    }
+
+    /// Channel and platform names for About; unknown values are not hidden.
+    #[test]
+    fn about_labels() {
+        assert_eq!(channel_label("release"), "Release");
+        assert_eq!(channel_label("development"), "Development");
+        assert_eq!(channel_label("nightly"), "Unknown");
+        assert_eq!(platform_label("ios"), "iOS");
+        assert_eq!(platform_label("android"), "Android");
+        assert_eq!(platform_label("plan9"), "plan9");
+    }
+
+    /// Every storage type the phone lists has a name; S3 and SFTP use the
+    /// setup step's labels.
+    #[test]
+    fn storage_type_labels() {
+        use api_types::remote_storage::RemoteStorageType as T;
+        assert_eq!(storage_type_label(&T::Aws), STORAGE_S3_LABEL);
+        assert_eq!(storage_type_label(&T::Sftp), STORAGE_SFTP_LABEL);
+        assert_eq!(storage_type_label(&T::GoogleDrive), "Google Drive");
+        assert_eq!(storage_type_label(&T::OneDrive), "OneDrive");
+        assert_eq!(storage_type_label(&T::Dropbox), "Dropbox");
+    }
+
     /// No phone copy talks about a computer (decision 9).
     #[test]
     fn no_phone_copy_mentions_a_computer() {
@@ -1071,6 +1349,32 @@ mod tests {
             SETTINGS_GROUP_BACKUP,
             SETTINGS_GROUP_ACCOUNT,
             SETTINGS_GROUP_APP,
+            SETTINGS_STORAGE_EMPTY,
+            SETTINGS_STORAGE_ADD_S3,
+            SETTINGS_STORAGE_ADD_SFTP,
+            SETTINGS_STORAGE_SAVE,
+            SETTINGS_STORAGE_ADDED,
+            SETTINGS_STORAGE_S3_EXPIRED,
+            SETTINGS_STORAGE_LOAD_FAILED,
+            SETTINGS_DEVICE_THIS_PHONE,
+            SETTINGS_DEVICE_REPLACED,
+            SETTINGS_DEVICE_REPLACE_ACTION,
+            SETTINGS_DEVICE_TAKEN_OVER,
+            SETTINGS_DEVICES_EMPTY,
+            SECURITY_BIOMETRIC_DETAIL,
+            SECURITY_BIOMETRIC_UNAVAILABLE,
+            SECURITY_RECOVERY_KEY_LABEL,
+            SECURITY_RECOVERY_KEY_MISSING,
+            SECURITY_RECOVERY_EXPORT_DESKTOP_NOTE,
+            ACCOUNT_PLAN_NOTE,
+            ACCOUNT_LOCK_CONFIRM_TITLE,
+            ACCOUNT_LOCK_BACKUP_BODY,
+            ACCOUNT_LOCK_RESTORE_BODY,
+            RETENTION_BIN_LABEL,
+            RETENTION_BIN_EXPLAIN,
+            RETENTION_DESKTOP_NOTE,
+            ABOUT_DEVICE_LABEL,
+            ABOUT_LOAD_FAILED,
             RETRY_LABEL,
             SIGN_OUT_LABEL,
             OFFLINE_NOTICE,

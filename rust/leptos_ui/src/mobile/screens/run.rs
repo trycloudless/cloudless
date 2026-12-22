@@ -36,13 +36,13 @@ use crate::mobile::copy::{
     PHONE_REPLACED_FOLDERS_NOTE, REPORT_NOT_FOUND, RUN_CHOOSE_FOLDER, RUN_CONTINUE,
     RUN_CONTINUE_LABEL, RUN_KEEP_OPEN_IOS, RUN_KEEP_SCREEN_ON, RUN_KEEP_SCREEN_ON_HINT,
     RUN_MOBILE_DATA_BODY, RUN_MOBILE_DATA_TITLE, RUN_NO_FOLDER, RUN_NOTHING_RUNNING,
-    RUN_UP_TO_DATE_DETAIL, RUN_UP_TO_DATE_TITLE, reports_load_error, run_resumable_error,
-    run_resumable_note,
+    RUN_RECONNECT_STORAGE, RUN_UP_TO_DATE_DETAIL, RUN_UP_TO_DATE_TITLE, reports_load_error,
+    run_resumable_error, run_resumable_note,
 };
 use crate::mobile::files_model::short_source_path;
 use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::{FlowError, online_signal};
-use crate::mobile::nav::Route;
+use crate::mobile::nav::{Route, SettingsPage};
 use crate::mobile::run_seams::{
     KEEP_AWAKE_AVAILABLE, StartGate, network_type, set_keep_awake, start_gate_for,
 };
@@ -143,6 +143,18 @@ pub(crate) fn outcome_card(bp: &BackupProgress) -> Option<(&'static str, String,
             Some((class, title, detail))
         }
     }
+}
+
+/// True when the run failed because a storage login expired: the result
+/// card then offers "Reconnect storage", which opens Storage settings.
+pub(crate) fn offers_reconnect(bp: &BackupProgress) -> bool {
+    matches!(
+        panel_state(bp),
+        PanelState::Outcome {
+            auth_expired: true,
+            ..
+        }
+    )
 }
 
 /// The report to open after a run ends: the newest job of the folder that
@@ -260,6 +272,16 @@ pub(crate) fn ActiveJobPanel(
                 >
                     {VIEW_REPORT_LABEL}
                 </button>
+                {bp.with(offers_reconnect).then(|| view! {
+                    <button
+                        type="button"
+                        class="mob-btn mob-btn-secondary"
+                        data-testid="mobile-active-job-reconnect"
+                        on:click=move |_| nav.push(Route::Settings(SettingsPage::Storage))
+                    >
+                        {RUN_RECONNECT_STORAGE}
+                    </button>
+                })}
             }
             .into_any(),
         }
@@ -725,6 +747,30 @@ mod tests {
         assert_eq!(title, "Backup failed");
         assert_eq!(detail, "disk full");
         assert!(class.contains("mob-status-error"));
+    }
+
+    /// Only a failure caused by an expired storage login offers "Reconnect
+    /// storage"; other failures, successes and a running backup do not.
+    #[test]
+    fn reconnect_is_offered_only_for_an_expired_login() {
+        let expired = BackupProgress {
+            outcome: Some(BackupOutcome::Failed(
+                "Auth token expired for storage 123".into(),
+            )),
+            ..BackupProgress::default()
+        };
+        assert!(offers_reconnect(&expired));
+        let other = BackupProgress {
+            outcome: Some(BackupOutcome::Failed("disk full".into())),
+            ..BackupProgress::default()
+        };
+        assert!(!offers_reconnect(&other));
+        let running = BackupProgress {
+            is_running: true,
+            ..expired.clone()
+        };
+        assert!(!offers_reconnect(&running));
+        assert!(!offers_reconnect(&BackupProgress::default()));
     }
 
     /// View report opens the newest job of the folder that ran, or the newest

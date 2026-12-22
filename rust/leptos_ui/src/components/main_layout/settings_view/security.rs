@@ -499,6 +499,18 @@ pub(super) fn EncryptionSection(rk_saved_tick: RwSignal<u32>) -> impl IntoView {
 
 // ── Recovery Key Modal (Create / Replace) ──────────────────────────
 
+/// Drops a recovery key that was generated but not confirmed
+/// (`cancel_recovery_key`), as closing [`RecoveryKeyModal`] does. Nothing was
+/// stored, so an existing key keeps working. The phone calls it when the
+/// system back gesture closes the modal.
+pub(crate) fn cancel_pending_recovery_key() {
+    spawn_local(async move {
+        if let Err(e) = tauri_invoke_no_args::<()>("cancel_recovery_key").await {
+            leptos::logging::warn!("cancel_recovery_key failed: {e}");
+        }
+    });
+}
+
 /// Settings wrapper around the shared [`RecoveryKeyFlow`], inside an accessible
 /// [`Modal`]. Closing the modal (button, Escape, Cancel) drops the pending key in the
 /// desktop app; nothing was stored, so an existing key keeps working.
@@ -516,11 +528,7 @@ pub(crate) fn RecoveryKeyModal(
     };
     // Escape and the close button skip the flow's own Cancel, so drop the pending key here too.
     let close = Callback::new(move |_: ()| {
-        spawn_local(async move {
-            if let Err(e) = tauri_invoke_no_args::<()>("cancel_recovery_key").await {
-                leptos::logging::warn!("cancel_recovery_key failed: {e}");
-            }
-        });
+        cancel_pending_recovery_key();
         on_close.run(());
     });
     view! {

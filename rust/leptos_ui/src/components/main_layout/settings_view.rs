@@ -60,7 +60,24 @@ use appearance::{AppearanceSection, DateFormatSection};
 use devices::DevicesSection;
 use retention::RetentionSettingsSection;
 use security::EncryptionSection;
-pub(super) use security::{RecoveryKeyModal, record_rk_verified};
+pub(crate) use security::{RecoveryKeyModal, record_rk_verified};
+// Shared with the phone Settings screens (`mobile::screens::settings`).
+#[cfg(feature = "mobile")]
+pub(crate) use account::load_capabilities;
+#[cfg(feature = "mobile")]
+pub(crate) use appearance::{THEME_OPTIONS, set_24h_clock, uses_24h_clock};
+#[cfg(feature = "mobile")]
+pub(crate) use devices::{can_take_over, load_all_devices, sort_current_first};
+#[cfg(feature = "mobile")]
+pub(crate) use retention::load_bin_retention_days;
+#[cfg(feature = "mobile")]
+pub(crate) use security::{
+    BiometricState, ChangePasswordModal, ENCRYPTION_LEAD, ENCRYPTION_TITLE,
+    RECOVERY_KEY_MISSING_WARNING, REPLACE_RECOVERY_KEY_BODY, REPLACE_RECOVERY_KEY_TITLE,
+    RecoveryKeyStatus, cancel_pending_recovery_key, check_recovery_key_status,
+    load_biometric_state, recovery_key_action, recovery_key_present_label, rk_verified_at,
+    set_biometric_unlock,
+};
 use storage::StorageSection;
 
 // ── Helpers ─────────────────────────────────────────────────────────
