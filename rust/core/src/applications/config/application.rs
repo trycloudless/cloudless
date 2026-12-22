@@ -28,8 +28,8 @@ use crate::{
     applications::config::env::ConfigEnv,
     model::{app_error::AppError, base::AppResult},
     ports::api::{
-        backup_config_api_port::BackupConfigApiPort, local_device_api_port::LocalDeviceApiPort,
-        remote_storage_api_port::RemoteStorageApiPort,
+        backup_config_api_port::BackupConfigApiPort, capabilities_api_port::CapabilitiesApiPort,
+        local_device_api_port::LocalDeviceApiPort, remote_storage_api_port::RemoteStorageApiPort,
     },
 };
 
@@ -279,6 +279,44 @@ pub fn decide_device_step(
     } else {
         DeviceStep::ChooseNewOrReplace { replaceable }
     }
+}
+
+/// Works out the [`DeviceStep`] for this device after unlock (DEV-1 on desktop,
+/// MOB-DEV-1 on phones).
+///
+/// * `physical_device_id`: this device's own id. On desktop that is the machine id,
+///   always `Some`. On a phone it is the id stored for the signed-in account, or
+///   `None` when this install has none (fresh install, reinstall, another account).
+///   `None` skips the lookup: the device is unknown and the user must choose.
+/// * `capabilities_api`: asked only when the device isn't a known, active one.
+///
+/// A known, active device needs just the lookup. A lookup that fails for any reason
+/// other than "not found" (network, server, auth) is returned as the error, never
+/// treated as "unknown device": that would offer to register, or let a phone adopt,
+/// a device that may already be registered. The caller shows it with a retry.
+pub async fn resolve_device_step<E: ConfigEnv, C: CapabilitiesApiPort>(
+    env: &E,
+    capabilities_api: &C,
+    physical_device_id: Option<String>,
+) -> AppResult<DeviceStep> {
+    let this_device = match physical_device_id {
+        Some(physical_device_id) => match get_local_device(env, physical_device_id).await {
+            Ok(device) => Some(device),
+            Err(AppError::NotFound { .. }) => None,
+            Err(e) => return Err(e),
+        },
+        None => None,
+    };
+
+    // Fast path: a known, active device goes straight through.
+    if let Some(device) = this_device.as_ref().filter(|d| d.retired_at.is_none()) {
+        return Ok(DeviceStep::Proceed {
+            device: device.clone(),
+        });
+    }
+    let devices = list_all_devices(env).await?.devices;
+    let capabilities = capabilities_api.get_capabilities().await?.capabilities;
+    Ok(decide_device_step(this_device, &devices, &capabilities))
 }
 
 pub async fn toggle_backup_config<E: ConfigEnv>(
@@ -1215,6 +1253,266 @@ mod tests {
         assert!(
             matches!(step, DeviceStep::ChooseNewOrReplace { replaceable } if replaceable.len() == 10)
         );
+    }
+
+    // --- Tests: resolve_device_step ---
+    //
+    // The desktop app (machine id) and the phone app (stored id or none) both call
+    // this after unlock. These tests pin the order of the server calls and, above
+    // all, that a failed lookup never turns into "unknown device".
+
+    /// What the scripted lookup answers for this device's physical id.
+    #[derive(Clone)]
+    enum Lookup {
+        Found(GetLocalDeviceByPhysicalIdResponse),
+        NotFound,
+        /// Any failure other than "not found" (server down, 500, signed out).
+        Fails,
+    }
+
+    /// Device API that answers the lookup and the account's device list from a
+    /// script and counts the calls, so a test can prove which calls were made.
+    struct ScriptedDeviceApi {
+        lookup: Lookup,
+        devices: Vec<DeviceSummary>,
+        lookups: std::sync::atomic::AtomicUsize,
+        list_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ScriptedDeviceApi {
+        fn new(lookup: Lookup, devices: Vec<DeviceSummary>) -> Self {
+            Self {
+                lookup,
+                devices,
+                lookups: Default::default(),
+                list_calls: Default::default(),
+            }
+        }
+        fn lookups(&self) -> usize {
+            self.lookups.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn list_calls(&self) -> usize {
+            self.list_calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl LocalDeviceApiPort for ScriptedDeviceApi {
+        async fn create(
+            &self,
+            _: CreateLocalDeviceRequest,
+        ) -> ApiResult<CreateLocalDeviceResponse> {
+            unimplemented!("resolve_device_step never registers")
+        }
+        async fn get_by_physical_id(
+            &self,
+            _: GetLocalDeviceByPhysicalIdRequest,
+        ) -> ApiResult<GetLocalDeviceByPhysicalIdResponse> {
+            self.lookups
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match &self.lookup {
+                Lookup::Found(device) => Ok(device.clone()),
+                Lookup::NotFound => {
+                    Err(ApiClientError::Api(api_types::error::ApiError::NotFound {
+                        resource: "device".into(),
+                    }))
+                }
+                Lookup::Fails => Err(ApiClientError::Api(api_types::error::ApiError::Internal)),
+            }
+        }
+        async fn get_or_create(
+            &self,
+            _: GetOrCreateLocalDeviceRequest,
+        ) -> ApiResult<GetOrCreateLocalDeviceResponse> {
+            unimplemented!("resolve_device_step never registers")
+        }
+        async fn list_by_platform(
+            &self,
+            _: ListDevicesByPlatformRequest,
+        ) -> ApiResult<ListDevicesByPlatformResponse> {
+            unimplemented!("resolve_device_step never queries by platform")
+        }
+        async fn list_all(&self) -> ApiResult<ListAllDevicesResponse> {
+            self.list_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ListAllDevicesResponse {
+                devices: self.devices.clone(),
+            })
+        }
+        async fn replace(
+            &self,
+            _: ReplaceLocalDeviceRequest,
+        ) -> ApiResult<ReplaceLocalDeviceResponse> {
+            unimplemented!("resolve_device_step never replaces")
+        }
+    }
+
+    /// Capabilities API with a fixed device cap that counts its calls.
+    struct ScriptedCapabilities {
+        max_devices: Option<u32>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ScriptedCapabilities {
+        fn new(max_devices: Option<u32>) -> Self {
+            Self {
+                max_devices,
+                calls: Default::default(),
+            }
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl CapabilitiesApiPort for ScriptedCapabilities {
+        async fn get_capabilities(
+            &self,
+        ) -> ApiResult<api_types::capabilities::CapabilitiesResponse> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(api_types::capabilities::CapabilitiesResponse {
+                capabilities: limits(self.max_devices),
+                plan: None,
+            })
+        }
+    }
+
+    /// ConfigEnv around the scripted device API (storage and config APIs unused).
+    struct ScriptedEnv {
+        device_api: ScriptedDeviceApi,
+        storage_api: MockRemoteStorageApi,
+        config_api: MockBackupConfigApi,
+    }
+
+    impl ScriptedEnv {
+        fn new(lookup: Lookup, devices: Vec<DeviceSummary>) -> Self {
+            Self {
+                device_api: ScriptedDeviceApi::new(lookup, devices),
+                storage_api: MockRemoteStorageApi { should_fail: false },
+                config_api: MockBackupConfigApi { should_fail: false },
+            }
+        }
+    }
+
+    impl ConfigEnv for ScriptedEnv {
+        type LocalDeviceApi = ScriptedDeviceApi;
+        type RemoteStorageApi = MockRemoteStorageApi;
+        type BackupConfigApi = MockBackupConfigApi;
+
+        fn local_device_api(&self) -> &Self::LocalDeviceApi {
+            &self.device_api
+        }
+        fn remote_storage_api(&self) -> &Self::RemoteStorageApi {
+            &self.storage_api
+        }
+        fn backup_config_api(&self) -> &Self::BackupConfigApi {
+            &self.config_api
+        }
+    }
+
+    /// A lookup that fails for a reason other than "not found" (here a server
+    /// error; a network error takes the same branch) is returned as the error. It
+    /// must not fall through to listing devices, which is where a register or an
+    /// adoption could start.
+    #[tokio::test]
+    async fn resolve_lookup_error_is_returned_and_lists_nothing() {
+        let env = ScriptedEnv::new(Lookup::Fails, vec![other_device("Pixel", false)]);
+        let caps = ScriptedCapabilities::new(Some(3));
+
+        let result = resolve_device_step(&env, &caps, Some("stored-id".into())).await;
+
+        assert!(matches!(result, Err(AppError::Internal { .. })));
+        assert_eq!(env.device_api.lookups(), 1);
+        assert_eq!(env.device_api.list_calls(), 0, "no fall-through to list");
+        assert_eq!(caps.calls(), 0);
+    }
+
+    /// A known, active device needs only the lookup (desktop: no change for
+    /// existing users; phone: the stored id is this phone).
+    #[tokio::test]
+    async fn resolve_known_active_device_proceeds_with_one_call() {
+        let me = this_machine(false);
+        let env = ScriptedEnv::new(Lookup::Found(me.clone()), vec![]);
+        let caps = ScriptedCapabilities::new(Some(1));
+
+        let step = resolve_device_step(&env, &caps, Some("this-machine".into()))
+            .await
+            .expect("resolves");
+
+        assert_eq!(step, DeviceStep::Proceed { device: me });
+        assert_eq!(env.device_api.list_calls(), 0);
+        assert_eq!(caps.calls(), 0);
+    }
+
+    /// A stored id whose device was replaced resolves to `Retired`, so the caller
+    /// can switch to restore-only before anything else starts.
+    #[tokio::test]
+    async fn resolve_retired_device_is_reported_as_retired() {
+        let me = this_machine(true);
+        let env = ScriptedEnv::new(Lookup::Found(me.clone()), vec![other_device("New", false)]);
+        let caps = ScriptedCapabilities::new(Some(1));
+
+        let step = resolve_device_step(&env, &caps, Some("this-machine".into()))
+            .await
+            .expect("resolves");
+
+        assert!(matches!(step, DeviceStep::Retired { device, .. } if device == me));
+    }
+
+    /// The id is not on this account (deleted, or another account's id): the user
+    /// must choose, exactly as for a device that never had an id.
+    #[tokio::test]
+    async fn resolve_unknown_id_asks_the_user() {
+        let old = other_device("Old phone", false);
+        let env = ScriptedEnv::new(Lookup::NotFound, vec![old.clone()]);
+        let caps = ScriptedCapabilities::new(Some(3));
+
+        let step = resolve_device_step(&env, &caps, Some("stale-id".into()))
+            .await
+            .expect("resolves");
+
+        assert_eq!(
+            step,
+            DeviceStep::ChooseNewOrReplace {
+                replaceable: vec![old]
+            }
+        );
+        assert_eq!(env.device_api.list_calls(), 1);
+        assert_eq!(caps.calls(), 1);
+    }
+
+    /// A phone without a stored id skips the lookup entirely and never resolves to
+    /// an existing device by itself: at the limit it must replace (or pick, in the
+    /// UI), with room it must choose, with nothing on the account it registers new.
+    #[tokio::test]
+    async fn resolve_without_id_never_picks_a_device() {
+        let other = other_device("Pixel", false);
+
+        let env = ScriptedEnv::new(Lookup::Fails, vec![other.clone()]);
+        let caps = ScriptedCapabilities::new(Some(1));
+        let step = resolve_device_step(&env, &caps, None)
+            .await
+            .expect("resolves");
+        assert_eq!(env.device_api.lookups(), 0, "no id, no lookup");
+        assert_eq!(
+            step,
+            DeviceStep::MustReplace {
+                replaceable: vec![other.clone()]
+            }
+        );
+
+        let env = ScriptedEnv::new(Lookup::Fails, vec![other.clone()]);
+        let step = resolve_device_step(&env, &ScriptedCapabilities::new(None), None)
+            .await
+            .expect("resolves");
+        assert!(matches!(step, DeviceStep::ChooseNewOrReplace { .. }));
+
+        let env = ScriptedEnv::new(Lookup::Fails, vec![]);
+        let step = resolve_device_step(&env, &ScriptedCapabilities::new(Some(1)), None)
+            .await
+            .expect("resolves");
+        assert_eq!(step, DeviceStep::RegisterNew);
     }
 
     // --- Tests: S3 reconnect (new keys, same bucket) ---
