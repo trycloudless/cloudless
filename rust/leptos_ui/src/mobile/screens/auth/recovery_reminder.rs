@@ -8,10 +8,9 @@
 //! key goes straight to the app. Same commands, same rules and same copy as
 //! the desktop. The key is never logged.
 //!
-//! S7: the phone's sensitive clipboard (cleared after a short time, kept out
-//! of clipboard history) and the privacy screen (key hidden in the app
-//! switcher and from screenshots) hook in here. Until then Copy uses the
-//! existing `copy_to_clipboard` command, as the setup recovery screen does.
+//! On a phone the flow is given the platform, so Copy uses the sensitive
+//! clipboard, "Save to Files / share" replaces "Download .txt", and the
+//! privacy screen is on while the key is shown, as on the setup screen.
 
 use api_types::encryption::RecoveryKeyMode;
 use leptos::prelude::*;
@@ -21,7 +20,7 @@ use crate::components::auth::recovery_key_reminder::{
     REMINDER_BODY, REMINDER_CHECKING, REMINDER_CONTINUE_ANYWAY, REMINDER_FAILED_TITLE,
     REMINDER_NOT_NOW, REMINDER_TITLE, RecoveryCheck, check_recovery_reminder, reminder_failed_text,
 };
-use crate::components::recovery_key_flow::RecoveryKeyFlow;
+use crate::components::recovery_key_flow::{RecoveryKeyFlow, phone_platform_for};
 use crate::mobile::flow::{FlowActions, FlowError, FlowScreen};
 use crate::state::*;
 
@@ -80,7 +79,8 @@ pub fn RecoveryReminderScreen() -> impl IntoView {
         }
     });
 
-    // S7: turn on the privacy screen while this screen is shown.
+    let phone_platform = use_context::<SessionSignal>()
+        .and_then(|(s, _)| phone_platform_for(&s.with_untracked(|s| s.device_platform.clone())));
     view! {
         <FlowScreen
             title=Signal::derive(move || check.with(reminder_title).to_string())
@@ -91,10 +91,10 @@ pub fn RecoveryReminderScreen() -> impl IntoView {
                 RecoveryCheck::Checking | RecoveryCheck::Continue => view! {
                     <p class="mob-status" role="status">{REMINDER_CHECKING}</p>
                 }.into_any(),
-                // S7: Copy goes through the sensitive clipboard on phones.
                 RecoveryCheck::Nudge => view! {
                     <RecoveryKeyFlow
                         mode=RecoveryKeyMode::Create
+                        phone_platform=phone_platform.clone()
                         on_done=continue_to_app
                         on_cancel=continue_to_app
                         cancel_label=REMINDER_NOT_NOW

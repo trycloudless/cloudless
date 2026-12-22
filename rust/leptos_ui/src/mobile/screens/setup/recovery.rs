@@ -6,13 +6,15 @@
 //! encryption password") before Continue, and makes the user type the key
 //! back. It has no skip and no back. The key is never logged.
 //!
-//! S7: the phone's sensitive clipboard (cleared after a short time, kept out
-//! of clipboard history) and the privacy screen (key hidden in the app
-//! switcher and from screenshots) come in a later commit and hook in here.
+//! On a phone the step is given the platform, so Copy uses the sensitive
+//! clipboard (cleared after a short delay, local-only), "Save to Files /
+//! share" replaces "Download .txt", and the privacy screen is on while the
+//! key is shown or typed back (see `RecoveryKeyFlow`).
 
 use leptos::prelude::*;
 
 use super::{setup_step_text, sign_out_action};
+use crate::components::recovery_key_flow::phone_platform_for;
 use crate::components::setup::recovery_key_step::{RecoveryKeyStep, STEP_LEAD, STEP_TITLE};
 use crate::mobile::flow::FlowScreen;
 use crate::state::*;
@@ -20,7 +22,8 @@ use crate::state::*;
 /// The recovery key screen.
 #[component]
 pub fn RecoveryKeyScreen() -> impl IntoView {
-    // S7: turn on the privacy screen while this screen is shown.
+    let phone_platform = use_context::<SessionSignal>()
+        .and_then(|(s, _)| phone_platform_for(&s.with_untracked(|s| s.device_platform.clone())));
     view! {
         <FlowScreen
             title=STEP_TITLE
@@ -29,8 +32,7 @@ pub fn RecoveryKeyScreen() -> impl IntoView {
             testid="mobile-setup-recovery-key"
             trailing=sign_out_action()
         >
-            // S7: Copy goes through the sensitive clipboard on phones.
-            <RecoveryKeyStep hide_heading=true />
+            <RecoveryKeyStep hide_heading=true phone_platform=phone_platform />
         </FlowScreen>
     }
 }

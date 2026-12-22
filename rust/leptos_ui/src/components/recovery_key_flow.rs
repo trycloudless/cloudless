@@ -9,6 +9,13 @@
 //!
 //! Nothing is stored before confirmation, so cancelling (or closing the app) leaves
 //! the account exactly as it was, including any existing recovery key.
+//!
+//! In the phone app (`phone_platform` set) the same flow uses the device
+//! plugin, always through Rust commands. Copy goes through `copy_sensitive_text` (a sensitive, local-only clipboard entry
+//! cleared after a short delay), "Save to Files / share" replaces "Download .txt"
+//! (`share_text`, no file written by the app), and the privacy screen
+//! (`set_privacy_screen`) is on while the key is shown or typed back. Key
+//! creation, confirmation and storage are the same commands as on desktop.
 
 use api_types::encryption::{
     BeginRecoveryKeyRequest, BeginRecoveryKeyResponse, ConfirmRecoveryKeyRequest, RecoveryKeyMode,
@@ -19,7 +26,9 @@ use shared_ui::display::ErrorAlert;
 use shared_ui::forms::{aria_describedby, aria_invalid};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
-use crate::components::common::{download_text_file, tauri_invoke, tauri_invoke_no_args};
+use crate::components::common::{
+    download_text_file, is_mobile_platform, tauri_invoke, tauri_invoke_no_args,
+};
 use crate::components::recovery_export_copy::KEY_LOCATION_ADVICE;
 use crate::state::show_error_toast;
 
@@ -45,7 +54,77 @@ enum Phase {
 enum CopyState {
     Idle,
     Copied,
+    /// Phone copy: the clipboard is cleared after this many seconds.
+    CopiedClears(u64),
     Failed,
+}
+
+/// The note after a phone copy (wireframe 10): "Copied. Clears in 60 s".
+pub(crate) fn copied_clears_text(secs: u64) -> String {
+    format!("Copied. Clears in {secs} s")
+}
+
+/// The note when the copy failed. The phone has no download, so it points
+/// at Save to Files / share instead.
+pub(crate) fn copy_failed_text(phone: bool) -> &'static str {
+    if phone {
+        // proposed copy
+        "Couldn't copy to the clipboard. Select the key and copy it by hand, or use Save to Files / share."
+    } else {
+        "Couldn't copy to the clipboard. Select the key and copy it by hand, or download it."
+    }
+}
+
+/// The line under the key on a phone saying what the privacy screen does.
+/// Honest per platform: Android blocks screenshots and the app switcher
+/// preview (`FLAG_SECURE`); iOS can only hide the key in the app switcher,
+/// it cannot block screenshots. `None` off a phone.
+pub(crate) fn privacy_note(platform: &str) -> Option<&'static str> {
+    match platform {
+        // proposed copy (wireframe 10)
+        "android" => {
+            Some("Screenshots and the app switcher preview are blocked while the key is shown.")
+        }
+        // proposed copy
+        "ios" => Some(
+            "The key is hidden in the app switcher while it is shown. Screenshots can't be blocked on iPhone, so don't take one.",
+        ),
+        _ => None,
+    }
+}
+
+/// The `phone_platform` prop for a platform name from the session: the
+/// name on Android and iOS, `None` elsewhere (desktop, or the phone build
+/// run on a desktop for development, where the device commands refuse).
+/// Only the phone screens (the `mobile` build) call it.
+#[cfg_attr(not(feature = "mobile"), allow(dead_code))]
+pub(crate) fn phone_platform_for(platform: &str) -> Option<String> {
+    is_mobile_platform(platform).then(|| platform.to_string())
+}
+
+/// Whether the privacy screen should be on in `phase`: while the key is
+/// shown and while it is typed back (the typed text is the key too). Off
+/// while generating and once it is saved.
+fn privacy_wanted(phase: Phase) -> bool {
+    matches!(phase, Phase::Display | Phase::Confirm)
+}
+
+/// Turn the phone's privacy screen on or off (`set_privacy_screen`). A
+/// failure is logged and shown as a toast: the user should know the key is
+/// not protected, but the flow itself carries on.
+fn set_privacy_screen(enabled: bool) {
+    spawn_local(async move {
+        if let Err(e) = tauri_invoke::<_, ()>("set_privacy_screen", "enabled", enabled).await {
+            leptos::logging::warn!("set_privacy_screen({enabled}) failed: {e}");
+            if enabled {
+                // proposed copy
+                show_error_toast(format!(
+                    "Couldn't turn on the privacy screen. {}",
+                    e.user_message()
+                ));
+            }
+        }
+    });
 }
 
 /// Whether the user may submit the typed key.
@@ -104,12 +183,16 @@ fn checkbox_checked(ev: &leptos::ev::Event) -> bool {
 /// - `on_cancel`: when given, a cancel button is shown (labelled `cancel_label`). The
 ///   pending in-memory key is dropped before the callback runs. The setup wizard
 ///   passes `None` because that step cannot be skipped.
+/// - `phone_platform`: `Some("android" | "ios")` in the phone app, for the
+///   sensitive clipboard, Save to Files / share and the privacy screen. `None`
+///   (desktop) keeps the web clipboard and "Download .txt".
 #[component]
 pub fn RecoveryKeyFlow(
     mode: RecoveryKeyMode,
     on_done: Callback<()>,
     #[prop(optional)] on_cancel: Option<Callback<()>>,
     #[prop(default = "Cancel")] cancel_label: &'static str,
+    #[prop(default = None)] phone_platform: Option<String>,
 ) -> impl IntoView {
     let (phase, set_phase) = signal(Phase::Generating);
     let (recovery_key, set_recovery_key) = signal(String::new());
@@ -120,6 +203,27 @@ pub fn RecoveryKeyFlow(
     let (typed, set_typed) = signal(String::new());
     let (confirm_error, set_confirm_error) = signal(Option::<String>::None);
     let (busy, set_busy) = signal(false);
+    let share_error = RwSignal::new(None::<String>);
+    let phone = phone_platform.is_some();
+    let privacy_text = phone_platform.as_deref().and_then(privacy_note);
+
+    // Phone: the privacy screen follows the phase, and is turned off when
+    // the flow goes away (done, cancel, sign-out or lock).
+    let privacy_on = RwSignal::new(false);
+    if phone {
+        Effect::new(move || {
+            let wanted = privacy_wanted(phase.get());
+            if wanted != privacy_on.get_untracked() {
+                privacy_on.set(wanted);
+                set_privacy_screen(wanted);
+            }
+        });
+        on_cleanup(move || {
+            if privacy_on.try_get_untracked().unwrap_or(false) {
+                set_privacy_screen(false);
+            }
+        });
+    }
 
     // Ask the desktop app for a new key. It is held in memory there; nothing is stored.
     let begin = move || {
@@ -247,31 +351,77 @@ pub fn RecoveryKeyFlow(
                                 on:click=move |_| {
                                     let text = key_for_copy.clone();
                                     spawn_local(async move {
-                                        let ok = copy_text_to_clipboard(&text).await;
-                                        let _ = set_copy_state.try_set(if ok { CopyState::Copied } else { CopyState::Failed });
+                                        let state = if phone {
+                                            // Sensitive, local-only, cleared after a delay.
+                                            match tauri_invoke::<_, u64>("copy_sensitive_text", "text", text).await {
+                                                Ok(secs) => CopyState::CopiedClears(secs),
+                                                Err(e) => {
+                                                    leptos::logging::warn!("copy_sensitive_text failed: {}", e.user_message());
+                                                    CopyState::Failed
+                                                }
+                                            }
+                                        } else if copy_text_to_clipboard(&text).await {
+                                            CopyState::Copied
+                                        } else {
+                                            CopyState::Failed
+                                        };
+                                        let _ = set_copy_state.try_set(state);
                                     });
                                 }
                             >
                                 "Copy to Clipboard"
                             </button>
-                            <button
-                                type="button"
-                                class="px-4 py-2.5 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-primary-tint hover:text-primary hover:border-primary-glow transition-all"
-                                aria-label="Download recovery key as text file"
-                                on:click=move |_| download_text_file("cloudless-recovery-key.txt", &key_for_download)
-                            >
-                                "Download .txt"
-                            </button>
+                            {if phone {
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="px-4 py-2.5 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-primary-tint hover:text-primary hover:border-primary-glow transition-all"
+                                        data-testid="recovery-key-share"
+                                        on:click=move |_| {
+                                            let text = key_for_download.clone();
+                                            share_error.set(None);
+                                            spawn_local(async move {
+                                                if let Err(e) = tauri_invoke::<_, ()>("share_text", "text", text).await {
+                                                    leptos::logging::warn!("share_text failed: {}", e.user_message());
+                                                    let _ = share_error.try_set(Some(e.user_message().to_string()));
+                                                }
+                                            });
+                                        }
+                                    >
+                                        "Save to Files / share"
+                                    </button>
+                                }
+                                .into_any()
+                            } else {
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="px-4 py-2.5 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-primary-tint hover:text-primary hover:border-primary-glow transition-all"
+                                        aria-label="Download recovery key as text file"
+                                        on:click=move |_| download_text_file("cloudless-recovery-key.txt", &key_for_download)
+                                    >
+                                        "Download .txt"
+                                    </button>
+                                }
+                                .into_any()
+                            }}
                         </div>
                         {move || match copy_state.get() {
                             CopyState::Idle => ().into_any(),
                             CopyState::Copied => view! {
                                 <p role="status" class="text-xs text-success">"Copied. Paste it somewhere safe, then clear your clipboard."</p>
                             }.into_any(),
+                            CopyState::CopiedClears(secs) => view! {
+                                <p role="status" class="text-xs text-success">{copied_clears_text(secs)}</p>
+                            }.into_any(),
                             CopyState::Failed => view! {
-                                <p role="alert" class="text-xs text-error">"Couldn't copy to the clipboard. Select the key and copy it by hand, or download it."</p>
+                                <p role="alert" class="text-xs text-error">{copy_failed_text(phone)}</p>
                             }.into_any(),
                         }}
+                        {move || share_error.get().map(|e| view! { <ErrorAlert message=e class="" /> })}
+                        {privacy_text.map(|note| view! {
+                            <p class="text-xs text-text-secondary" data-testid="recovery-key-privacy-note">{note}</p>
+                        })}
                         <div class="flex items-start gap-2 p-3 bg-warning-tint border border-warning-border rounded-xl">
                             <p class="text-xs text-warning">
                                 "If you forget your encryption password and lose this recovery key, nobody can decrypt your backup. Not even CloudLess."
@@ -400,6 +550,54 @@ mod tests {
         assert!(!recovery_ack_complete(true, false, true));
         assert!(!recovery_ack_complete(true, true, false));
         assert!(!recovery_ack_complete(false, false, false));
+    }
+
+    /// The phone copy note names the clear delay the Rust side chose.
+    #[test]
+    fn phone_copy_note_names_the_delay() {
+        assert_eq!(copied_clears_text(60), "Copied. Clears in 60 s");
+        assert_eq!(copied_clears_text(10), "Copied. Clears in 10 s");
+    }
+
+    /// The copy failure points at what exists on each platform: download
+    /// on desktop (unchanged wording), Save to Files / share on a phone.
+    #[test]
+    fn copy_failure_points_at_the_platform_fallback() {
+        assert!(copy_failed_text(false).ends_with("or download it."));
+        assert!(copy_failed_text(true).contains("Save to Files / share"));
+    }
+
+    /// The privacy note is honest per platform: only Android claims to block
+    /// screenshots; iOS says it can't. Desktop shows none.
+    #[test]
+    fn privacy_note_is_honest_per_platform() {
+        let android = privacy_note("android").expect("android note");
+        assert!(android.contains("Screenshots"));
+        assert!(android.contains("blocked"));
+        let ios = privacy_note("ios").expect("ios note");
+        assert!(ios.contains("can't be blocked"));
+        assert_eq!(privacy_note("macos"), None);
+        assert_eq!(privacy_note(""), None);
+    }
+
+    /// Only Android and iOS get the phone behaviour; desktop names and an
+    /// unknown platform keep the desktop copy and download.
+    #[test]
+    fn phone_mode_is_for_android_and_ios_only() {
+        assert_eq!(phone_platform_for("android").as_deref(), Some("android"));
+        assert_eq!(phone_platform_for("ios").as_deref(), Some("ios"));
+        assert_eq!(phone_platform_for("macos"), None);
+        assert_eq!(phone_platform_for(""), None);
+    }
+
+    /// The privacy screen is on while the key is on screen or typed back,
+    /// and off while it is generated and after it is saved.
+    #[test]
+    fn privacy_screen_covers_display_and_confirm_only() {
+        assert!(!privacy_wanted(Phase::Generating));
+        assert!(privacy_wanted(Phase::Display));
+        assert!(privacy_wanted(Phase::Confirm));
+        assert!(!privacy_wanted(Phase::Success));
     }
 
     /// Whitespace-only input is not a typed key; anything else is (the desktop app

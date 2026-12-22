@@ -44,8 +44,13 @@ pub(crate) const STEP_LEAD: &str = "CloudLess cannot reset your encryption passw
 ///
 /// `hide_heading` leaves out the heading and its lead line, for the phone
 /// screen that shows them in its own frame; the desktop wizard shows them.
+/// `phone_platform` is passed to [`RecoveryKeyFlow`] (phone clipboard, share
+/// and privacy screen); the desktop wizard leaves it out.
 #[component]
-pub fn RecoveryKeyStep(#[prop(optional)] hide_heading: bool) -> impl IntoView {
+pub fn RecoveryKeyStep(
+    #[prop(optional)] hide_heading: bool,
+    #[prop(default = None)] phone_platform: Option<String>,
+) -> impl IntoView {
     // App always provides PhaseSignal; render nothing rather than panic if it is missing.
     let Some((_, set_phase)) = use_context::<PhaseSignal>() else {
         leptos::logging::error!("RecoveryKeyStep rendered without PhaseSignal context");
@@ -142,6 +147,7 @@ pub fn RecoveryKeyStep(#[prop(optional)] hide_heading: bool) -> impl IntoView {
             })}
             <RecoveryKeyFlow
                 mode=RecoveryKeyMode::Create
+                phone_platform=phone_platform
                 on_done=Callback::new(move |_| {
                     if !marked_seen.get_untracked() {
                         mark_seen();
