@@ -6,6 +6,30 @@ use super::*;
 
 // ── Appearance Section ─────────────────────────────────────────────
 
+/// The theme choices, in the order shown: the `shared_ui::theme` value and
+/// its label. Shared by the desktop Appearance card and the phone screen.
+pub(crate) const THEME_OPTIONS: &[(&str, &str)] =
+    &[("auto", "Auto"), ("light", "Light"), ("dark", "Dark")];
+
+/// localStorage key of the 12/24-hour preference; `components::common`
+/// reads the same key when it formats times.
+const DATE_FORMAT_24H_KEY: &str = "date_format_24h";
+
+/// Whether times are shown with the 24-hour clock (default: 12-hour).
+pub(crate) fn uses_24h_clock() -> bool {
+    get_pref(DATE_FORMAT_24H_KEY, "false") == "true"
+}
+
+/// Saves the 12/24-hour preference (`true` = 24-hour).
+pub(crate) fn set_24h_clock(on: bool) {
+    set_pref(DATE_FORMAT_24H_KEY, clock_pref_value(on));
+}
+
+/// The stored value of the 12/24-hour preference.
+fn clock_pref_value(on: bool) -> &'static str {
+    if on { "true" } else { "false" }
+}
+
 #[component]
 pub(super) fn AppearanceSection() -> impl IntoView {
     let (preference, set_preference) = signal(theme::get_theme_preference());
@@ -41,24 +65,14 @@ pub(super) fn AppearanceSection() -> impl IntoView {
                     <p class="text-xs text-text-secondary">"Choose your preferred color scheme"</p>
                 </div>
                 <div class="flex gap-1 bg-bg rounded-full p-1">
-                    <button
-                        class=move || btn_class("auto")
-                        on:click=move |_| on_select("auto")
-                    >
-                        "Auto"
-                    </button>
-                    <button
-                        class=move || btn_class("light")
-                        on:click=move |_| on_select("light")
-                    >
-                        "Light"
-                    </button>
-                    <button
-                        class=move || btn_class("dark")
-                        on:click=move |_| on_select("dark")
-                    >
-                        "Dark"
-                    </button>
+                    {THEME_OPTIONS.iter().map(|&(value, label)| view! {
+                        <button
+                            class=move || btn_class(value)
+                            on:click=move |_| on_select(value)
+                        >
+                            {label}
+                        </button>
+                    }).collect_view()}
                 </div>
             </div>
         </div>
@@ -69,13 +83,12 @@ pub(super) fn AppearanceSection() -> impl IntoView {
 
 #[component]
 pub(super) fn DateFormatSection() -> impl IntoView {
-    let stored = get_pref("date_format_24h", "false");
-    let (is_24h, set_is_24h) = signal(stored == "true");
+    let (is_24h, set_is_24h) = signal(uses_24h_clock());
 
     let toggle = move |_| {
         let new_val = !is_24h.get_untracked();
         set_is_24h.set(new_val);
-        set_pref("date_format_24h", if new_val { "true" } else { "false" });
+        set_24h_clock(new_val);
     };
 
     view! {
@@ -119,5 +132,29 @@ pub(super) fn DateFormatSection() -> impl IntoView {
                 </div>
             </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The theme choices are the three `shared_ui::theme` values, Auto first,
+    /// with the labels the desktop card always showed.
+    #[test]
+    fn theme_options_are_auto_light_dark() {
+        let values: Vec<&str> = THEME_OPTIONS.iter().map(|(v, _)| *v).collect();
+        assert_eq!(values, ["auto", "light", "dark"]);
+        let labels: Vec<&str> = THEME_OPTIONS.iter().map(|(_, l)| *l).collect();
+        assert_eq!(labels, ["Auto", "Light", "Dark"]);
+    }
+
+    /// The 24-hour preference is stored as the strings `components::common`
+    /// compares against ("true" means 24-hour).
+    #[test]
+    fn clock_preference_values_match_the_reader() {
+        assert_eq!(clock_pref_value(true), "true");
+        assert_eq!(clock_pref_value(false), "false");
+        assert_eq!(DATE_FORMAT_24H_KEY, "date_format_24h");
     }
 }

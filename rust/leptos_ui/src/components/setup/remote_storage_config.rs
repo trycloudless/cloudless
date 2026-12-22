@@ -148,6 +148,16 @@ pub(crate) async fn add_s3_storage(
     set_session: WriteSignal<SessionInfo>,
 ) -> Result<(), String> {
     let label = connected_storage_label(&fields.storage_name, S3_PROVIDER_LABEL);
+    let id = save_s3_storage(fields).await?;
+    record_connected_storage(set_session, id, label);
+    Ok(())
+}
+
+/// Saves a new S3 storage (`add_remote_storage`) and returns its id, without
+/// recording it as this setup's storage. `Err` is the message to show. Used
+/// by [`add_s3_storage`] and by the phone Settings → Storage screen, which
+/// adds storage outside setup.
+pub(crate) async fn save_s3_storage(fields: S3Fields) -> Result<Uuid, String> {
     let req = AddRemoteStorageRequest {
         storage_name: fields.storage_name,
         s3_access_key: fields.access_key,
@@ -155,11 +165,10 @@ pub(crate) async fn add_s3_storage(
         s3_region: fields.region,
         s3_bucket: fields.bucket,
     };
-    let resp = tauri_invoke::<_, CreateRemoteStorageResponse>("add_remote_storage", "request", req)
+    tauri_invoke::<_, CreateRemoteStorageResponse>("add_remote_storage", "request", req)
         .await
-        .map_err(|e| e.ui_message("Couldn't save this storage"))?;
-    record_connected_storage(set_session, resp.id, label);
-    Ok(())
+        .map(|resp| resp.id)
+        .map_err(|e| e.ui_message("Couldn't save this storage"))
 }
 
 #[component]

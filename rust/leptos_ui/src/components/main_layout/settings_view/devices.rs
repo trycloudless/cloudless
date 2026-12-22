@@ -7,6 +7,36 @@ use super::*;
 
 // ── Devices Section ────────────────────────────────────────────────
 
+/// Loads every device on the account (`list_all_devices`). `Err` is the
+/// message to show with Retry ("Couldn't load your devices. ..."), never an
+/// empty list. Shared by the desktop Devices card and the phone Devices screen.
+pub(crate) async fn load_all_devices() -> Result<Vec<DeviceSummary>, String> {
+    match tauri_invoke_no_args::<ListAllDevicesResponse>("list_all_devices").await {
+        Ok(resp) => Ok(resp.devices),
+        Err(e) => {
+            leptos::logging::warn!("Settings: failed to load devices: {e}");
+            Err(format!("Couldn't load your devices. {}", e.user_message()))
+        }
+    }
+}
+
+/// Puts this device (`physical_device_id`) first; the others keep their order.
+pub(crate) fn sort_current_first(list: &mut [DeviceSummary], physical_device_id: &str) {
+    list.sort_by(|a, b| {
+        let a_current = a.physical_device_id == physical_device_id;
+        let b_current = b.physical_device_id == physical_device_id;
+        b_current.cmp(&a_current)
+    });
+}
+
+/// Whether this device may take over from `device` ("Replace with this ...").
+/// DEV-1 / D3: only a replaced device (restore-only mode) can take over, never
+/// from itself or from a device that is itself already replaced; an active
+/// device can't replace another (the server refuses).
+pub(crate) fn can_take_over(restore_only: bool, is_current: bool, device: &DeviceSummary) -> bool {
+    restore_only && !is_current && device.retired_at.is_none()
+}
+
 #[component]
 pub(super) fn DevicesSection() -> impl IntoView {
     let (session, set_session) = use_context::<SessionSignal>().unwrap();
@@ -20,16 +50,12 @@ pub(super) fn DevicesSection() -> impl IntoView {
         let _ = set_loading.try_set(true);
         let _ = set_load_error.try_set(None);
         spawn_local(async move {
-            match tauri_invoke_no_args::<ListAllDevicesResponse>("list_all_devices").await {
-                Ok(resp) => {
-                    let _ = set_devices.try_set(resp.devices);
+            match load_all_devices().await {
+                Ok(list) => {
+                    let _ = set_devices.try_set(list);
                 }
-                Err(e) => {
-                    leptos::logging::warn!("Settings: failed to load devices: {e}");
-                    let _ = set_load_error.try_set(Some(format!(
-                        "Couldn't load your devices. {}",
-                        e.user_message()
-                    )));
+                Err(message) => {
+                    let _ = set_load_error.try_set(Some(message));
                 }
             }
             let _ = set_loading.try_set(false);
@@ -92,11 +118,7 @@ pub(super) fn DevicesSection() -> impl IntoView {
                     return view! { <p class="text-text-secondary text-sm">"No devices registered yet."</p> }.into_any();
                 }
 
-                list.sort_by(|a, b| {
-                    let a_current = a.physical_device_id == physical_device_id;
-                    let b_current = b.physical_device_id == physical_device_id;
-                    b_current.cmp(&a_current)
-                });
+                sort_current_first(&mut list, &physical_device_id);
 
                 // DEV-1 / D3: a replaced computer can take over from an active one
                 // ("Make this my computer again" from Settings). An active computer
@@ -107,7 +129,7 @@ pub(super) fn DevicesSection() -> impl IntoView {
                     <div class="space-y-2">
                         {list.into_iter().map(|d| {
                             let is_current = d.physical_device_id == physical_device_id;
-                            let can_take_over = restore_only && !is_current && d.retired_at.is_none();
+                            let can_take_over = can_take_over(restore_only, is_current, &d);
                             if !can_take_over {
                                 return view! { <DeviceCard device=d is_current=is_current /> }.into_any();
                             }
@@ -144,3 +166,49 @@ pub(super) fn DevicesSection() -> impl IntoView {
 /// D5: replacing back from Settings leaves this computer's folders paused.
 const SETTINGS_TAKE_OVER_NOTE: &str =
     "This computer's folders stay paused until you turn them back on under Backups.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A device summary with `physical_device_id`, replaced when `retired`.
+    fn device(physical_device_id: &str, retired: bool) -> DeviceSummary {
+        DeviceSummary {
+            id: Uuid::now_v7(),
+            physical_device_id: physical_device_id.to_string(),
+            display_name: None,
+            platform: "android".to_string(),
+            created_at: chrono::Utc::now(),
+            retired_at: retired.then(chrono::Utc::now),
+            replaced_by_device_id: None,
+            last_backup_at: None,
+        }
+    }
+
+    /// This device moves to the top; the others keep the server's order.
+    #[test]
+    fn current_device_is_listed_first() {
+        let mut list = vec![device("a", false), device("me", false), device("b", true)];
+        sort_current_first(&mut list, "me");
+        let order: Vec<&str> = list.iter().map(|d| d.physical_device_id.as_str()).collect();
+        assert_eq!(order, ["me", "a", "b"]);
+    }
+
+    /// Only a replaced device (restore-only) can take over, and only from an
+    /// active device that isn't itself.
+    #[test]
+    fn take_over_needs_restore_only_and_an_active_other_device() {
+        let active = device("other", false);
+        let replaced = device("old", true);
+        assert!(can_take_over(true, false, &active));
+        assert!(
+            !can_take_over(false, false, &active),
+            "active device can't replace"
+        );
+        assert!(!can_take_over(true, true, &active), "never from itself");
+        assert!(
+            !can_take_over(true, false, &replaced),
+            "never from a replaced device"
+        );
+    }
+}

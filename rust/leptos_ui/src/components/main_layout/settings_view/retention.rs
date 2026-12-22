@@ -30,6 +30,16 @@ pub(crate) fn retention_lowering_warning(saved: Option<i32>, chosen: i32) -> Opt
     }
 }
 
+/// Loads the Bin retention in days (`get_retention_settings`). `Err` is the
+/// message to show ("Couldn't load the Bin settings ..."). Shared by the
+/// desktop Bin Retention card and the phone Data retention screen.
+pub(crate) async fn load_bin_retention_days() -> Result<i32, String> {
+    tauri_invoke_no_args::<GetRetentionSettingsResponse>("get_retention_settings")
+        .await
+        .map(|resp| resp.bin_retention_days)
+        .map_err(|e| e.ui_message("Couldn't load the Bin settings"))
+}
+
 #[component]
 pub(super) fn RetentionSettingsSection(saved_days: RwSignal<Option<i32>>) -> impl IntoView {
     let loading = RwSignal::new(true);
@@ -40,13 +50,13 @@ pub(super) fn RetentionSettingsSection(saved_days: RwSignal<Option<i32>>) -> imp
     let saved_notice = RwSignal::new(false);
 
     spawn_local(async move {
-        match tauri_invoke_no_args::<GetRetentionSettingsResponse>("get_retention_settings").await {
-            Ok(resp) => {
-                let _ = retention_days.try_set(resp.bin_retention_days);
-                let _ = saved_days.try_set(Some(resp.bin_retention_days));
+        match load_bin_retention_days().await {
+            Ok(days) => {
+                let _ = retention_days.try_set(days);
+                let _ = saved_days.try_set(Some(days));
             }
-            Err(e) => {
-                let _ = error.try_set(Some(e.ui_message("Couldn't load the Bin settings")));
+            Err(message) => {
+                let _ = error.try_set(Some(message));
             }
         }
         let _ = loading.try_set(false);

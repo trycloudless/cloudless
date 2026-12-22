@@ -6,6 +6,18 @@ use super::*;
 
 // ── Account Section ────────────────────────────────────────────────
 
+/// Loads the account's capabilities and plan display (`get_capabilities`).
+/// `Err` is the message to show next to Retry. Shared by the desktop Account
+/// card and the phone Account screen (which shows the plan read-only).
+pub(crate) async fn load_capabilities() -> Result<CapabilitiesResponse, String> {
+    tauri_invoke_no_args::<CapabilitiesResponse>("get_capabilities")
+        .await
+        .map_err(|e| {
+            leptos::logging::warn!("Settings: failed to load capabilities: {e}");
+            e.user_message().to_string()
+        })
+}
+
 #[component]
 pub(super) fn AccountSection() -> impl IntoView {
     let Some((session, _)) = use_context::<SessionSignal>() else {
@@ -22,13 +34,12 @@ pub(super) fn AccountSection() -> impl IntoView {
     let load_plan = move || {
         let _ = set_plan_error.try_set(None);
         spawn_local(async move {
-            match tauri_invoke_no_args::<CapabilitiesResponse>("get_capabilities").await {
+            match load_capabilities().await {
                 Ok(resp) => {
                     let _ = set_capabilities.try_set(Some(resp));
                 }
-                Err(e) => {
-                    leptos::logging::warn!("Settings: failed to load capabilities: {e}");
-                    let _ = set_plan_error.try_set(Some(e.user_message().to_string()));
+                Err(message) => {
+                    let _ = set_plan_error.try_set(Some(message));
                 }
             }
         });

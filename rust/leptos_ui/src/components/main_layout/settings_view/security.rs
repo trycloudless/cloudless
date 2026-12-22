@@ -26,7 +26,7 @@ enum EncryptionModal {
 
 /// What the Security tab knows about the account's recovery key.
 #[derive(Debug, Clone, PartialEq)]
-enum RecoveryKeyStatus {
+pub(crate) enum RecoveryKeyStatus {
     /// `has_recovery_key` has not answered yet.
     Checking,
     /// The account has a recovery key.
@@ -40,7 +40,7 @@ enum RecoveryKeyStatus {
 /// Which recovery key action the Security tab offers for a status. A failed or
 /// pending check offers neither, so a network error can never lead to "Create" on an
 /// account that already has a key, or hide a missing one.
-fn recovery_key_action(status: &RecoveryKeyStatus) -> Option<RecoveryKeyMode> {
+pub(crate) fn recovery_key_action(status: &RecoveryKeyStatus) -> Option<RecoveryKeyMode> {
     match status {
         RecoveryKeyStatus::Present => Some(RecoveryKeyMode::Replace),
         RecoveryKeyStatus::Missing => Some(RecoveryKeyMode::Create),
@@ -64,8 +64,102 @@ struct BiometricStatusResponse {
 /// localStorage key holding when `user_id` last confirmed a recovery key. Per
 /// account (by id), so one account never shows another's date; `None` when no one
 /// is signed in.
-fn rk_verified_storage_key(user_id: Option<Uuid>) -> Option<String> {
+pub(crate) fn rk_verified_storage_key(user_id: Option<Uuid>) -> Option<String> {
     user_id.map(|id| format!("cloudless_rk_verified_at.{id}"))
+}
+
+/// Asks the app whether the account has a recovery key (`has_recovery_key`).
+/// A failed check is [`RecoveryKeyStatus::CheckFailed`], never "no key".
+pub(crate) async fn check_recovery_key_status() -> RecoveryKeyStatus {
+    match tauri_invoke_no_args::<bool>("has_recovery_key").await {
+        Ok(true) => RecoveryKeyStatus::Present,
+        Ok(false) => RecoveryKeyStatus::Missing,
+        Err(e) => RecoveryKeyStatus::CheckFailed(e.user_message().to_string()),
+    }
+}
+
+/// Parses the stored "recovery key verified at" value (RFC 3339); anything
+/// else is treated as no date.
+pub(crate) fn parse_rk_verified_at(iso: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(iso)
+        .ok()
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+}
+
+/// Status text of a recovery key that exists: "Verified {date}" when this
+/// device recorded the confirmation, else "Saved".
+pub(crate) fn recovery_key_present_label(
+    verified_at: Option<&chrono::DateTime<chrono::Utc>>,
+) -> String {
+    verified_at
+        .map(|dt| format!("Verified {}", format_local_date(dt)))
+        .unwrap_or_else(|| "Saved".to_string())
+}
+
+/// When `user_id` last confirmed a recovery key on this device, if recorded.
+pub(crate) fn rk_verified_at(user_id: Option<Uuid>) -> Option<chrono::DateTime<chrono::Utc>> {
+    rk_verified_storage_key(user_id)
+        .and_then(|key| read_local_storage(&key))
+        .and_then(|iso| parse_rk_verified_at(&iso))
+}
+
+/// What the app says about biometric unlock on this device.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BiometricState {
+    /// The hardware is there and enrolled (`is_biometric_available`).
+    pub available: bool,
+    /// Biometric unlock is turned on (`is_biometric_enabled`); `false` when
+    /// not available.
+    pub enabled: bool,
+    /// Why a check failed (UX-FAIL-01): the controls stay hidden but say why.
+    pub error: Option<String>,
+}
+
+/// Reads [`BiometricState`]: availability first, then (only when available)
+/// whether it is on.
+pub(crate) async fn load_biometric_state() -> BiometricState {
+    let mut state = BiometricState::default();
+    match tauri_invoke_no_args::<BiometricStatusResponse>("is_biometric_available").await {
+        Ok(status) => state.available = status.is_available,
+        Err(e) => {
+            state.error = Some(format!(
+                "Couldn't check biometric unlock. {}",
+                e.user_message()
+            ));
+        }
+    }
+    if state.available {
+        match tauri_invoke_no_args::<bool>("is_biometric_enabled").await {
+            Ok(enabled) => state.enabled = enabled,
+            Err(e) => {
+                state.error = Some(format!(
+                    "Couldn't check whether biometric unlock is on. {}",
+                    e.user_message()
+                ));
+            }
+        }
+    }
+    state
+}
+
+/// Turns biometric unlock on or off through the existing commands
+/// (`enable_biometric_unlock` / `disable_biometric_unlock`). `Err` is the
+/// message to show ("Failed to enable: ..." / "Failed to disable: ...").
+pub(crate) async fn set_biometric_unlock(enable: bool) -> Result<(), String> {
+    let (command, verb) = biometric_command(enable);
+    tauri_invoke_no_args::<()>(command)
+        .await
+        .map_err(|e| format!("Failed to {verb}: {}", e.user_message()))
+}
+
+/// The command and the verb of its error message for turning biometric unlock
+/// on (`true`) or off.
+fn biometric_command(enable: bool) -> (&'static str, &'static str) {
+    if enable {
+        ("enable_biometric_unlock", "enable")
+    } else {
+        ("disable_biometric_unlock", "disable")
+    }
 }
 
 /// Remembers, per account, when a recovery key was last confirmed (shown as
@@ -88,8 +182,6 @@ pub(crate) fn record_rk_verified(user_id: Option<Uuid>) {
 pub(super) fn EncryptionSection(rk_saved_tick: RwSignal<u32>) -> impl IntoView {
     // The account signed in now: the "verified on" date is kept per account.
     let session = use_context::<SessionSignal>().map(|(session, _)| session);
-    let rk_verified_key =
-        move || rk_verified_storage_key(session.and_then(|s| s.get_untracked().user_id));
     let (rk_status, set_rk_status) = signal(RecoveryKeyStatus::Checking);
     let (active_modal, set_active_modal) = signal(EncryptionModal::None);
 
@@ -105,11 +197,7 @@ pub(super) fn EncryptionSection(rk_saved_tick: RwSignal<u32>) -> impl IntoView {
     let check_recovery_key = move || {
         set_rk_status.set(RecoveryKeyStatus::Checking);
         spawn_local(async move {
-            let status = match tauri_invoke_no_args::<bool>("has_recovery_key").await {
-                Ok(true) => RecoveryKeyStatus::Present,
-                Ok(false) => RecoveryKeyStatus::Missing,
-                Err(e) => RecoveryKeyStatus::CheckFailed(e.user_message().to_string()),
-            };
+            let status = check_recovery_key_status().await;
             let _ = set_rk_status.try_set(status);
         });
     };
@@ -126,34 +214,12 @@ pub(super) fn EncryptionSection(rk_saved_tick: RwSignal<u32>) -> impl IntoView {
 
     // Check biometric availability + enabled state on load
     spawn_local(async move {
-        // A failed check hides the biometric controls but says why (UX-FAIL-01).
-        let available =
-            match tauri_invoke_no_args::<BiometricStatusResponse>("is_biometric_available").await {
-                Ok(status) => status.is_available,
-                Err(e) => {
-                    let _ = set_bio_error.try_set(Some(format!(
-                        "Couldn't check biometric unlock. {}",
-                        e.user_message()
-                    )));
-                    false
-                }
-            };
-        let _ = set_bio_available.try_set(available);
-
-        if available {
-            match tauri_invoke_no_args::<bool>("is_biometric_enabled").await {
-                Ok(enabled) => {
-                    let _ = set_bio_enabled.try_set(enabled);
-                }
-                Err(e) => {
-                    let _ = set_bio_error.try_set(Some(format!(
-                        "Couldn't check whether biometric unlock is on. {}",
-                        e.user_message()
-                    )));
-                }
-            }
+        let state = load_biometric_state().await;
+        let _ = set_bio_available.try_set(state.available);
+        let _ = set_bio_enabled.try_set(state.enabled);
+        if let Some(message) = state.error {
+            let _ = set_bio_error.try_set(Some(message));
         }
-
         let _ = set_bio_loading.try_set(false);
     });
 
@@ -203,16 +269,9 @@ pub(super) fn EncryptionSection(rk_saved_tick: RwSignal<u32>) -> impl IntoView {
                             </div>
                         }.into_any()
                     } else if status == RecoveryKeyStatus::Present {
-                        let verified_at = rk_verified_key()
-                            .and_then(|key| read_local_storage(&key))
-                            .and_then(|iso| {
-                                chrono::DateTime::parse_from_rfc3339(&iso).ok()
-                            })
-                            .map(|dt| dt.with_timezone(&chrono::Utc));
-                        let verified_label = verified_at
-                            .as_ref()
-                            .map(|dt| format!("Verified {}", format_local_date(dt)))
-                            .unwrap_or_else(|| "Saved".to_string());
+                        let verified_at =
+                            rk_verified_at(session.and_then(|s| s.get_untracked().user_id));
+                        let verified_label = recovery_key_present_label(verified_at.as_ref());
                         let verified_full = verified_at.as_ref().map(format_local_datetime_sec);
                         view! {
                             <div class="flex items-center justify-between py-1.5">
@@ -312,12 +371,12 @@ pub(super) fn EncryptionSection(rk_saved_tick: RwSignal<u32>) -> impl IntoView {
                                         set_bio_action_loading.set(true);
                                         let _ = set_bio_error.try_set(None);
                                         spawn_local(async move {
-                                            match tauri_invoke_no_args::<()>("disable_biometric_unlock").await {
-                                                Ok(_) => {
+                                            match set_biometric_unlock(false).await {
+                                                Ok(()) => {
                                                     let _ = set_bio_enabled.try_set(false);
                                                 }
-                                                Err(e) => {
-                                                    let _ = set_bio_error.try_set(Some(format!("Failed to disable: {}", e.user_message())));
+                                                Err(message) => {
+                                                    let _ = set_bio_error.try_set(Some(message));
                                                 }
                                             }
                                             let _ = set_bio_action_loading.try_set(false);
@@ -336,12 +395,12 @@ pub(super) fn EncryptionSection(rk_saved_tick: RwSignal<u32>) -> impl IntoView {
                                         set_bio_action_loading.set(true);
                                         let _ = set_bio_error.try_set(None);
                                         spawn_local(async move {
-                                            match tauri_invoke_no_args::<()>("enable_biometric_unlock").await {
-                                                Ok(_) => {
+                                            match set_biometric_unlock(true).await {
+                                                Ok(()) => {
                                                     let _ = set_bio_enabled.try_set(true);
                                                 }
-                                                Err(e) => {
-                                                    let _ = set_bio_error.try_set(Some(format!("Failed to enable: {}", e.user_message())));
+                                                Err(message) => {
+                                                    let _ = set_bio_error.try_set(Some(message));
                                                 }
                                             }
                                             let _ = set_bio_action_loading.try_set(false);
@@ -451,8 +510,11 @@ pub(crate) fn RecoveryKeyModal(
 
 // ── Change Password Modal ──────────────────────────────────────────
 
+/// The change-password dialog: current password, new password twice, the
+/// same length rule as setup (CRY-2), then `change_encryption_password`.
+/// Shared by the desktop Security tab and the phone Security screen.
 #[component]
-fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
+pub(crate) fn ChangePasswordModal(on_close: Callback<()>) -> impl IntoView {
     let (current_password, set_current_password) = signal(String::new());
     let (new_password, set_new_password) = signal(String::new());
     let (confirm_password, set_confirm_password) = signal(String::new());
@@ -731,5 +793,32 @@ mod recovery_key_status_tests {
             rk_verified_storage_key(Some(b))
         );
         assert_eq!(rk_verified_storage_key(None), None);
+    }
+
+    /// A stored verification time parses back; junk (an older format, a
+    /// hand-edited value) counts as no date, so the label falls back to
+    /// "Saved" instead of showing a wrong date.
+    #[test]
+    fn verified_at_parses_rfc3339_only() {
+        let parsed = parse_rk_verified_at("2026-12-01T10:00:00.000Z").expect("valid date");
+        assert_eq!(parsed.to_rfc3339(), "2026-12-01T10:00:00+00:00");
+        assert_eq!(parse_rk_verified_at("yesterday"), None);
+        // (The "Verified {date}" branch formats in the local time zone through
+        // JavaScript, which host tests can't call.)
+        assert_eq!(recovery_key_present_label(None), "Saved");
+    }
+
+    /// Turning biometric unlock on and off calls the two existing commands,
+    /// and the error says which one failed.
+    #[test]
+    fn biometric_switch_uses_existing_commands() {
+        assert_eq!(
+            biometric_command(true),
+            ("enable_biometric_unlock", "enable")
+        );
+        assert_eq!(
+            biometric_command(false),
+            ("disable_biometric_unlock", "disable")
+        );
     }
 }
