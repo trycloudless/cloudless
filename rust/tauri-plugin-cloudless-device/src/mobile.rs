@@ -12,7 +12,7 @@ use crate::device_info::{
     interpret_device_info, DeviceInfo, DeviceInfoReply, NetworkReply, NetworkType,
 };
 use crate::models::{interpret_action, ActionReply, Outcome, PathArgs, TextArgs};
-use crate::sensitive::{ClearArgs, ClearReply, ClipArgs, PrivacyArgs, CLIPBOARD_LABEL};
+use crate::sensitive::{ClearArgs, ClearReply, ClipArgs, ToggleArgs, CLIPBOARD_LABEL};
 
 #[cfg(target_os = "android")]
 const PLUGIN_IDENTIFIER: &str = "app.tauri.cloudlessdevice";
@@ -99,7 +99,7 @@ impl<R: Runtime> CloudlessDevice<R> {
     /// not active (iOS cannot block screenshots).
     pub fn set_privacy_screen(&self, enabled: bool) -> crate::Result<()> {
         self.0
-            .run_mobile_plugin::<serde_json::Value>("setPrivacyScreen", PrivacyArgs { enabled })?;
+            .run_mobile_plugin::<serde_json::Value>("setPrivacyScreen", ToggleArgs { enabled })?;
         Ok(())
     }
 
@@ -128,5 +128,14 @@ impl<R: Runtime> CloudlessDevice<R> {
             },
         )?;
         Ok(reply.cleared)
+    }
+
+    /// Keeps the screen on (or lets it sleep again): Android
+    /// `FLAG_KEEP_SCREEN_ON`, iOS `isIdleTimerDisabled`. Only the window's
+    /// own flag is used, so the OS drops it when the app leaves the screen.
+    pub fn set_keep_awake(&self, enabled: bool) -> crate::Result<()> {
+        self.0
+            .run_mobile_plugin::<serde_json::Value>("setKeepAwake", ToggleArgs { enabled })?;
+        Ok(())
     }
 }

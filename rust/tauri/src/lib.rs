@@ -185,6 +185,7 @@ pub fn run() {
             share_file,
             share_text,
             set_privacy_screen,
+            set_keep_awake,
             copy_sensitive_text,
             show_restore_folder,
             open_restored_file,

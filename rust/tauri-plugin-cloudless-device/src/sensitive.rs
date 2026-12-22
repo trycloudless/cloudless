@@ -27,10 +27,10 @@ pub fn clear_delay_secs(requested: Option<u64>) -> u64 {
         .clamp(MIN_CLEAR_SECS, MAX_CLEAR_SECS)
 }
 
-/// The argument of `setPrivacyScreen`.
+/// The argument of `setPrivacyScreen` and `setKeepAwake`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct PrivacyArgs {
-    /// `true` while the recovery key is visible.
+pub struct ToggleArgs {
+    /// `true` to turn the feature on.
     pub enabled: bool,
 }
 
@@ -100,7 +100,7 @@ mod tests {
         })
         .expect("serializes");
         assert_eq!(c, serde_json::json!({"label": CLIPBOARD_LABEL}));
-        let p = serde_json::to_value(PrivacyArgs { enabled: true }).expect("serializes");
+        let p = serde_json::to_value(ToggleArgs { enabled: true }).expect("serializes");
         assert_eq!(p, serde_json::json!({"enabled": true}));
     }
 

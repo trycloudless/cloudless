@@ -37,9 +37,9 @@ class TextArgs {
     lateinit var text: String
 }
 
-/** `{enabled}` for the privacy screen. */
+/** `{enabled}` for the privacy screen and keep-awake. */
 @InvokeArg
-class PrivacyArgs {
+class ToggleArgs {
     var enabled: Boolean = false
 }
 
@@ -180,12 +180,29 @@ class CloudlessDevicePlugin(private val activity: Activity) : Plugin(activity) {
      */
     @Command
     fun setPrivacyScreen(invoke: Invoke) {
-        val args = invoke.parseArgs(PrivacyArgs::class.java)
+        val args = invoke.parseArgs(ToggleArgs::class.java)
         activity.runOnUiThread {
             if (args.enabled) {
                 activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             } else {
                 activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+            invoke.resolve(JSObject())
+        }
+    }
+
+    /**
+     * Keeps the screen on while a backup runs (FLAG_KEEP_SCREEN_ON on the app
+     * window; no wake lock, so it ends when the app leaves the screen).
+     */
+    @Command
+    fun setKeepAwake(invoke: Invoke) {
+        val args = invoke.parseArgs(ToggleArgs::class.java)
+        activity.runOnUiThread {
+            if (args.enabled) {
+                activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
             invoke.resolve(JSObject())
         }

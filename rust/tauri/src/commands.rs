@@ -3141,6 +3141,27 @@ pub async fn set_privacy_screen(app: tauri::AppHandle, enabled: bool) -> TauriRe
     }
 }
 
+/// Keeps the phone screen on while a backup started from Back up now runs
+/// (Android `FLAG_KEEP_SCREEN_ON`, iOS idle timer off). The UI turns it off
+/// on finish, cancel, error and Lock. A no-op on desktop.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_keep_awake(app: tauri::AppHandle, enabled: bool) -> TauriResult<()> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        use tauri::Manager;
+        let device = app.state::<crate::device_actions::Device>().inner().clone();
+        tokio::task::spawn_blocking(move || device.set_keep_awake(enabled))
+            .await
+            .map_err(|e| TauriError::from(e.to_string()))?
+            .map_err(|e| TauriError::from(e.to_string()))
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = (app, enabled);
+        Ok(())
+    }
+}
+
 /// Copies the recovery key as sensitive (phones only) and clears it after
 /// a delay; returns that delay in seconds for the "Clears in 60 s" note.
 /// Android marks the clip sensitive on 13+; iOS keeps it local-only with an

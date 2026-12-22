@@ -14,8 +14,8 @@ struct TextArgs: Decodable {
     let text: String
 }
 
-/// `{enabled}` for the privacy screen.
-struct PrivacyArgs: Decodable {
+/// `{enabled}` for the privacy screen and keep-awake.
+struct ToggleArgs: Decodable {
     let enabled: Bool
 }
 
@@ -167,7 +167,7 @@ class CloudlessDevicePlugin: Plugin {
     /// blur whenever it resigns active, so the app switcher snapshot does not
     /// show the recovery key. iOS cannot block screenshots.
     @objc public func setPrivacyScreen(_ invoke: Invoke) {
-        guard let args = try? invoke.parseArgs(PrivacyArgs.self) else {
+        guard let args = try? invoke.parseArgs(ToggleArgs.self) else {
             return invoke.reject("Invalid privacy screen arguments")
         }
         DispatchQueue.main.async {
@@ -210,6 +210,18 @@ class CloudlessDevicePlugin: Plugin {
     private func hideBlur() {
         blurView?.removeFromSuperview()
         blurView = nil
+    }
+
+    /// Keeps the screen on while a backup runs (the idle timer is off only
+    /// while this app is in front; iOS restores it when the app leaves).
+    @objc public func setKeepAwake(_ invoke: Invoke) {
+        guard let args = try? invoke.parseArgs(ToggleArgs.self) else {
+            return invoke.reject("Invalid keep-awake arguments")
+        }
+        DispatchQueue.main.async {
+            UIApplication.shared.isIdleTimerDisabled = args.enabled
+            invoke.resolve()
+        }
     }
 
     /// Copies text local-only (not to other devices through Universal

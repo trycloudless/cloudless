@@ -11,6 +11,7 @@ const COMMANDS: &[&str] = &[
     "set_privacy_screen",
     "copy_sensitive",
     "clear_sensitive_clipboard",
+    "set_keep_awake",
 ];
 
 fn main() {

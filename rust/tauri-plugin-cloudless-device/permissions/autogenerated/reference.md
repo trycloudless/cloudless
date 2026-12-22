@@ -140,6 +140,32 @@ Denies the open_file command without any pre-configured scope.
 <tr>
 <td>
 
+`cloudless-device:allow-set-keep-awake`
+
+</td>
+<td>
+
+Enables the set_keep_awake command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`cloudless-device:deny-set-keep-awake`
+
+</td>
+<td>
+
+Denies the set_keep_awake command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `cloudless-device:allow-set-privacy-screen`
 
 </td>
