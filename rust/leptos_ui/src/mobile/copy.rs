@@ -79,6 +79,141 @@ pub const PHONE_RETIRED_MESSAGE: &str = "This phone was replaced by another devi
 /// Settings › Backup on the phone (wireframe 29). proposed copy
 pub const PHONE_RESTORE_ONLY_HINT: &str = "To back up this phone again, open Settings \u{203a} Devices and replace the device that replaced it.";
 
+// ── Sign-in, sign-up and unlock (01–07) ─────────────────────────────
+//
+// Wording follows the desktop forms so both apps say the same thing; only the
+// phone-only lines are marked proposed copy.
+
+/// Retry button on every phone screen that failed to load.
+pub const RETRY_LABEL: &str = "Retry";
+/// Sign-out button on the sign-in gates and the setup screens.
+pub const SIGN_OUT_LABEL: &str = "Sign out";
+/// Banner shown while the phone has no network. proposed copy
+pub const OFFLINE_NOTICE: &str = "You're offline. Connect to Wi-Fi or mobile data to continue.";
+
+/// Sign-in screen (01).
+pub const SIGN_IN_TITLE: &str = "Welcome Back";
+/// See [`SIGN_IN_TITLE`].
+pub const SIGN_IN_LEAD: &str = "Log in to manage your private backups";
+/// See [`SIGN_IN_TITLE`].
+pub const SIGN_IN_ACTION: &str = "Log In";
+/// See [`SIGN_IN_TITLE`].
+pub const SIGN_IN_BUSY: &str = "Logging in...";
+/// Link from sign-in to the reset screen (03).
+pub const FORGOT_LINK: &str = "Forgot your password?";
+/// Link from sign-in to sign-up.
+pub const TO_SIGN_UP: &str = "Don't have an account? Sign Up";
+
+/// Sign-up variant of 01.
+pub const SIGN_UP_TITLE: &str = "Create Account";
+/// See [`SIGN_UP_TITLE`].
+pub const SIGN_UP_LEAD: &str = "Create your account to start private backup";
+/// See [`SIGN_UP_TITLE`].
+pub const SIGN_UP_ACTION: &str = "Sign Up";
+/// See [`SIGN_UP_TITLE`].
+pub const SIGN_UP_BUSY: &str = "Creating...";
+/// Link from sign-up back to sign-in.
+pub const TO_SIGN_IN: &str = "Already have an account? Log In";
+/// Hint under the sign-up password field.
+pub const SIGN_UP_PASSWORD_HINT: &str = "Use at least 8 characters";
+
+/// Email verification (02).
+pub const VERIFY_TITLE: &str = "Verify Your Email";
+/// See [`VERIFY_TITLE`]. Followed by the address.
+pub const VERIFY_LEAD: &str = "We sent a 6-digit code to";
+/// See [`VERIFY_TITLE`].
+pub const VERIFY_CODE_LABEL: &str = "Verification Code";
+/// See [`VERIFY_TITLE`].
+pub const VERIFY_ACTION: &str = "Verify Email";
+/// See [`VERIFY_TITLE`].
+pub const VERIFY_BUSY: &str = "Verifying...";
+/// See [`VERIFY_TITLE`].
+pub const RESEND_ACTION: &str = "Resend Code";
+/// See [`VERIFY_TITLE`].
+pub const RESEND_BUSY: &str = "Sending...";
+/// Back link of the verification and reset screens.
+pub const BACK_TO_SIGN_IN: &str = "Back to Sign In";
+
+/// Forgot password (03).
+pub const FORGOT_TITLE: &str = "Forgot Password";
+/// See [`FORGOT_TITLE`].
+pub const FORGOT_LEAD: &str = "Enter your email and we'll send you a reset link.";
+/// See [`FORGOT_TITLE`].
+pub const FORGOT_ACTION: &str = "Send Reset Link";
+/// See [`FORGOT_TITLE`].
+pub const FORGOT_BUSY: &str = "Sending...";
+
+/// Policy acceptance (04).
+pub const POLICY_TITLE: &str = "Before you continue";
+/// Lead for a new account.
+pub const POLICY_LEAD_NEW: &str =
+    "To complete your account setup, please review and accept the following policies.";
+/// Lead after a policy update.
+pub const POLICY_LEAD_UPDATED: &str =
+    "Our policies have been updated. Please review and accept them to continue using CloudLess.";
+/// See [`POLICY_TITLE`].
+pub const POLICY_ACCEPT: &str = "I Accept";
+/// See [`POLICY_TITLE`].
+pub const POLICY_LOADING: &str = "Loading policies...";
+/// See [`POLICY_TITLE`].
+pub const POLICY_FULL_TEXT: &str = "View full policy \u{2197}";
+
+/// Unlock (05).
+pub const UNLOCK_TITLE: &str = "Unlock Encryption";
+/// See [`UNLOCK_TITLE`].
+pub const UNLOCK_LEAD: &str = "Enter your encryption password to access your data";
+/// See [`UNLOCK_TITLE`].
+pub const UNLOCK_BIOMETRIC: &str = "Unlock with Biometrics";
+/// See [`UNLOCK_TITLE`].
+pub const UNLOCK_BIOMETRIC_BUSY: &str = "Authenticating...";
+/// See [`UNLOCK_TITLE`].
+pub const UNLOCK_PASSWORD_LABEL: &str = "Encryption Password";
+/// See [`UNLOCK_TITLE`].
+pub const UNLOCK_ACTION: &str = "Unlock";
+/// See [`UNLOCK_TITLE`].
+pub const UNLOCK_BUSY: &str = "Unlocking...";
+/// Link from unlock to the recovery key screen (06).
+pub const USE_RECOVERY_KEY: &str = "Forgot password? Use Recovery Key";
+/// Way out of the unlock screen.
+pub const OTHER_ACCOUNT: &str = "Sign in with a different account";
+
+/// Recovery key unlock (06).
+pub const RECOVERY_TITLE: &str = "Recovery Key";
+/// See [`RECOVERY_TITLE`].
+pub const RECOVERY_LEAD: &str = "Enter your recovery key to unlock your encryption";
+/// See [`RECOVERY_TITLE`].
+pub const RECOVERY_ACTION: &str = "Recover";
+/// See [`RECOVERY_TITLE`].
+pub const RECOVERY_BUSY: &str = "Recovering...";
+/// See [`RECOVERY_TITLE`].
+pub const BACK_TO_PASSWORD: &str = "Back to password unlock";
+/// New-password step after a recovery-key unlock (06).
+pub const NEW_PASSWORD_TITLE: &str = "Set New Password";
+/// See [`NEW_PASSWORD_TITLE`].
+pub const NEW_PASSWORD_LEAD: &str = "Recovery successful. Please set a new encryption password.";
+/// See [`NEW_PASSWORD_TITLE`].
+pub const NEW_PASSWORD_LABEL: &str = "New Password";
+/// See [`NEW_PASSWORD_TITLE`].
+pub const CONFIRM_PASSWORD_LABEL: &str = "Confirm Password";
+/// See [`NEW_PASSWORD_TITLE`].
+pub const NEW_PASSWORD_ACTION: &str = "Set Password & Continue";
+/// See [`NEW_PASSWORD_TITLE`].
+pub const NEW_PASSWORD_BUSY: &str = "Setting password...";
+
+/// Enable-biometrics sheet over Home (07). proposed copy
+pub const BIOMETRIC_OFFER_TITLE: &str = "Unlock with biometrics?";
+/// See [`BIOMETRIC_OFFER_TITLE`]. Says where the key goes and that the
+/// password keeps working, so the trade-off is stated honestly. proposed copy
+pub const BIOMETRIC_OFFER_BODY: &str = "Unlock CloudLess with your face or fingerprint instead of typing your encryption password. On this phone your encryption key is locked with a key from the phone's secure storage, which is released only after a biometric check. Your password keeps working.";
+/// See [`BIOMETRIC_OFFER_TITLE`]. proposed copy
+pub const BIOMETRIC_OFFER_ACCEPT: &str = "Turn On";
+/// See [`BIOMETRIC_OFFER_TITLE`]. proposed copy
+pub const BIOMETRIC_OFFER_BUSY: &str = "Turning on...";
+/// See [`BIOMETRIC_OFFER_TITLE`]. proposed copy
+pub const BIOMETRIC_OFFER_DECLINE: &str = "Not Now";
+/// Toast after biometrics were turned on from the offer. proposed copy
+pub const BIOMETRIC_OFFER_DONE: &str = "Biometric unlock is on.";
+
 /// Phone wording for a desktop string that talks about "this computer".
 ///
 /// Returns `None` for any other text, which the caller shows unchanged. The
@@ -177,6 +312,65 @@ mod tests {
             SETTINGS_GROUP_BACKUP,
             SETTINGS_GROUP_ACCOUNT,
             SETTINGS_GROUP_APP,
+            RETRY_LABEL,
+            SIGN_OUT_LABEL,
+            OFFLINE_NOTICE,
+            SIGN_IN_TITLE,
+            SIGN_IN_LEAD,
+            SIGN_IN_ACTION,
+            SIGN_IN_BUSY,
+            FORGOT_LINK,
+            TO_SIGN_UP,
+            SIGN_UP_TITLE,
+            SIGN_UP_LEAD,
+            SIGN_UP_ACTION,
+            SIGN_UP_BUSY,
+            TO_SIGN_IN,
+            SIGN_UP_PASSWORD_HINT,
+            VERIFY_TITLE,
+            VERIFY_LEAD,
+            VERIFY_CODE_LABEL,
+            VERIFY_ACTION,
+            VERIFY_BUSY,
+            RESEND_ACTION,
+            RESEND_BUSY,
+            BACK_TO_SIGN_IN,
+            FORGOT_TITLE,
+            FORGOT_LEAD,
+            FORGOT_ACTION,
+            FORGOT_BUSY,
+            POLICY_TITLE,
+            POLICY_LEAD_NEW,
+            POLICY_LEAD_UPDATED,
+            POLICY_ACCEPT,
+            POLICY_LOADING,
+            POLICY_FULL_TEXT,
+            UNLOCK_TITLE,
+            UNLOCK_LEAD,
+            UNLOCK_BIOMETRIC,
+            UNLOCK_BIOMETRIC_BUSY,
+            UNLOCK_PASSWORD_LABEL,
+            UNLOCK_ACTION,
+            UNLOCK_BUSY,
+            USE_RECOVERY_KEY,
+            OTHER_ACCOUNT,
+            RECOVERY_TITLE,
+            RECOVERY_LEAD,
+            RECOVERY_ACTION,
+            RECOVERY_BUSY,
+            BACK_TO_PASSWORD,
+            NEW_PASSWORD_TITLE,
+            NEW_PASSWORD_LEAD,
+            NEW_PASSWORD_LABEL,
+            CONFIRM_PASSWORD_LABEL,
+            NEW_PASSWORD_ACTION,
+            NEW_PASSWORD_BUSY,
+            BIOMETRIC_OFFER_TITLE,
+            BIOMETRIC_OFFER_BODY,
+            BIOMETRIC_OFFER_ACCEPT,
+            BIOMETRIC_OFFER_BUSY,
+            BIOMETRIC_OFFER_DECLINE,
+            BIOMETRIC_OFFER_DONE,
         ];
         for text in all.iter().chain(&BACKUPS_SEGMENTS).chain(&TAB_LABELS) {
             assert!(!text.to_lowercase().contains("computer"), "{text}");

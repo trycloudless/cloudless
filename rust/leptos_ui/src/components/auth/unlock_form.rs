@@ -14,7 +14,7 @@ use wasm_bindgen_futures::spawn_local;
 
 /// Mirrors the Tauri BiometricStatusResponse for deserialization.
 #[derive(Debug, Clone, Deserialize)]
-struct BiometricStatusResponse {
+pub(crate) struct BiometricStatusResponse {
     pub is_available: bool,
 }
 

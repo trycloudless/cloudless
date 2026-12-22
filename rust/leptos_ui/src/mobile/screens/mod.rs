@@ -6,6 +6,7 @@
 //! mistaken for the user's real data, and no button is shown that would do
 //! nothing when tapped.
 
+pub mod auth;
 pub mod backups;
 pub mod files;
 pub mod home;

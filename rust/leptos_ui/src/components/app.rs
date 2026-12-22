@@ -1,7 +1,4 @@
 use crate::components::{
-    auth::auth_page::AuthPage,
-    auth::email_verification::EmailVerification,
-    auth::policy_acceptance::PolicyAcceptance,
     auth::recovery_key_reminder::RecoveryKeyReminder,
     common::{tauri_invoke_no_args, tauri_invoke_with_args, tauri_listen_event},
     setup::setup_wizard::SetupWizard,
@@ -34,6 +31,44 @@ fn main_view(active_view: MainView) -> AnyView {
 #[cfg(feature = "mobile")]
 fn main_view(_active_view: MainView) -> AnyView {
     view! { <crate::mobile::MobileShell /> }.into_any()
+}
+
+/// Sign-in, sign-up, reset and unlock: the desktop auth card, or the phone
+/// screens in the `mobile` build.
+#[cfg(not(feature = "mobile"))]
+fn auth_view() -> AnyView {
+    view! { <crate::components::auth::auth_page::AuthPage /> }.into_any()
+}
+
+/// Sign-in, sign-up, reset and unlock: the desktop auth card, or the phone
+/// screens in the `mobile` build.
+#[cfg(feature = "mobile")]
+fn auth_view() -> AnyView {
+    view! { <crate::mobile::screens::auth::MobileAuthPage /> }.into_any()
+}
+
+/// The email verification code screen, desktop or phone.
+#[cfg(not(feature = "mobile"))]
+fn email_verification_view() -> AnyView {
+    view! { <crate::components::auth::email_verification::EmailVerification /> }.into_any()
+}
+
+/// The email verification code screen, desktop or phone.
+#[cfg(feature = "mobile")]
+fn email_verification_view() -> AnyView {
+    view! { <crate::mobile::screens::auth::VerifyEmailScreen /> }.into_any()
+}
+
+/// The policy gate, desktop or phone.
+#[cfg(not(feature = "mobile"))]
+fn policy_view() -> AnyView {
+    view! { <crate::components::auth::policy_acceptance::PolicyAcceptance /> }.into_any()
+}
+
+/// The policy gate, desktop or phone.
+#[cfg(feature = "mobile")]
+fn policy_view() -> AnyView {
+    view! { <crate::mobile::screens::auth::PolicyScreen /> }.into_any()
 }
 
 #[derive(Serialize)]
@@ -228,18 +263,12 @@ pub fn App() -> impl IntoView {
 
         {move || {
             match phase.get() {
-                AppPhase::Auth => {
-                    view! { <AuthPage /> }.into_any()
-                }
-                AppPhase::EmailVerification => {
-                    view! { <EmailVerification /> }.into_any()
-                }
+                AppPhase::Auth => auth_view(),
+                AppPhase::EmailVerification => email_verification_view(),
                 AppPhase::Setup(step) => {
                     view! { <SetupWizard step=step /> }.into_any()
                 }
-                AppPhase::PolicyAcceptance => {
-                    view! { <PolicyAcceptance /> }.into_any()
-                }
+                AppPhase::PolicyAcceptance => policy_view(),
                 AppPhase::RecoveryKeyReminder => {
                     view! { <RecoveryKeyReminder /> }.into_any()
                 }

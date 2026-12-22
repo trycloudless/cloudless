@@ -9,8 +9,15 @@
 //! `VisualViewport` is not among the `web-sys` features this crate enables, so
 //! it is read through `js_sys::Reflect`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use js_sys::Reflect;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+
+/// Set once the keyboard listeners are installed. The sign-in and setup
+/// screens and the signed-in shell all ask for tracking; the page needs it
+/// only once.
+static TRACKING_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// Keyboard height in CSS pixels from the layout viewport height
 /// (`window.innerHeight`) and the visual viewport's `height` and `offsetTop`.
@@ -60,11 +67,14 @@ fn update_kb(viewport: &JsValue) {
     }
 }
 
-/// Start tracking the keyboard. Call once when the phone shell mounts; the
-/// listener lives as long as the page. Without `visualViewport` (old
-/// WebViews) nothing is installed and `--kb` stays unset, which the CSS treats
-/// as 0.
+/// Start tracking the keyboard. Safe to call from every phone screen that
+/// mounts: only the first call installs the listener, which lives as long as
+/// the page. Without `visualViewport` (old WebViews) nothing is installed and
+/// `--kb` stays unset, which the CSS treats as 0.
 pub fn install_keyboard_tracking() {
+    if !first_install(&TRACKING_INSTALLED) {
+        return;
+    }
     let Some(window) = web_sys::window() else {
         return;
     };
@@ -92,9 +102,24 @@ pub fn install_keyboard_tracking() {
     update_kb(&viewport);
 }
 
+/// True for the first caller only; later calls see the flag already set.
+fn first_install(flag: &AtomicBool) -> bool {
+    !flag.swap(true, Ordering::SeqCst)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the first install goes through, so screens that each ask for
+    /// keyboard tracking don't stack duplicate listeners.
+    #[test]
+    fn tracking_installs_once() {
+        let flag = AtomicBool::new(false);
+        assert!(first_install(&flag));
+        assert!(!first_install(&flag));
+        assert!(!first_install(&flag));
+    }
 
     /// A keyboard covering the bottom 300 px yields a 300 px inset.
     #[test]

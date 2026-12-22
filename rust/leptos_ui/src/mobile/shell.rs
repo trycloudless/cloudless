@@ -11,6 +11,7 @@
 use leptos::prelude::*;
 use shared_ui::mobile::{TabBar, TabItem};
 
+use super::biometric_offer::BiometricOffer;
 use super::copy::{TAB_GLYPHS, TAB_LABELS, TAB_TEST_IDS};
 use super::history;
 use super::nav::{BackAction, HistorySync, NavState, Route, SheetId, Tab};
@@ -192,6 +193,7 @@ pub fn MobileShell() -> impl IntoView {
                 }}
             </main>
             <TabBar items=tab_items() active=active on_select=on_select />
+            <BiometricOffer />
         </div>
     }
 }

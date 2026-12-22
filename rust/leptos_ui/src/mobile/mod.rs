@@ -5,10 +5,12 @@
 //! enables it, so nothing here can change the desktop app.
 //!
 //! The shell replaces the desktop sidebar layout (`MainLayout`) with four bottom
-//! tabs. Sign-in, setup and the other pre-main phases are shared with the
-//! desktop for now; later slices give them phone layouts.
+//! tabs. The phases before it (sign-in, verification, policies, unlock) have
+//! their own phone screens in `screens::auth`, built on the frame in [`flow`].
 
+pub mod biometric_offer;
 pub mod copy;
+pub mod flow;
 pub mod history;
 pub mod nav;
 pub mod screens;
