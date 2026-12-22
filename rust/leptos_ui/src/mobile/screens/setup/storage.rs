@@ -1,10 +1,18 @@
 //! Connect storage (11).
 //!
-//! Storage the account already has comes first: pick one and Continue. Below
-//! it, a new connection can be made, and a phone offers only Amazon S3 and
-//! SFTP. Google Drive, OneDrive and Dropbox (browser sign-in) and External
-//! Folder (a disk on a computer) are not offered as new connections. "Skip for
-//! now" finishes setup without storage, as on the desktop.
+//! Storage the account already has comes first: pick one and Continue. That
+//! includes Google Drive, OneDrive and Dropbox storage connected on the
+//! desktop (decision 8): their credentials, refresh token included, are stored
+//! encrypted on the account and refreshed over plain HTTPS, so they keep
+//! working on a phone. They are labelled "Managed on desktop"; one whose sign-in
+//! has expired is listed but can't be picked, with "Reconnect this storage in
+//! the desktop app". External Folder (a disk on another device) and storage
+//! types this build doesn't know are not listed.
+//!
+//! Below the list, a new connection can be made, and a phone offers only
+//! Amazon S3 and SFTP: a new browser sign-in (Drive, OneDrive, Dropbox) is not
+//! offered on phones (decision 1). "Skip for now" finishes setup without
+//! storage, as on the desktop.
 //!
 //! Saving and testing call the same functions as the desktop step
 //! ([`probe_s3`], [`add_s3_storage`], [`SftpStorageForm`],
@@ -48,27 +56,62 @@ pub enum StorageMode {
     Sftp,
 }
 
-/// Whether the phone can back up to an existing storage: S3 and SFTP that
-/// are connected. Storage that needs a browser sign-in on this phone (Drive,
-/// OneDrive, Dropbox), a computer's disk (External Folder), an expired
-/// connection or a type this build doesn't know are left out.
-pub fn phone_can_use(storage: &RemoteStorageSummary) -> bool {
-    matches!(
-        storage.storage_type,
-        RemoteStorageType::Aws | RemoteStorageType::Sftp
-    ) && storage.status == RemoteStorageStatus::Active
+/// How an existing storage is listed on the phone's storage step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhoneStorageRow {
+    /// The phone can back up to it. `managed_on_desktop` marks storage that
+    /// was signed in to on the desktop (Drive, OneDrive, Dropbox): it works
+    /// here, but its connection is changed only in the desktop app.
+    Usable { managed_on_desktop: bool },
+    /// Its sign-in expired; it is shown but can't be picked until it is
+    /// reconnected in the desktop app (a phone can't start a new sign-in).
+    ReconnectOnDesktop,
 }
 
-/// The storage the phone can use, oldest first.
-pub fn usable_storages(mut list: Vec<RemoteStorageSummary>) -> Vec<RemoteStorageSummary> {
-    list.retain(phone_can_use);
+/// How `storage` is listed on a phone, or `None` when it is not listed at
+/// all: External Folder (a disk on another device) and types this build
+/// doesn't know.
+///
+/// This reverses the first phone build, which hid Drive/OneDrive/Dropbox:
+/// storage already connected on the account keeps working on phones, only a
+/// new sign-in is desktop-only (decision 8).
+pub fn phone_storage_row(storage: &RemoteStorageSummary) -> Option<PhoneStorageRow> {
+    let managed_on_desktop = match storage.storage_type {
+        RemoteStorageType::Aws | RemoteStorageType::Sftp => false,
+        RemoteStorageType::GoogleDrive
+        | RemoteStorageType::OneDrive
+        | RemoteStorageType::Dropbox => true,
+        RemoteStorageType::LocalFilesystem | RemoteStorageType::Unknown(_) => return None,
+    };
+    Some(match storage.status {
+        RemoteStorageStatus::Active => PhoneStorageRow::Usable { managed_on_desktop },
+        RemoteStorageStatus::AuthTokenExpired => PhoneStorageRow::ReconnectOnDesktop,
+    })
+}
+
+/// Whether the phone can back up to `storage` right now (it is listed and
+/// its connection is active).
+pub fn phone_can_use(storage: &RemoteStorageSummary) -> bool {
+    matches!(
+        phone_storage_row(storage),
+        Some(PhoneStorageRow::Usable { .. })
+    )
+}
+
+/// The storage listed on the phone, oldest first. Includes storage that
+/// needs a reconnect on the desktop (shown disabled); see
+/// [`phone_storage_row`].
+pub fn listed_storages(mut list: Vec<RemoteStorageSummary>) -> Vec<RemoteStorageSummary> {
+    list.retain(|s| phone_storage_row(s).is_some());
     list.sort_by_key(|s| s.created_at);
     list
 }
 
 /// Which storage starts selected: the one this setup already connected (back
-/// from the folder step), else the only one there is.
-pub fn initial_pick(connected: Option<Uuid>, usable: &[RemoteStorageSummary]) -> Option<Uuid> {
+/// from the folder step), else the only usable one there is. Storage that
+/// needs a reconnect is never picked.
+pub fn initial_pick(connected: Option<Uuid>, listed: &[RemoteStorageSummary]) -> Option<Uuid> {
+    let usable: Vec<&RemoteStorageSummary> = listed.iter().filter(|s| phone_can_use(s)).collect();
     match connected {
         Some(id) if usable.iter().any(|s| s.id == id) => Some(id),
         _ if usable.len() == 1 => usable.first().map(|s| s.id),
@@ -100,14 +143,16 @@ pub fn StorageScreen() -> impl IntoView {
         spawn_local(async move {
             match tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages").await {
                 Ok(resp) => {
-                    let usable = usable_storages(resp.list);
+                    let listed = listed_storages(resp.list);
                     let connected = session.get_untracked().storage_id;
-                    let _ = picked.try_set(initial_pick(connected, &usable));
+                    let _ = picked.try_set(initial_pick(connected, &listed));
                     // Nothing to continue with: start on the S3 form.
-                    if usable.is_empty() && mode.get_untracked() == StorageMode::Existing {
+                    if !listed.iter().any(phone_can_use)
+                        && mode.get_untracked() == StorageMode::Existing
+                    {
                         let _ = mode.try_set(StorageMode::S3);
                     }
-                    let _ = existing.try_set(Existing::Loaded(usable));
+                    let _ = existing.try_set(Existing::Loaded(listed));
                 }
                 Err(e) => {
                     let _ = existing
@@ -123,7 +168,10 @@ pub fn StorageScreen() -> impl IntoView {
             return;
         };
         let name = match existing.get_untracked() {
-            Existing::Loaded(list) => list.into_iter().find(|s| s.id == id).map(|s| s.name),
+            Existing::Loaded(list) => list
+                .into_iter()
+                .find(|s| s.id == id && phone_can_use(s))
+                .map(|s| s.name),
             _ => None,
         };
         let Some(name) = name else {
@@ -153,20 +201,35 @@ pub fn StorageScreen() -> impl IntoView {
             <div class="mob-list" role="radiogroup" aria-label=STORAGE_EXISTING_HEADING>
                 {list.into_iter().map(|storage| {
                     let id = storage.id;
+                    let row = phone_storage_row(&storage);
+                    let usable = matches!(row, Some(PhoneStorageRow::Usable { .. }));
+                    let note = match row {
+                        Some(PhoneStorageRow::Usable { managed_on_desktop: true }) => {
+                            Some(STORAGE_MANAGED_ON_DESKTOP)
+                        }
+                        Some(PhoneStorageRow::ReconnectOnDesktop) => Some(STORAGE_RECONNECT_ON_DESKTOP),
+                        _ => None,
+                    };
                     view! {
                         <button
                             type="button"
                             role="radio"
                             class="mob-card mob-choice"
                             data-testid="mobile-storage-existing"
-                            aria-checked=move || (mode.get() == StorageMode::Existing && picked.get() == Some(id)).to_string()
+                            disabled=!usable
+                            aria-disabled=(!usable).to_string()
+                            aria-checked=move || (usable && mode.get() == StorageMode::Existing && picked.get() == Some(id)).to_string()
                             on:click=move |_| {
+                                if !usable {
+                                    return;
+                                }
                                 picked.set(Some(id));
                                 mode.set(StorageMode::Existing);
                             }
                         >
                             <span class="mob-card-title">{storage.name}</span>
                             <span class="mob-hint">{storage.storage_type.to_string()}</span>
+                            {note.map(|text| view! { <span class="mob-hint" data-testid="mobile-storage-note">{text}</span> })}
                         </button>
                     }
                 }).collect_view()}
@@ -215,6 +278,7 @@ pub fn StorageScreen() -> impl IntoView {
                 {new_choice(StorageMode::S3, STORAGE_S3_LABEL, "mobile-storage-s3")}
                 {new_choice(StorageMode::Sftp, STORAGE_SFTP_LABEL, "mobile-storage-sftp")}
             </div>
+            <p class="mob-hint">{STORAGE_OAUTH_ON_DESKTOP}</p>
             {move || match mode.get() {
                 StorageMode::Existing => ().into_any(),
                 StorageMode::S3 => S3Form().into_any(),
@@ -388,38 +452,94 @@ mod tests {
         }
     }
 
-    /// Only connected S3 and SFTP storage is offered on a phone: browser
-    /// sign-in providers, a computer's folder, expired connections and
-    /// unknown types are left out.
+    /// Storage connected on the account keeps working on a phone: S3, SFTP
+    /// and (connected on the desktop) Drive, OneDrive and Dropbox. This is
+    /// decision 8 and reverses the first phone build, which hid the last three.
     #[test]
-    fn phone_uses_only_connected_s3_and_sftp() {
+    fn phone_lists_connected_storage_including_desktop_sign_ins() {
         use RemoteStorageStatus::*;
         use RemoteStorageType::*;
-        assert!(phone_can_use(&storage(Aws, Active, 0)));
-        assert!(phone_can_use(&storage(Sftp, Active, 0)));
-        assert!(!phone_can_use(&storage(Aws, AuthTokenExpired, 0)));
-        for other in [
-            GoogleDrive,
-            OneDrive,
-            Dropbox,
-            LocalFilesystem,
-            Unknown("x".into()),
-        ] {
-            assert!(!phone_can_use(&storage(other, Active, 0)));
+        for own in [Aws, Sftp] {
+            assert_eq!(
+                phone_storage_row(&storage(own, Active, 0)),
+                Some(PhoneStorageRow::Usable {
+                    managed_on_desktop: false
+                })
+            );
+        }
+        for oauth in [GoogleDrive, OneDrive, Dropbox] {
+            let s = storage(oauth, Active, 0);
+            assert_eq!(
+                phone_storage_row(&s),
+                Some(PhoneStorageRow::Usable {
+                    managed_on_desktop: true
+                })
+            );
+            assert!(phone_can_use(&s));
         }
     }
 
-    /// The usable list is filtered and sorted oldest first.
+    /// Expired storage is listed (so the user knows it exists) but can't be
+    /// used: it must be reconnected in the desktop app.
     #[test]
-    fn usable_storages_filters_and_sorts() {
+    fn expired_storage_is_listed_but_not_usable() {
+        use RemoteStorageType::*;
+        for kind in [Aws, Sftp, GoogleDrive, OneDrive, Dropbox] {
+            let s = storage(kind, RemoteStorageStatus::AuthTokenExpired, 0);
+            assert_eq!(
+                phone_storage_row(&s),
+                Some(PhoneStorageRow::ReconnectOnDesktop)
+            );
+            assert!(!phone_can_use(&s));
+        }
+    }
+
+    /// External Folder (a disk on another device) and types this build
+    /// doesn't know are never listed, whatever their status.
+    #[test]
+    fn external_folder_and_unknown_types_stay_hidden() {
+        use RemoteStorageStatus::*;
+        use RemoteStorageType::*;
+        for status in [Active, AuthTokenExpired] {
+            for kind in [LocalFilesystem, Unknown("x".into())] {
+                assert_eq!(phone_storage_row(&storage(kind, status.clone(), 0)), None);
+            }
+        }
+    }
+
+    /// The listed storage is filtered and sorted oldest first; expired
+    /// storage stays in the list, External Folder does not.
+    #[test]
+    fn listed_storages_filters_and_sorts() {
         use RemoteStorageStatus::*;
         use RemoteStorageType::*;
         let newer = storage(Sftp, Active, 1);
         let older = storage(Aws, Active, 5);
         let drive = storage(GoogleDrive, Active, 9);
-        let list = usable_storages(vec![newer.clone(), drive, older.clone()]);
+        let expired = storage(Dropbox, AuthTokenExpired, 3);
+        let local = storage(LocalFilesystem, Active, 7);
+        let list = listed_storages(vec![
+            newer.clone(),
+            drive.clone(),
+            local,
+            older.clone(),
+            expired.clone(),
+        ]);
         let ids: Vec<Uuid> = list.iter().map(|s| s.id).collect();
-        assert_eq!(ids, vec![older.id, newer.id]);
+        assert_eq!(ids, vec![drive.id, older.id, expired.id, newer.id]);
+    }
+
+    /// Storage that needs a reconnect is never preselected, not even when it
+    /// is the only one listed or the one this setup connected.
+    #[test]
+    fn initial_pick_skips_storage_that_needs_a_reconnect() {
+        use RemoteStorageType::*;
+        let expired = storage(OneDrive, RemoteStorageStatus::AuthTokenExpired, 2);
+        let only = std::slice::from_ref(&expired);
+        assert_eq!(initial_pick(None, only), None);
+        assert_eq!(initial_pick(Some(expired.id), only), None);
+        let ok = storage(Aws, RemoteStorageStatus::Active, 1);
+        assert_eq!(initial_pick(None, &[expired, ok.clone()]), Some(ok.id));
     }
 
     /// Back from the folder step keeps the storage this setup connected; a

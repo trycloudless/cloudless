@@ -364,3 +364,8 @@
 .mob-check-met {
     color: var(--color-success);
 }
+
+/* A storage that can't be picked here (reconnect it on the desktop). */
+.mob-choice:disabled {
+    opacity: 0.6;
+}

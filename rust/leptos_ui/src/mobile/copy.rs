@@ -321,6 +321,15 @@ pub const STORAGE_NEW_HEADING: &str = "Connect new storage";
 pub const STORAGE_LOADING: &str = "Loading your storage...";
 /// Storage step: use the selected existing storage. proposed copy
 pub const STORAGE_USE_EXISTING: &str = "Continue with this storage";
+/// Storage step: under Drive/OneDrive/Dropbox storage connected on the
+/// desktop (wireframe 11, decision 8).
+pub const STORAGE_MANAGED_ON_DESKTOP: &str = "Managed on desktop";
+/// Storage step: under storage whose sign-in expired; it can't be picked
+/// (decision 8).
+pub const STORAGE_RECONNECT_ON_DESKTOP: &str = "Reconnect this storage in the desktop app";
+/// Storage step: under the new-connection choices, where the browser
+/// sign-in providers come from (wireframe 11, proposed copy there too).
+pub const STORAGE_OAUTH_ON_DESKTOP: &str = "Google Drive, OneDrive and Dropbox are connected from the desktop app. Once connected there, this phone can use them.";
 /// Storage step: the S3 choice, as on the desktop.
 pub const STORAGE_S3_LABEL: &str = "Amazon S3";
 /// Storage step: the SFTP choice, as on the desktop.
@@ -632,6 +641,9 @@ mod tests {
             STORAGE_NEW_HEADING,
             STORAGE_LOADING,
             STORAGE_USE_EXISTING,
+            STORAGE_MANAGED_ON_DESKTOP,
+            STORAGE_RECONNECT_ON_DESKTOP,
+            STORAGE_OAUTH_ON_DESKTOP,
             STORAGE_S3_LABEL,
             STORAGE_SFTP_LABEL,
             S3_NAME_LABEL,
