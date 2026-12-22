@@ -17,7 +17,7 @@ use super::dashboard_status::*;
 use super::interrupted_restore_banner::InterruptedRestoreBanner;
 use crate::components::common::{
     abbrev_home_path, format_local_datetime, format_local_datetime_compact,
-    format_local_datetime_sec, format_relative_time, tauri_invoke_no_args, use_ticking_now,
+    format_local_datetime_sec, tauri_invoke_no_args, use_ticking_now,
 };
 use crate::components::main_layout::security_summary::SecurityStatusSummary;
 use crate::state::IsUnlockedSignal;
@@ -92,13 +92,10 @@ pub fn Dashboard() -> impl IntoView {
 
 /// "Last successful backup: 5 minutes ago" line, with the full date as a tooltip.
 fn last_ok_line(last_ok: Option<DateTime<Utc>>) -> impl IntoView {
-    let (text, title) = match last_ok {
-        Some(at) => (
-            format!("Last successful backup: {}", format_relative_time(&at)),
-            format_local_datetime(&at),
-        ),
-        None => ("No successful backup yet".to_string(), String::new()),
-    };
+    let text = last_ok_text(last_ok);
+    let title = last_ok
+        .map(|at| format_local_datetime(&at))
+        .unwrap_or_default();
     view! { <span class="text-xs text-text-secondary" title=title>{text}</span> }
 }
 
@@ -123,17 +120,7 @@ fn ProtectionStatusBar(session: ReadSignal<SessionInfo>) -> impl IntoView {
         inputs.set(LoadState::Loading);
         let device_id = session.get_untracked().physical_device_id;
         spawn_local(async move {
-            let result = async {
-                let configs = tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
-                    "list_all_backup_configs",
-                )
-                .await?;
-                let active = active_config_ids(&configs, &device_id);
-                let (jobs, complete) = load_protection_jobs(&active).await?;
-                Ok::<_, crate::components::common::TauriClientError>((configs, jobs, complete))
-            }
-            .await
-            .map_err(|e| format!("Couldn't check your backup status. {}", e.user_message()));
+            let result = load_protection_inputs(&device_id).await;
             let _ = inputs.try_set(LoadState::from_result(result));
         });
     };
@@ -212,8 +199,8 @@ fn ProtectionStatusBar(session: ReadSignal<SessionInfo>) -> impl IntoView {
                 <div class="flex items-start gap-3 px-4 py-3 rounded-xl border border-primary-glow bg-primary-tint mb-6">
                     <span class="text-primary mt-0.5 flex-shrink-0" inner_html=shield></span>
                     <div class="flex-1">
-                        <p class="text-sm font-medium text-text-primary">"This device isn't protected yet"</p>
-                        <p class="text-xs text-text-secondary mt-0.5">"Choose a folder to protect to start backing up this device."</p>
+                        <p class="text-sm font-medium text-text-primary">{NOT_SET_UP_TITLE}</p>
+                        <p class="text-xs text-text-secondary mt-0.5">{NOT_SET_UP_DETAIL}</p>
                     </div>
                     <button
                         type="button"
@@ -228,8 +215,8 @@ fn ProtectionStatusBar(session: ReadSignal<SessionInfo>) -> impl IntoView {
                 <div class="flex items-start gap-3 px-4 py-3 rounded-xl border border-primary-glow bg-primary-tint mb-6">
                     <span class="text-primary mt-0.5 flex-shrink-0" inner_html=shield></span>
                     <div>
-                        <p class="text-sm font-medium text-text-primary">"Your first backup is ready to start"</p>
-                        <p class="text-xs text-text-secondary mt-0.5">"Setup is complete. Start your first backup to protect files on this device."</p>
+                        <p class="text-sm font-medium text-text-primary">{FIRST_BACKUP_TITLE}</p>
+                        <p class="text-xs text-text-secondary mt-0.5">{FIRST_BACKUP_DETAIL}</p>
                     </div>
                 </div>
             }.into_any(),
@@ -253,7 +240,7 @@ fn ProtectionStatusBar(session: ReadSignal<SessionInfo>) -> impl IntoView {
                 <div role="status" class="flex flex-col gap-1.5 px-4 py-2.5 rounded-xl border border-border bg-surface mb-6">
                     <div class="flex items-center gap-2">
                         <span class="text-primary" inner_html=shield></span>
-                        <span class="text-sm text-text-primary">"Backup in progress"</span>
+                        <span class="text-sm text-text-primary">{RUNNING_TITLE}</span>
                     </div>
                     <div class="ml-6">{last_ok_line(last_ok)}</div>
                 </div>
@@ -262,7 +249,7 @@ fn ProtectionStatusBar(session: ReadSignal<SessionInfo>) -> impl IntoView {
                 <div class="flex flex-col gap-1.5 px-4 py-2.5 rounded-xl border border-success-tint bg-success-tint mb-6">
                     <div class="flex items-center gap-2">
                         <span class="text-success" inner_html=shield_ok></span>
-                        <span class="text-sm text-success">"This device is protected"</span>
+                        <span class="text-sm text-success">{PROTECTED_TITLE}</span>
                     </div>
                     <div class="ml-6">{last_ok_line(Some(last_ok))}</div>
                 </div>
@@ -285,7 +272,7 @@ fn ProtectionStatusBar(session: ReadSignal<SessionInfo>) -> impl IntoView {
                                     class="ml-auto text-xs font-medium text-text-secondary underline"
                                     on:click=move |_| set_phase.set(AppPhase::Main(MainView::BackupReports))
                                 >
-                                    "View report"
+                                    {VIEW_REPORT_LABEL}
                                 </button>
                             </div>
                             <div class="ml-6">{last_ok_line(last_ok)}</div>
@@ -302,7 +289,7 @@ fn ProtectionStatusBar(session: ReadSignal<SessionInfo>) -> impl IntoView {
                                 class="ml-auto text-xs font-medium text-warning underline"
                                 on:click=move |_| set_phase.set(AppPhase::Main(MainView::BackupReports))
                             >
-                                "View report"
+                                {VIEW_REPORT_LABEL}
                             </button>
                         </div>
                         <div class="ml-6">{last_ok_line(last_ok)}</div>

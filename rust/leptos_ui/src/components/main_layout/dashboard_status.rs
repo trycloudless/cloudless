@@ -10,7 +10,7 @@ use api_types::backup_job::{BackupJobSummary, ListBackupJobsRequest, ListBackupJ
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::components::common::tauri_invoke;
+use crate::components::common::{format_relative_time, tauri_invoke, tauri_invoke_no_args};
 
 /// How well this device is protected, derived from its configs and recent jobs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,6 +263,55 @@ pub(crate) async fn load_protection_jobs(
             return Ok((jobs, complete));
         }
         page += 1;
+    }
+}
+
+/// Load the configs and as much job history as [`protection_status`] needs
+/// for device `physical_device_id`: configs first, then pages of jobs until
+/// each active folder has its latest job (bounded). The error is the
+/// user-facing "Couldn't check your backup status." sentence, so a failed
+/// load is shown as such and never as a made-up "protected" or "not set up".
+pub(crate) async fn load_protection_inputs(
+    physical_device_id: &str,
+) -> Result<ProtectionInputs, String> {
+    async {
+        let configs = tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
+            "list_all_backup_configs",
+        )
+        .await?;
+        let active = active_config_ids(&configs, physical_device_id);
+        let (jobs, complete) = load_protection_jobs(&active).await?;
+        Ok::<_, crate::components::common::TauriClientError>((configs, jobs, complete))
+    }
+    .await
+    .map_err(|e| format!("Couldn't check your backup status. {}", e.user_message()))
+}
+
+// Status wording shared by the desktop dashboard and the phone Home screen.
+
+/// Headline when this device has no folder to back up.
+pub(crate) const NOT_SET_UP_TITLE: &str = "This device isn't protected yet";
+/// Detail line when this device has no folder to back up.
+pub(crate) const NOT_SET_UP_DETAIL: &str =
+    "Choose a folder to protect to start backing up this device.";
+/// Headline when folders are set up but none has a finished backup yet.
+pub(crate) const FIRST_BACKUP_TITLE: &str = "Your first backup is ready to start";
+/// Detail line of [`FIRST_BACKUP_TITLE`].
+pub(crate) const FIRST_BACKUP_DETAIL: &str =
+    "Setup is complete. Start your first backup to protect files on this device.";
+/// Headline while a backup of this device runs.
+pub(crate) const RUNNING_TITLE: &str = "Backup in progress";
+/// Headline when every folder's latest backup succeeded.
+pub(crate) const PROTECTED_TITLE: &str = "This device is protected";
+/// Link from a failed or cancelled status to its report.
+pub(crate) const VIEW_REPORT_LABEL: &str = "View report";
+
+/// "Last successful backup: 5 minutes ago", or "No successful backup yet"
+/// before the first one.
+pub(crate) fn last_ok_text(last_ok: Option<DateTime<Utc>>) -> String {
+    match last_ok {
+        Some(at) => format!("Last successful backup: {}", format_relative_time(&at)),
+        None => "No successful backup yet".to_string(),
     }
 }
 
@@ -625,5 +674,14 @@ mod protection_status_tests {
             active_config_ids(&[inactive, other, mine], THIS_DEVICE),
             vec![id]
         );
+    }
+
+    /// The last-success line keeps the desktop wording: a relative time once
+    /// there is a successful backup, and "No successful backup yet" before.
+    #[test]
+    fn last_ok_text_reads_the_desktop_wording() {
+        assert_eq!(last_ok_text(None), "No successful backup yet");
+        let line = last_ok_text(Some(Utc::now()));
+        assert!(line.starts_with("Last successful backup: "), "{line}");
     }
 }

@@ -46,12 +46,20 @@ pub(crate) async fn start_backup(
     Ok(())
 }
 
+/// Desktop look of [`CancelBackupButton`].
+const CANCEL_BUTTON_DESKTOP_CLASS: &str = "px-3 py-1.5 rounded-lg text-xs font-medium border border-border text-text-secondary hover:bg-error-tint hover:text-error hover:border-error-border transition-all disabled:opacity-50";
+
 /// "Cancel backup" button for the live progress card (D5). Asks the backend to
 /// stop the running backup; the engine then ends with `BackupResult::Cancelled`,
 /// which the result panel shows. If no backup was running (it may just have
 /// finished) an info toast says so; errors are shown as an error toast.
 #[component]
-pub(crate) fn CancelBackupButton() -> impl IntoView {
+pub(crate) fn CancelBackupButton(
+    /// Classes of the button; the desktop look when not given (the phone
+    /// shell passes its own).
+    #[prop(optional)]
+    class: Option<&'static str>,
+) -> impl IntoView {
     let busy = RwSignal::new(false);
     let on_cancel = move |_| {
         busy.set(true);
@@ -70,7 +78,7 @@ pub(crate) fn CancelBackupButton() -> impl IntoView {
         <button
             type="button"
             data-testid="cancel-backup-button"
-            class="px-3 py-1.5 rounded-lg text-xs font-medium border border-border text-text-secondary hover:bg-error-tint hover:text-error hover:border-error-border transition-all disabled:opacity-50"
+            class=class.unwrap_or(CANCEL_BUTTON_DESKTOP_CLASS)
             disabled=move || busy.get()
             on:click=on_cancel
         >
