@@ -2756,11 +2756,109 @@ pub async fn pick_directory(app: tauri::AppHandle) -> TauriResult<Option<String>
         use tauri::Manager;
         let picker = app.state::<tauri_plugin_folder_picker::FolderPicker<tauri::Wry>>();
         let picker = picker.inner().clone();
-        let result = tokio::task::spawn_blocking(move || picker.pick_folder())
+        let picked = tokio::task::spawn_blocking(move || picker.pick_folder())
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        Ok(result)
+        picked_folder_as_directory(picked)
+    }
+}
+
+/// Maps a phone pick to the `pick_directory` answer (used by the restore
+/// screen): a readable folder path, `None` on cancel, or an error the UI can
+/// show. Never a `content://` string. Desktop keeps its dialog, so this is
+/// only built for phones and tests.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn picked_folder_as_directory(
+    picked: tauri_plugin_folder_picker::PickedFolder,
+) -> TauriResult<Option<String>> {
+    use tauri_plugin_folder_picker::{PickProblem, PickedFolder};
+    match picked {
+        PickedFolder::Picked(path) => Ok(Some(path)),
+        PickedFolder::Cancelled => Ok(None),
+        PickedFolder::Problem(PickProblem::Denied) => Err(TauriError::UserFacing {
+            // proposed copy
+            message:
+                "Turn on All files access for CloudLess in the phone's Settings, then try again."
+                    .to_string(),
+        }),
+        PickedFolder::Problem(_) => Err(TauriError::UserFacing {
+            // proposed copy
+            message: "This folder can't be used. Choose a folder on the phone's storage."
+                .to_string(),
+        }),
+    }
+}
+
+/// Opens the phone's folder picker and reports what it ended with, for the
+/// mobile Add folder and setup screens: a readable absolute folder path, a
+/// cancel, or a typed problem (access denied, a cloud app's folder, not a
+/// readable path). The picker is not opened while access is denied.
+///
+/// On desktop (UI previews) it uses the desktop dialog and the same path
+/// check, so the answer has the same meaning.
+#[tauri::command]
+pub async fn pick_phone_folder(
+    app: tauri::AppHandle,
+) -> TauriResult<api_types::folder_access::PickPhoneFolderResponse> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let picked = {
+        use tauri_plugin_dialog::DialogExt;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.dialog().file().pick_folder(move |folder| {
+            let _ = tx.send(folder.map(|f| f.to_string()));
+        });
+        let chosen = rx.await.map_err(|_| "Dialog cancelled")?;
+        match chosen {
+            None => tauri_plugin_folder_picker::PickedFolder::Cancelled,
+            Some(path) => tokio::task::spawn_blocking(move || {
+                match tauri_plugin_folder_picker::validate_folder_path(&path) {
+                    Ok(p) => tauri_plugin_folder_picker::PickedFolder::Picked(p),
+                    Err(problem) => tauri_plugin_folder_picker::PickedFolder::Problem(problem),
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())?,
+        }
+    };
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let picked = {
+        use tauri::Manager;
+        let picker = app.state::<tauri_plugin_folder_picker::FolderPicker<tauri::Wry>>();
+        let picker = picker.inner().clone();
+        tokio::task::spawn_blocking(move || picker.pick_folder())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?
+    };
+
+    Ok(pick_phone_folder_response(picked))
+}
+
+/// Converts the plugin's pick result into the shared response type. Kept
+/// separate (and exhaustive) so a new plugin problem cannot be dropped
+/// silently and the mapping is unit tested.
+fn pick_phone_folder_response(
+    picked: tauri_plugin_folder_picker::PickedFolder,
+) -> api_types::folder_access::PickPhoneFolderResponse {
+    use api_types::folder_access::{PickFolderProblem, PickPhoneFolderResponse};
+    use tauri_plugin_folder_picker::{PickProblem, PickedFolder};
+    let problem = |p: PickProblem| match p {
+        PickProblem::Denied => PickFolderProblem::Denied,
+        PickProblem::UnsupportedProvider => PickFolderProblem::UnsupportedProvider,
+        PickProblem::NotAFilesystemPath => PickFolderProblem::NotAFilesystemPath,
+    };
+    match picked {
+        PickedFolder::Picked(path) => PickPhoneFolderResponse {
+            path: Some(path),
+            problem: None,
+        },
+        PickedFolder::Cancelled => PickPhoneFolderResponse::default(),
+        PickedFolder::Problem(p) => PickPhoneFolderResponse {
+            path: None,
+            problem: Some(problem(p)),
+        },
     }
 }
 
@@ -4418,6 +4516,60 @@ mod tests {
     #[test]
     fn desktop_folder_access_is_granted() {
         assert!(desktop_folder_access_status().granted);
+    }
+
+    /// Every plugin pick outcome maps to the matching shared response:
+    /// a path, a cancel (`{}`), or the same problem code.
+    #[test]
+    fn phone_pick_maps_to_the_shared_response() {
+        use api_types::folder_access::PickFolderProblem;
+        use tauri_plugin_folder_picker::{PickProblem, PickedFolder};
+        let picked = pick_phone_folder_response(PickedFolder::Picked("/p".into()));
+        assert_eq!(picked.path.as_deref(), Some("/p"));
+        assert_eq!(picked.problem, None);
+        assert_eq!(
+            pick_phone_folder_response(PickedFolder::Cancelled),
+            Default::default()
+        );
+        for (from, to) in [
+            (PickProblem::Denied, PickFolderProblem::Denied),
+            (
+                PickProblem::UnsupportedProvider,
+                PickFolderProblem::UnsupportedProvider,
+            ),
+            (
+                PickProblem::NotAFilesystemPath,
+                PickFolderProblem::NotAFilesystemPath,
+            ),
+        ] {
+            let r = pick_phone_folder_response(PickedFolder::Problem(from));
+            assert_eq!((r.path, r.problem), (None, Some(to)));
+        }
+    }
+
+    /// The restore screen's `pick_directory` gets a path, `None` on cancel,
+    /// and a user-facing error (never a URI) for an unusable pick.
+    #[test]
+    fn phone_pick_as_directory_never_returns_a_problem_as_a_path() {
+        use tauri_plugin_folder_picker::{PickProblem, PickedFolder};
+        assert_eq!(
+            picked_folder_as_directory(PickedFolder::Picked("/p".into())).ok(),
+            Some(Some("/p".to_string()))
+        );
+        assert_eq!(
+            picked_folder_as_directory(PickedFolder::Cancelled).ok(),
+            Some(None)
+        );
+        for p in [
+            PickProblem::Denied,
+            PickProblem::UnsupportedProvider,
+            PickProblem::NotAFilesystemPath,
+        ] {
+            assert!(matches!(
+                picked_folder_as_directory(PickedFolder::Problem(p)),
+                Err(TauriError::UserFacing { .. })
+            ));
+        }
     }
 
     /// Dropbox credentials for the account-check tests (fake token).

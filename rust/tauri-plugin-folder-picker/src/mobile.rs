@@ -1,4 +1,4 @@
-use serde::{de::DeserializeOwned, Deserialize};
+use serde::de::DeserializeOwned;
 use tauri::{
     plugin::{PluginApi, PluginHandle},
     AppHandle, Runtime,
@@ -31,18 +31,15 @@ impl<R: Runtime> Clone for FolderPicker<R> {
     }
 }
 
-#[derive(Debug, Deserialize)]
-pub struct PickFolderResponse {
-    pub path: Option<String>,
-}
-
 impl<R: Runtime> FolderPicker<R> {
-    /// Opens a native folder picker and returns the selected folder's real filesystem path.
-    pub fn pick_folder(&self) -> crate::Result<Option<String>> {
-        let response = self
+    /// Opens the native folder picker and returns what it ended with: a
+    /// readable absolute folder path, a cancel, or why the pick cannot be
+    /// used (never a `content://` string). Blocks until the user is done.
+    pub fn pick_folder(&self) -> crate::Result<crate::PickedFolder> {
+        let reply = self
             .0
-            .run_mobile_plugin::<PickFolderResponse>("pickFolder", ())?;
-        Ok(response.path)
+            .run_mobile_plugin::<crate::PickReply>("pickFolder", ())?;
+        Ok(crate::interpret_pick(reply))
     }
 
     /// Reports whether picked folders can be read: Android "All files
