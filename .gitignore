@@ -39,6 +39,9 @@ infra/
 # Tauri generated schemas (regenerated automatically on cargo build)
 rust/tauri/gen/schemas/
 
+# Gradle/Kotlin build output of the folder picker plugin
+rust/tauri-plugin-folder-picker/android/build/
+
 # Private / credentials
 docs/private/
 docs/business/
