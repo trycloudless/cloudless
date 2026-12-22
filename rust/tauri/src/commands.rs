@@ -316,12 +316,18 @@ pub(crate) async fn close_stale_backup_jobs(state: &AppState, device_id: uuid::U
     }
 }
 
+/// Whether this is the Android or iOS app.
+pub(crate) const ON_PHONE: bool = cfg!(any(target_os = "android", target_os = "ios"));
+
 /// Whether the auto-backup scheduler may be started right now, before asking the
 /// server about the account's capabilities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SchedulerStartGate {
     /// Everything local is in place: go on to the capabilities check.
     CheckCapabilities,
+    /// The phone apps never run the scheduler (MOB-DEV-1): background work
+    /// there needs OS support the app doesn't have yet.
+    NotOnPhones,
     /// Auto-backup is not turned on in this app's settings.
     AutoBackupOff,
     /// The encryption key is not unlocked (locked or signed out meanwhile).
@@ -335,14 +341,19 @@ pub(crate) enum SchedulerStartGate {
 /// Decides whether the scheduler may start. Pure so the rules can be unit-tested:
 /// the scheduler needs an unlocked key AND a resolved, active device. Starting it
 /// before the device is known used to fail (or, with a stale id, could back up as
-/// the wrong device state), and a replaced computer must never run it.
+/// the wrong device state), and a replaced computer must never run it. On a
+/// phone (`on_phone`, see [`ON_PHONE`]) the answer is always "never", whatever
+/// the saved setting says.
 pub(crate) fn scheduler_start_gate(
+    on_phone: bool,
     auto_backup_enabled: bool,
     unlocked: bool,
     device_resolved: bool,
     restore_only: bool,
 ) -> SchedulerStartGate {
-    if !auto_backup_enabled {
+    if on_phone {
+        SchedulerStartGate::NotOnPhones
+    } else if !auto_backup_enabled {
         SchedulerStartGate::AutoBackupOff
     } else if !unlocked {
         SchedulerStartGate::NotUnlocked
@@ -378,6 +389,7 @@ pub(crate) async fn auto_start_scheduler_if_enabled(state: &AppState, app_handle
     let restore_only = state.restore_only.load(std::sync::atomic::Ordering::SeqCst);
 
     let gate = scheduler_start_gate(
+        ON_PHONE,
         settings.enabled,
         dek.is_some(),
         device_resolved,
@@ -2825,6 +2837,20 @@ async fn resolve_physical_device_id(app: &AppHandle) -> TauriResult<String> {
     }
 }
 
+/// Shown when automatic backups are turned on in the phone app.
+pub(crate) const NO_SCHEDULER_ON_PHONES_MESSAGE: &str =
+    "Automatic backups aren't available on phones yet.";
+
+/// Refuses to start the scheduler on a phone (`on_phone`), with a message the
+/// user can read. Every start goes through [`start_scheduler_internal`], so
+/// this covers the auto-start and "turn on automatic backups" alike.
+pub(crate) fn ensure_scheduler_allowed_here(on_phone: bool) -> TauriResult<()> {
+    if on_phone {
+        return Err(TauriError::user_facing(NO_SCHEDULER_ON_PHONES_MESSAGE));
+    }
+    Ok(())
+}
+
 /// Internal helper to start the scheduler. Used by both `enable_auto_backup`
 /// and the auto-start logic in `unlock_encryption`.
 pub(crate) async fn start_scheduler_internal(
@@ -2835,6 +2861,8 @@ pub(crate) async fn start_scheduler_internal(
 ) -> TauriResult<()> {
     // Stop any existing scheduler first
     stop_scheduler_internal(state).await;
+    // Phones never run the scheduler (MOB-DEV-1), also when asked directly.
+    ensure_scheduler_allowed_here(ON_PHONE)?;
     // A replaced computer can't back up: don't start a loop that would only fail.
     ensure_can_back_up(&state.restore_only)?;
 
@@ -3173,6 +3201,8 @@ pub async fn enable_auto_backup(
     interval_minutes: u64,
 ) -> TauriResult<()> {
     use cloudless_core::ports::api::capabilities_api_port::CapabilitiesApiPort;
+    // Refused on phones before anything is saved, so the setting isn't turned on.
+    ensure_scheduler_allowed_here(ON_PHONE)?;
     let resp = state.env.capabilities_api().get_capabilities().await?;
     if !resp.capabilities.scheduled_backups {
         // Also reached when the user changes the interval of a running schedule.
@@ -4455,7 +4485,7 @@ mod tests {
     #[test]
     fn scheduler_gate_passes_for_unlocked_resolved_active_device() {
         assert_eq!(
-            scheduler_start_gate(true, true, true, false),
+            scheduler_start_gate(false, true, true, true, false),
             SchedulerStartGate::CheckCapabilities
         );
     }
@@ -4465,7 +4495,7 @@ mod tests {
     #[test]
     fn scheduler_gate_refuses_while_device_step_pending() {
         assert_eq!(
-            scheduler_start_gate(true, true, false, false),
+            scheduler_start_gate(false, true, true, false, false),
             SchedulerStartGate::DeviceNotResolved
         );
     }
@@ -4474,7 +4504,7 @@ mod tests {
     #[test]
     fn scheduler_gate_refuses_restore_only_computer() {
         assert_eq!(
-            scheduler_start_gate(true, true, true, true),
+            scheduler_start_gate(false, true, true, true, true),
             SchedulerStartGate::RestoreOnly
         );
     }
@@ -4483,7 +4513,7 @@ mod tests {
     #[test]
     fn scheduler_gate_refuses_when_not_unlocked() {
         assert_eq!(
-            scheduler_start_gate(true, false, true, false),
+            scheduler_start_gate(false, true, false, true, false),
             SchedulerStartGate::NotUnlocked
         );
     }
@@ -4496,7 +4526,7 @@ mod tests {
             for resolved in [false, true] {
                 for restore_only in [false, true] {
                     assert_eq!(
-                        scheduler_start_gate(false, unlocked, resolved, restore_only),
+                        scheduler_start_gate(false, false, unlocked, resolved, restore_only),
                         SchedulerStartGate::AutoBackupOff
                     );
                 }
@@ -4504,24 +4534,69 @@ mod tests {
         }
     }
 
-    /// Exhaustive: only one combination of the four inputs may lead to a start.
+    /// Exhaustive: only one combination of the five inputs may lead to a start,
+    /// and it is never on a phone.
     #[test]
     fn scheduler_gate_has_exactly_one_passing_combination() {
-        let mut passing = 0;
-        for enabled in [false, true] {
-            for unlocked in [false, true] {
-                for resolved in [false, true] {
-                    for restore_only in [false, true] {
-                        if scheduler_start_gate(enabled, unlocked, resolved, restore_only)
-                            == SchedulerStartGate::CheckCapabilities
-                        {
-                            passing += 1;
+        let mut passing = Vec::new();
+        for on_phone in [false, true] {
+            for enabled in [false, true] {
+                for unlocked in [false, true] {
+                    for resolved in [false, true] {
+                        for restore_only in [false, true] {
+                            if scheduler_start_gate(
+                                on_phone,
+                                enabled,
+                                unlocked,
+                                resolved,
+                                restore_only,
+                            ) == SchedulerStartGate::CheckCapabilities
+                            {
+                                passing.push((on_phone, enabled, unlocked, resolved, restore_only));
+                            }
                         }
                     }
                 }
             }
         }
-        assert_eq!(passing, 1);
+        assert_eq!(passing, vec![(false, true, true, true, false)]);
+    }
+
+    /// MOB-DEV-1: on a phone the gate says "never", whatever the saved
+    /// setting, the key, the device or restore-only say. Even with auto-backup
+    /// switched on and everything in place, nothing starts.
+    #[test]
+    fn scheduler_gate_is_never_on_phones() {
+        for enabled in [false, true] {
+            for unlocked in [false, true] {
+                for resolved in [false, true] {
+                    for restore_only in [false, true] {
+                        assert_eq!(
+                            scheduler_start_gate(true, enabled, unlocked, resolved, restore_only),
+                            SchedulerStartGate::NotOnPhones
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The direct start path (turning automatic backups on, or any other caller
+    /// of `start_scheduler_internal`) refuses on a phone with a readable
+    /// message, and is a no-op check on the desktop.
+    #[test]
+    fn scheduler_start_is_refused_on_phones_with_a_message() {
+        assert!(ensure_scheduler_allowed_here(false).is_ok());
+        let err = ensure_scheduler_allowed_here(true).expect_err("refused on a phone");
+        assert!(err.to_string().contains(NO_SCHEDULER_ON_PHONES_MESSAGE));
+    }
+
+    /// This test binary runs on the desktop host, where `ON_PHONE` must be off:
+    /// the desktop gate keeps its old behaviour.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn host_build_is_not_a_phone() {
+        const { assert!(!ON_PHONE) };
     }
 
     /// The device step decides the gate's inputs: only `Proceed` gives a resolved,
@@ -4530,8 +4605,8 @@ mod tests {
     #[test]
     fn device_steps_map_to_the_scheduler_gate() {
         let gate_for = |step: &DeviceStep| match session_device_for_step(step) {
-            Some((_, restore_only)) => scheduler_start_gate(true, true, true, restore_only),
-            None => scheduler_start_gate(true, true, false, false),
+            Some((_, restore_only)) => scheduler_start_gate(false, true, true, true, restore_only),
+            None => scheduler_start_gate(false, true, true, false, false),
         };
         assert_eq!(
             gate_for(&DeviceStep::Proceed {
