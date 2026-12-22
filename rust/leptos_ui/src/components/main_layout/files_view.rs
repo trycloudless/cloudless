@@ -118,25 +118,7 @@ fn RestoreProgressBanner() -> impl IntoView {
 
     // Ask the engine to stop. The outcome arrives through the restore events
     // (`RestoreResult::Cancelled`), so only failures are handled here.
-    let cancel_restore = move |_| {
-        cancelling.set(true);
-        spawn_local(async move {
-            match tauri_invoke_no_args::<bool>("cancel_restore_command").await {
-                Ok(true) => {}
-                Ok(false) => {
-                    let _ = cancelling.try_set(false);
-                    show_toast(
-                        shared_ui::display::ToastTone::Info,
-                        "The restore had already finished.",
-                    );
-                }
-                Err(e) => {
-                    let _ = cancelling.try_set(false);
-                    show_error_toast(format!("Couldn't cancel the restore. {}", e.user_message()));
-                }
-            }
-        });
-    };
+    let cancel_restore = move |_| spawn_local(request_cancel_restore(cancelling));
 
     // The Files page has now shown this restore's result: the Dashboard card
     // of a successful restore can go away (UX-RUN-1 #8). Guarded so it only

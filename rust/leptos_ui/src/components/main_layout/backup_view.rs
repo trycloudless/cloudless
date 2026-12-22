@@ -37,8 +37,10 @@ use uuid::Uuid;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
+/// Arguments of `open_restored_file`. Shared with the phone restore
+/// progress screen, which opens restored files the same way.
 #[derive(Debug, Clone, Serialize)]
-struct OpenRestoredFileArgs {
+pub(crate) struct OpenRestoredFileArgs {
     pub destination_type: String,
     pub destination_storage_id: Option<Uuid>,
     pub destination_path: String,

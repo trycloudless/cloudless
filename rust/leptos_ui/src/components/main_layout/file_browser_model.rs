@@ -15,7 +15,7 @@ use serde::Serialize;
 use uuid::Uuid;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::components::common::{tauri_invoke, tauri_invoke_with_args};
+use crate::components::common::{tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args};
 use crate::state::*;
 
 /// Arguments for the paginated `list_backed_up_files` Tauri command.
@@ -406,6 +406,29 @@ pub(crate) fn restore_needs_reconnect(rp: &RestoreProgress) -> bool {
         .as_ref()
         .and_then(RestoreOutcome::reason)
         .is_some_and(|r| r.contains("Auth token expired"))
+}
+
+/// Ask the engine to stop the running restore. `cancelling` is set from the
+/// request until it fails or finds nothing to cancel; the outcome itself
+/// arrives through the restore events (`RestoreResult::Cancelled`), so only
+/// failures are reported here (as toasts). Shared by the desktop Files
+/// banner and the phone restore screens.
+pub(crate) async fn request_cancel_restore(cancelling: RwSignal<bool>) {
+    let _ = cancelling.try_set(true);
+    match tauri_invoke_no_args::<bool>("cancel_restore_command").await {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = cancelling.try_set(false);
+            show_toast(
+                shared_ui::display::ToastTone::Info,
+                "The restore had already finished.",
+            );
+        }
+        Err(e) => {
+            let _ = cancelling.try_set(false);
+            show_error_toast(format!("Couldn't cancel the restore. {}", e.user_message()));
+        }
+    }
 }
 
 /// Status line under the List and Folder views: how many of the folder's
