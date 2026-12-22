@@ -8,6 +8,69 @@
 //! tabs. Sign-in, setup and the other pre-main phases are shared with the
 //! desktop for now; later slices give them phone layouts.
 
+pub mod copy;
+pub mod history;
+pub mod nav;
+pub mod screens;
 pub mod shell;
+pub mod viewport;
 
 pub use shell::MobileShell;
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    /// Every `.rs` file under `dir`, recursively.
+    fn rust_files(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let Ok(entries) = fs::read_dir(dir) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(rust_files(&path));
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+        out
+    }
+
+    /// Every `mob-*` class the phone shell uses is styled in the phone
+    /// stylesheet (`input-mobile.css`) or the shared phone styles
+    /// (`shared_ui/mobile.css`), so a typo can't leave a screen unstyled.
+    #[test]
+    fn every_shell_class_is_styled() {
+        let css = format!(
+            "{}{}",
+            include_str!("../../input-mobile.css"),
+            include_str!("../../../shared_ui/mobile.css")
+        );
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mobile");
+        let mut checked = 0;
+        for file in rust_files(&dir) {
+            let Ok(src) = fs::read_to_string(&file) else {
+                panic!("can't read {}", file.display());
+            };
+            for (i, _) in src.match_indices("\"mob-") {
+                let rest = &src[i + 1..];
+                let end = rest.find('"').unwrap_or(rest.len());
+                for class in rest[..end].split_whitespace() {
+                    checked += 1;
+                    assert!(
+                        css.contains(&format!(".{class}")),
+                        "{class} (in {}) is not styled",
+                        file.display()
+                    );
+                }
+            }
+        }
+        assert!(
+            checked > 10,
+            "only {checked} classes found: is the scanner broken?"
+        );
+    }
+}

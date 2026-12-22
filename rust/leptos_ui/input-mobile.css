@@ -1,0 +1,134 @@
+/*
+ * Phone stylesheet: the desktop stylesheet plus the phone tokens, the shared
+ * phone components and the phone shell layout. Built to output-mobile.css
+ * with tailwind.mobile.config.js and used only by index.mobile.html (the
+ * dist-mobile build for Android and iOS). The desktop build never reads it.
+ */
+@import "./input.css";
+@import "../shared_ui/mobile.css";
+
+/* ── Shell layout ──────────────────────────────────────────────── */
+
+/* The shell covers the viewport itself and pads for the safe areas, so the
+ * body's own safe-area padding (input.css, still used by the sign-in and
+ * setup screens) does not apply under it. */
+.mob-shell {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--color-bg);
+    color: var(--color-text-primary);
+    font-family: var(--mob-font);
+}
+
+.mob-main {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+    padding-left: var(--mob-safe-left);
+    padding-right: var(--mob-safe-right);
+}
+
+.mob-screen {
+    min-height: 100%;
+    display: flex;
+    flex-direction: column;
+}
+
+/* ── App bar ───────────────────────────────────────────────────── */
+.mob-appbar {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    min-height: calc(var(--mob-bar-h) + var(--mob-safe-top));
+    padding: var(--mob-safe-top) 8px 0;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    background: var(--color-bg);
+    border-bottom: 1px solid var(--color-border);
+}
+
+.mob-appbar-large {
+    padding: var(--mob-safe-top) 16px 4px;
+    border-bottom: 0;
+}
+
+.mob-appbar-title {
+    font-size: var(--mob-title-size);
+    font-weight: 600;
+}
+
+.mob-large-title {
+    font-size: var(--mob-large-title-size);
+    font-weight: 700;
+    line-height: 1.2;
+}
+
+.mob-icon-btn {
+    width: var(--mob-touch);
+    height: var(--mob-touch);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 28px;
+    color: var(--color-primary);
+    background: none;
+    border: 0;
+}
+
+/* ── Content ───────────────────────────────────────────────────── */
+.mob-content {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 12px 16px calc(16px + var(--mob-kb));
+}
+
+.mob-content-flush {
+    padding-left: 0;
+    padding-right: 0;
+    gap: 0;
+}
+
+.mob-list-head {
+    padding: 16px 14px 6px;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--color-text-secondary);
+}
+
+.mob-list {
+    border-top: 1px solid var(--color-border);
+    background: var(--color-surface);
+}
+
+.mob-search {
+    width: 100%;
+    min-height: var(--mob-touch);
+    padding: 0 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--color-border);
+    background: var(--color-input);
+    color: var(--color-text-primary);
+}
+
+.mob-preview-notice {
+    font-size: 13px;
+    color: var(--color-text-secondary);
+    text-align: center;
+}
+
+.mob-empty-detail {
+    text-align: center;
+    color: var(--color-text-secondary);
+}
+
+.mob-footnote {
+    font-size: 13px;
+    color: var(--color-text-secondary);
+}
