@@ -1,7 +1,8 @@
-use crate::components::common::{tauri_invoke, tauri_invoke_no_args};
+use crate::components::common::tauri_invoke_no_args;
+use crate::components::main_layout::backup_config_actions::create_backup_config;
 use crate::components::main_layout::backup_outcome_panel::start_backup;
 use crate::state::*;
-use api_types::backup_config::{CreateBackupConfigResponse, CreateBackupConfigUiRequest};
+use api_types::backup_config::CreateBackupConfigUiRequest;
 use leptos::prelude::*;
 use shared_ui::display::ErrorAlert;
 use uuid::Uuid;
@@ -42,15 +43,12 @@ pub(crate) async fn create_first_config(
         cleanup_type: Default::default(),
         exclusion_config: Default::default(),
     };
-    let resp =
-        tauri_invoke::<_, CreateBackupConfigResponse>("create_backup_config", "request", req)
-            .await
-            .map_err(|e| format!("Couldn't save this folder. {}", e.user_message()))?;
+    let id = create_backup_config(req).await?;
     let _ = set_session.try_update(|s| {
-        s.config_id = Some(resp.id);
+        s.config_id = Some(id);
         s.storage_configured = true;
     });
-    Ok(resp.id)
+    Ok(id)
 }
 
 /// Opens the system folder picker. `Ok(None)` means the user closed it without

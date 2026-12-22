@@ -245,6 +245,199 @@ pub const BACKUPS_SEGMENTS_LABEL: &str = "Backups view";
 pub const BACKUPS_EMPTY: &str = "No folders are being protected yet.";
 /// Footer under this phone's folders (wireframe 22). proposed copy
 pub const BACKUPS_OTHER_DEVICES_NOTE: &str = "Folders on other devices are listed in Files. They can be restored here but only back up from their own device.";
+/// Heading over this phone's folders (wireframe 22).
+pub const BACKUPS_THIS_PHONE: &str = "This phone";
+/// Add a folder, under the list (wireframe 22).
+pub const BACKUPS_ADD_FOLDER: &str = "+ Add folder";
+/// Add a folder, in the empty state (wireframe 22, desktop wording).
+pub const BACKUPS_ADD_FIRST: &str = "Add Folder to Protect";
+/// A folder that backs up (wireframe 22, desktop badge).
+pub const BACKUPS_ACTIVE: &str = "Active";
+/// A paused folder (wireframe 22, desktop badge).
+pub const BACKUPS_DISABLED: &str = "Disabled";
+/// Run one folder's backup (wireframe 22, desktop button).
+pub const BACKUPS_RUN_NOW: &str = "Run Now";
+/// The folder whose backup is running (wireframe 22).
+pub const BACKUPS_RUNNING: &str = "Running";
+/// Why a paused folder has no Run Now (desktop caption).
+pub const BACKUPS_CONFIG_DISABLED: &str = "Config disabled";
+/// Why a replaced phone's folder has no Run Now (wireframe 22, decision 9).
+pub const PHONE_REPLACED_REASON: &str = "Phone replaced \u{2014} restore only";
+/// Restore-only note over the folders (wireframe 22).
+pub const PHONE_REPLACED_FOLDERS_NOTE: &str = "This phone was replaced by another device, so it can't back up any more. Its backups are kept and can still be restored.";
+/// The unreadable folders banner (wireframe 22).
+pub const BACKUPS_UNREADABLE_BANNER: &str = "Folders that can't be read";
+/// The banner's action (wireframe 22).
+pub const BACKUPS_UNREADABLE_REVIEW: &str = "Review";
+
+/// Banner text with the count: "Folders that can't be read · 2".
+pub fn unreadable_banner_text(count: usize) -> String {
+    format!("{BACKUPS_UNREADABLE_BANNER} \u{b7} {count}")
+}
+
+/// Second line of a folder row: "Active · 1,204 files protected". The count
+/// is left out until it is known.
+pub fn folder_row_status(is_active: bool, protected: Option<&str>) -> String {
+    let state = if is_active {
+        BACKUPS_ACTIVE
+    } else {
+        BACKUPS_DISABLED
+    };
+    match protected {
+        Some(p) => format!("{state} \u{b7} {p}"),
+        None => state.to_string(),
+    }
+}
+
+// ── Add folder (23) ──────────────────────────────────────────────────
+
+/// Add folder title (wireframe 23).
+pub const ADD_FOLDER_TITLE: &str = "Add folder";
+/// Add folder lead: the honest security line (wireframe 23).
+pub const ADD_FOLDER_LEAD: &str =
+    "Choose a folder on this phone to back up. Files are encrypted on the device before upload.";
+/// The picked folder (wireframe 23).
+pub const ADD_FOLDER_FOLDER_LABEL: &str = "Folder";
+/// Opens the folder picker (wireframe 23).
+pub const ADD_FOLDER_CHOOSE: &str = "Choose a folder\u{2026}";
+/// iOS hint under the folder (wireframe 23).
+pub const ADD_FOLDER_IOS_HINT: &str = "Choose a folder in the Files app.";
+/// Shown when the folder is inside Downloads (wireframe 23). proposed copy
+pub const ADD_FOLDER_DOWNLOADS_NOTE: &str =
+    "Picked from Downloads: the subfolder you chose is backed up, not all of Downloads.";
+/// Accessible name of the Android quick folders. proposed copy
+pub const ADD_FOLDER_QUICK_LABEL: &str = "Common folders";
+/// Android quick folders: label shown and `resolve_standard_dir` key (no
+/// Desktop or Home on a phone, wireframe 23).
+pub const ADD_FOLDER_QUICK_DIRS: [&str; 3] = ["Documents", "Pictures", "Downloads"];
+/// The folder's name (wireframe 23).
+pub const ADD_FOLDER_NAME_LABEL: &str = "Name";
+/// The storage the folder backs up to (wireframe 23).
+pub const ADD_FOLDER_STORAGE_LABEL: &str = "Storage";
+/// Shown when no storage can take a new folder (desktop wording).
+pub const ADD_FOLDER_NO_STORAGE: &str = "No storage is connected yet.";
+/// Asked when the name is blank. proposed copy
+pub const ADD_FOLDER_NAME_REQUIRED: &str = "Enter a name for this folder.";
+/// Asked when no folder is chosen. proposed copy
+pub const ADD_FOLDER_FOLDER_REQUIRED: &str = "Choose a folder first.";
+/// The primary action (wireframe 23).
+pub const ADD_FOLDER_SUBMIT: &str = "Add folder";
+/// While the folder is saved. proposed copy
+pub const ADD_FOLDER_SUBMIT_BUSY: &str = "Adding\u{2026}";
+/// The storage list could not load (desktop wording); the reason follows.
+pub const ADD_FOLDER_STORAGES_ERROR: &str = "Couldn't load your storage locations.";
+/// The quick folder could not be found; the reason follows. proposed copy
+pub const ADD_FOLDER_QUICK_ERROR: &str = "Couldn't find that folder.";
+
+/// Android explainer before the system "All files access" screen (wireframe 23).
+pub const FOLDER_ACCESS_TITLE: &str = "Allow access to your files";
+/// Explainer body (wireframe 23).
+pub const FOLDER_ACCESS_BODY: &str = "To back up a folder, CloudLess needs Android\u{2019}s \u{201c}All files access\u{201d}. It reads only the folders you choose. Files are encrypted on this phone before upload.";
+/// Explainer: open the system screen (wireframe 23).
+pub const FOLDER_ACCESS_OPEN: &str = "Open settings";
+/// Explainer: close it (wireframe 23).
+pub const FOLDER_ACCESS_NOT_NOW: &str = "Not now";
+/// Access was denied (wireframe 23).
+pub const FOLDER_ACCESS_DENIED: &str = "CloudLess can\u{2019}t back up folders without \u{201c}All files access\u{201d}. You can still restore files.";
+/// Under the denied note (wireframe 23).
+pub const FOLDER_ACCESS_RECHECK: &str = "Checked again when you come back from Settings.";
+/// The system screen can't be opened from the app. proposed copy
+pub const FOLDER_ACCESS_SETTINGS_UNAVAILABLE: &str = "Open Android Settings \u{203a} Apps \u{203a} CloudLess and allow \u{201c}All files access\u{201d}.";
+/// A picked folder that isn't on the phone's storage (wireframe 23).
+pub const FOLDER_UNUSABLE: &str = "This folder can\u{2019}t be backed up. It belongs to a cloud app, not to this phone\u{2019}s storage. Choose a folder on the phone.";
+
+// ── Folder settings (24) ─────────────────────────────────────────────
+
+/// Fact rows (wireframe 24).
+pub const FOLDER_ROW_NAME: &str = "Name";
+/// See [`FOLDER_ROW_NAME`].
+pub const FOLDER_ROW_SOURCE: &str = "Source";
+/// See [`FOLDER_ROW_NAME`].
+pub const FOLDER_ROW_STORAGE: &str = "Storage";
+/// See [`FOLDER_ROW_NAME`].
+pub const FOLDER_ROW_ENCRYPTION: &str = "Encryption";
+/// The cipher, as on the desktop folder card.
+pub const FOLDER_ENCRYPTION_VALUE: &str = "AES-256-GCM";
+/// Editable rows (wireframe 24).
+pub const FOLDER_ROW_EXCLUSIONS: &str = "Exclusions";
+/// See [`FOLDER_ROW_EXCLUSIONS`].
+pub const FOLDER_ROW_CLEANUP: &str = "Cleanup";
+/// The on/off switch (wireframe 24).
+pub const FOLDER_SWITCH_LABEL: &str = "Back up this folder";
+/// Under the switch (wireframe 24).
+pub const FOLDER_SWITCH_HINT: &str = "Turn off to pause it. Files already backed up are kept.";
+/// Disable confirmation title (wireframe 24, desktop wording).
+pub const FOLDER_DISABLE_TITLE: &str = "Disable this backup?";
+/// Disable confirmation button (wireframe 24, desktop wording).
+pub const FOLDER_DISABLE_CONFIRM: &str = "Disable backup";
+/// The folder is not in the list any more (deleted elsewhere). proposed copy
+pub const FOLDER_SETTINGS_GONE: &str = "This folder isn't in your backups any more.";
+
+/// Disable confirmation body: no "Scheduled", phones have no scheduler
+/// (wireframe 24, decision 17). proposed copy
+pub fn folder_disable_body(name: &str) -> String {
+    format!(
+        "Backups of \u{201c}{name}\u{201d} from this phone will stop until you turn it on again. Files already backed up are kept."
+    )
+}
+
+/// Rename screen title (wireframe 24).
+pub const RENAME_TITLE: &str = "Rename";
+/// The name field (wireframe 24, desktop wording).
+pub const RENAME_LABEL: &str = "Config Name";
+/// Save in the app bar (wireframe 24).
+pub const SAVE_LABEL: &str = "Save";
+/// While saving. proposed copy
+pub const SAVE_BUSY: &str = "Saving\u{2026}";
+
+/// Cleanup choices (wireframe 24).
+pub const CLEANUP_NEVER: &str = "Never";
+/// See [`CLEANUP_NEVER`].
+pub const CLEANUP_AFTER: &str = "Delete from this phone after backup";
+/// The days field (wireframe 24).
+pub const CLEANUP_DAYS_LABEL: &str = "Days after backup (1 to 3650)";
+/// What cleanup does, said plainly (wireframe 24, decision 11). proposed copy
+pub const CLEANUP_WARNING: &str = "This deletes the original files from this phone. They stay in your backup and can be restored.";
+/// Cleanup confirmation title (wireframe 24, desktop wording).
+pub const CLEANUP_CONFIRM_TITLE: &str = "Delete local copies after backup?";
+/// Cleanup confirmation button (wireframe 24, desktop wording).
+pub const CLEANUP_CONFIRM_LABEL: &str = "Confirm cleanup";
+
+/// Cleanup confirmation body: the desktop sentence with "this phone".
+pub fn phone_cleanup_confirm_body(folder: &str, days: u16) -> String {
+    let unit = if days == 1 { "day" } else { "days" };
+    format!(
+        "Files in {folder} will be deleted from this phone {days} {unit} after they're backed up. They stay in your backup."
+    )
+}
+
+/// Exclusions screen: no rules. proposed copy
+pub const EXCLUSIONS_NONE: &str = "No exclusions. Every file in the folder is backed up.";
+/// Exclusions screen: rules are edited elsewhere for now. proposed copy
+pub const EXCLUSIONS_READ_ONLY: &str = "Exclusion rules can't be changed on the phone yet.";
+/// Preview button (desktop wording).
+pub const EXCLUSIONS_PREVIEW: &str = "Preview exclusions";
+/// While previewing (desktop wording).
+pub const EXCLUSIONS_PREVIEW_BUSY: &str = "Previewing\u{2026}";
+/// Heading over sample excluded files (desktop wording).
+pub const EXCLUSIONS_SAMPLE_HEAD: &str = "Sample excluded:";
+
+/// Preview counts: "1,204 files included · 37 excluded" (desktop wording).
+pub fn exclusions_preview_counts(included: u64, excluded: u64) -> String {
+    format!("{included} files included \u{b7} {excluded} excluded")
+}
+
+// ── Unreadable folders (28) ──────────────────────────────────────────
+
+/// Title (wireframe 28).
+pub const UNREADABLE_TITLE: &str = "Folders that can't be read";
+/// Nothing is unreadable (any more). proposed copy
+pub const UNREADABLE_NONE: &str = "Every folder can be read with your key.";
+
+/// Load error (wireframe 28). proposed copy
+pub fn unreadable_load_error(reason: &str) -> String {
+    format!("Couldn't load the folders that can't be read. {reason}")
+}
 
 // ── Settings (29) ────────────────────────────────────────────────────
 
@@ -979,6 +1172,28 @@ mod tests {
             RESTORE_FOLDER_LOST_TITLE,
             RESTORE_FOLDER_LOST_DETAIL,
             RESTORE_CHOOSE_FOLDER,
+            BACKUPS_THIS_PHONE,
+            BACKUPS_ADD_FOLDER,
+            BACKUPS_ADD_FIRST,
+            BACKUPS_CONFIG_DISABLED,
+            PHONE_REPLACED_REASON,
+            PHONE_REPLACED_FOLDERS_NOTE,
+            BACKUPS_UNREADABLE_BANNER,
+            ADD_FOLDER_LEAD,
+            ADD_FOLDER_IOS_HINT,
+            ADD_FOLDER_DOWNLOADS_NOTE,
+            ADD_FOLDER_NO_STORAGE,
+            FOLDER_ACCESS_BODY,
+            FOLDER_ACCESS_DENIED,
+            FOLDER_ACCESS_SETTINGS_UNAVAILABLE,
+            FOLDER_UNUSABLE,
+            FOLDER_SWITCH_HINT,
+            FOLDER_SETTINGS_GONE,
+            CLEANUP_AFTER,
+            CLEANUP_WARNING,
+            EXCLUSIONS_NONE,
+            EXCLUSIONS_READ_ONLY,
+            UNREADABLE_NONE,
         ];
         for text in all.iter().chain(&BACKUPS_SEGMENTS).chain(&TAB_LABELS) {
             assert!(!text.to_lowercase().contains("computer"), "{text}");
@@ -1115,5 +1330,49 @@ mod tests {
         );
         assert_eq!(phone_folder_device_label(Some(&device), true), None);
         assert_eq!(phone_folder_device_label(None, false), None);
+    }
+
+    /// The phone's folder texts say "phone" where the desktop says
+    /// "computer", and the cleanup body keeps the desktop's day/days rule
+    /// (decisions 9 and 11).
+    #[test]
+    fn folder_texts_use_phone_wording() {
+        for text in [
+            folder_disable_body("Documents"),
+            phone_cleanup_confirm_body("Documents", 1),
+            phone_cleanup_confirm_body("Documents", 30),
+        ] {
+            assert!(text.contains("this phone"), "{text}");
+            assert!(!text.to_lowercase().contains("computer"), "{text}");
+        }
+        assert!(phone_cleanup_confirm_body("Documents", 1).contains("1 day after"));
+        assert!(phone_cleanup_confirm_body("Documents", 30).contains("30 days after"));
+        // No scheduler on phones: the disable text never says "Scheduled".
+        assert!(!folder_disable_body("Documents").contains("Scheduled"));
+    }
+
+    /// A folder row reads "Active · 12 files protected", or just its state
+    /// while the count is unknown.
+    #[test]
+    fn folder_row_status_joins_state_and_count() {
+        assert_eq!(
+            folder_row_status(true, Some("12 files protected")),
+            "Active \u{b7} 12 files protected"
+        );
+        assert_eq!(folder_row_status(false, None), "Disabled");
+    }
+
+    /// The banner shows how many folders can't be read.
+    #[test]
+    fn unreadable_banner_counts_folders() {
+        assert_eq!(
+            unreadable_banner_text(2),
+            "Folders that can't be read \u{b7} 2"
+        );
+        assert!(unreadable_load_error("Network error.").ends_with("Network error."));
+        assert_eq!(
+            exclusions_preview_counts(5, 2),
+            "5 files included \u{b7} 2 excluded"
+        );
     }
 }

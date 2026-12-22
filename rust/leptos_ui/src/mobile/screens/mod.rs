@@ -6,17 +6,20 @@
 //! mistaken for the user's real data, and no button is shown that would do
 //! nothing when tapped.
 
+pub mod add_folder;
 pub mod auth;
 pub mod backups;
 pub mod bin;
 pub mod files;
 pub mod folder;
+pub mod folder_settings;
 pub mod home;
 pub mod interrupted_restore;
 pub mod restore;
 pub mod restore_progress;
 pub mod settings;
 pub mod setup;
+pub mod unreadable;
 pub mod versions;
 
 use leptos::prelude::*;

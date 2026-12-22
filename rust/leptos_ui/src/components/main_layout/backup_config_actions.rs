@@ -7,10 +7,10 @@
 //! that list in its own store.
 
 use api_types::backup_config::{
-    BackupExclusionConfig, CleanupType, PreviewBackupExclusionsRequest,
-    PreviewBackupExclusionsResponse, RenameBackupConfigRequest, RenameBackupConfigResponse,
-    ToggleBackupConfigRequest, ToggleBackupConfigResponse, UnreadableBackupConfig,
-    UpdateCleanupTypeRequest, UpdateCleanupTypeResponse,
+    BackupExclusionConfig, CleanupType, CreateBackupConfigResponse, CreateBackupConfigUiRequest,
+    PreviewBackupExclusionsRequest, PreviewBackupExclusionsResponse, RenameBackupConfigRequest,
+    RenameBackupConfigResponse, ToggleBackupConfigRequest, ToggleBackupConfigResponse,
+    UnreadableBackupConfig, UpdateCleanupTypeRequest, UpdateCleanupTypeResponse,
 };
 use uuid::Uuid;
 
@@ -24,6 +24,22 @@ pub(crate) const PREVIEW_SAMPLE_LIMIT: usize = 10;
 pub(crate) fn toggle_error_message(is_active: bool, reason: &str) -> String {
     let action = if is_active { "enable" } else { "disable" };
     format!("Couldn't {action} this backup. {reason}")
+}
+
+/// Error shown when saving a new folder fails. A plan limit arrives as the
+/// server's plain sentence ("Your plan allows 1 backup folder."), never with
+/// purchase wording.
+pub(crate) fn save_folder_error(reason: &str) -> String {
+    format!("Couldn't save this folder. {reason}")
+}
+
+/// Saves a new backup folder (`create_backup_config`) and returns its id.
+/// Used by the setup folder step on both apps and the phone's Add folder.
+pub(crate) async fn create_backup_config(req: CreateBackupConfigUiRequest) -> Result<Uuid, String> {
+    tauri_invoke::<_, CreateBackupConfigResponse>("create_backup_config", "request", req)
+        .await
+        .map(|resp| resp.id)
+        .map_err(|e| save_folder_error(e.user_message()))
 }
 
 /// Turns backup folder `id` on or off (`toggle_backup_config`).
@@ -97,6 +113,20 @@ pub(crate) async fn preview_exclusions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The save error states the reason as given and adds no purchase
+    /// wording of its own (decision 13).
+    #[test]
+    fn save_folder_error_states_the_reason() {
+        let text = save_folder_error("Your plan allows 1 backup folder.");
+        assert_eq!(
+            text,
+            "Couldn't save this folder. Your plan allows 1 backup folder."
+        );
+        for word in ["upgrade", "buy", "purchase", "website"] {
+            assert!(!text.to_lowercase().contains(word), "{word}");
+        }
+    }
 
     /// The toggle error names the direction the user tried: turning a folder
     /// on says "enable", turning it off says "disable" (desktop wording).

@@ -613,7 +613,7 @@ pub fn HomeScreen() -> impl IntoView {
                     type="button"
                     class="mob-btn mob-btn-primary"
                     data-testid="mobile-home-back-up-now"
-                    on:click=move |_| nav.push(Route::BackUpNow)
+                    on:click=move |_| nav.push(Route::BackUpNow(None))
                 >
                     {BACK_UP_NOW_LABEL}
                 </button>
@@ -894,7 +894,7 @@ pub(crate) fn home_placeholder(route: &Route) -> (&'static str, &'static str) {
         Route::BackupReport(_) => (BACKUP_REPORT_TITLE, "mobile-backup-report"),
         Route::RestoreReport(_) => (RESTORE_REPORT_TITLE, "mobile-restore-report"),
         Route::ActiveJob => (ACTIVE_JOB_TITLE, "mobile-active-job"),
-        Route::BackUpNow => (BACK_UP_NOW_LABEL, "mobile-back-up-now"),
+        Route::BackUpNow(_) => (BACK_UP_NOW_LABEL, "mobile-back-up-now"),
         // Settings pages have their own screen; listed so the match stays total.
         Route::Settings(_) => ("", "mobile-settings-page"),
         // The Files tab's and the restore screens have their own components too.
@@ -902,6 +902,13 @@ pub(crate) fn home_placeholder(route: &Route) -> (&'static str, &'static str) {
         | Route::Bin(_)
         | Route::RestoreProgress
         | Route::InterruptedRestore => ("", "mobile-files-page"),
+        // The Backups tab's folder screens have their own components.
+        Route::AddFolder
+        | Route::FolderSettings(_)
+        | Route::FolderRename(_)
+        | Route::FolderCleanup(_)
+        | Route::FolderExclusions(_)
+        | Route::UnreadableFolders => ("", "mobile-backups-page"),
     }
 }
 
@@ -1166,7 +1173,7 @@ mod tests {
             Route::BackupReport(Uuid::now_v7()),
             Route::RestoreReport(Uuid::now_v7()),
             Route::ActiveJob,
-            Route::BackUpNow,
+            Route::BackUpNow(None),
         ];
         let mut ids = std::collections::HashSet::new();
         for r in routes {

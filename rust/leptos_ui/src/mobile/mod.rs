@@ -8,11 +8,13 @@
 //! tabs. The phases before it (sign-in, verification, policies, unlock) have
 //! their own phone screens in `screens::auth`, built on the frame in [`flow`].
 
+pub mod backups_store;
 pub mod biometric_offer;
 pub mod copy;
 pub mod files_model;
 pub mod files_store;
 pub mod flow;
+pub mod folder_access;
 pub mod history;
 pub mod nav;
 pub mod restore_model;

@@ -1,8 +1,9 @@
 //! First backup folder (12), then the "start the first backup now" choice.
 //!
 //! Same steps and shared functions as the desktop folder step
-//! ([`pick_folder_path`], [`first_config_ids`], [`create_first_config`],
-//! [`start_backup`]); only the layout differs.
+//! ([`first_config_ids`], [`create_first_config`],
+//! [`start_backup`]); only the layout and the folder pick
+//! ([`pick_phone_folder`]) differ.
 
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -10,10 +11,11 @@ use wasm_bindgen_futures::spawn_local;
 use super::{setup_back_step, setup_step_text, sign_out_action};
 use crate::components::main_layout::backup_outcome_panel::start_backup;
 use crate::components::setup::backup_config::{
-    create_first_config, first_config_ids, missing_step_prompt, pick_folder_path,
+    create_first_config, first_config_ids, missing_step_prompt,
 };
 use crate::mobile::copy::*;
 use crate::mobile::flow::{FlowActions, FlowError, FlowScreen};
+use crate::mobile::folder_access::{PickGate, PickOutcome, pick_phone_folder};
 use crate::state::*;
 
 /// The text in the folder field: the chosen path, or "No folder selected".
@@ -47,16 +49,23 @@ pub fn FolderScreen() -> impl IntoView {
     };
 
     let on_pick = move |_| {
-        // S7: the validated folder picker (phone storage permissions, a
-        // folder the app may read) replaces this desktop-style picker.
+        // The phone pick: the folder-access gate, then the picker, and a
+        // `content://` answer is refused (see `folder_access`).
         spawn_local(async move {
-            match pick_folder_path().await {
-                Ok(Some(path)) => {
+            match pick_phone_folder().await {
+                PickOutcome::Picked(path) => {
                     let _ = source_dir.try_set(path);
                 }
                 // The picker was closed without choosing: keep what was there.
-                Ok(None) => {}
-                Err(message) => {
+                PickOutcome::Cancelled => {}
+                // Setup has no explainer sheet: say where to allow access.
+                PickOutcome::NeedsAccess(PickGate::Denied) => {
+                    let _ = error.try_set(Some(FOLDER_ACCESS_DENIED.to_string()));
+                }
+                PickOutcome::NeedsAccess(_) => {
+                    let _ = error.try_set(Some(FOLDER_ACCESS_SETTINGS_UNAVAILABLE.to_string()));
+                }
+                PickOutcome::Failed(message) => {
                     let _ = error.try_set(Some(message));
                 }
             }

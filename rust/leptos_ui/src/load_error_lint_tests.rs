@@ -83,6 +83,16 @@ const LOAD_SITES: &[(&str, &str, &str)] = &[
         "let load_bin = move",
     ),
     (
+        "mobile backups_store.rs unreadable folders",
+        include_str!("mobile/backups_store.rs"),
+        "let load_unreadable = move",
+    ),
+    (
+        "mobile add_folder.rs storages",
+        include_str!("mobile/screens/add_folder.rs"),
+        "let load_storages = move",
+    ),
+    (
         "mobile restore.rs default restore folder",
         include_str!("mobile/screens/restore.rs"),
         "let load_default_dir = move",

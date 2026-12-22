@@ -73,8 +73,23 @@ pub enum Route {
     /// The running backup's detail (wireframe 14), from Home's running card.
     /// A placeholder until S5.
     ActiveJob,
-    /// Back up now (wireframe 25). A placeholder until S5.
-    BackUpNow,
+    /// Back up now (wireframe 25). `Some` is the folder whose Run Now was
+    /// tapped (Backups tab); `None` comes from Home and lets the screen pick
+    /// among this phone's folders. A placeholder until S5's run screens.
+    BackUpNow(Option<uuid::Uuid>),
+    /// Add a folder of this phone (wireframe 23), from the Backups tab.
+    AddFolder,
+    /// One folder's settings (wireframe 24), from a Backups tab row.
+    FolderSettings(uuid::Uuid),
+    /// Rename a folder, pushed from its settings.
+    FolderRename(uuid::Uuid),
+    /// A folder's local cleanup policy, pushed from its settings.
+    FolderCleanup(uuid::Uuid),
+    /// A folder's exclusion rules and their preview, pushed from its settings.
+    FolderExclusions(uuid::Uuid),
+    /// Folders that can't be read with this account's key (wireframe 28),
+    /// from the banner on the Backups tab.
+    UnreadableFolders,
     /// The interrupted restore (wireframe 20), from the banner on Home and
     /// on the Files tab.
     InterruptedRestore,

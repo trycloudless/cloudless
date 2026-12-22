@@ -656,3 +656,111 @@
     white-space: nowrap;
     text-overflow: ellipsis;
 }
+
+/* ── Backups (22–28) ───────────────────────────────────────────── */
+/* The "folders can't be read" banner over the folder list: a whole card
+   that opens screen 28. */
+.mob-banner {
+    width: 100%;
+    min-height: var(--mob-touch);
+    text-align: left;
+    color: var(--color-text-primary);
+    background: var(--color-warning-tint);
+    border-color: var(--color-warning-border);
+}
+
+.mob-banner-action {
+    color: var(--color-primary);
+    font-weight: 600;
+}
+
+/* A folder row: the name opens its settings, Run Now sits at the end. */
+.mob-row-main {
+    flex: 1;
+    min-width: 0;
+    min-height: var(--mob-touch);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    background: none;
+    color: inherit;
+    text-align: left;
+}
+
+.mob-row-trailing {
+    flex: none;
+    min-height: var(--mob-touch);
+}
+
+/* Why a row has no Run Now ("Phone replaced — restore only"). */
+.mob-row-reason {
+    flex: none;
+    max-width: 45%;
+    font-size: 13px;
+    color: var(--color-text-secondary);
+    text-align: right;
+}
+
+/* A long path that must wrap instead of widening the screen. */
+.mob-wrap {
+    overflow-wrap: anywhere;
+}
+
+/* The primary action of a pushed screen (Save, Add folder): pinned to the
+   bottom of the screen and lifted above the on-screen keyboard. */
+.mob-screen-actions {
+    position: sticky;
+    bottom: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px calc(16px + var(--mob-safe-right)) calc(12px + var(--mob-kb))
+        calc(16px + var(--mob-safe-left));
+    border-top: 1px solid var(--color-border);
+    background: var(--color-bg);
+}
+
+/* "Back up this folder" on/off switch (role="switch", aria-checked). */
+.mob-switch {
+    width: 100%;
+    min-height: var(--mob-touch);
+    flex-direction: row;
+    align-items: center;
+    gap: 12px;
+    text-align: left;
+    color: var(--color-text-primary);
+}
+
+.mob-switch-track {
+    flex: none;
+    position: relative;
+    width: 44px;
+    height: 26px;
+    border-radius: 13px;
+    background: var(--color-border);
+    transition: background 0.15s;
+}
+
+.mob-switch-track::after {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: var(--color-bg);
+    transition: transform 0.15s;
+}
+
+.mob-switch[aria-checked="true"] .mob-switch-track {
+    background: var(--color-primary);
+}
+
+.mob-switch[aria-checked="true"] .mob-switch-track::after {
+    transform: translateX(18px);
+}
+
+.mob-switch:disabled {
+    opacity: 0.6;
+}

@@ -12,19 +12,25 @@ use leptos::prelude::*;
 use shared_ui::dialog::Sheet;
 use shared_ui::mobile::{TabBar, TabItem};
 
+use super::backups_store::BackupsStore;
 use super::biometric_offer::BiometricOffer;
 use super::copy::{TAB_GLYPHS, TAB_LABELS, TAB_TEST_IDS};
 use super::files_store::FilesStore;
 use super::history;
 use super::nav::{BackAction, HistorySync, NavState, Route, SheetId, Tab};
+use super::screens::add_folder::AddFolderScreen;
 use super::screens::backups::BackupsScreen;
 use super::screens::bin::BinScreen;
 use super::screens::files::FilesScreen;
 use super::screens::folder::FolderScreen;
+use super::screens::folder_settings::{
+    FolderCleanupScreen, FolderExclusionsScreen, FolderRenameScreen, FolderSettingsScreen,
+};
 use super::screens::home::{HomePlaceholderScreen, HomeScreen};
 use super::screens::interrupted_restore::InterruptedRestoreScreen;
 use super::screens::restore_progress::RestoreProgressScreen;
 use super::screens::settings::{SettingsPageScreen, SettingsScreen};
+use super::screens::unreadable::UnreadableScreen;
 use super::viewport;
 use crate::state::SessionSignal;
 
@@ -235,6 +241,8 @@ pub fn MobileShell() -> impl IntoView {
     // One Files store for the session, so drilling into sub-folders and
     // coming back does not reload the folder.
     FilesStore::new().provide();
+    // The Backups tab's own data (unreadable folders, protected counts).
+    provide_context(BackupsStore::new());
 
     // Keep the browser history as deep as the navigation, so the next back
     // press always arrives as a popstate while the app can still go back.
@@ -289,6 +297,22 @@ pub fn MobileShell() -> impl IntoView {
                         }
                         (_, Some(Route::InterruptedRestore)) => {
                             view! { <InterruptedRestoreScreen /> }.into_any()
+                        }
+                        (_, Some(Route::AddFolder)) => view! { <AddFolderScreen /> }.into_any(),
+                        (_, Some(Route::FolderSettings(id))) => {
+                            view! { <FolderSettingsScreen config_id=id /> }.into_any()
+                        }
+                        (_, Some(Route::FolderRename(id))) => {
+                            view! { <FolderRenameScreen config_id=id /> }.into_any()
+                        }
+                        (_, Some(Route::FolderCleanup(id))) => {
+                            view! { <FolderCleanupScreen config_id=id /> }.into_any()
+                        }
+                        (_, Some(Route::FolderExclusions(id))) => {
+                            view! { <FolderExclusionsScreen config_id=id /> }.into_any()
+                        }
+                        (_, Some(Route::UnreadableFolders)) => {
+                            view! { <UnreadableScreen /> }.into_any()
                         }
                         (_, Some(route)) => {
                             view! { <HomePlaceholderScreen route=route /> }.into_any()
