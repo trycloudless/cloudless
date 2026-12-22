@@ -42,6 +42,31 @@ const LOAD_SITES: &[(&str, &str, &str)] = &[
         include_str!("components/main_layout/settings_view.rs"),
         "let refresh_storages = move",
     ),
+    (
+        "mobile home.rs status",
+        include_str!("mobile/screens/home.rs"),
+        "let load_status = move",
+    ),
+    (
+        "mobile home.rs open backup jobs",
+        include_str!("mobile/screens/home.rs"),
+        "let load_resumable = move",
+    ),
+    (
+        "mobile home.rs stats",
+        include_str!("mobile/screens/home.rs"),
+        "let load_stats = move",
+    ),
+    (
+        "mobile home.rs activity",
+        include_str!("mobile/screens/home.rs"),
+        "let load_activity = move",
+    ),
+    (
+        "mobile home.rs interrupted restore",
+        include_str!("mobile/screens/home.rs"),
+        "let check_restore = move",
+    ),
 ];
 
 /// Return the closure that starts at `marker`, up to the first line that closes it

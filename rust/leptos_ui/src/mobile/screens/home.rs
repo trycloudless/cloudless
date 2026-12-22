@@ -1,23 +1,1170 @@
-//! Home tab root (wireframe 13), placeholder.
+//! Home tab of the phone shell (wireframe 13): are this phone's files safe,
+//! and since when.
+//!
+//! The status uses the desktop rules and wording from
+//! [`dashboard_status`](crate::components::main_layout::dashboard_status), so
+//! the phone and the desktop judge protection the same way. On top of those
+//! the phone adds:
+//! - the stale state (decision 6, [`STALE_AFTER_DAYS`]), only after a first
+//!   successful backup;
+//! - "Backup interrupted" with Resume when a backup of this phone stopped
+//!   before it finished (decision 10: Lock cancels a running backup);
+//! - the restore-only state of a replaced phone (decision 9).
+//!
+//! A failed load shows the error with Retry and never a made-up "not set up"
+//! or "protected". Back up now (25), the running backup's detail (14), the
+//! reports (27) and the interrupted restore (20) open placeholders until the
+//! slices that build them (S4, S5).
 
+use api_types::backup_config::DecryptedBackupConfigWithRemoteStorage;
+use api_types::backup_job::{
+    BackupJobSummary, GetLatestBackupJobResponse, GetResumableBackupJobRequest,
+    GetResumableBackupJobResponse, ResumableBackupJob, display_job_status,
+};
+use api_types::dashboard::GetDashboardStatsResponse;
+use api_types::restore_job::{
+    GetLatestRestoreJobResponse, InterruptedRestoreSummary, RestoreJobSummary,
+};
+use chrono::{DateTime, Utc};
 use leptos::prelude::*;
-use shared_ui::display::EmptyState;
+use shared_ui::mobile::ListRow;
+use uuid::Uuid;
+use wasm_bindgen_futures::spawn_local;
 
 use super::{PreviewNotice, ScreenHeader};
-use crate::mobile::copy::{HOME_EMPTY_DETAIL, HOME_EMPTY_TITLE, TAB_LABELS};
+use crate::components::common::{
+    TauriClientError, format_relative_time, tauri_invoke, tauri_invoke_no_args,
+};
+use crate::components::main_layout::backup_outcome_panel::{CancelBackupButton, start_backup};
+use crate::components::main_layout::backup_progress_card::{
+    eta_line, running_backup_identity, use_backup_eta,
+};
+use crate::components::main_layout::backup_view::{known_cancelled, lookup_cancelled};
+use crate::components::main_layout::dashboard_status::{
+    FIRST_BACKUP_DETAIL, FIRST_BACKUP_TITLE, NOT_SET_UP_DETAIL, NOT_SET_UP_TITLE, PROTECTED_TITLE,
+    ProtectionInputs, ProtectionStatus, RUNNING_TITLE, VIEW_REPORT_LABEL, active_config_ids,
+    attention_headline, is_stale, last_ok_text, latest_job_per_config, protection_status,
+    sole_failed_latest_job, unknown_headline,
+};
+use crate::components::main_layout::interrupted_restore_banner::interrupted_restore_message;
+use crate::mobile::copy::{
+    ACTIVE_JOB_TITLE, BACK_UP_NOW_LABEL, BACKUP_REPORT_TITLE, BROWSE_FILES_LABEL,
+    HOME_ACTIVITY_HEAD, HOME_INTERRUPTED_TITLE, HOME_KEEP_OPEN, HOME_NO_ACTIVITY,
+    HOME_OFFLINE_LAST_OK, HOME_RESTORE_OPEN, HOME_STALE_DETAIL, HOME_STALE_TITLE, HOME_STATS_LABEL,
+    INTERRUPTED_RESTORE_TITLE, OFFLINE_NOTICE, PHONE_RETIRED_MESSAGE, RESTORE_REPORT_TITLE,
+    RESUME_LABEL, TAB_LABELS, home_files_protected, home_interrupted_detail, home_stored,
+};
+use crate::mobile::flow::{FlowError, online_signal};
+use crate::mobile::nav::{Route, Tab};
+use crate::mobile::shell::MobileNav;
+use crate::state::{
+    BackupProgressSignal, IsUnlockedSignal, LoadState, RestoreOutcome, RestoreProgressSignal,
+    SessionSignal,
+};
 
-/// Home: "are my files safe?". Shows the no-folders state until S3 loads the
-/// real protection status. The "Back up now" button arrives with it.
+// ── View model (pure, unit tested) ───────────────────────────────────
+
+/// A backup of this phone that stopped before it finished and can be
+/// continued: the server still has its job open (`running` or `interrupted`)
+/// while nothing runs on the phone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InterruptedBackup {
+    /// Folder (backup config) of the stopped job; Resume backs it up again.
+    pub(crate) config_id: Uuid,
+    /// Name of the folder, for the card's sentence.
+    pub(crate) name: String,
+    /// Files the job had finished.
+    pub(crate) done: usize,
+    /// Files the job had found (0 while unknown).
+    pub(crate) total: i64,
+}
+
+/// What the status card of Home shows, most urgent first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HomeCard {
+    /// A backup runs on this phone now: the live progress card.
+    Running,
+    /// This phone was replaced (decision 9): restore only.
+    RestoreOnly,
+    /// A backup of this phone stopped before it finished: Resume.
+    Interrupted(InterruptedBackup),
+    /// No folder of this phone is backed up.
+    NotSetUp,
+    /// Folders are set up but none has finished a backup ("Ready for first
+    /// backup"); never stale.
+    FirstBackup,
+    /// The server shows a backup of this phone running, but none runs here
+    /// and none is left to resume (it finished a moment ago). Shown with the
+    /// desktop wording until the next load.
+    InProgress,
+    /// Every folder's latest backup succeeded, recently.
+    Protected,
+    /// Every folder's latest backup succeeded, but the last success is older
+    /// than [`STALE_AFTER_DAYS`]. Outranks Protected (decision 6).
+    Stale,
+    /// A folder's latest backup failed (`latest_failed`) or finished with
+    /// errors.
+    Attention { latest_failed: bool },
+    /// The history loaded doesn't reach some folders' latest backup.
+    Unknown { unresolved: usize },
+}
+
+/// Pick the status card from the desktop protection status and the facts
+/// only the phone knows. `local_running` is the live progress of this phone;
+/// `interrupted` the stopped job found for one of its folders, if any.
+pub(crate) fn home_card(
+    status: &ProtectionStatus,
+    local_running: bool,
+    restore_only: bool,
+    interrupted: Option<&InterruptedBackup>,
+    now: DateTime<Utc>,
+) -> HomeCard {
+    // A live backup is the most direct fact; it also has the Cancel button.
+    if local_running {
+        return HomeCard::Running;
+    }
+    // A replaced phone can't back up, so it is never offered Resume.
+    if restore_only {
+        return HomeCard::RestoreOnly;
+    }
+    if let Some(stopped) = interrupted {
+        return HomeCard::Interrupted(stopped.clone());
+    }
+    match status {
+        ProtectionStatus::NotSetUp => HomeCard::NotSetUp,
+        ProtectionStatus::NeverBackedUp => HomeCard::FirstBackup,
+        ProtectionStatus::Running { .. } => HomeCard::InProgress,
+        ProtectionStatus::Healthy { last_ok } if is_stale(*last_ok, now) => HomeCard::Stale,
+        ProtectionStatus::Healthy { .. } => HomeCard::Protected,
+        ProtectionStatus::Attention { latest_failed, .. } => HomeCard::Attention {
+            latest_failed: *latest_failed,
+        },
+        ProtectionStatus::Unknown { unresolved } => HomeCard::Unknown {
+            unresolved: *unresolved,
+        },
+    }
+}
+
+/// The large "last successful backup" line under the card. `None` when the
+/// status can't say (Unknown): "No successful backup yet" would be a guess.
+pub(crate) fn home_last_ok_line(status: &ProtectionStatus) -> Option<String> {
+    match status {
+        ProtectionStatus::NotSetUp | ProtectionStatus::NeverBackedUp => Some(last_ok_text(None)),
+        ProtectionStatus::Healthy { last_ok } => Some(last_ok_text(Some(*last_ok))),
+        ProtectionStatus::Attention { last_ok, .. } | ProtectionStatus::Running { last_ok } => {
+            Some(last_ok_text(*last_ok))
+        }
+        ProtectionStatus::Unknown { .. } => None,
+    }
+}
+
+/// The job "View report" opens for the Attention card: the newest latest job
+/// among this phone's active folders that failed or finished with errors.
+pub(crate) fn attention_report_job(
+    configs: &[DecryptedBackupConfigWithRemoteStorage],
+    physical_device_id: &str,
+    jobs: &[BackupJobSummary],
+) -> Option<Uuid> {
+    let active = active_config_ids(configs, physical_device_id);
+    let device_jobs: Vec<&BackupJobSummary> = jobs
+        .iter()
+        .filter(|j| active.contains(&j.backup_config_id))
+        .collect();
+    latest_job_per_config(&device_jobs)
+        .into_values()
+        .filter(|j| matches!(j.status.as_str(), "failed" | "completed_with_errors"))
+        .max_by_key(|j| j.started_at)
+        .map(|j| j.id)
+}
+
+/// The stopped job to offer Resume for, from the open jobs found for this
+/// phone's folders: the newest one, named after its folder.
+pub(crate) fn pick_interrupted(
+    configs: &[DecryptedBackupConfigWithRemoteStorage],
+    found: &[ResumableBackupJob],
+) -> Option<InterruptedBackup> {
+    let newest = found.iter().max_by_key(|r| r.job.started_at)?;
+    let name = configs
+        .iter()
+        .find(|c| c.config_id == newest.job.backup_config_id)
+        .map(|c| c.display_name.clone())
+        .unwrap_or_default();
+    Some(InterruptedBackup {
+        config_id: newest.job.backup_config_id,
+        name,
+        done: newest.completed_blind_indexes.len(),
+        total: i64::from(newest.job.total_files),
+    })
+}
+
+/// Error line when Resume couldn't start the backup. A plan limit reads as a
+/// plain fact with no purchase or upgrade wording on the phone (the server
+/// sentence may carry it); anything else uses the desktop "Couldn't start the
+/// backup." sentence (wireframe 25).
+pub(crate) fn start_error_message(e: &TauriClientError) -> String {
+    match e {
+        // proposed copy
+        TauriClientError::LimitReached { .. } => {
+            "Couldn't start the backup: this account has reached a limit of its plan.".to_string()
+        }
+        other => format!("Couldn't start the backup. {}", other.user_message()),
+    }
+}
+
+/// "Backup: Completed · 142 files · 12 MB uploaded · 2 h ago" detail of the
+/// backup activity row (wireframe 13), as label and detail.
+pub(crate) fn backup_activity_text(job: &BackupJobSummary) -> (String, String) {
+    (
+        format!("Backup: {}", display_job_status(&job.status)),
+        format!(
+            "{} files \u{b7} {} uploaded \u{b7} {}",
+            job.total_files.max(0),
+            shared_ui::utils::format_bytes(job.uploaded_bytes.max(0) as u64),
+            format_relative_time(&job.started_at)
+        ),
+    )
+}
+
+/// "Restore: Completed" / "3 files, 4 MB · yesterday" of the restore
+/// activity row (wireframe 13).
+pub(crate) fn restore_activity_text(job: &RestoreJobSummary) -> (String, String) {
+    (
+        format!("Restore: {}", display_job_status(&job.status)),
+        format!(
+            "{} files, {} \u{b7} {}",
+            job.total_files.max(0),
+            shared_ui::utils::format_bytes(job.restored_bytes.max(0) as u64),
+            format_relative_time(&job.started_at)
+        ),
+    )
+}
+
+// ── Loading ──────────────────────────────────────────────────────────
+
+/// Ask the server for an open (stopped) backup job of each active folder of
+/// this phone, and pick the one to offer Resume for.
+async fn find_interrupted_backup(
+    configs: Vec<DecryptedBackupConfigWithRemoteStorage>,
+    physical_device_id: String,
+) -> Result<Option<InterruptedBackup>, String> {
+    let mut found = Vec::new();
+    for config_id in active_config_ids(&configs, &physical_device_id) {
+        let resp = tauri_invoke::<_, GetResumableBackupJobResponse>(
+            "get_resumable_job_for_config",
+            "request",
+            GetResumableBackupJobRequest {
+                backup_config_id: config_id,
+            },
+        )
+        .await
+        // proposed copy
+        .map_err(|e| {
+            format!(
+                "Couldn't check for an unfinished backup. {}",
+                e.user_message()
+            )
+        })?;
+        found.extend(resp.job);
+    }
+    Ok(pick_interrupted(&configs, &found))
+}
+
+/// Latest backup and latest restore of the account, for Recent Activity
+/// (the desktop dashboard's two rows).
+type Activity = (Option<BackupJobSummary>, Option<RestoreJobSummary>);
+
+/// Load [`Activity`]; the error is the desktop "Couldn't load recent
+/// activity." sentence.
+async fn load_activity_rows() -> Result<Activity, String> {
+    async {
+        let backup =
+            tauri_invoke_no_args::<GetLatestBackupJobResponse>("get_latest_backup_job").await?;
+        let restore =
+            tauri_invoke_no_args::<GetLatestRestoreJobResponse>("get_latest_restore_job").await?;
+        Ok::<_, TauriClientError>((backup.job, restore.job))
+    }
+    .await
+    .map_err(|e| format!("Couldn't load recent activity. {}", e.user_message()))
+}
+
+// ── Screen ───────────────────────────────────────────────────────────
+
+/// Home tab root (wireframe 13).
 #[component]
 pub fn HomeScreen() -> impl IntoView {
+    let (Some((session, _)), Some(is_unlocked), Some((backup_progress, set_backup_progress))) = (
+        use_context::<SessionSignal>(),
+        use_context::<IsUnlockedSignal>(),
+        use_context::<BackupProgressSignal>(),
+    ) else {
+        leptos::logging::error!("HomeScreen rendered without the session contexts");
+        return ().into_any();
+    };
+    let Some(nav) = use_context::<MobileNav>() else {
+        leptos::logging::error!("HomeScreen rendered without MobileNav");
+        return ().into_any();
+    };
+    let online = online_signal();
+
+    let status: RwSignal<LoadState<ProtectionInputs>> = RwSignal::new(LoadState::Loading);
+    let interrupted: RwSignal<LoadState<Option<InterruptedBackup>>> =
+        RwSignal::new(LoadState::Loading);
+    let stats: RwSignal<LoadState<GetDashboardStatsResponse>> = RwSignal::new(LoadState::Loading);
+    let activity: RwSignal<LoadState<Activity>> = RwSignal::new(LoadState::Loading);
+
+    // Open jobs of this phone's folders, asked once the configs are known.
+    let load_resumable = move |configs: Vec<DecryptedBackupConfigWithRemoteStorage>| {
+        interrupted.set(LoadState::Loading);
+        let device_id = session.get_untracked().physical_device_id;
+        spawn_local(async move {
+            let result = find_interrupted_backup(configs, device_id).await;
+            let _ = interrupted.try_set(LoadState::from_result(result));
+        });
+    };
+
+    // Configs and job history (shared with the desktop status bar), then the
+    // open jobs. A failure is stored and shown with Retry.
+    let load_status = move || {
+        status.set(LoadState::Loading);
+        let device_id = session.get_untracked().physical_device_id;
+        spawn_local(async move {
+            let result = crate::components::main_layout::dashboard_status::load_protection_inputs(
+                &device_id,
+            )
+            .await;
+            // The open-job check needs the configs; a failure is kept in
+            // `status` and shown with Retry, which loads both again.
+            let configs = result.as_ref().ok().map(|(configs, _, _)| configs.clone());
+            let _ = status.try_set(LoadState::from_result(result));
+            if let Some(configs) = configs {
+                load_resumable(configs);
+            }
+        });
+    };
+
+    let load_stats = move || {
+        stats.set(LoadState::Loading);
+        spawn_local(async move {
+            let result = tauri_invoke_no_args::<GetDashboardStatsResponse>("get_dashboard_stats")
+                .await
+                .map_err(|e| format!("Couldn't load your backup stats. {}", e.user_message()));
+            let _ = stats.try_set(LoadState::from_result(result));
+        });
+    };
+
+    let load_activity = move || {
+        activity.set(LoadState::Loading);
+        spawn_local(async move {
+            let result = load_activity_rows().await;
+            let _ = activity.try_set(LoadState::from_result(result));
+        });
+    };
+
+    let reload_all = move || {
+        load_status();
+        load_stats();
+        load_activity();
+    };
+
+    // Load when unlocked (Home is never shown locked, but the keys may still
+    // be on their way right after unlock).
+    Effect::new(move || {
+        if is_unlocked.get() {
+            reload_all();
+        }
+    });
+
+    // Only whether a backup runs, so progress events don't rebuild the card
+    // (the running card follows the progress itself).
+    let local_running = Memo::new(move |_| backup_progress.with(|bp| bp.is_running));
+
+    // Reload when a backup ends, so the card never keeps a finished state.
+    let was_running = RwSignal::new(false);
+    Effect::new(move || {
+        let running = local_running.get();
+        if was_running.get_untracked() && !running {
+            reload_all();
+        }
+        was_running.set(running);
+    });
+
+    // REP-2: is the one failed latest job a cancel (for example a Lock)?
+    // Asked once per job; until the answer comes the card keeps the warning.
+    let latest_cancel: RwSignal<Option<(Uuid, bool)>> = RwSignal::new(None);
+    Effect::new(move || {
+        let LoadState::Ready((configs, jobs, _)) = status.get() else {
+            return;
+        };
+        let device_id = session.get_untracked().physical_device_id;
+        let Some(id) = sole_failed_latest_job(&configs, &device_id, &jobs) else {
+            return;
+        };
+        if latest_cancel
+            .get_untracked()
+            .is_some_and(|(known, _)| known == id)
+        {
+            return;
+        }
+        if let Some(cancelled) = known_cancelled(id) {
+            latest_cancel.set(Some((id, cancelled)));
+            return;
+        }
+        spawn_local(async move {
+            if let Some(cancelled) = lookup_cancelled(id).await {
+                let _ = latest_cancel.try_set(Some((id, cancelled)));
+            }
+        });
+    });
+
+    // Resume: start the folder's backup again; the run continues the stopped
+    // job's work (files already backed up are skipped).
+    let resume_busy = RwSignal::new(false);
+    let resume_error = RwSignal::new(None::<String>);
+    let resume = Callback::new(move |config_id: Uuid| {
+        resume_busy.set(true);
+        resume_error.set(None);
+        spawn_local(async move {
+            if let Err(e) = start_backup(config_id, set_backup_progress).await {
+                leptos::logging::error!("Resume backup failed: {}", e);
+                let _ = resume_error.try_set(Some(start_error_message(&e)));
+            }
+            let _ = resume_busy.try_set(false);
+        });
+    });
+
+    let status_area = move || {
+        let inputs = match status.get() {
+            LoadState::Loading => return view! { <HomeSkeleton /> }.into_any(),
+            LoadState::Failed(message) => {
+                return view! {
+                    <FlowError message=message on_retry=Callback::new(move |_| reload_all()) />
+                    {move || (!online.get()).then(|| view! {
+                        <p class="mob-home-last-ok" data-testid="mobile-home-last-ok">
+                            {HOME_OFFLINE_LAST_OK}
+                        </p>
+                    })}
+                }
+                .into_any();
+            }
+            LoadState::Ready(inputs) => inputs,
+        };
+        let (configs, jobs, complete) = inputs;
+        let s = session.get();
+        let device_id = s.physical_device_id.clone();
+        let prot = protection_status(&configs, &device_id, &jobs, complete);
+        let local_running = local_running.get();
+        // A failed open-job check is shown, not read as "nothing stopped".
+        let (stopped, stopped_error) = match interrupted.get() {
+            LoadState::Ready(found) => (found, None),
+            LoadState::Failed(message) => (None, Some(message)),
+            LoadState::Loading => (None, None),
+        };
+        let card = home_card(
+            &prot,
+            local_running,
+            s.restore_only,
+            stopped.as_ref(),
+            // Read at render, not ticked: a tick would rebuild the running card;
+            // Home renders again on every load (unlock, backup end, Retry).
+            Utc::now(),
+        );
+        let last_ok = home_last_ok_line(&prot);
+
+        // The sole failed job and whether it was a cancel, for the Attention card.
+        let sole = sole_failed_latest_job(&configs, &device_id, &jobs);
+        let cancelled = match (sole, latest_cancel.get()) {
+            (Some(id), Some((known, answer))) if known == id => Some(answer),
+            _ => None,
+        };
+        let sole_config = sole
+            .and_then(|id| jobs.iter().find(|j| j.id == id))
+            .map(|j| j.backup_config_id);
+        let report = attention_report_job(&configs, &device_id, &jobs);
+        let can_back_up = !s.restore_only;
+
+        let card_view = match card {
+            HomeCard::Running => view! { <HomeRunningCard configs=configs.clone() nav=nav /> }.into_any(),
+            HomeCard::RestoreOnly => view! {
+                <div class="mob-card mob-home-card" data-testid="mobile-home-restore-only">
+                    <p>{PHONE_RETIRED_MESSAGE}</p>
+                    <div class="mob-card-actions">
+                        <button
+                            type="button"
+                            class="mob-btn mob-btn-secondary"
+                            data-testid="mobile-home-browse"
+                            on:click=move |_| nav.select_tab(Tab::Files)
+                        >
+                            {BROWSE_FILES_LABEL}
+                        </button>
+                    </div>
+                </div>
+            }.into_any(),
+            HomeCard::Interrupted(stopped) => {
+                let config_id = stopped.config_id;
+                view! {
+                    <div class="mob-card mob-home-card mob-home-warning" role="status" data-testid="mobile-home-interrupted">
+                        <h2 class="mob-card-title">{HOME_INTERRUPTED_TITLE}</h2>
+                        <p>{home_interrupted_detail(&stopped.name, stopped.done, stopped.total)}</p>
+                        <div class="mob-card-actions">
+                            <button
+                                type="button"
+                                class="mob-btn mob-btn-primary"
+                                data-testid="mobile-home-resume"
+                                disabled=move || resume_busy.get()
+                                on:click=move |_| resume.run(config_id)
+                            >
+                                {RESUME_LABEL}
+                            </button>
+                        </div>
+                    </div>
+                }.into_any()
+            }
+            HomeCard::NotSetUp => view! {
+                <div class="mob-card mob-home-card mob-home-info" data-testid="mobile-home-not-set-up">
+                    <h2 class="mob-card-title">{NOT_SET_UP_TITLE}</h2>
+                    <p>{NOT_SET_UP_DETAIL}</p>
+                </div>
+            }.into_any(),
+            HomeCard::FirstBackup => view! {
+                <div class="mob-card mob-home-card mob-home-info" data-testid="mobile-home-first-backup">
+                    <h2 class="mob-card-title">{FIRST_BACKUP_TITLE}</h2>
+                    <p>{FIRST_BACKUP_DETAIL}</p>
+                </div>
+            }.into_any(),
+            HomeCard::InProgress => view! {
+                <div class="mob-card mob-home-card" role="status" data-testid="mobile-home-in-progress">
+                    <h2 class="mob-card-title">{RUNNING_TITLE}</h2>
+                </div>
+            }.into_any(),
+            HomeCard::Protected => view! {
+                <div class="mob-card mob-home-card mob-home-ok" data-testid="mobile-home-protected">
+                    <h2 class="mob-card-title">{PROTECTED_TITLE}</h2>
+                </div>
+            }.into_any(),
+            HomeCard::Stale => view! {
+                <div class="mob-card mob-home-card mob-home-warning" role="status" data-testid="mobile-home-stale">
+                    <h2 class="mob-card-title">{HOME_STALE_TITLE}</h2>
+                    <p>{HOME_STALE_DETAIL}</p>
+                </div>
+            }.into_any(),
+            HomeCard::Attention { latest_failed } => {
+                let (headline, neutral) = attention_headline(latest_failed, cancelled);
+                // A cancelled backup (Lock cancels one) can be continued here.
+                let resume_config = sole_config.filter(|_| neutral && can_back_up);
+                let tone = if neutral { "mob-card mob-home-card" } else { "mob-card mob-home-card mob-home-warning" };
+                view! {
+                    <div class=tone role=if neutral { "status" } else { "alert" } data-testid="mobile-home-attention">
+                        <h2 class="mob-card-title">{headline}</h2>
+                        <div class="mob-card-actions">
+                            {resume_config.map(|config_id| view! {
+                                <button
+                                    type="button"
+                                    class="mob-btn mob-btn-primary"
+                                    data-testid="mobile-home-resume"
+                                    disabled=move || resume_busy.get()
+                                    on:click=move |_| resume.run(config_id)
+                                >
+                                    {RESUME_LABEL}
+                                </button>
+                            })}
+                            {report.map(|id| view! {
+                                <button
+                                    type="button"
+                                    class="mob-btn mob-btn-secondary"
+                                    data-testid="mobile-home-view-report"
+                                    on:click=move |_| nav.push(Route::BackupReport(id))
+                                >
+                                    {VIEW_REPORT_LABEL}
+                                </button>
+                            })}
+                        </div>
+                    </div>
+                }.into_any()
+            }
+            HomeCard::Unknown { unresolved } => view! {
+                <div class="mob-card mob-home-card mob-home-warning" role="status" data-testid="mobile-home-unknown">
+                    <h2 class="mob-card-title">{unknown_headline(unresolved)}</h2>
+                </div>
+            }.into_any(),
+        };
+
+        // Back up now (25) for a phone that has folders and can back up, while
+        // nothing runs; it opens a placeholder until S5.
+        let show_back_up =
+            can_back_up && !local_running && !matches!(prot, ProtectionStatus::NotSetUp);
+
+        view! {
+            {card_view}
+            {move || resume_error.get().map(|message| view! { <FlowError message=message /> })}
+            {stopped_error.map(|message| view! {
+                <FlowError
+                    message=message
+                    on_retry=Callback::new({
+                        let configs = configs.clone();
+                        move |_| load_resumable(configs.clone())
+                    })
+                />
+            })}
+            {last_ok.map(|line| view! {
+                <p class="mob-home-last-ok" data-testid="mobile-home-last-ok">{line}</p>
+            })}
+            {show_back_up.then(|| view! {
+                <button
+                    type="button"
+                    class="mob-btn mob-btn-primary"
+                    data-testid="mobile-home-back-up-now"
+                    on:click=move |_| nav.push(Route::BackUpNow)
+                >
+                    {BACK_UP_NOW_LABEL}
+                </button>
+            })}
+        }
+        .into_any()
+    };
+
     view! {
         <section class="mob-screen" data-testid="mobile-home">
             <ScreenHeader title=TAB_LABELS[0] />
-            <div class="mob-content">
-                <PreviewNotice />
-                <EmptyState message=HOME_EMPTY_TITLE />
-                <p class="mob-empty-detail">{HOME_EMPTY_DETAIL}</p>
+            <div class="mob-content mob-home">
+                {move || (!online.get()).then(|| view! {
+                    <p class="mob-offline" role="status" data-testid="mobile-offline">
+                        {OFFLINE_NOTICE}
+                    </p>
+                })}
+                <HomeRestoreBanner nav=nav />
+                {status_area}
+                <HomeActivity activity=activity on_retry=Callback::new(move |_| load_activity()) nav=nav />
+                <HomeStats stats=stats on_retry=Callback::new(move |_| load_stats()) />
             </div>
         </section>
+    }
+    .into_any()
+}
+
+/// Grey blocks in the place of the status card while it loads.
+#[component]
+fn HomeSkeleton() -> impl IntoView {
+    view! {
+        <div class="mob-skeleton-card" aria-busy="true" data-testid="mobile-home-loading">
+            <span class="mob-skeleton-line"></span>
+            <span class="mob-skeleton-line mob-skeleton-short"></span>
+        </div>
+    }
+}
+
+/// Compact live card of the backup running on this phone (wireframe 14 card):
+/// phase and Cancel, name line, files line, overall bar, time left. Tapping
+/// the text opens the job's detail (a placeholder until S5).
+#[component]
+fn HomeRunningCard(
+    /// Configs of the account, to name the running backup.
+    configs: Vec<DecryptedBackupConfigWithRemoteStorage>,
+    nav: MobileNav,
+) -> impl IntoView {
+    let Some((backup_progress, _)) = use_context::<BackupProgressSignal>() else {
+        leptos::logging::error!("HomeRunningCard rendered without BackupProgressSignal");
+        return ().into_any();
+    };
+    let eta = use_backup_eta(backup_progress);
+    view! {
+        <div class="mob-card mob-home-card" role="status" data-testid="mobile-home-running">
+            <div class="mob-home-running-head">
+                <span class="mob-card-title">{move || backup_progress.with(|bp| bp.phase.clone())}</span>
+                <CancelBackupButton class="mob-btn mob-btn-secondary" />
+            </div>
+            <button
+                type="button"
+                class="mob-home-running-body"
+                data-testid="mobile-home-running-open"
+                on:click=move |_| nav.push(Route::ActiveJob)
+            >
+                <span class="mob-hint">
+                    {move || backup_progress.with(|bp| running_backup_identity(bp, &configs).0)}
+                </span>
+                <span data-testid="mobile-home-running-files">
+                    {move || backup_progress.with(|bp| bp.files_done_text())}
+                </span>
+                <MobileProgressBar value=Signal::derive(move || backup_progress.with(|bp| bp.processed_percent())) />
+                {move || eta.get().as_ref().map(|d| view! { <span class="mob-hint">{eta_line(d)}</span> })}
+            </button>
+            <p class="mob-hint">{HOME_KEEP_OPEN}</p>
+        </div>
+    }
+    .into_any()
+}
+
+/// Overall progress bar in phone styling.
+#[component]
+fn MobileProgressBar(
+    /// Percent done, 0-100.
+    #[prop(into)]
+    value: Signal<f64>,
+) -> impl IntoView {
+    let pct = move || value.get().clamp(0.0, 100.0);
+    view! {
+        <span
+            class="mob-progress"
+            role="progressbar"
+            aria-label="Backup progress"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow=move || format!("{}", pct().round() as u32)
+        >
+            <span class="mob-progress-fill" style:width=move || format!("{}%", pct())></span>
+        </span>
+    }
+}
+
+/// Banner for a restore that stopped before it finished (the entry to
+/// wireframe 20). Checks on mount and whenever a restore ends in a way that
+/// leaves it resumable; hidden while a restore runs. Resume and Discard live
+/// on screen 20 (S4), which "Open" leads to.
+#[component]
+fn HomeRestoreBanner(nav: MobileNav) -> impl IntoView {
+    let Some((restore_progress, _)) = use_context::<RestoreProgressSignal>() else {
+        leptos::logging::error!("HomeRestoreBanner rendered without RestoreProgressSignal");
+        return ().into_any();
+    };
+    let found: RwSignal<LoadState<Option<InterruptedRestoreSummary>>> =
+        RwSignal::new(LoadState::Loading);
+    let check_restore = move || {
+        found.set(LoadState::Loading);
+        spawn_local(async move {
+            let result = tauri_invoke_no_args::<Option<InterruptedRestoreSummary>>(
+                "check_interrupted_restore",
+            )
+            .await
+            .map_err(|e| {
+                format!(
+                    "Couldn't check for an unfinished restore. {}",
+                    e.user_message()
+                )
+            });
+            let _ = found.try_set(LoadState::from_result(result));
+        });
+    };
+    // Same trigger as the desktop banner: on mount, and when a restore ends
+    // cancelled or interrupted.
+    let ended = Memo::new(move |_| {
+        restore_progress.with(|rp| {
+            !rp.is_running
+                && rp
+                    .outcome
+                    .as_ref()
+                    .is_some_and(RestoreOutcome::is_resumable)
+        })
+    });
+    Effect::new(move |prev: Option<bool>| {
+        let now = ended.get();
+        if prev.is_none() || (now && prev != Some(true)) {
+            check_restore();
+        }
+        now
+    });
+
+    (move || {
+        if restore_progress.with(|rp| rp.is_running) {
+            return ().into_any();
+        }
+        match found.get() {
+            LoadState::Loading | LoadState::Ready(None) => ().into_any(),
+            LoadState::Failed(message) => view! {
+                <FlowError message=message on_retry=Callback::new(move |_| check_restore()) />
+            }
+            .into_any(),
+            LoadState::Ready(Some(summary)) => view! {
+                <div class="mob-card mob-home-card mob-home-warning" role="status" data-testid="mobile-home-restore-banner">
+                    <p>{interrupted_restore_message(&summary)}</p>
+                    <div class="mob-card-actions">
+                        <button
+                            type="button"
+                            class="mob-btn mob-btn-secondary"
+                            data-testid="mobile-home-restore-open"
+                            on:click=move |_| nav.push(Route::InterruptedRestore)
+                        >
+                            {HOME_RESTORE_OPEN}
+                        </button>
+                    </div>
+                </div>
+            }
+            .into_any(),
+        }
+    })
+    .into_any()
+}
+
+/// Recent Activity: the latest backup and the latest restore, each opening
+/// its report (wireframe 27, a placeholder until S5).
+#[component]
+fn HomeActivity(
+    activity: RwSignal<LoadState<Activity>>,
+    on_retry: Callback<()>,
+    nav: MobileNav,
+) -> impl IntoView {
+    view! {
+        <h2 class="mob-list-head">{HOME_ACTIVITY_HEAD}</h2>
+        {move || match activity.get() {
+            LoadState::Loading => view! {
+                <div class="mob-skeleton-card" aria-busy="true">
+                    <span class="mob-skeleton-line"></span>
+                </div>
+            }
+            .into_any(),
+            LoadState::Failed(message) => view! { <FlowError message=message on_retry=on_retry /> }.into_any(),
+            LoadState::Ready((None, None)) => view! { <p class="mob-hint">{HOME_NO_ACTIVITY}</p> }.into_any(),
+            LoadState::Ready((backup, restore)) => view! {
+                <div class="mob-list" data-testid="mobile-home-activity">
+                    {backup.map(|job| {
+                        let (label, detail) = backup_activity_text(&job);
+                        let id = job.id;
+                        view! {
+                            <ListRow
+                                label=label
+                                detail=detail
+                                chevron=true
+                                testid="mobile-home-activity-backup"
+                                on_select=Callback::new(move |_| nav.push(Route::BackupReport(id)))
+                            />
+                        }
+                    })}
+                    {restore.map(|job| {
+                        let (label, detail) = restore_activity_text(&job);
+                        let id = job.id;
+                        view! {
+                            <ListRow
+                                label=label
+                                detail=detail
+                                chevron=true
+                                testid="mobile-home-activity-restore"
+                                on_select=Callback::new(move |_| nav.push(Route::RestoreReport(id)))
+                            />
+                        }
+                    })}
+                </div>
+            }
+            .into_any(),
+        }}
+    }
+}
+
+/// The two stats of Home (files protected, stored); the rest are on Backups.
+#[component]
+fn HomeStats(
+    stats: RwSignal<LoadState<GetDashboardStatsResponse>>,
+    on_retry: Callback<()>,
+) -> impl IntoView {
+    move || {
+        match stats.get() {
+        LoadState::Loading => ().into_any(),
+        LoadState::Failed(message) => view! { <FlowError message=message on_retry=on_retry /> }.into_any(),
+        LoadState::Ready(s) => view! {
+            <div class="mob-home-stats" role="group" aria-label=HOME_STATS_LABEL data-testid="mobile-home-stats">
+                <span>{home_files_protected(s.total_files_protected)}</span>
+                <span>{home_stored(s.total_uploaded_bytes)}</span>
+            </div>
+        }
+        .into_any(),
+    }
+    }
+}
+
+/// Placeholder for a screen opened from Home that a later slice builds:
+/// its final title and back button, and the preview notice.
+#[component]
+pub fn HomePlaceholderScreen(route: Route) -> impl IntoView {
+    let (title, testid) = home_placeholder(route);
+    view! {
+        <section class="mob-screen" data-testid=testid>
+            <ScreenHeader title=title can_go_back=true />
+            <div class="mob-content">
+                <PreviewNotice />
+            </div>
+        </section>
+    }
+}
+
+/// Title and test id of the placeholder for `route`.
+pub(crate) fn home_placeholder(route: Route) -> (&'static str, &'static str) {
+    match route {
+        Route::BackupReport(_) => (BACKUP_REPORT_TITLE, "mobile-backup-report"),
+        Route::RestoreReport(_) => (RESTORE_REPORT_TITLE, "mobile-restore-report"),
+        Route::ActiveJob => (ACTIVE_JOB_TITLE, "mobile-active-job"),
+        Route::BackUpNow => (BACK_UP_NOW_LABEL, "mobile-back-up-now"),
+        Route::InterruptedRestore => (INTERRUPTED_RESTORE_TITLE, "mobile-interrupted-restore"),
+        // Settings pages have their own screen; listed so the match stays total.
+        Route::Settings(_) => ("", "mobile-settings-page"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::main_layout::dashboard_status::STALE_AFTER_DAYS;
+    use api_types::backup_config::CleanupType;
+    use api_types::common::{Base64EncryptedData, EncryptionAlgorithm};
+    use api_types::remote_storage::RemoteStorageType;
+    use chrono::{Duration, TimeZone};
+
+    const PHONE: &str = "this-phone";
+
+    /// Fixed "now" so the stale threshold is deterministic.
+    fn now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap()
+    }
+
+    /// An active config of `device` named `name`.
+    fn config(id: Uuid, name: &str, device: &str) -> DecryptedBackupConfigWithRemoteStorage {
+        DecryptedBackupConfigWithRemoteStorage {
+            storage_id: Uuid::now_v7(),
+            source_directory: format!("/storage/{name}"),
+            config_id: id,
+            display_name: name.to_string(),
+            storage_type: RemoteStorageType::Aws,
+            config: Base64EncryptedData {
+                nonce: String::new(),
+                ciphertext: String::new(),
+                algorithm: EncryptionAlgorithm::Aes256Gcm,
+            },
+            local_device_id: None,
+            physical_device_id: Some(device.to_string()),
+            is_active: true,
+            cleanup_type: CleanupType::NoCleanup,
+            exclusion_config: Default::default(),
+        }
+    }
+
+    /// A job of `config_id` with `status`, started `ago` before [`now`].
+    fn job(config_id: Uuid, status: &str, ago: Duration) -> BackupJobSummary {
+        let started = now() - ago;
+        BackupJobSummary {
+            id: Uuid::now_v7(),
+            backup_config_id: config_id,
+            status: status.to_string(),
+            total_files: 10,
+            original_bytes: 0,
+            uploaded_bytes: 0,
+            deduplicated_bytes: 0,
+            started_at: started,
+            completed_at: Some(started),
+        }
+    }
+
+    fn stopped() -> InterruptedBackup {
+        InterruptedBackup {
+            config_id: Uuid::now_v7(),
+            name: "Documents".into(),
+            done: 58,
+            total: 142,
+        }
+    }
+
+    /// A success within seven days is "protected"; older than seven days it is
+    /// stale, which outranks protected (decision 6).
+    #[test]
+    fn healthy_turns_stale_after_the_threshold() {
+        let recent = ProtectionStatus::Healthy {
+            last_ok: now() - Duration::days(2),
+        };
+        assert_eq!(
+            home_card(&recent, false, false, None, now()),
+            HomeCard::Protected
+        );
+        let old = ProtectionStatus::Healthy {
+            last_ok: now() - Duration::days(STALE_AFTER_DAYS + 2),
+        };
+        assert_eq!(home_card(&old, false, false, None, now()), HomeCard::Stale);
+    }
+
+    /// Before the first successful backup the phone is "ready for first
+    /// backup", never stale, however long ago setup was.
+    #[test]
+    fn never_backed_up_is_first_backup_not_stale() {
+        assert_eq!(
+            home_card(&ProtectionStatus::NeverBackedUp, false, false, None, now()),
+            HomeCard::FirstBackup
+        );
+        assert_eq!(
+            home_card(&ProtectionStatus::NotSetUp, false, false, None, now()),
+            HomeCard::NotSetUp
+        );
+    }
+
+    /// The order of urgency: a live backup, then restore-only, then a stopped
+    /// backup, then the status. A replaced phone is never offered Resume.
+    #[test]
+    fn card_priority() {
+        let failed = ProtectionStatus::Attention {
+            last_ok: None,
+            latest_failed: true,
+        };
+        let s = stopped();
+        assert_eq!(
+            home_card(&failed, true, true, Some(&s), now()),
+            HomeCard::Running
+        );
+        assert_eq!(
+            home_card(&failed, false, true, Some(&s), now()),
+            HomeCard::RestoreOnly
+        );
+        assert_eq!(
+            home_card(&failed, false, false, Some(&s), now()),
+            HomeCard::Interrupted(s.clone())
+        );
+        assert_eq!(
+            home_card(&failed, false, false, None, now()),
+            HomeCard::Attention {
+                latest_failed: true
+            }
+        );
+    }
+
+    /// A job the server still has running while nothing runs here, with no
+    /// open job to resume, reads "Backup in progress" (desktop wording),
+    /// not "protected".
+    #[test]
+    fn server_running_without_local_run_is_in_progress() {
+        let running = ProtectionStatus::Running { last_ok: None };
+        assert_eq!(
+            home_card(&running, false, false, None, now()),
+            HomeCard::InProgress
+        );
+    }
+
+    /// Unknown stays unknown, never "protected", and has no last-success line
+    /// (that would be a guess).
+    #[test]
+    fn unknown_has_no_last_ok_line() {
+        let unknown = ProtectionStatus::Unknown { unresolved: 2 };
+        assert_eq!(
+            home_card(&unknown, false, false, None, now()),
+            HomeCard::Unknown { unresolved: 2 }
+        );
+        assert_eq!(home_last_ok_line(&unknown), None);
+    }
+
+    /// The last-success line uses the desktop wording in every other state.
+    #[test]
+    fn last_ok_line_uses_desktop_wording() {
+        assert_eq!(
+            home_last_ok_line(&ProtectionStatus::NeverBackedUp).as_deref(),
+            Some("No successful backup yet")
+        );
+        let line = home_last_ok_line(&ProtectionStatus::Healthy {
+            last_ok: Utc::now(),
+        });
+        assert!(line.is_some_and(|l| l.starts_with("Last successful backup: ")));
+        let line = home_last_ok_line(&ProtectionStatus::Attention {
+            last_ok: None,
+            latest_failed: true,
+        });
+        assert_eq!(line.as_deref(), Some("No successful backup yet"));
+    }
+
+    /// "View report" opens the newest failing latest job of this phone; jobs
+    /// of other devices and older failures that were fixed don't count.
+    #[test]
+    fn attention_report_is_the_newest_failing_latest_job() {
+        let docs = Uuid::now_v7();
+        let photos = Uuid::now_v7();
+        let other = Uuid::now_v7();
+        let configs = [
+            config(docs, "Documents", PHONE),
+            config(photos, "Photos", PHONE),
+            config(other, "Laptop", "other-device"),
+        ];
+        let fixed = job(docs, "failed", Duration::hours(5));
+        let docs_ok = job(docs, "completed", Duration::hours(4));
+        let photos_err = job(photos, "completed_with_errors", Duration::hours(3));
+        let other_failed = job(other, "failed", Duration::hours(1));
+        let jobs = vec![fixed, docs_ok, photos_err.clone(), other_failed];
+        assert_eq!(
+            attention_report_job(&configs, PHONE, &jobs),
+            Some(photos_err.id)
+        );
+        // Nothing failing: no report link.
+        let jobs = vec![job(docs, "completed", Duration::hours(1))];
+        assert_eq!(attention_report_job(&configs, PHONE, &jobs), None);
+    }
+
+    /// The stopped job offered for Resume is the newest one, named after its
+    /// folder, with the files it had finished.
+    #[test]
+    fn pick_interrupted_takes_the_newest_open_job() {
+        let docs = Uuid::now_v7();
+        let photos = Uuid::now_v7();
+        let configs = [
+            config(docs, "Documents", PHONE),
+            config(photos, "Photos", PHONE),
+        ];
+        let older = ResumableBackupJob {
+            job: job(photos, "running", Duration::hours(3)),
+            completed_blind_indexes: vec![vec![1]],
+        };
+        let newer = ResumableBackupJob {
+            job: BackupJobSummary {
+                total_files: 142,
+                ..job(docs, "interrupted", Duration::hours(1))
+            },
+            completed_blind_indexes: vec![vec![1], vec![2], vec![3]],
+        };
+        let picked = pick_interrupted(&configs, &[older, newer]);
+        assert_eq!(
+            picked,
+            Some(InterruptedBackup {
+                config_id: docs,
+                name: "Documents".into(),
+                done: 3,
+                total: 142,
+            })
+        );
+        assert_eq!(pick_interrupted(&configs, &[]), None);
+    }
+
+    /// A plan limit on Resume reads as a plain fact: no purchase or upgrade
+    /// wording, even when the server sentence has it.
+    #[test]
+    fn limit_reached_start_error_has_no_upgrade_text() {
+        let e = TauriClientError::LimitReached {
+            limit: None,
+            message: "Upgrade to Pro to back up more folders.".into(),
+            upgrade_url: Some("https://example.invalid/upgrade".into()),
+        };
+        let text = start_error_message(&e).to_lowercase();
+        for word in ["upgrade", "buy", "purchase", "pro", "http"] {
+            assert!(!text.contains(word), "{word} in {text}");
+        }
+        assert!(text.starts_with("couldn't start the backup"));
+    }
+
+    /// Activity rows follow the wireframe: status label, counts, size, age.
+    #[test]
+    fn activity_rows_read_like_the_wireframe() {
+        let j = BackupJobSummary {
+            total_files: 142,
+            uploaded_bytes: 12 * 1024 * 1024,
+            ..job(Uuid::now_v7(), "completed", Duration::hours(2))
+        };
+        let (label, detail) = backup_activity_text(&j);
+        assert_eq!(label, "Backup: Completed");
+        assert!(detail.starts_with("142 files \u{b7} 12"), "{detail}");
+        assert!(detail.contains("uploaded \u{b7} "), "{detail}");
+    }
+
+    /// Every placeholder opened from Home has a title and its own test id.
+    #[test]
+    fn placeholders_have_titles() {
+        let routes = [
+            Route::BackupReport(Uuid::now_v7()),
+            Route::RestoreReport(Uuid::now_v7()),
+            Route::ActiveJob,
+            Route::BackUpNow,
+            Route::InterruptedRestore,
+        ];
+        let mut ids = std::collections::HashSet::new();
+        for r in routes {
+            let (title, id) = home_placeholder(r);
+            assert!(!title.is_empty(), "{r:?}");
+            assert!(ids.insert(id), "duplicate test id {id}");
+        }
     }
 }

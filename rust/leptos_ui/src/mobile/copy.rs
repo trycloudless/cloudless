@@ -33,10 +33,44 @@ pub const PREVIEW_NOTICE: &str = "Preview: this screen doesn't show your data ye
 
 // ── Home (13) ────────────────────────────────────────────────────────
 
-/// Home empty state headline (wireframe 13, no folders).
-pub const HOME_EMPTY_TITLE: &str = "This device isn't protected yet";
-/// Home empty state detail (wireframe 13, no folders).
-pub const HOME_EMPTY_DETAIL: &str = "No successful backup yet";
+// The status headlines themselves are the desktop wording, shared from
+// `main_layout::dashboard_status` (NOT_SET_UP_TITLE, PROTECTED_TITLE, ...).
+
+/// Badge of the stale state (wireframe 13): the last success of this phone's
+/// folders is older than [`STALE_AFTER_DAYS`](crate::components::main_layout::dashboard_status::STALE_AFTER_DAYS).
+pub const HOME_STALE_TITLE: &str = "Backups are older than 7 days";
+/// Detail of the stale state (wireframe 13). proposed copy
+pub const HOME_STALE_DETAIL: &str = "This phone's folders haven't been backed up for more than 7 days. Phones don't back up in the background yet; open CloudLess and back up.";
+/// Note under a running backup (wireframes 13 and 14). proposed copy
+pub const HOME_KEEP_OPEN: &str = "Keep CloudLess open until the backup finishes.";
+/// Headline of a backup that stopped before it finished (wireframe 13).
+pub const HOME_INTERRUPTED_TITLE: &str = "Backup interrupted";
+/// Button that continues an interrupted or cancelled backup (wireframe 13).
+pub const RESUME_LABEL: &str = "Resume";
+/// Button that opens Back up now (wireframe 13).
+pub const BACK_UP_NOW_LABEL: &str = "Back up now";
+/// Button of a restore-only phone (wireframe 13).
+pub const BROWSE_FILES_LABEL: &str = "Browse files";
+/// Shown instead of the last successful backup when the status couldn't load
+/// while offline (wireframe 13). proposed copy
+pub const HOME_OFFLINE_LAST_OK: &str = "Last successful backup is unknown while offline.";
+/// Recent activity heading (wireframe 13, desktop wording).
+pub const HOME_ACTIVITY_HEAD: &str = "Recent Activity";
+/// Recent activity with no backup and no restore yet (desktop wording).
+pub const HOME_NO_ACTIVITY: &str = "No activity yet. Run your first backup to see it here.";
+/// Button of the interrupted restore banner, opening screen 20 (S4).
+/// proposed copy
+pub const HOME_RESTORE_OPEN: &str = "Open";
+/// Accessible label of the stats pair (wireframe 13). proposed copy
+pub const HOME_STATS_LABEL: &str = "Backup totals";
+/// Title of the report detail screen (wireframe 27).
+pub const BACKUP_REPORT_TITLE: &str = "Backup report";
+/// Title of the restore report detail screen (wireframe 27). proposed copy
+pub const RESTORE_REPORT_TITLE: &str = "Restore report";
+/// Title of the running backup's detail (wireframe 14). proposed copy
+pub const ACTIVE_JOB_TITLE: &str = "Backup in progress";
+/// Title of the interrupted restore screen (wireframe 20). proposed copy
+pub const INTERRUPTED_RESTORE_TITLE: &str = "Interrupted restore";
 
 // ── Files (15) ───────────────────────────────────────────────────────
 
@@ -456,6 +490,55 @@ pub fn for_phone(text: &str) -> String {
     phone_wording(text).map_or_else(|| text.to_string(), str::to_string)
 }
 
+/// Detail of the "Backup interrupted" card: which folder stopped and how far
+/// it got. Home can't tell a Lock from the app being closed, so the sentence
+/// names no cause (proposed copy, adapted from wireframe 13). The count is left
+/// out while the job has no file total yet.
+pub fn home_interrupted_detail(name: &str, done: usize, total: i64) -> String {
+    let what = if name.trim().is_empty() {
+        "The backup".to_string()
+    } else {
+        format!("The backup of \u{201c}{}\u{201d}", name.trim())
+    };
+    if total > 0 {
+        format!("{what} stopped before it finished. {done} of {total} files were done.")
+    } else {
+        format!("{what} stopped before it finished.")
+    }
+}
+
+/// "1,204 files protected" stat (wireframe 13).
+pub fn home_files_protected(count: i64) -> String {
+    let n = count.max(0);
+    if n == 1 {
+        "1 file protected".to_string()
+    } else {
+        format!("{} files protected", group_thousands(n))
+    }
+}
+
+/// "3.1 GB stored" stat (wireframe 13).
+pub fn home_stored(bytes: i64) -> String {
+    format!(
+        "{} stored",
+        shared_ui::utils::format_bytes(bytes.max(0) as u64)
+    )
+}
+
+/// `1204` -> "1,204", for counts in sentences. Counts are never negative;
+/// a negative value reads as 0 rather than a misplaced separator.
+fn group_thousands(n: i64) -> String {
+    let digits = n.max(0).to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,8 +606,22 @@ mod tests {
         let all = [
             BACK_LABEL,
             PREVIEW_NOTICE,
-            HOME_EMPTY_TITLE,
-            HOME_EMPTY_DETAIL,
+            HOME_STALE_TITLE,
+            HOME_STALE_DETAIL,
+            HOME_KEEP_OPEN,
+            HOME_INTERRUPTED_TITLE,
+            RESUME_LABEL,
+            BACK_UP_NOW_LABEL,
+            BROWSE_FILES_LABEL,
+            HOME_OFFLINE_LAST_OK,
+            HOME_ACTIVITY_HEAD,
+            HOME_NO_ACTIVITY,
+            HOME_RESTORE_OPEN,
+            HOME_STATS_LABEL,
+            BACKUP_REPORT_TITLE,
+            RESTORE_REPORT_TITLE,
+            ACTIVE_JOB_TITLE,
+            INTERRUPTED_RESTORE_TITLE,
             FILES_SEARCH_PLACEHOLDER,
             FILES_EMPTY,
             FILES_ALL_DEVICES_NOTE,
@@ -737,5 +834,48 @@ mod tests {
             phone_retired_headline(None, None),
             "This phone was replaced by another device."
         );
+    }
+
+    /// The stale wording names the same number of days as the shared
+    /// threshold, so changing one without the other fails here.
+    #[test]
+    fn stale_copy_matches_the_threshold() {
+        use crate::components::main_layout::dashboard_status::STALE_AFTER_DAYS;
+        let days = format!("{STALE_AFTER_DAYS} days");
+        assert!(HOME_STALE_TITLE.contains(&days), "{HOME_STALE_TITLE}");
+        assert!(HOME_STALE_DETAIL.contains(&days), "{HOME_STALE_DETAIL}");
+    }
+
+    /// The interrupted card names the folder and the count when known, and
+    /// never claims a cause (a Lock or a closed app look the same here).
+    #[test]
+    fn interrupted_detail_names_folder_and_progress() {
+        assert_eq!(
+            home_interrupted_detail("Documents", 58, 142),
+            "The backup of \u{201c}Documents\u{201d} stopped before it finished. 58 of 142 files were done."
+        );
+        // No total yet: no "0 of 0 files".
+        assert_eq!(
+            home_interrupted_detail("Documents", 0, 0),
+            "The backup of \u{201c}Documents\u{201d} stopped before it finished."
+        );
+        // No name: generic subject instead of empty quotes.
+        assert_eq!(
+            home_interrupted_detail("  ", 1, 2),
+            "The backup stopped before it finished. 1 of 2 files were done."
+        );
+        assert!(!home_interrupted_detail("x", 1, 2).contains("lock"));
+    }
+
+    /// The two stats read like wireframe 13, with thousands grouped and the
+    /// singular for one file; negative server values never show.
+    #[test]
+    fn stats_read_like_the_wireframe() {
+        assert_eq!(home_files_protected(1204), "1,204 files protected");
+        assert_eq!(home_files_protected(1), "1 file protected");
+        assert_eq!(home_files_protected(0), "0 files protected");
+        assert_eq!(home_files_protected(-5), "0 files protected");
+        assert_eq!(home_files_protected(1_000_000), "1,000,000 files protected");
+        assert!(home_stored(0).ends_with(" stored"));
     }
 }

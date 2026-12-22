@@ -369,3 +369,100 @@
 .mob-choice:disabled {
     opacity: 0.6;
 }
+
+/* ── Home (13) ─────────────────────────────────────────────────── */
+.mob-home {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+/* Status card; the tone classes only change the tint and border. */
+.mob-home-card {
+    gap: 10px;
+}
+
+.mob-home-ok {
+    background: var(--color-success-tint);
+}
+
+.mob-home-info {
+    background: var(--color-info-tint);
+}
+
+.mob-home-warning {
+    background: var(--color-warning-tint);
+    border-color: var(--color-warning-border);
+}
+
+/* The prominent "Last successful backup" line (decision 6). */
+.mob-home-last-ok {
+    font-size: 17px;
+    font-weight: 600;
+}
+
+.mob-home-running-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+/* The tappable text of the running card: opens the job's detail. */
+.mob-home-running-body {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    width: 100%;
+    min-height: var(--mob-touch);
+    padding: 0;
+    border: none;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+}
+
+.mob-progress {
+    display: block;
+    height: 8px;
+    border-radius: 4px;
+    background: var(--color-border);
+    overflow: hidden;
+}
+
+.mob-progress-fill {
+    display: block;
+    height: 100%;
+    background: var(--color-primary);
+    transition: width 0.3s ease;
+}
+
+.mob-home-stats {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    color: var(--color-text-secondary);
+    font-size: 14px;
+}
+
+/* Placeholder blocks while Home loads. */
+.mob-skeleton-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 16px;
+    border-radius: var(--radius-sm);
+    background: var(--color-surface);
+}
+
+.mob-skeleton-line {
+    display: block;
+    height: 14px;
+    border-radius: 4px;
+    background: var(--color-border);
+}
+
+.mob-skeleton-short {
+    width: 60%;
+}

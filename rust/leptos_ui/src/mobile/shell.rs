@@ -17,7 +17,7 @@ use super::history;
 use super::nav::{BackAction, HistorySync, NavState, Route, SheetId, Tab};
 use super::screens::backups::BackupsScreen;
 use super::screens::files::FilesScreen;
-use super::screens::home::HomeScreen;
+use super::screens::home::{HomePlaceholderScreen, HomeScreen};
 use super::screens::settings::{SettingsPageScreen, SettingsScreen};
 use super::viewport;
 use crate::state::SessionSignal;
@@ -184,6 +184,9 @@ pub fn MobileShell() -> impl IntoView {
                     match (tab, top) {
                         (_, Some(Route::Settings(page))) => {
                             view! { <SettingsPageScreen page=page /> }.into_any()
+                        }
+                        (_, Some(route)) => {
+                            view! { <HomePlaceholderScreen route=route /> }.into_any()
                         }
                         (Tab::Home, None) => view! { <HomeScreen /> }.into_any(),
                         (Tab::Files, None) => view! { <FilesScreen /> }.into_any(),

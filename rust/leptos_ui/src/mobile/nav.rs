@@ -62,6 +62,20 @@ pub enum SettingsPage {
 pub enum Route {
     /// A Settings group (Storage, Devices, ...).
     Settings(SettingsPage),
+    /// One backup job's report (wireframe 27), opened from Home's activity
+    /// list or its failed status. A placeholder until S5.
+    BackupReport(uuid::Uuid),
+    /// One restore job's report (wireframe 27), from Home's activity list.
+    /// A placeholder until S5.
+    RestoreReport(uuid::Uuid),
+    /// The running backup's detail (wireframe 14), from Home's running card.
+    /// A placeholder until S5.
+    ActiveJob,
+    /// Back up now (wireframe 25). A placeholder until S5.
+    BackUpNow,
+    /// The interrupted restore (wireframe 20), from Home's banner. A
+    /// placeholder until S4.
+    InterruptedRestore,
 }
 
 /// Identity of an open sheet, handed out by the shell.
@@ -410,5 +424,18 @@ mod tests {
         let mut h = HistorySync::default();
         assert!(h.on_popstate());
         assert_eq!(h.plan(0), HistoryOp::None);
+    }
+
+    /// A report opened from Home sits on Home's stack, and back returns to
+    /// the Home root (wireframe 13 -> 27 -> back).
+    #[test]
+    fn home_report_is_pushed_on_home_and_popped_by_back() {
+        let mut nav = NavState::default();
+        let id = uuid::Uuid::now_v7();
+        nav.push(Route::BackupReport(id));
+        assert_eq!(nav.current(), Some(Route::BackupReport(id)));
+        assert_eq!(nav.top(Tab::Home), Some(Route::BackupReport(id)));
+        assert_eq!(nav.back(), BackAction::Pop);
+        assert_eq!(nav.current(), None, "back on the Home root");
     }
 }

@@ -287,6 +287,22 @@ pub(crate) async fn load_protection_inputs(
     .map_err(|e| format!("Couldn't check your backup status. {}", e.user_message()))
 }
 
+/// Days without a successful backup after which a phone's backups count as
+/// out of date (decision 6). Fixed, and the one place this number lives: the
+/// phone Home screen and the later background-backup status (L4) both read it.
+// Only the phone Home reads these until desktop shows the stale state.
+#[cfg_attr(not(feature = "mobile"), allow(dead_code))]
+pub(crate) const STALE_AFTER_DAYS: i64 = 7;
+
+/// Whether the last successful backup at `last_ok` is more than
+/// [`STALE_AFTER_DAYS`] before `now`. Only asked once there is a successful
+/// backup: before the first one the state is "ready for first backup", never
+/// stale. A `last_ok` in the future (clock skew) is not stale.
+#[cfg_attr(not(feature = "mobile"), allow(dead_code))]
+pub(crate) fn is_stale(last_ok: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    now.signed_duration_since(last_ok) > chrono::Duration::days(STALE_AFTER_DAYS)
+}
+
 // Status wording shared by the desktop dashboard and the phone Home screen.
 
 /// Headline when this device has no folder to back up.
@@ -683,5 +699,22 @@ mod protection_status_tests {
         assert_eq!(last_ok_text(None), "No successful backup yet");
         let line = last_ok_text(Some(Utc::now()));
         assert!(line.starts_with("Last successful backup: "), "{line}");
+    }
+
+    /// Stale means strictly more than seven days: exactly seven days is still
+    /// fine, one second more is stale, and a future time (clock skew) is not.
+    #[test]
+    fn stale_after_more_than_seven_days() {
+        assert_eq!(
+            STALE_AFTER_DAYS, 7,
+            "decision 6 fixes the threshold at 7 days"
+        );
+        let now = Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap();
+        let week = chrono::Duration::days(7);
+        assert!(!is_stale(now - week, now));
+        assert!(is_stale(now - week - chrono::Duration::seconds(1), now));
+        assert!(!is_stale(now, now));
+        assert!(!is_stale(now + chrono::Duration::hours(1), now));
+        assert!(is_stale(now - chrono::Duration::days(9), now));
     }
 }
