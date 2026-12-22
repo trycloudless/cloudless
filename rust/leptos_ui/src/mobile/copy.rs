@@ -439,6 +439,100 @@ pub fn unreadable_load_error(reason: &str) -> String {
     format!("Couldn't load the folders that can't be read. {reason}")
 }
 
+// ── Back up now (25) and the running backup (14) ─────────────────────
+
+/// Keep-open note on iOS (wireframe 25). proposed copy
+pub const RUN_KEEP_OPEN_IOS: &str = "Keep CloudLess open until the backup finishes. If you switch apps, iOS pauses the backup and it continues next time.";
+/// Label of the folder choice when Back up now comes from Home. proposed copy
+pub const RUN_CHOOSE_FOLDER: &str = "Folder to back up";
+/// No active folder of this phone can be backed up. proposed copy
+pub const RUN_NO_FOLDER: &str = "There is no active folder on this phone to back up.";
+/// Button of a stopped backup (wireframe 25).
+pub const RUN_CONTINUE: &str = "Continue backup";
+/// Shown while another folder's backup runs (wireframe 25, desktop wording).
+pub const RUN_ANOTHER_RUNNING: &str = "Another backup is running";
+/// Mobile-data question (wireframe 25). proposed copy
+pub const RUN_MOBILE_DATA_TITLE: &str = "You're on mobile data. Continue?";
+/// Body of the mobile-data question. The wireframe's "may upload up to X"
+/// is left out: the size isn't known before the scan. proposed copy
+pub const RUN_MOBILE_DATA_BODY: &str = "The backup uploads over your mobile data plan.";
+/// Buttons of the mobile-data question (wireframe 25).
+pub const RUN_CONTINUE_LABEL: &str = "Continue";
+/// Keep-screen-on switch (wireframe 25), hidden until keep-awake lands. proposed copy
+pub const RUN_KEEP_SCREEN_ON: &str = "Keep screen on while backing up";
+/// Hint under the switch (wireframe 25). proposed copy
+pub const RUN_KEEP_SCREEN_ON_HINT: &str =
+    "Released when the backup ends, is cancelled, fails or you lock";
+/// The running backup's detail has nothing to show (it ended and was seen). proposed copy
+pub const RUN_NOTHING_RUNNING: &str = "No backup is running on this phone.";
+/// Outcome of a run that found nothing new (desktop outcome panel wording).
+pub const RUN_UP_TO_DATE_TITLE: &str = "All files are up to date";
+/// Detail of the up-to-date outcome (desktop wording).
+pub const RUN_UP_TO_DATE_DETAIL: &str = "No new or modified files found since the last backup.";
+
+/// "The last backup stopped after 58 files. The next run continues with the
+/// rest." (wireframe 25, the desktop report wording).
+pub fn run_resumable_note(done: usize) -> String {
+    let files = if done == 1 { "file" } else { "files" };
+    format!("The last backup stopped after {done} {files}. The next run continues with the rest.")
+}
+
+/// Error of the stopped-backup check (wireframe 25). proposed copy
+pub fn run_resumable_error(reason: &str) -> String {
+    format!("Couldn't check for an unfinished backup. {reason}")
+}
+
+// ── Reports (26, 27) ─────────────────────────────────────────────────
+
+/// Accessible name of the status chips (wireframe 26).
+pub const REPORTS_FILTER_LABEL: &str = "Filter by status";
+/// Status chips (wireframe 26, desktop filter labels).
+pub const REPORTS_FILTERS: [&str; 5] = ["All", "Completed", "With errors", "Failed", "Running"];
+/// Paging buttons (wireframe 26, desktop wording).
+pub const REPORTS_PREV: &str = "Prev";
+/// Paging buttons (wireframe 26, desktop wording).
+pub const REPORTS_NEXT: &str = "Next";
+/// Empty backup list (wireframe 26, desktop wording).
+pub const BACKUP_REPORTS_EMPTY: &str = "No backup jobs found.";
+/// Empty restore list (wireframe 26, desktop wording).
+pub const RESTORE_REPORTS_EMPTY: &str = "No restore jobs found.";
+/// No backup report matches the chip (wireframe 26).
+pub const BACKUP_REPORTS_NO_MATCH: &str = "No backup reports match the current filters.";
+/// No restore report matches the chip (wireframe 26).
+pub const RESTORE_REPORTS_NO_MATCH: &str = "No restore reports match the current filters.";
+/// Heading of a backup report's failed files (wireframe 27).
+pub const REPORT_FAILED_FILES: &str = "Failed files";
+/// Heading of a restore report's files (wireframe 27). proposed copy
+pub const REPORT_RESTORED_FILES: &str = "Files";
+/// Open on a restored file (wireframe 27).
+pub const REPORT_OPEN: &str = "Open";
+/// View report found no job of the run that just ended. proposed copy
+pub const REPORT_NOT_FOUND: &str =
+    "Couldn't find the report of this backup yet. Try again in a moment.";
+/// A report's folder is not in this account's list any more. proposed copy
+pub const REPORT_UNKNOWN_FOLDER: &str = "Unknown folder";
+
+/// "Showing 1–10 of 42" (wireframe 26, desktop wording).
+pub fn reports_page_text(page: i64, page_size: i64, total: i64) -> String {
+    let start = ((page - 1) * page_size + 1).min(total).max(0);
+    let end = (page * page_size).min(total).max(0);
+    format!("Showing {start}\u{2013}{end} of {total}")
+}
+
+/// Load error of a report list (wireframe 26).
+pub fn reports_load_error(restore: bool, reason: &str) -> String {
+    if restore {
+        format!("Couldn't load your restore reports. {reason}")
+    } else {
+        format!("Couldn't load your backup reports. {reason}")
+    }
+}
+
+/// Load error of one report (wireframe 27).
+pub fn report_load_error(reason: &str) -> String {
+    format!("Couldn't load this report. {reason}")
+}
+
 // ── Settings (29) ────────────────────────────────────────────────────
 
 /// Group headings of the Settings tab root (wireframe 29).
@@ -1194,6 +1288,24 @@ mod tests {
             EXCLUSIONS_NONE,
             EXCLUSIONS_READ_ONLY,
             UNREADABLE_NONE,
+            RUN_KEEP_OPEN_IOS,
+            RUN_CHOOSE_FOLDER,
+            RUN_NO_FOLDER,
+            RUN_CONTINUE,
+            RUN_ANOTHER_RUNNING,
+            RUN_MOBILE_DATA_TITLE,
+            RUN_MOBILE_DATA_BODY,
+            RUN_KEEP_SCREEN_ON,
+            RUN_KEEP_SCREEN_ON_HINT,
+            RUN_NOTHING_RUNNING,
+            RUN_UP_TO_DATE_TITLE,
+            RUN_UP_TO_DATE_DETAIL,
+            BACKUP_REPORTS_EMPTY,
+            RESTORE_REPORTS_EMPTY,
+            BACKUP_REPORTS_NO_MATCH,
+            RESTORE_REPORTS_NO_MATCH,
+            REPORT_UNKNOWN_FOLDER,
+            REPORT_NOT_FOUND,
         ];
         for text in all.iter().chain(&BACKUPS_SEGMENTS).chain(&TAB_LABELS) {
             assert!(!text.to_lowercase().contains("computer"), "{text}");
@@ -1374,5 +1486,38 @@ mod tests {
             exclusions_preview_counts(5, 2),
             "5 files included \u{b7} 2 excluded"
         );
+    }
+
+    /// Paging text follows the desktop wording and never shows a start past
+    /// the end (an empty list reads "Showing 0–0 of 0").
+    #[test]
+    fn reports_page_text_matches_desktop() {
+        assert_eq!(reports_page_text(1, 10, 42), "Showing 1\u{2013}10 of 42");
+        assert_eq!(reports_page_text(5, 10, 42), "Showing 41\u{2013}42 of 42");
+        assert_eq!(reports_page_text(1, 10, 0), "Showing 0\u{2013}0 of 0");
+    }
+
+    /// The resumable note counts files with the right plural (wireframe 25).
+    #[test]
+    fn resumable_note_counts_files() {
+        assert_eq!(
+            run_resumable_note(58),
+            "The last backup stopped after 58 files. The next run continues with the rest."
+        );
+        assert!(run_resumable_note(1).contains("after 1 file."));
+    }
+
+    /// Load errors name the list or the report, then the reason.
+    #[test]
+    fn report_load_errors_name_what_failed() {
+        assert_eq!(
+            reports_load_error(false, "Network error."),
+            "Couldn't load your backup reports. Network error."
+        );
+        assert_eq!(
+            reports_load_error(true, "x"),
+            "Couldn't load your restore reports. x"
+        );
+        assert_eq!(report_load_error("x"), "Couldn't load this report. x");
     }
 }

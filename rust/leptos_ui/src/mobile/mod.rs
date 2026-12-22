@@ -18,6 +18,7 @@ pub mod folder_access;
 pub mod history;
 pub mod nav;
 pub mod restore_model;
+pub mod run_seams;
 pub mod screens;
 pub mod shell;
 pub mod viewport;

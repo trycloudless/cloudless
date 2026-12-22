@@ -26,9 +26,11 @@ use super::screens::folder::FolderScreen;
 use super::screens::folder_settings::{
     FolderCleanupScreen, FolderExclusionsScreen, FolderRenameScreen, FolderSettingsScreen,
 };
-use super::screens::home::{HomePlaceholderScreen, HomeScreen};
+use super::screens::home::HomeScreen;
 use super::screens::interrupted_restore::InterruptedRestoreScreen;
+use super::screens::reports::{BackupReportScreen, RestoreReportScreen};
 use super::screens::restore_progress::RestoreProgressScreen;
+use super::screens::run::{ActiveJobScreen, BackUpNowScreen};
 use super::screens::settings::{SettingsPageScreen, SettingsScreen};
 use super::screens::unreadable::UnreadableScreen;
 use super::viewport;
@@ -314,8 +316,15 @@ pub fn MobileShell() -> impl IntoView {
                         (_, Some(Route::UnreadableFolders)) => {
                             view! { <UnreadableScreen /> }.into_any()
                         }
-                        (_, Some(route)) => {
-                            view! { <HomePlaceholderScreen route=route /> }.into_any()
+                        (_, Some(Route::BackUpNow(id))) => {
+                            view! { <BackUpNowScreen config_id=id /> }.into_any()
+                        }
+                        (_, Some(Route::ActiveJob)) => view! { <ActiveJobScreen /> }.into_any(),
+                        (_, Some(Route::BackupReport(id))) => {
+                            view! { <BackupReportScreen id=id /> }.into_any()
+                        }
+                        (_, Some(Route::RestoreReport(id))) => {
+                            view! { <RestoreReportScreen id=id /> }.into_any()
                         }
                         (Tab::Home, None) => view! { <HomeScreen /> }.into_any(),
                         (Tab::Files, None) => view! { <FilesScreen /> }.into_any(),

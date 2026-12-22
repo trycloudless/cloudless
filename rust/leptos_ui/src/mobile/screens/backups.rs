@@ -13,7 +13,8 @@ use shared_ui::display::EmptyState;
 use shared_ui::mobile::SegmentedControl;
 use uuid::Uuid;
 
-use super::{PreviewNotice, ScreenHeader};
+use super::ScreenHeader;
+use super::reports::ReportsList;
 use crate::components::main_layout::backup_folder_model::{
     BackupCardAction, backup_card_action, run_now_blocked_reason,
 };
@@ -102,7 +103,8 @@ pub fn BackupsScreen() -> impl IntoView {
                 />
                 {move || match segment.get() {
                     0 => view! { <FolderList /> }.into_any(),
-                    _ => view! { <PreviewNotice /> }.into_any(),
+                    1 => view! { <ReportsList restore=false /> }.into_any(),
+                    _ => view! { <ReportsList restore=true /> }.into_any(),
                 }}
             </div>
         </section>
@@ -316,32 +318,39 @@ fn FolderRow(
     .into_any()
 }
 
+/// A folder of `device` with the fields the Backups screens read, for the
+/// unit tests of this tab's screens.
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) fn test_folder(device: &str, active: bool) -> DecryptedBackupConfigWithRemoteStorage {
     use api_types::backup_config::CleanupType;
     use api_types::common::{Base64EncryptedData, EncryptionAlgorithm};
     use api_types::remote_storage::RemoteStorageType;
+    DecryptedBackupConfigWithRemoteStorage {
+        storage_id: Uuid::now_v7(),
+        source_directory: "/storage/emulated/0/Documents".into(),
+        config_id: Uuid::now_v7(),
+        display_name: "Documents".into(),
+        storage_type: RemoteStorageType::Aws,
+        config: Base64EncryptedData {
+            algorithm: EncryptionAlgorithm::Aes256Gcm,
+            nonce: String::new(),
+            ciphertext: String::new(),
+        },
+        local_device_id: None,
+        physical_device_id: Some(device.into()),
+        is_active: active,
+        cleanup_type: CleanupType::NoCleanup,
+        exclusion_config: Default::default(),
+    }
+}
 
-    /// A folder of `device`, with the fields the list reads.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder of `device` (shared fixture).
     fn folder(device: &str, active: bool) -> DecryptedBackupConfigWithRemoteStorage {
-        DecryptedBackupConfigWithRemoteStorage {
-            storage_id: Uuid::now_v7(),
-            source_directory: "/storage/emulated/0/Documents".into(),
-            config_id: Uuid::now_v7(),
-            display_name: "Documents".into(),
-            storage_type: RemoteStorageType::Aws,
-            config: Base64EncryptedData {
-                algorithm: EncryptionAlgorithm::Aes256Gcm,
-                nonce: String::new(),
-                ciphertext: String::new(),
-            },
-            local_device_id: None,
-            physical_device_id: Some(device.into()),
-            is_active: active,
-            cleanup_type: CleanupType::NoCleanup,
-            exclusion_config: Default::default(),
-        }
+        test_folder(device, active)
     }
 
     /// Only this phone's folders are listed; other devices' folders stay in

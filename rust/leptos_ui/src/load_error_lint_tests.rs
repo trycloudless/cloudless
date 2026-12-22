@@ -107,6 +107,21 @@ const LOAD_SITES: &[(&str, &str, &str)] = &[
         include_str!("mobile/screens/interrupted_restore.rs"),
         "let load_interrupted = move",
     ),
+    (
+        "mobile run.rs resumable backup",
+        include_str!("mobile/screens/run.rs"),
+        "let load_resumable = move",
+    ),
+    (
+        "mobile reports.rs report list",
+        include_str!("mobile/screens/reports.rs"),
+        "let load_jobs = move",
+    ),
+    (
+        "mobile reports.rs backup report",
+        include_str!("mobile/screens/reports.rs"),
+        "let load_report = move",
+    ),
 ];
 
 /// Return the closure that starts at `marker`, up to the first line that closes it

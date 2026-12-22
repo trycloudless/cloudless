@@ -65,17 +65,17 @@ pub enum Route {
     /// A Settings group (Storage, Devices, ...).
     Settings(SettingsPage),
     /// One backup job's report (wireframe 27), opened from Home's activity
-    /// list or its failed status. A placeholder until S5.
+    /// list, its failed status or the Backups tab's report lists.
     BackupReport(uuid::Uuid),
-    /// One restore job's report (wireframe 27), from Home's activity list.
-    /// A placeholder until S5.
+    /// One restore job's report (wireframe 27), from Home's activity list
+    /// or the Backups tab's report lists.
     RestoreReport(uuid::Uuid),
-    /// The running backup's detail (wireframe 14), from Home's running card.
-    /// A placeholder until S5.
+    /// The running backup's detail (wireframe 14), from Home's running card
+    /// or a running folder row on the Backups tab.
     ActiveJob,
     /// Back up now (wireframe 25). `Some` is the folder whose Run Now was
     /// tapped (Backups tab); `None` comes from Home and lets the screen pick
-    /// among this phone's folders. A placeholder until S5's run screens.
+    /// among this phone's folders.
     BackUpNow(Option<uuid::Uuid>),
     /// Add a folder of this phone (wireframe 23), from the Backups tab.
     AddFolder,

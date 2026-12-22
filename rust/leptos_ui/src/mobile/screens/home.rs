@@ -12,8 +12,8 @@
 //! - the restore-only state of a replaced phone (decision 9).
 //!
 //! A failed load shows the error with Retry and never a made-up "not set up"
-//! or "protected". Back up now (25), the running backup's detail (14), the
-//! reports (27) open placeholders until the slice that builds them (S5);
+//! or "protected". Back up now (25), the running backup's detail (14) and
+//! the reports (27) are their own screens (screens/run.rs, screens/reports.rs);
 //! the interrupted restore banner opens screen 20.
 
 use api_types::backup_config::DecryptedBackupConfigWithRemoteStorage;
@@ -31,7 +31,7 @@ use shared_ui::mobile::ListRow;
 use uuid::Uuid;
 use wasm_bindgen_futures::spawn_local;
 
-use super::{PreviewNotice, ScreenHeader};
+use super::ScreenHeader;
 use crate::components::common::{
     TauriClientError, format_relative_time, tauri_invoke, tauri_invoke_no_args,
 };
@@ -48,11 +48,10 @@ use crate::components::main_layout::dashboard_status::{
 };
 use crate::components::main_layout::interrupted_restore_banner::interrupted_restore_message;
 use crate::mobile::copy::{
-    ACTIVE_JOB_TITLE, BACK_UP_NOW_LABEL, BACKUP_REPORT_TITLE, BROWSE_FILES_LABEL,
-    HOME_ACTIVITY_HEAD, HOME_INTERRUPTED_TITLE, HOME_KEEP_OPEN, HOME_NO_ACTIVITY,
-    HOME_OFFLINE_LAST_OK, HOME_RESTORE_OPEN, HOME_STALE_DETAIL, HOME_STALE_TITLE, HOME_STATS_LABEL,
-    OFFLINE_NOTICE, PHONE_RETIRED_MESSAGE, RESTORE_REPORT_TITLE, RESUME_LABEL, TAB_LABELS,
-    home_files_protected, home_interrupted_detail, home_stored,
+    BACK_UP_NOW_LABEL, BROWSE_FILES_LABEL, HOME_ACTIVITY_HEAD, HOME_INTERRUPTED_TITLE,
+    HOME_KEEP_OPEN, HOME_NO_ACTIVITY, HOME_OFFLINE_LAST_OK, HOME_RESTORE_OPEN, HOME_STALE_DETAIL,
+    HOME_STALE_TITLE, HOME_STATS_LABEL, OFFLINE_NOTICE, PHONE_RETIRED_MESSAGE, RESUME_LABEL,
+    TAB_LABELS, home_files_protected, home_interrupted_detail, home_stored,
 };
 use crate::mobile::flow::{FlowError, online_signal};
 use crate::mobile::nav::{Route, Tab};
@@ -589,7 +588,7 @@ pub fn HomeScreen() -> impl IntoView {
         };
 
         // Back up now (25) for a phone that has folders and can back up, while
-        // nothing runs; it opens a placeholder until S5.
+        // nothing runs.
         let show_back_up =
             can_back_up && !local_running && !matches!(prot, ProtectionStatus::NotSetUp);
 
@@ -654,7 +653,7 @@ fn HomeSkeleton() -> impl IntoView {
 
 /// Compact live card of the backup running on this phone (wireframe 14 card):
 /// phase and Cancel, name line, files line, overall bar, time left. Tapping
-/// the text opens the job's detail (a placeholder until S5).
+/// the text opens the job's detail (wireframe 14).
 #[component]
 fn HomeRunningCard(
     /// Configs of the account, to name the running backup.
@@ -799,7 +798,7 @@ pub(crate) fn HomeRestoreBanner(nav: MobileNav) -> impl IntoView {
 }
 
 /// Recent Activity: the latest backup and the latest restore, each opening
-/// its report (wireframe 27, a placeholder until S5).
+/// its report (wireframe 27).
 #[component]
 fn HomeActivity(
     activity: RwSignal<LoadState<Activity>>,
@@ -870,45 +869,6 @@ fn HomeStats(
         }
         .into_any(),
     }
-    }
-}
-
-/// Placeholder for a screen opened from Home that a later slice builds:
-/// its final title and back button, and the preview notice.
-#[component]
-pub fn HomePlaceholderScreen(route: Route) -> impl IntoView {
-    let (title, testid) = home_placeholder(&route);
-    view! {
-        <section class="mob-screen" data-testid=testid>
-            <ScreenHeader title=title can_go_back=true />
-            <div class="mob-content">
-                <PreviewNotice />
-            </div>
-        </section>
-    }
-}
-
-/// Title and test id of the placeholder for `route`.
-pub(crate) fn home_placeholder(route: &Route) -> (&'static str, &'static str) {
-    match route {
-        Route::BackupReport(_) => (BACKUP_REPORT_TITLE, "mobile-backup-report"),
-        Route::RestoreReport(_) => (RESTORE_REPORT_TITLE, "mobile-restore-report"),
-        Route::ActiveJob => (ACTIVE_JOB_TITLE, "mobile-active-job"),
-        Route::BackUpNow(_) => (BACK_UP_NOW_LABEL, "mobile-back-up-now"),
-        // Settings pages have their own screen; listed so the match stays total.
-        Route::Settings(_) => ("", "mobile-settings-page"),
-        // The Files tab's and the restore screens have their own components too.
-        Route::Folder { .. }
-        | Route::Bin(_)
-        | Route::RestoreProgress
-        | Route::InterruptedRestore => ("", "mobile-files-page"),
-        // The Backups tab's folder screens have their own components.
-        Route::AddFolder
-        | Route::FolderSettings(_)
-        | Route::FolderRename(_)
-        | Route::FolderCleanup(_)
-        | Route::FolderExclusions(_)
-        | Route::UnreadableFolders => ("", "mobile-backups-page"),
     }
 }
 
@@ -1164,22 +1124,5 @@ mod tests {
         assert_eq!(label, "Backup: Completed");
         assert!(detail.starts_with("142 files \u{b7} 12"), "{detail}");
         assert!(detail.contains("uploaded \u{b7} "), "{detail}");
-    }
-
-    /// Every placeholder opened from Home has a title and its own test id.
-    #[test]
-    fn placeholders_have_titles() {
-        let routes = [
-            Route::BackupReport(Uuid::now_v7()),
-            Route::RestoreReport(Uuid::now_v7()),
-            Route::ActiveJob,
-            Route::BackUpNow(None),
-        ];
-        let mut ids = std::collections::HashSet::new();
-        for r in routes {
-            let (title, id) = home_placeholder(&r);
-            assert!(!title.is_empty(), "{r:?}");
-            assert!(ids.insert(id), "duplicate test id {id}");
-        }
     }
 }
