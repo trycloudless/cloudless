@@ -1,4 +1,3 @@
-use api_types::local_device::DeviceSummary;
 use cloudless_core::{
     app_env::AppEnv,
     applications::{active_jobs::ActiveJobs, backup::scheduler::SchedulerConfig},
@@ -277,17 +276,4 @@ pub struct BiometricUnlockRequest {
 pub struct BiometricStatusResponse {
     pub is_available: bool,
     pub biometry_type: String,
-}
-
-/// Result of the mobile device resolution flow.
-/// Returned by `resolve_mobile_device` for the UI to act on.
-#[derive(Debug, Serialize)]
-#[serde(tag = "type")]
-pub enum DeviceResolutionResult {
-    /// Device auto-resolved (found in store or single platform match).
-    Resolved { device: DeviceSummary },
-    /// Multiple candidate devices found — UI must show a picker.
-    MultipleFound { devices: Vec<DeviceSummary> },
-    /// No device found for this platform — UI must show a new device form.
-    NoneFound,
 }
