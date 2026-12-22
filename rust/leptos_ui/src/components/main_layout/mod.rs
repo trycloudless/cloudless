@@ -2,6 +2,7 @@ pub mod backup_outcome_panel;
 pub mod backup_progress_card;
 pub mod backup_view;
 pub mod dashboard;
+pub mod dashboard_status;
 pub mod files_view;
 pub mod interrupted_restore_banner;
 #[allow(
