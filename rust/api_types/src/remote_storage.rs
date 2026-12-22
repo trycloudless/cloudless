@@ -15,9 +15,18 @@ pub struct RemoteStorageEntity {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Registers a new storage on the server.
+///
+/// `storage_type` is strict in both directions: a client can't serialize
+/// [`RemoteStorageType::Unknown`] (rows of unknown types are read-only on that
+/// client) and the server rejects any type it doesn't know, as it always has.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateRemoteStorageRequest {
     pub name: String,
+    #[serde(
+        serialize_with = "serialize_known_storage_type",
+        deserialize_with = "deserialize_known_storage_type"
+    )]
     pub storage_type: RemoteStorageType,
     pub config: Base64EncryptedData,
 }
@@ -27,7 +36,23 @@ pub struct CreateRemoteStorageResponse {
     pub id: Uuid,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Shown wherever a storage of a type this build doesn't know is listed.
+pub const UNSUPPORTED_STORAGE_TYPE_MESSAGE: &str =
+    "This storage type needs a newer version of CloudLess.";
+
+/// Kind of a remote storage.
+///
+/// On the wire every variant is a plain string (`"Aws"`, `"Dropbox"`, ...).
+/// Newer servers can list storage types an older app doesn't know; those
+/// deserialize to [`RemoteStorageType::Unknown`] with the original string
+/// instead of failing the whole response, so one new storage never stops an
+/// older app from unlocking or listing the rest. An `Unknown` storage is
+/// read-only: it is shown as unsupported and never used for backup, restore,
+/// cleanup or reconnect, and it can't be sent in a create request.
+///
+/// A new storage type must be added here as a known variant; older builds keep
+/// working through `Unknown`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteStorageType {
     Aws,
     GoogleDrive,
@@ -35,6 +60,24 @@ pub enum RemoteStorageType {
     Sftp,
     OneDrive,
     Dropbox,
+    /// A type this build doesn't know, with the string the server sent.
+    Unknown(String),
+}
+
+impl RemoteStorageType {
+    /// Maps a wire/DB key to a type. Never fails: unknown keys become
+    /// [`RemoteStorageType::Unknown`]. Use `FromStr` where an unknown key must
+    /// be an error (the server, user input).
+    pub fn from_wire(s: &str) -> Self {
+        s.parse()
+            .unwrap_or_else(|_| RemoteStorageType::Unknown(s.to_string()))
+    }
+
+    /// False for [`RemoteStorageType::Unknown`]: this build can't open, back up
+    /// to, restore from or reconnect such a storage.
+    pub fn is_supported(&self) -> bool {
+        !matches!(self, RemoteStorageType::Unknown(_))
+    }
 }
 
 impl std::fmt::Display for RemoteStorageType {
@@ -46,10 +89,14 @@ impl std::fmt::Display for RemoteStorageType {
             Self::Sftp => write!(f, "SFTP Server"),
             Self::OneDrive => write!(f, "Microsoft OneDrive"),
             Self::Dropbox => write!(f, "Dropbox"),
+            Self::Unknown(_) => write!(f, "Unsupported storage"),
         }
     }
 }
 
+/// Strict parse: only known types (DB keys and display names). Unknown
+/// strings are an error; see [`RemoteStorageType::from_wire`] for the tolerant
+/// form used when reading server responses.
 impl std::str::FromStr for RemoteStorageType {
     type Err = String;
 
@@ -70,9 +117,10 @@ impl std::str::FromStr for RemoteStorageType {
 ///
 /// `Display` is user-facing ("AWS S3", "Google Drive") while this method
 /// returns the stable string stored in the `storage_type` DB column and
-/// parsed back via `FromStr`.
+/// parsed back via `FromStr`. For `Unknown` it is the string the server sent,
+/// never an invented value.
 impl RemoteStorageType {
-    pub fn as_db_str(&self) -> &'static str {
+    pub fn as_db_str(&self) -> &str {
         match self {
             Self::Aws => "Aws",
             Self::GoogleDrive => "GoogleDrive",
@@ -80,8 +128,50 @@ impl RemoteStorageType {
             Self::Sftp => "Sftp",
             Self::OneDrive => "OneDrive",
             Self::Dropbox => "Dropbox",
+            Self::Unknown(raw) => raw,
         }
     }
+}
+
+/// Writes the plain wire string (byte-identical to the former derived form for
+/// known types). `Unknown` writes back exactly the string it was read from, so
+/// responses pass unchanged between the app's own layers.
+impl Serialize for RemoteStorageType {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_db_str())
+    }
+}
+
+/// Reads a wire string; any unknown string becomes `Unknown` instead of an error.
+impl<'de> Deserialize<'de> for RemoteStorageType {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(RemoteStorageType::from_wire(&raw))
+    }
+}
+
+/// Serializer for request fields: refuses `Unknown`, so a type this build
+/// doesn't know is never sent to the server.
+fn serialize_known_storage_type<S: serde::Serializer>(
+    value: &RemoteStorageType,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if !value.is_supported() {
+        return Err(serde::ser::Error::custom(format!(
+            "storage type '{}' is not supported by this version",
+            value.as_db_str()
+        )));
+    }
+    value.serialize(serializer)
+}
+
+/// Deserializer for request fields: unknown types are an error, so the server
+/// keeps rejecting them exactly as before `Unknown` existed.
+fn deserialize_known_storage_type<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<RemoteStorageType, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    raw.parse().map_err(serde::de::Error::custom)
 }
 
 /// Status of a remote storage connection.
@@ -497,6 +587,134 @@ mod tests {
             RemoteStorageConfig::Dropbox(creds) => assert!(creds.dropbox_account_id.is_none()),
             _ => panic!("expected Dropbox config"),
         }
+    }
+
+    // ── Unknown storage types (older app, newer server) ──────────────────
+
+    /// Every known type the app has ever shipped, with its wire string.
+    fn known_types() -> Vec<(RemoteStorageType, &'static str)> {
+        vec![
+            (RemoteStorageType::Aws, "Aws"),
+            (RemoteStorageType::GoogleDrive, "GoogleDrive"),
+            (RemoteStorageType::LocalFilesystem, "LocalFilesystem"),
+            (RemoteStorageType::Sftp, "Sftp"),
+            (RemoteStorageType::OneDrive, "OneDrive"),
+            (RemoteStorageType::Dropbox, "Dropbox"),
+        ]
+    }
+
+    /// Known types keep the exact wire format of the old derived serde impl
+    /// (a bare JSON string) in both directions, so old and new apps and the
+    /// server still understand each other.
+    #[test]
+    fn known_storage_types_round_trip_byte_identical() {
+        for (t, wire) in known_types() {
+            let json = serde_json::to_string(&t).unwrap();
+            assert_eq!(json, format!("\"{wire}\""), "wire format of {t:?}");
+            let back: RemoteStorageType = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, t);
+            assert!(t.is_supported());
+        }
+    }
+
+    /// A type this build doesn't know becomes `Unknown` (keeping the string)
+    /// instead of an error. This is what used to stop older apps from unlocking.
+    #[test]
+    fn unknown_storage_type_deserializes_to_unknown() {
+        let t: RemoteStorageType = serde_json::from_str("\"FutureCloud\"").unwrap();
+        assert_eq!(t, RemoteStorageType::Unknown("FutureCloud".to_string()));
+        assert!(!t.is_supported());
+        assert_eq!(t.to_string(), "Unsupported storage");
+        // Passed between the app's own layers it stays the same string.
+        assert_eq!(serde_json::to_string(&t).unwrap(), "\"FutureCloud\"");
+    }
+
+    /// `FromStr` stays strict (the server and user input rely on it);
+    /// `from_wire` is the tolerant form.
+    #[test]
+    fn from_str_is_strict_and_from_wire_is_tolerant() {
+        assert!(RemoteStorageType::from_str("FutureCloud").is_err());
+        assert_eq!(
+            RemoteStorageType::from_wire("FutureCloud"),
+            RemoteStorageType::Unknown("FutureCloud".to_string())
+        );
+        assert_eq!(
+            RemoteStorageType::from_wire("Dropbox"),
+            RemoteStorageType::Dropbox
+        );
+    }
+
+    /// The real failure: a storage list with one unknown type next to known
+    /// ones loads, and only the unknown row is flagged.
+    #[test]
+    fn storage_list_with_unknown_type_loads() {
+        let json = r#"{"list":[
+            {"id":"0190a7a0-0000-7000-8000-000000000001","name":"S3","storage_type":"Aws","status":"Active","created_at":"2026-01-01T00:00:00Z"},
+            {"id":"0190a7a0-0000-7000-8000-000000000002","name":"Future","storage_type":"FutureCloud","status":"Active","created_at":"2026-01-01T00:00:00Z"},
+            {"id":"0190a7a0-0000-7000-8000-000000000003","name":"Drive","storage_type":"GoogleDrive","status":"AuthTokenExpired","created_at":"2026-01-01T00:00:00Z"}
+        ]}"#;
+        let response: ListRemoteStoragesResponse = serde_json::from_str(json).unwrap();
+        let types: Vec<_> = response
+            .list
+            .iter()
+            .map(|s| s.storage_type.clone())
+            .collect();
+        assert_eq!(
+            types,
+            vec![
+                RemoteStorageType::Aws,
+                RemoteStorageType::Unknown("FutureCloud".to_string()),
+                RemoteStorageType::GoogleDrive,
+            ]
+        );
+    }
+
+    /// A single storage fetched by id (used by backup, restore and cleanup)
+    /// with an unknown type also deserializes, so callers can refuse it with a
+    /// clear message instead of a parse error.
+    #[test]
+    fn storage_entity_with_unknown_type_loads() {
+        let json = r#"{"storage":{"id":"0190a7a0-0000-7000-8000-000000000002","user_id":"0190a7a0-0000-7000-8000-000000000009","name":"Future","storage_type":"FutureCloud","config":{"nonce":"","ciphertext":"","algorithm":"Aes256Gcm"},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}}"#;
+        let response: GetRemoteStorageResponse = serde_json::from_str(json).unwrap();
+        assert!(!response.storage.storage_type.is_supported());
+    }
+
+    fn empty_config() -> Base64EncryptedData {
+        Base64EncryptedData {
+            nonce: String::new(),
+            ciphertext: String::new(),
+            algorithm: crate::common::EncryptionAlgorithm::Aes256Gcm,
+        }
+    }
+
+    /// A create request can never carry `Unknown` to the server: serializing
+    /// it fails, so nothing is sent.
+    #[test]
+    fn create_request_refuses_to_serialize_unknown() {
+        let request = CreateRemoteStorageRequest {
+            name: "Future".to_string(),
+            storage_type: RemoteStorageType::Unknown("FutureCloud".to_string()),
+            config: empty_config(),
+        };
+        assert!(serde_json::to_string(&request).is_err());
+    }
+
+    /// The server side of a create request stays strict: an unknown type is
+    /// rejected while parsing, as before; known types are unchanged.
+    #[test]
+    fn create_request_rejects_unknown_on_deserialize() {
+        let bad = r#"{"name":"x","storage_type":"FutureCloud","config":{"nonce":"","ciphertext":"","algorithm":"Aes256Gcm"}}"#;
+        assert!(serde_json::from_str::<CreateRemoteStorageRequest>(bad).is_err());
+
+        let request = CreateRemoteStorageRequest {
+            name: "S3".to_string(),
+            storage_type: RemoteStorageType::Aws,
+            config: empty_config(),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.contains(r#""storage_type":"Aws""#));
+        let back: CreateRemoteStorageRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.storage_type, RemoteStorageType::Aws);
     }
 
     /// The refresh token must never appear in Debug output (logs).

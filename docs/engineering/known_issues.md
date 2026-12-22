@@ -2,6 +2,17 @@
 
 Tracked issues that are acknowledged but not yet fixed.
 
+## Older Apps and New Storage Types
+
+**Files:** `rust/api_types/src/remote_storage.rs`
+**Severity:** Medium (needs an app update)
+
+An app built before `RemoteStorageType::Unknown` was added can't parse a storage type it
+doesn't know (for example `Dropbox` in builds older than 0.9.0-rc.1). Unlock then fails
+with "couldn't load this device's backups" once the account has such a storage. Builds
+with `Unknown` load the storage, show it as unsupported and keep working; older builds
+need to be updated. The server does not filter storage types by client version.
+
 ## Stale S3 Chunk Detection and Re-upload
 
 **File:** `rust/core/src/applications/backup/backup_file.rs`
