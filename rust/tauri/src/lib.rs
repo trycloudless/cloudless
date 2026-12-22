@@ -18,6 +18,7 @@ pub mod onedrive_auth;
 pub mod platform;
 pub mod recovery_export;
 pub mod recovery_notice;
+pub mod restore_dir;
 pub mod session_keys;
 
 pub use commands::*;
@@ -164,6 +165,7 @@ pub fn run() {
             get_latest_restore_job,
             pick_directory,
             resolve_standard_dir,
+            default_restore_dir,
             open_path_in_explorer,
             open_file,
             open_restored_file,

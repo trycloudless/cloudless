@@ -2772,6 +2772,25 @@ pub async fn resolve_standard_dir(app: tauri::AppHandle, dir: String) -> TauriRe
         .ok_or_else(|| TauriError::from("Path contains invalid UTF-8".to_string()))
 }
 
+/// The folder a phone restores to by default: `Download/CloudLess` on Android,
+/// `Documents/CloudLess` (shown in the Files app) on iOS. Errors on desktop,
+/// which has its own restore destinations. See `restore_dir` for why the
+/// Android path is built from the storage root.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn default_restore_dir(app: tauri::AppHandle) -> TauriResult<String> {
+    use tauri::Manager;
+    let resolver = app.path();
+    let path = crate::restore_dir::default_restore_dir_for(
+        &crate::platform::current(),
+        resolver.home_dir().ok(),
+        resolver.document_dir().ok(),
+    )
+    .map_err(TauriError::from)?;
+    path.to_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| TauriError::from("Path contains invalid UTF-8".to_string()))
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn open_path_in_explorer(app: tauri::AppHandle, path: String) -> TauriResult<()> {
     use tauri_plugin_opener::OpenerExt;
