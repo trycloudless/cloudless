@@ -6,6 +6,7 @@
 //! counterpart in `components::auth`; only the layout differs.
 
 pub mod policy;
+pub mod recovery_reminder;
 pub mod sign_in;
 pub mod unlock;
 pub mod verify;
@@ -15,6 +16,7 @@ use leptos::prelude::*;
 use crate::state::*;
 
 pub use policy::PolicyScreen;
+pub use recovery_reminder::RecoveryReminderScreen;
 pub use verify::VerifyEmailScreen;
 
 /// The phone version of `AuthPage`: one full screen per [`AuthMode`].

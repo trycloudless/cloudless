@@ -1,7 +1,4 @@
-use crate::components::{
-    auth::recovery_key_reminder::RecoveryKeyReminder,
-    common::{tauri_invoke_no_args, tauri_invoke_with_args, tauri_listen_event},
-};
+use crate::components::common::{tauri_invoke_no_args, tauri_invoke_with_args, tauri_listen_event};
 use crate::state::*;
 use api_types::backup::BackupResult;
 use api_types::restore::RestoreResult;
@@ -68,6 +65,18 @@ fn policy_view() -> AnyView {
 #[cfg(feature = "mobile")]
 fn policy_view() -> AnyView {
     view! { <crate::mobile::screens::auth::PolicyScreen /> }.into_any()
+}
+
+/// The recovery key reminder after unlock, desktop or phone.
+#[cfg(not(feature = "mobile"))]
+fn recovery_reminder_view() -> AnyView {
+    view! { <crate::components::auth::recovery_key_reminder::RecoveryKeyReminder /> }.into_any()
+}
+
+/// The recovery key reminder after unlock, desktop or phone.
+#[cfg(feature = "mobile")]
+fn recovery_reminder_view() -> AnyView {
+    view! { <crate::mobile::screens::auth::RecoveryReminderScreen /> }.into_any()
 }
 
 /// The setup step `step`: the desktop wizard, or the phone setup screens in
@@ -281,7 +290,7 @@ pub fn App() -> impl IntoView {
                 AppPhase::Setup(step) => setup_view(step),
                 AppPhase::PolicyAcceptance => policy_view(),
                 AppPhase::RecoveryKeyReminder => {
-                    view! { <RecoveryKeyReminder /> }.into_any()
+                    recovery_reminder_view()
                 }
                 AppPhase::Main(active_view) => main_view(active_view),
             }
