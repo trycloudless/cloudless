@@ -1,5 +1,7 @@
+pub mod backup_folder_model;
 pub mod backup_outcome_panel;
 pub mod backup_progress_card;
+pub mod backup_report_model;
 pub mod backup_view;
 pub mod dashboard;
 pub mod dashboard_status;

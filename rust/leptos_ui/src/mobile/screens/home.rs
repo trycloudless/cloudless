@@ -39,7 +39,7 @@ use crate::components::main_layout::backup_outcome_panel::{CancelBackupButton, s
 use crate::components::main_layout::backup_progress_card::{
     eta_line, running_backup_identity, use_backup_eta,
 };
-use crate::components::main_layout::backup_view::{known_cancelled, lookup_cancelled};
+use crate::components::main_layout::backup_report_model::{known_cancelled, lookup_cancelled};
 use crate::components::main_layout::dashboard_status::{
     FIRST_BACKUP_DETAIL, FIRST_BACKUP_TITLE, NOT_SET_UP_DETAIL, NOT_SET_UP_TITLE, PROTECTED_TITLE,
     ProtectionInputs, ProtectionStatus, RUNNING_TITLE, VIEW_REPORT_LABEL, active_config_ids,

@@ -12,7 +12,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use super::backup_outcome_panel::start_backup;
 use super::backup_progress_card::LiveBackupProgressCard;
-use super::backup_view::{known_cancelled, lookup_cancelled};
+use super::backup_report_model::{known_cancelled, lookup_cancelled};
 use super::dashboard_status::*;
 use super::interrupted_restore_banner::InterruptedRestoreBanner;
 use crate::components::common::{

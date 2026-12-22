@@ -20,7 +20,7 @@ use super::home::MobileProgressBar;
 use crate::components::common::{
     TauriClientError, tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args,
 };
-use crate::components::main_layout::backup_view::OpenRestoredFileArgs;
+use crate::components::main_layout::backup_report_model::OpenRestoredFileArgs;
 use crate::components::main_layout::file_browser_model::{
     request_cancel_restore, restore_progress_label,
 };
