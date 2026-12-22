@@ -1329,44 +1329,9 @@ fn BulkActionBar(
 
         bulk_op_pending.set(true);
         spawn_local(async move {
-            let total = targets.len();
-            let mut moved_ids: Vec<Uuid> = Vec::new();
-            let mut first_error: Option<String> = None;
-            for (file_id, blind_index) in targets {
-                match tauri_invoke_with_args::<_, ()>(
-                    "move_all_versions_to_bin",
-                    &MoveAllVersionsToBinArgs {
-                        backup_config_id: config_id,
-                        name_blind_index: blind_index,
-                    },
-                )
-                .await
-                {
-                    Ok(()) => moved_ids.push(file_id),
-                    Err(e) => {
-                        leptos::logging::error!("Bulk move to bin failed for {}: {}", file_id, e);
-                        first_error.get_or_insert_with(|| e.user_message().to_string());
-                    }
-                }
-            }
-
-            let moved = moved_ids.len();
-            if moved > 0 {
-                let _ = files.try_update(|f| f.retain(|file| !moved_ids.contains(&file.file_id)));
-                // Deselect only what moved; failures stay selected for a retry.
-                let _ = selected_file_ids.try_update(|s| s.retain(|id| !moved_ids.contains(id)));
-            }
-
-            let message = bulk_result_message(moved, total);
-            match first_error {
-                Some(reason) => show_error_toast(format!("{message}. {reason}")),
-                None => show_toast(shared_ui::display::ToastTone::Success, message),
-            }
-
-            if moved > 0 {
-                // Reload bin so the count badge and bin view stay accurate.
-                refresh_bin(config_id, bin_files).await;
-            }
+            let moved_ids = move_files_to_bin(config_id, targets, files, bin_files).await;
+            // Deselect only what moved; failures stay selected for a retry.
+            let _ = selected_file_ids.try_update(|s| s.retain(|id| !moved_ids.contains(id)));
             let _ = bulk_op_pending.try_set(false);
         });
     });

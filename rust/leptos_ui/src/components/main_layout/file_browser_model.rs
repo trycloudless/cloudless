@@ -15,7 +15,7 @@ use serde::Serialize;
 use uuid::Uuid;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::components::common::tauri_invoke;
+use crate::components::common::{tauri_invoke, tauri_invoke_with_args};
 use crate::state::*;
 
 /// Arguments for the paginated `list_backed_up_files` Tauri command.
@@ -497,6 +497,57 @@ pub(crate) async fn move_version_to_bin(
         }
     }
     let _ = deleting.try_set(false);
+}
+
+/// Move every version of each target file (`(file_id, name_blind_index)`) to
+/// the Bin, one `move_all_versions_to_bin` call per file. Files that moved
+/// leave `files`; the result is reported in one toast, with the first failure's
+/// reason. The Bin list is reloaded when anything moved. Returns the ids that
+/// moved, so the caller can keep the failures selected for a retry. Shared by
+/// the desktop bulk bar and the phone's selection and file detail.
+pub(crate) async fn move_files_to_bin(
+    config_id: Uuid,
+    targets: Vec<(Uuid, Vec<u8>)>,
+    files: RwSignal<Vec<BackedUpFile>>,
+    bin_files: RwSignal<Vec<BackedUpFile>>,
+) -> Vec<Uuid> {
+    let total = targets.len();
+    let mut moved_ids: Vec<Uuid> = Vec::new();
+    let mut first_error: Option<String> = None;
+    for (file_id, blind_index) in targets {
+        match tauri_invoke_with_args::<_, ()>(
+            "move_all_versions_to_bin",
+            &MoveAllVersionsToBinArgs {
+                backup_config_id: config_id,
+                name_blind_index: blind_index,
+            },
+        )
+        .await
+        {
+            Ok(()) => moved_ids.push(file_id),
+            Err(e) => {
+                leptos::logging::error!("Bulk move to bin failed for {}: {}", file_id, e);
+                first_error.get_or_insert_with(|| e.user_message().to_string());
+            }
+        }
+    }
+
+    let moved = moved_ids.len();
+    if moved > 0 {
+        let _ = files.try_update(|f| f.retain(|file| !moved_ids.contains(&file.file_id)));
+    }
+
+    let message = bulk_result_message(moved, total);
+    match first_error {
+        Some(reason) => show_error_toast(format!("{message}. {reason}")),
+        None => show_toast(shared_ui::display::ToastTone::Success, message),
+    }
+
+    if moved > 0 {
+        // Reload bin so the count badge and bin view stay accurate.
+        refresh_bin(config_id, bin_files).await;
+    }
+    moved_ids
 }
 
 #[cfg(test)]
