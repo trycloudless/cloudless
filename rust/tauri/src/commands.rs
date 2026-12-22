@@ -1190,6 +1190,27 @@ pub async fn build_diagnostics_report(
     Ok(diagnostics::build_report(&facts, &log, &known_ids))
 }
 
+/// Whether the previous run ended in a crash (a panic, see
+/// [`crate::crash_marker`]). Answers `true` once, then the marker is gone.
+/// Desktop never writes the marker, so it always answers `false`.
+#[tauri::command]
+pub async fn take_previous_crash(state: State<'_, AppState>) -> TauriResult<bool> {
+    let dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || crate::crash_marker::take_crash_marker(&dir)).await {
+        Ok(Ok(crashed)) => Ok(crashed),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "Couldn't read the crash marker");
+            Err(e.into())
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "Crash marker task failed");
+            Err(TauriError::Internal {
+                message: "Couldn't check how the app last closed".to_string(),
+            })
+        }
+    }
+}
+
 /// Version, build channel, platform, OS version and model for the phone
 /// About screen. On phones the OS version and model come from the device
 /// plugin; if it cannot answer they stay `None` and About says "unknown"

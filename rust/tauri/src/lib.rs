@@ -6,6 +6,7 @@ mod capabilities_lint;
 #[cfg(test)]
 mod command_args_lint;
 pub mod commands;
+pub mod crash_marker;
 mod device_actions;
 pub mod diagnostics;
 pub mod dropbox_auth;
@@ -143,6 +144,7 @@ pub fn run() {
             get_platform,
             get_app_info,
             build_diagnostics_report,
+            take_previous_crash,
             get_network_type,
             list_remote_storages,
             add_remote_storage,
@@ -254,6 +256,11 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .map_err(|e| format!("Failed to resolve app data dir on mobile: {e}"))?;
+
+            // Phones: remember a panic so the next launch can offer to send
+            // diagnostics. Desktop is unchanged.
+            #[cfg(mobile)]
+            crash_marker::install_panic_hook(data_dir.clone());
 
             // Each account's local file index lives under
             // <data_dir>/accounts/<user id>/ and is opened once that account signs
