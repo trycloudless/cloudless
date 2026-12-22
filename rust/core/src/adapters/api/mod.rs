@@ -16,3 +16,5 @@ pub mod http_remote_storage_api;
 pub mod http_restore_job_api;
 pub mod http_security_event_api;
 pub mod http_user_api;
+#[cfg(test)]
+pub(crate) mod test_json_server;

@@ -181,9 +181,11 @@ pub struct PartitionedBackupConfigs {
 /// Decrypts every folder it can and sets the others aside as unreadable, so
 /// every readable folder is returned and unlocking does not depend on the rest.
 ///
-/// A folder counts as readable only when its source directory, its exclusions AND
-/// its storage's settings all decrypt; a folder whose storage can't be read is
-/// unreadable too.
+/// A folder counts as readable only when its storage type is supported by this
+/// build and its source directory, its exclusions AND its storage's settings all
+/// decrypt; a folder whose storage can't be read (or is of a type added in a later
+/// version) is unreadable too. `UnreadableBackupConfig::storage_type` tells the
+/// two cases apart for the UI.
 pub fn partition_backup_configs(
     list: Vec<BackupConfigWithRemoteStorage>,
     dek: &Dek,
@@ -192,6 +194,16 @@ pub fn partition_backup_configs(
     let mut out = PartitionedBackupConfigs::default();
     for config in list {
         let unreadable = UnreadableBackupConfig::from(&config);
+        if !config.storage_type.is_supported() {
+            // A storage type added in a later version: listed, never run.
+            tracing::warn!(
+                config_id = %unreadable.config_id,
+                storage_type = %config.storage_type.as_db_str(),
+                "Backup folder uses a storage type this version doesn't support; listing it as unavailable"
+            );
+            out.unreadable.push(unreadable);
+            continue;
+        }
         let storage_readable = storage_config_readable(&config, dek);
         match decrypt_backup_config_with_storage(config, &derived_keys.metadata_key) {
             Ok(decrypted) if storage_readable => out.readable.push(decrypted),
@@ -236,7 +248,8 @@ pub fn is_backup_config_readable(
     dek: &Dek,
     derived_keys: &DerivedKeys,
 ) -> bool {
-    storage_config_readable(config, dek)
+    config.storage_type.is_supported()
+        && storage_config_readable(config, dek)
         && decrypt_backup_config_with_storage(config.clone(), &derived_keys.metadata_key).is_ok()
 }
 
@@ -538,6 +551,34 @@ mod tests {
         let split = partition_backup_configs(vec![record], &mine, &my_keys);
         assert!(split.readable.is_empty());
         assert_eq!(split.unreadable.len(), 1);
+    }
+
+    /// A folder on a storage type added in a later version (here the made-up
+    /// "FutureCloud", parsed from the server's JSON like the real list) is set
+    /// aside with its type kept, and never counts as runnable, even though its
+    /// settings decrypt fine. The other folders still load.
+    #[test]
+    fn partition_sets_aside_folders_on_unknown_storage_types() {
+        let mine = Dek {
+            key: Zeroizing::new([42u8; 32]),
+        };
+        let my_keys = DerivedKeys::derive(&mine).unwrap();
+        let good = server_record("Documents", &my_keys, &mine);
+        let mut future = server_record("Later", &my_keys, &mine);
+        future.storage_type =
+            api_types::remote_storage::RemoteStorageType::Unknown("FutureCloud".to_string());
+        // Round-trip through JSON, as the list arrives from the server.
+        let json = serde_json::to_string(&vec![good, future.clone()]).unwrap();
+        assert!(json.contains(r#""storage_type":"FutureCloud""#));
+        let list: Vec<BackupConfigWithRemoteStorage> = serde_json::from_str(&json).unwrap();
+
+        assert!(!is_backup_config_readable(&future, &mine, &my_keys));
+        let split = partition_backup_configs(list, &mine, &my_keys);
+        assert_eq!(split.readable.len(), 1);
+        assert_eq!(split.readable[0].display_name, "Documents");
+        assert_eq!(split.unreadable.len(), 1);
+        assert_eq!(split.unreadable[0].config_id, future.config_id);
+        assert!(!split.unreadable[0].storage_type.is_supported());
     }
 
     /// The readability check agrees with the partition for a normal folder.

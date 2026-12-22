@@ -427,6 +427,18 @@ There are no snapshots or DAGs.
 - Client uploads directly to storage (never through API server)
 - Storage adapter implements `StoragePort` trait: `put`, `get`, `delete`, `list`, `exists`
 
+### Adding a storage type
+- A new storage type must be added as a known `RemoteStorageType` variant, and older clients
+  tolerate it through `RemoteStorageType::Unknown`: the raw value is kept, the storage list,
+  folder list and unlock still load, and the storage shows as "Unsupported storage" with
+  "This storage type needs a newer version of CloudLess."
+- `Unknown` is read-only: create requests refuse to serialize it, and backup, restore,
+  cleanup, reconnect and recovery export stop at `ensure_supported_storage_type` before any
+  credentials are decrypted. Folders on such a storage are listed as unreadable and never run,
+  scheduled, changed or deleted by that client.
+- This only helps clients built with `Unknown`; an older build still fails on a type it
+  doesn't know.
+
 ### Recovery index (server-free recovery)
 - So that files can be restored with only the storage folder and the recovery key, the app
   will write an encrypted recovery index and a recovery-key keyfile next to the chunks in

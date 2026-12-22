@@ -30,7 +30,7 @@ use crate::{
             env::RestoreEnv,
             restore_file::{restore_file, restore_single_chunk},
             resume::{RegisteredFile, resume_plan},
-            storage_factory::{StorageLayout, create_storage_port},
+            storage_factory::{StorageLayout, create_storage_port, ensure_supported_storage_type},
         },
     },
     domain::{
@@ -301,6 +301,8 @@ async fn load_restore_source<E: RestoreEnv>(
         })
         .await?;
     let remote_storage = storage_response.storage;
+    // A storage type added in a later version can't be read by this build.
+    ensure_supported_storage_type(&remote_storage.storage_type)?;
 
     // Decrypt storage config using DEK
     let encrypted_data: EncryptedData = remote_storage.config.try_into()?;
@@ -770,6 +772,8 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
                 .remote_storage_api()
                 .get_by_id(GetRemoteStorageRequest { id: *storage_id })
                 .await?;
+            // Never write restored files to a storage this build doesn't know.
+            ensure_supported_storage_type(&destination_response.storage.storage_type)?;
             let encrypted_data: EncryptedData = destination_response.storage.config.try_into()?;
             let encryptor = AesGcmEncryptor::new(dek)?;
             let decrypted_config = encryptor.decrypt(&encrypted_data)?;

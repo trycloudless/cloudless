@@ -1,4 +1,4 @@
-use api_types::remote_storage::RemoteStorageType;
+use api_types::remote_storage::{RemoteStorageType, UNSUPPORTED_STORAGE_TYPE_MESSAGE};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -576,7 +576,8 @@ pub fn short_path(path: &str) -> String {
     }
 }
 
-/// Returns an inline SVG icon for the given remote storage type.
+/// Returns an inline SVG icon for the given remote storage type. A type this
+/// version doesn't know gets a neutral question-mark icon.
 pub fn storage_type_icon(storage_type: &RemoteStorageType) -> &'static str {
     match storage_type {
         RemoteStorageType::Aws => {
@@ -597,7 +598,26 @@ pub fn storage_type_icon(storage_type: &RemoteStorageType) -> &'static str {
         RemoteStorageType::Sftp => {
             r#"<svg class="w-5 h-5 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M7 20h10"/><path d="M12 18v2"/><path d="M7 8h.01"/><path d="M10 8h.01"/><path d="M13 8h4"/><path d="M7 12h10"/></svg>"#
         }
+        RemoteStorageType::Unknown(_) => {
+            r#"<svg class="w-5 h-5 text-text-secondary" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 015.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>"#
+        }
     }
+}
+
+/// Text for a storage in a list or picker: "Name (Type)". A storage of a type
+/// this version doesn't know says it needs a newer version instead of a type.
+pub fn storage_option_label(name: &str, storage_type: &RemoteStorageType) -> String {
+    if storage_type.is_supported() {
+        format!("{name} ({storage_type})")
+    } else {
+        format!("{name} ({storage_type}, needs a newer version)")
+    }
+}
+
+/// The note shown next to a storage (or a folder on it) whose type this
+/// version doesn't know; `None` for supported types.
+pub fn unsupported_storage_note(storage_type: &RemoteStorageType) -> Option<&'static str> {
+    (!storage_type.is_supported()).then_some(UNSUPPORTED_STORAGE_TYPE_MESSAGE)
 }
 
 /// Returns an inline SVG icon for a file based on its extension.
@@ -642,6 +662,48 @@ pub fn file_type_icon(filename: &str) -> &'static str {
         _ => {
             r#"<svg class="w-4 h-4 text-text-secondary flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>"#
         }
+    }
+}
+
+#[cfg(test)]
+mod storage_type_tests {
+    use super::*;
+
+    fn future() -> RemoteStorageType {
+        RemoteStorageType::Unknown("FutureCloud".to_string())
+    }
+
+    /// A storage type added in a later version gets the neutral icon (not
+    /// another provider's), and never panics.
+    #[test]
+    fn unknown_storage_type_has_neutral_icon() {
+        let icon = storage_type_icon(&future());
+        assert!(icon.contains("<svg"));
+        assert!(icon.contains("text-text-secondary"));
+        assert_ne!(icon, storage_type_icon(&RemoteStorageType::Dropbox));
+    }
+
+    /// Known types keep "Name (Type)"; unknown ones say a newer version is
+    /// needed and never show the raw server string.
+    #[test]
+    fn option_label_marks_unknown_types() {
+        assert_eq!(
+            storage_option_label("Work", &RemoteStorageType::Aws),
+            "Work (AWS S3)"
+        );
+        let label = storage_option_label("Later", &future());
+        assert_eq!(label, "Later (Unsupported storage, needs a newer version)");
+        assert!(!label.contains("FutureCloud"));
+    }
+
+    /// Only unknown types get the "needs a newer version" note.
+    #[test]
+    fn unsupported_note_only_for_unknown_types() {
+        assert_eq!(unsupported_storage_note(&RemoteStorageType::Sftp), None);
+        assert_eq!(
+            unsupported_storage_note(&future()),
+            Some("This storage type needs a newer version of CloudLess.")
+        );
     }
 }
 
