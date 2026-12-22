@@ -4,6 +4,7 @@ use api_types::{
         ResendVerificationRequest, ResendVerificationResponse, VerifyEmailRequest,
         VerifyEmailResponse,
     },
+    password_reset::{PasswordResetRequest, PasswordResetResponse},
     user::{AdminUserListResponse, UserCreateRequest, UserCreateResponse, UserInfo},
 };
 use async_trait::async_trait;
@@ -36,6 +37,13 @@ pub trait UserApiPort: Send + Sync {
         &self,
         request: ResendVerificationRequest,
     ) -> ApiResult<ResendVerificationResponse>;
+    /// Asks the server to email a password-reset link (`POST /password-reset/request`).
+    /// Needs no token. The server answers the same way whether or not the email has
+    /// an account, so the answer reveals nothing about which emails are registered.
+    async fn request_password_reset(
+        &self,
+        request: PasswordResetRequest,
+    ) -> ApiResult<PasswordResetResponse>;
 }
 
 /// `resource` of the `ApiError::NotFound` returned by [`UserApiPort::logout`] when

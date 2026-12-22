@@ -132,6 +132,20 @@ pub async fn create_user(
     Ok(cloudless_core::applications::user::application::create_user(&*state.env, request).await?)
 }
 
+/// "Forgot password": asks the server to email a reset link (MOB-DEV-1).
+/// Goes through the app's API client and base URL like every other call, so
+/// it works in the phone apps too (the WebView `fetch` it replaces did not).
+/// Gives the same `Ok(())` whether or not the email has an account; only a
+/// failed request is an error.
+#[tauri::command]
+#[tracing::instrument(skip(state, email), fields(email = %crate::logging::mask_email(&email)))]
+pub async fn request_password_reset(state: State<'_, AppState>, email: String) -> TauriResult<()> {
+    Ok(
+        cloudless_core::applications::user::application::request_password_reset(&*state.env, email)
+            .await?,
+    )
+}
+
 #[tauri::command]
 #[tracing::instrument(skip(state, request), fields(email = %crate::logging::mask_email(&request.email)))]
 pub async fn signup_and_login(

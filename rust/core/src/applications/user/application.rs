@@ -44,6 +44,21 @@ pub async fn login<E: UserEnv>(env: &E, request: LoginRequest) -> AppResult<Logi
     Ok(response)
 }
 
+/// Asks the server to email a password-reset link to `email` (the app's
+/// API client and base URL, not a WebView `fetch`).
+///
+/// Returns `()` whatever the server says: the answer must be the same whether or
+/// not the email has an account, so nothing the server sends back is passed on.
+/// Only a failed request (network, server error) is an error.
+pub async fn request_password_reset<E: UserEnv>(env: &E, email: String) -> AppResult<()> {
+    let masked = mask_email(&email);
+    env.user_api()
+        .request_password_reset(api_types::password_reset::PasswordResetRequest { email })
+        .await?;
+    info!(email = %masked, "Password reset requested");
+    Ok(())
+}
+
 /// How long sign-out waits for the server to revoke the session before giving up.
 const REVOKE_SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -515,6 +530,28 @@ mod tests {
             unimplemented!()
         }
 
+        /// Fails like the other calls when `should_fail`; otherwise answers with a
+        /// different text for a "known" email, so a test can prove the caller does
+        /// not pass the server's text on.
+        async fn request_password_reset(
+            &self,
+            request: api_types::password_reset::PasswordResetRequest,
+        ) -> ApiResult<api_types::password_reset::PasswordResetResponse> {
+            if self.should_fail {
+                return Err(ApiClientError::InvalidUrl(
+                    self.fail_message.clone().unwrap_or_default(),
+                ));
+            }
+            let message = if request.email == "known@example.com" {
+                "sent"
+            } else {
+                "no such account"
+            };
+            Ok(api_types::password_reset::PasswordResetResponse {
+                message: message.to_string(),
+            })
+        }
+
         async fn refresh(&self, _: &str) -> ApiResult<Tokens> {
             unimplemented!()
         }
@@ -689,6 +726,32 @@ mod tests {
         fn encrypted_dek_api(&self) -> &Self::EncryptedDekApi {
             &self.dek_api
         }
+    }
+
+    /// A reset request gives the same result for an email with an account and
+    /// one without (the mock answers differently for the two; that text is never
+    /// passed on), so the form can't be used to find out who has an account.
+    #[tokio::test]
+    async fn request_password_reset_same_result_for_known_and_unknown_email() {
+        let env = MockUserEnv::new(MockUserApi::new(), MockEncryptedDekApi::new(false));
+
+        let known = request_password_reset(&env, "known@example.com".to_string()).await;
+        let unknown = request_password_reset(&env, "nobody@example.com".to_string()).await;
+
+        assert!(matches!(known, Ok(())));
+        assert!(matches!(unknown, Ok(())));
+    }
+
+    /// A request that never got an answer is an error, so the form can say
+    /// "couldn't send" instead of claiming a link was sent.
+    #[tokio::test]
+    async fn request_password_reset_failure_is_an_error() {
+        let env = MockUserEnv::new(
+            MockUserApi::with_failure("server unreachable"),
+            MockEncryptedDekApi::new(false),
+        );
+        let result = request_password_reset(&env, "known@example.com".to_string()).await;
+        assert!(result.is_err());
     }
 
     #[tokio::test]
