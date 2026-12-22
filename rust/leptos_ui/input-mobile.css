@@ -821,3 +821,42 @@
     flex: none;
     height: min(60vh, 480px);
 }
+
+/* Diagnostics (S8): the "Always send" tick on the consent sheet. */
+.mob-tick {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 44px;
+}
+
+.mob-tick input {
+    width: 22px;
+    height: 22px;
+    flex-shrink: 0;
+}
+
+/* Two equal answers side by side (Yes / No). */
+.mob-button-pair {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+}
+
+/* The report preview: the exact text that would be sent. */
+.mob-diagnostics-text {
+    margin: 0;
+    padding: 12px;
+    max-height: 45vh;
+    overflow: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    line-height: 1.4;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    background: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: 8px;
+    -webkit-user-select: text;
+    user-select: text;
+}

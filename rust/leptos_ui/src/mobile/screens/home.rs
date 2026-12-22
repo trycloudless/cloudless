@@ -33,7 +33,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use super::ScreenHeader;
 use crate::components::common::{
-    TauriClientError, format_relative_time, tauri_invoke, tauri_invoke_no_args,
+    TauriClientError, format_relative_time, read_local_storage, tauri_invoke, tauri_invoke_no_args,
 };
 use crate::components::main_layout::backup_outcome_panel::{CancelBackupButton, start_backup};
 use crate::components::main_layout::backup_progress_card::{
@@ -53,6 +53,7 @@ use crate::mobile::copy::{
     HOME_STALE_TITLE, HOME_STATS_LABEL, OFFLINE_NOTICE, PHONE_RETIRED_MESSAGE, RESUME_LABEL,
     TAB_LABELS, home_files_protected, home_interrupted_detail, home_stored,
 };
+use crate::mobile::diagnostics::{DiagnosticsOffer, OfferReason, asked_key, offer_job};
 use crate::mobile::flow::{FlowError, online_signal};
 use crate::mobile::nav::{Route, Tab};
 use crate::mobile::shell::MobileNav;
@@ -413,6 +414,27 @@ pub fn HomeScreen() -> impl IntoView {
                 let _ = latest_cancel.try_set(Some((id, cancelled)));
             }
         });
+    });
+
+    // S8: after a failed backup, offer to send diagnostics (once per job,
+    // never for a cancel; the sheet lives in the shell).
+    Effect::new(move || {
+        let LoadState::Ready((configs, jobs, _)) = status.get() else {
+            return;
+        };
+        let Some(offer) = DiagnosticsOffer::from_context() else {
+            return;
+        };
+        let device_id = session.get_untracked().physical_device_id;
+        let job = offer_job(
+            attention_report_job(&configs, &device_id, &jobs),
+            sole_failed_latest_job(&configs, &device_id, &jobs),
+            latest_cancel.get(),
+            |id| read_local_storage(&asked_key(id)).is_some(),
+        );
+        if let Some(job) = job {
+            offer.offer(OfferReason::FailedBackup(job));
+        }
     });
 
     // Resume: start the folder's backup again; the run continues the stopped

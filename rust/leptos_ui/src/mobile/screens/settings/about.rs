@@ -4,8 +4,9 @@
 //! Privacy links, which open the website's legal pages like the policy
 //! screen does. There is no in-app updater on phones (decision 16).
 //!
-//! "Last diagnostics sent" and "Send diagnostics" come with S8; until then
-//! they are not rendered (the S8 comment in the view marks where they go).
+//! Diagnostics (S8): "Send diagnostics" opens the preview sheet with the
+//! exact report text, the "Last diagnostics sent" line, and the "Always
+//! send" switch (stored, no effect while this build cannot send).
 
 use api_types::app_info::AppInfoResponse;
 use api_types::policy::PolicyType;
@@ -15,6 +16,7 @@ use wasm_bindgen_futures::spawn_local;
 use crate::components::auth::policy_acceptance::policy_url;
 use crate::components::common::tauri_invoke_no_args;
 use crate::mobile::copy::*;
+use crate::mobile::diagnostics::{DiagnosticsPreviewSheet, read_always_send, write_always_send};
 use crate::mobile::flow::FlowError;
 use crate::state::{LoadState, SessionSignal};
 
@@ -58,6 +60,8 @@ pub(super) fn AboutSettings() -> impl IntoView {
         });
     };
     load();
+    let previewing = RwSignal::new(false);
+    let always = RwSignal::new(read_always_send());
 
     let links = [
         (
@@ -97,8 +101,43 @@ pub(super) fn AboutSettings() -> impl IntoView {
                 <dd class="mob-row-detail">{short_device_id(&device_id)}</dd>
             </dl>
         })}
-        // S8: the "Last diagnostics sent" line and "Send diagnostics" go
-        // here once the diagnostics sheet exists.
+        <div class="mob-card" data-testid="mobile-about-diagnostics">
+            <p class="mob-row-detail" data-testid="mobile-about-last-diagnostics">
+                {ABOUT_LAST_DIAGNOSTICS_NEVER}
+            </p>
+            <p class="mob-hint">{ABOUT_DIAGNOSTICS_NOTE}</p>
+            <div class="mob-card-actions">
+                <button
+                    type="button"
+                    class="mob-btn mob-btn-secondary"
+                    data-testid="mobile-about-send-diagnostics"
+                    on:click=move |_| previewing.set(true)
+                >
+                    {ABOUT_SEND_DIAGNOSTICS}
+                </button>
+            </div>
+        </div>
+        <button
+            type="button"
+            role="switch"
+            class="mob-card mob-switch"
+            data-testid="mobile-about-always-send"
+            aria-checked=move || if always.get() { "true" } else { "false" }
+            on:click=move |_| {
+                let on = !always.get_untracked();
+                write_always_send(on);
+                always.set(on);
+            }
+        >
+            <span class="mob-row-text">
+                <span class="mob-row-label">{ABOUT_ALWAYS_SEND_LABEL}</span>
+                <span class="mob-row-detail">{ABOUT_ALWAYS_SEND_INACTIVE}</span>
+            </span>
+            <span class="mob-switch-track" aria-hidden="true"></span>
+        </button>
+        {move || previewing.get().then(|| view! {
+            <DiagnosticsPreviewSheet on_close=Callback::new(move |()| previewing.set(false)) />
+        })}
         <div class="mob-card-actions">
             {links
                 .into_iter()

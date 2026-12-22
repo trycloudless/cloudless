@@ -15,6 +15,7 @@ use shared_ui::mobile::{TabBar, TabItem};
 use super::backups_store::BackupsStore;
 use super::biometric_offer::BiometricOffer;
 use super::copy::{TAB_GLYPHS, TAB_LABELS, TAB_TEST_IDS};
+use super::diagnostics::{DiagnosticsConsent, DiagnosticsOffer};
 use super::files_store::FilesStore;
 use super::history;
 use super::nav::{BackAction, HistorySync, NavState, Route, SheetId, Tab};
@@ -245,6 +246,9 @@ pub fn MobileShell() -> impl IntoView {
     FilesStore::new().provide();
     // The Backups tab's own data (unreadable folders, protected counts).
     provide_context(BackupsStore::new());
+    // The diagnostics consent sheet: Home offers failed backups, the
+    // sheet itself offers a crash of the previous run.
+    DiagnosticsOffer::provide();
 
     // Keep the browser history as deep as the navigation, so the next back
     // press always arrives as a popstate while the app can still go back.
@@ -335,6 +339,7 @@ pub fn MobileShell() -> impl IntoView {
             </main>
             <TabBar items=tab_items() active=active on_select=on_select />
             <BiometricOffer />
+            <DiagnosticsConsent />
         </div>
     }
 }

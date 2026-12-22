@@ -678,6 +678,45 @@ pub const ABOUT_PRIVACY: &str = "Privacy Policy";
 /// Load error of the app details. proposed copy
 pub const ABOUT_LOAD_FAILED: &str = "Couldn't read the app details";
 
+/// Diagnostics consent sheet after a failed backup (design S1).
+pub const DIAGNOSTICS_CONSENT_TITLE: &str = "Send diagnostics to CloudLess?";
+/// What the consent sheet sends. proposed copy
+pub const DIAGNOSTICS_CONSENT_BODY: &str = "This sends a recent log and the error codes so we can find the problem. Paths, file names, emails, tokens and keys are removed first. File contents are never sent.";
+/// Consent sheet headline after a crash (design S1, crash variant).
+pub const DIAGNOSTICS_CRASH_TITLE: &str = "CloudLess closed unexpectedly";
+/// Consent body after a crash. proposed copy
+pub const DIAGNOSTICS_CRASH_BODY: &str = "Send diagnostics so we can find the problem? Paths, file names, emails, tokens and keys are removed first.";
+/// The "Always send" tick on the consent sheet (design S1).
+pub const DIAGNOSTICS_ALWAYS_SEND: &str = "Always send";
+/// Consent answers (design S1: equal buttons).
+pub const DIAGNOSTICS_YES: &str = "Yes";
+/// See [`DIAGNOSTICS_YES`].
+pub const DIAGNOSTICS_NO: &str = "No";
+/// Opens the preview from the consent sheet. proposed copy
+pub const DIAGNOSTICS_SEE_REPORT: &str = "See what's sent";
+/// Preview sheet title (design 36 button text).
+pub const DIAGNOSTICS_PREVIEW_TITLE: &str = "Send diagnostics";
+/// Under the preview: nothing leaves the phone before Send.
+pub const DIAGNOSTICS_PREVIEW_NOTE: &str = "Nothing is sent until you tap Send";
+/// Preview send button.
+pub const DIAGNOSTICS_SEND: &str = "Send";
+/// While the report is put together. proposed copy
+pub const DIAGNOSTICS_PREPARING: &str = "Preparing the report\u{2026}";
+/// Report build error context. proposed copy
+pub const DIAGNOSTICS_BUILD_FAILED: &str = "Couldn't prepare the report";
+/// Shown for Yes / Send while this build has no upload.
+pub const DIAGNOSTICS_NOT_AVAILABLE: &str = "Sending isn't available in this build yet.";
+/// Settings > About: opens the preview (design 36).
+pub const ABOUT_SEND_DIAGNOSTICS: &str = "Send diagnostics";
+/// Settings > About: nothing has been sent from this build.
+pub const ABOUT_LAST_DIAGNOSTICS_NEVER: &str = "Last diagnostics sent: never";
+/// Settings > About switch (design 36).
+pub const ABOUT_ALWAYS_SEND_LABEL: &str = "Always send after a failed backup";
+/// Switch detail while this build has no upload. proposed copy
+pub const ABOUT_ALWAYS_SEND_INACTIVE: &str = "Has no effect until sending is available.";
+/// What diagnostics hold (design 36). proposed copy
+pub const ABOUT_DIAGNOSTICS_NOTE: &str = "Diagnostics are a recent log with paths, file names, emails, tokens and keys removed. Never file contents or passwords.";
+
 /// "30 days" for a retention period. proposed copy
 pub fn days_text(days: i64) -> String {
     if days == 1 {
@@ -1389,6 +1428,22 @@ mod tests {
             RETENTION_DESKTOP_NOTE,
             ABOUT_DEVICE_LABEL,
             ABOUT_LOAD_FAILED,
+            DIAGNOSTICS_CONSENT_TITLE,
+            DIAGNOSTICS_CONSENT_BODY,
+            DIAGNOSTICS_CRASH_TITLE,
+            DIAGNOSTICS_CRASH_BODY,
+            DIAGNOSTICS_ALWAYS_SEND,
+            DIAGNOSTICS_SEE_REPORT,
+            DIAGNOSTICS_PREVIEW_TITLE,
+            DIAGNOSTICS_PREVIEW_NOTE,
+            DIAGNOSTICS_PREPARING,
+            DIAGNOSTICS_BUILD_FAILED,
+            DIAGNOSTICS_NOT_AVAILABLE,
+            ABOUT_SEND_DIAGNOSTICS,
+            ABOUT_LAST_DIAGNOSTICS_NEVER,
+            ABOUT_ALWAYS_SEND_LABEL,
+            ABOUT_ALWAYS_SEND_INACTIVE,
+            ABOUT_DIAGNOSTICS_NOTE,
             RETRY_LABEL,
             SIGN_OUT_LABEL,
             OFFLINE_NOTICE,

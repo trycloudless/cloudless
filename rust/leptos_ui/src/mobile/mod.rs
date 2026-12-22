@@ -11,6 +11,7 @@
 pub mod backups_store;
 pub mod biometric_offer;
 pub mod copy;
+pub mod diagnostics;
 pub mod files_model;
 pub mod files_store;
 pub mod flow;
