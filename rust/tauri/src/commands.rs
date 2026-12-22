@@ -4700,7 +4700,8 @@ mod tests {
     use super::*;
 
     /// The About facts carry this crate's version, the given platform and the
-    /// channel for the build kind; OS version and model stay unknown until S7.
+    /// channel for the build kind; OS version and model stay unknown when the
+    /// device plugin reported nothing (desktop, or a failed plugin call).
     #[test]
     fn app_info_reports_version_platform_and_channel() {
         let release = app_info("android".to_string(), false, None);

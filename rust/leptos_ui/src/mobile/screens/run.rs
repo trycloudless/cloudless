@@ -5,9 +5,10 @@
 //! progress and outcome as the desktop card and panel. Starting goes through
 //! the desktop's [`start_backup`], cancelling through [`CancelBackupButton`].
 //!
-//! Device seams ([`crate::mobile::run_seams`]): the mobile-data question and
-//! the keep-screen-on switch need native code (S7). Until then the network
-//! type is unknown (no question) and the switch is hidden.
+//! Device seams ([`crate::mobile::run_seams`]): the informational mobile-data
+//! question (only when the device plugin answers "cellular") and the
+//! keep-screen-on switch (phone app only), released when the run stops or
+//! the screen goes away.
 
 use api_types::backup_config::DecryptedBackupConfigWithRemoteStorage;
 use api_types::backup_job::{
