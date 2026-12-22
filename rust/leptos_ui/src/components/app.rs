@@ -1,7 +1,6 @@
 use crate::components::{
     auth::recovery_key_reminder::RecoveryKeyReminder,
     common::{tauri_invoke_no_args, tauri_invoke_with_args, tauri_listen_event},
-    setup::setup_wizard::SetupWizard,
 };
 use crate::state::*;
 use api_types::backup::BackupResult;
@@ -69,6 +68,20 @@ fn policy_view() -> AnyView {
 #[cfg(feature = "mobile")]
 fn policy_view() -> AnyView {
     view! { <crate::mobile::screens::auth::PolicyScreen /> }.into_any()
+}
+
+/// The setup step `step`: the desktop wizard, or the phone setup screens in
+/// the `mobile` build.
+#[cfg(not(feature = "mobile"))]
+fn setup_view(step: SetupStep) -> AnyView {
+    view! { <crate::components::setup::setup_wizard::SetupWizard step=step /> }.into_any()
+}
+
+/// The setup step `step`: the desktop wizard, or the phone setup screens in
+/// the `mobile` build.
+#[cfg(feature = "mobile")]
+fn setup_view(step: SetupStep) -> AnyView {
+    view! { <crate::mobile::screens::setup::MobileSetup step=step /> }.into_any()
 }
 
 #[derive(Serialize)]
@@ -265,9 +278,7 @@ pub fn App() -> impl IntoView {
             match phase.get() {
                 AppPhase::Auth => auth_view(),
                 AppPhase::EmailVerification => email_verification_view(),
-                AppPhase::Setup(step) => {
-                    view! { <SetupWizard step=step /> }.into_any()
-                }
+                AppPhase::Setup(step) => setup_view(step),
                 AppPhase::PolicyAcceptance => policy_view(),
                 AppPhase::RecoveryKeyReminder => {
                     view! { <RecoveryKeyReminder /> }.into_any()

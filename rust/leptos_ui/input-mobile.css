@@ -325,3 +325,42 @@
     gap: 12px;
     padding-bottom: 8px;
 }
+
+/* ── Setup (08–12b) ────────────────────────────────────────────── */
+/* Buttons under a device card (existing phone / replaces it). */
+.mob-card-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+/* A card that is picked like a radio button (storage choice). */
+.mob-choice {
+    min-height: var(--mob-touch);
+    width: 100%;
+    text-align: left;
+    color: var(--color-text-primary);
+}
+
+.mob-choice[aria-checked="true"] {
+    border: 2px solid var(--color-primary);
+}
+
+/* Encryption password requirements. */
+.mob-checks {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 14px;
+    list-style: none;
+    padding: 0;
+    margin: 0;
+}
+
+.mob-check {
+    color: var(--color-text-secondary);
+}
+
+.mob-check-met {
+    color: var(--color-success);
+}

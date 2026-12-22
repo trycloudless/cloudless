@@ -214,6 +214,219 @@ pub const BIOMETRIC_OFFER_DECLINE: &str = "Not Now";
 /// Toast after biometrics were turned on from the offer. proposed copy
 pub const BIOMETRIC_OFFER_DONE: &str = "Biometric unlock is on.";
 
+// ── Setup (08–12b) ──────────────────────────────────────────────────
+//
+// Wording follows the desktop setup wizard; lines that the desktop words for
+// a computer are rewritten for a phone and marked proposed copy.
+
+/// Encryption password step (09): title, as on the desktop.
+pub const ENCRYPTION_TITLE: &str = "Set Encryption Password";
+/// Encryption password step: lead line, as on the desktop.
+pub const ENCRYPTION_LEAD: &str =
+    "Your files are encrypted client-side before leaving this device.";
+/// Encryption password step: what happens to the password, as on the desktop.
+pub const ENCRYPTION_NOT_SENT: &str =
+    "This password is never sent to CloudLess and cannot be recovered by support.";
+/// Encryption password step: the new password field.
+pub const ENCRYPTION_PASSWORD_LABEL: &str = "Encryption Password";
+/// Encryption password step: shown while the two fields differ.
+pub const ENCRYPTION_MISMATCH: &str = "Passwords do not match.";
+/// Encryption password step: shown once the two fields match.
+pub const ENCRYPTION_MATCH: &str = "Passwords match";
+/// Primary action of the encryption and storage steps.
+pub const CONTINUE_LABEL: &str = "Continue";
+/// Encryption password step while the key is created.
+pub const ENCRYPTION_BUSY: &str = "Securing...";
+
+/// Device step (08): while the phone is looked up. proposed copy
+pub const DEVICE_LOOKUP_TITLE: &str = "Checking this phone";
+/// Device step: lead while the lookup runs. proposed copy
+pub const DEVICE_LOOKUP_LEAD: &str = "Looking up this phone on your account...";
+/// Device step: the lookup failed. proposed copy
+pub const DEVICE_LOOKUP_FAILED_TITLE: &str = "Couldn't check this phone";
+/// Device step: the account already knows this phone. proposed copy
+pub const DEVICE_KNOWN_TITLE: &str = "This phone is on your account";
+/// Device step: lead for a known phone. proposed copy
+pub const DEVICE_KNOWN_LEAD: &str =
+    "CloudLess already knows this phone. Continue to back it up as this device.";
+/// Device step: a phone the account doesn't know yet. proposed copy
+pub const DEVICE_NEW_TITLE: &str = "Name this phone";
+/// Device step: lead for a new phone. proposed copy
+pub const DEVICE_NEW_LEAD: &str = "Give this phone a name so you can tell your devices apart.";
+/// Device step: the name field. proposed copy
+pub const DEVICE_NAME_LABEL: &str = "Name for this phone";
+/// Device step: shown under the name field. proposed copy
+pub const DEVICE_NAME_HINT: &str = "The name can't be empty.";
+/// Device step: register a new phone, as on the desktop.
+pub const DEVICE_REGISTER_ACTION: &str = "Register Device";
+/// Device step: while the phone is registered, as on the desktop.
+pub const DEVICE_REGISTER_BUSY: &str = "Registering...";
+/// Device step: the account has other devices and room for this one. proposed copy
+pub const DEVICE_CHOOSE_TITLE: &str = "New phone?";
+/// Device step: lead when a new device is allowed. proposed copy
+pub const DEVICE_CHOOSE_LEAD: &str = "This account already backs up other devices. Set this phone up as a new device, or choose the device it replaces (for example, one you no longer use).";
+/// Device step (12b): the plan's device limit is reached. proposed copy
+pub const DEVICE_LIMIT_TITLE: &str = "Replace a device";
+/// Device step (12b): lead at the device limit; no purchase wording. proposed copy
+pub const DEVICE_LIMIT_LEAD: &str = "Your plan covers the devices you already have. To back up this phone, choose the device it replaces. That device's backups are kept and can still be restored here.";
+/// Device step: set this phone up as a new device. proposed copy
+pub const DEVICE_NEW_ACTION: &str = "Set up as a new phone";
+/// Device step: while a new device is set up.
+pub const DEVICE_NEW_BUSY: &str = "Setting up\u{2026}";
+/// Device step: heading over the list of devices that can be replaced. proposed copy
+pub const DEVICE_LIST_HEADING: &str = "Or choose the device this phone replaces:";
+/// Device step: heading over the list at the device limit. proposed copy
+pub const DEVICE_LIST_HEADING_LIMIT: &str = "Choose the device this phone replaces:";
+/// Device card: replace that device with this phone. proposed copy
+pub const DEVICE_REPLACE_PICK: &str = "This phone replaces it";
+/// Device card: this phone is that device (MOB-DEV-1), as on the desktop.
+pub const DEVICE_EXISTING_PICK: &str = "This is my existing phone";
+/// Sheet title before "This is my existing phone" is used. proposed copy
+pub const DEVICE_EXISTING_CONFIRM_TITLE: &str = "Is this the same phone?";
+/// Sheet text before "This is my existing phone" is used. proposed copy
+pub const DEVICE_EXISTING_CONFIRM_BODY: &str = "Only choose this if it is the same phone, for example after reinstalling CloudLess. This phone then carries on as that device, with its folders and backups. If this is a different phone, go back and set it up as a new phone or replace a device instead.";
+/// Second confirmation of "This is my existing phone". proposed copy
+pub const DEVICE_EXISTING_CONFIRM_ACTION: &str = "Yes, it's the same phone";
+/// While "This is my existing phone" is applied. proposed copy
+pub const DEVICE_EXISTING_BUSY: &str = "Checking\u{2026}";
+/// Replace confirm sheet: confirm. proposed copy
+pub const DEVICE_REPLACE_CONFIRM: &str = "Replace device";
+/// Replace confirm sheet while the server replaces the device.
+pub const DEVICE_REPLACE_BUSY: &str = "Replacing\u{2026}";
+/// Cancel in the device sheets.
+pub const CANCEL_LABEL: &str = "Cancel";
+/// Retired phone: browse and restore only, as on the desktop.
+pub const DEVICE_RESTORE_ONLY_ACTION: &str = "Browse and restore files";
+/// Retired phone: replace the device that replaced it. proposed copy
+pub const DEVICE_TAKE_BACK_ACTION: &str = "Make this my phone again";
+/// Retired phone: what taking it back does to its folders (D5). proposed copy
+pub const DEVICE_TAKE_BACK_NOTE: &str =
+    "This phone's folders stay paused until you turn them back on in Settings \u{203a} Backups.";
+/// Error heading when registering the phone fails. proposed copy
+pub const DEVICE_REGISTER_FAILED: &str = "Couldn't register this phone";
+/// Error heading when setting up as a new phone fails. proposed copy
+pub const DEVICE_NEW_FAILED: &str = "Couldn't set up this phone";
+/// Error heading when replacing a device fails. proposed copy
+pub const DEVICE_REPLACE_FAILED: &str = "Couldn't replace the device";
+
+/// Storage step (11): title, as on the desktop.
+pub const STORAGE_TITLE: &str = "Choose backup storage";
+/// Storage step: lead, as on the desktop.
+pub const STORAGE_LEAD: &str = "Pick where encrypted backups will be stored";
+/// Storage step: heading over storage the account already has. proposed copy
+pub const STORAGE_EXISTING_HEADING: &str = "Your storage";
+/// Storage step: heading over the new-connection choices. proposed copy
+pub const STORAGE_NEW_HEADING: &str = "Connect new storage";
+/// Storage step: while the storage list loads. proposed copy
+pub const STORAGE_LOADING: &str = "Loading your storage...";
+/// Storage step: use the selected existing storage. proposed copy
+pub const STORAGE_USE_EXISTING: &str = "Continue with this storage";
+/// Storage step: the S3 choice, as on the desktop.
+pub const STORAGE_S3_LABEL: &str = "Amazon S3";
+/// Storage step: the SFTP choice, as on the desktop.
+pub const STORAGE_SFTP_LABEL: &str = "SFTP Server";
+/// Storage step: S3 storage name field, as on the desktop.
+pub const S3_NAME_LABEL: &str = "Storage Name";
+/// Storage step: S3 access key field, as on the desktop.
+pub const S3_ACCESS_KEY_LABEL: &str = "Access Key";
+/// Storage step: S3 secret key field, as on the desktop.
+pub const S3_SECRET_LABEL: &str = "Secret Key";
+/// Storage step: where the S3 secret goes, as on the desktop.
+pub const S3_SECRET_HINT: &str = "Stored encrypted on this device.";
+/// Storage step: S3 region field, as on the desktop.
+pub const S3_REGION_LABEL: &str = "Region";
+/// Storage step: under the region field, as on the desktop.
+pub const S3_REGION_HINT: &str = "Must match the bucket's region.";
+/// Storage step: S3 bucket field, as on the desktop.
+pub const S3_BUCKET_LABEL: &str = "Bucket";
+/// Storage step: under the bucket field, as on the desktop.
+pub const S3_BUCKET_HINT: &str = "CloudLess will only write inside this bucket.";
+/// Storage step: test the S3 connection, as on the desktop.
+pub const S3_TEST_ACTION: &str = "Test Connection";
+/// Storage step: while the S3 connection is tested, as on the desktop.
+pub const S3_TEST_BUSY: &str = "Testing...";
+/// Storage step: while the S3 storage is saved, as on the desktop.
+pub const S3_SAVE_BUSY: &str = "Saving...";
+/// Storage step: finish setup without storage, as on the desktop.
+pub const STORAGE_SKIP: &str = "Skip for now";
+
+/// Folder step (12): title, as on the desktop.
+pub const FOLDER_TITLE: &str = "Choose what to protect";
+/// Folder step: lead, as on the desktop.
+pub const FOLDER_LEAD: &str =
+    "Choose the folder CloudLess should protect first. You can add more folders later.";
+/// Folder step: the folder field, as on the desktop.
+pub const FOLDER_LABEL: &str = "Folder to protect";
+/// Folder step: no folder chosen yet, as on the desktop.
+pub const FOLDER_NONE: &str = "No folder selected";
+/// Folder step: open the folder picker, as on the desktop.
+pub const FOLDER_PICK: &str = "Choose Folder";
+/// Folder step: save the folder, as on the desktop.
+pub const FOLDER_SAVE: &str = "Complete Setup";
+/// Folder step: while the folder is saved, as on the desktop.
+pub const FOLDER_SAVE_BUSY: &str = "Setting up...";
+/// Folder step: finish without a folder, as on the desktop.
+pub const FOLDER_LATER: &str = "Set up later";
+/// Folder step: what finishing without a folder means, as on the desktop.
+pub const FOLDER_LATER_NOTE: &str = "You can finish setup without choosing a folder, but backup will not start until one is selected.";
+/// After the folder is saved, as on the desktop.
+pub const FIRST_BACKUP_TITLE: &str = "Your folder is ready to back up";
+/// After the folder is saved: lead. Desktop says "dashboard"; the phone says
+/// Home. proposed copy
+pub const FIRST_BACKUP_LEAD: &str = "Start the first backup now, or later from Home. Nothing is protected until the first backup finishes.";
+/// Start the first backup, as on the desktop.
+pub const FIRST_BACKUP_START: &str = "Start first backup now";
+/// While the first backup starts, as on the desktop.
+pub const FIRST_BACKUP_BUSY: &str = "Starting...";
+/// Start the first backup later, as on the desktop.
+pub const FIRST_BACKUP_LATER: &str = "Later";
+
+/// The name a device card shows: its display name, or "Unnamed <platform>
+/// device" (the desktop says "computer"). proposed copy
+pub fn phone_device_name(display_name: Option<&str>, platform: &str) -> String {
+    match display_name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(name) => name.to_string(),
+        None => format!("Unnamed {platform} device"),
+    }
+}
+
+/// The name a new phone's field starts with (never "mobile-device", which is
+/// what the OS reports as a host name). proposed copy
+pub fn default_phone_name(platform: &str) -> &'static str {
+    match platform {
+        "ios" => "My iPhone",
+        "android" => "My Android phone",
+        _ => "My phone",
+    }
+}
+
+/// Title of the replace confirm sheet (12b). proposed copy
+pub fn replace_phone_title(old_name: &str) -> String {
+    format!("Replace {old_name} with this phone?")
+}
+
+/// What replacing a device does, shown before the user confirms (12b). The
+/// cooldown is the server's: if it refuses, its own message is shown, so no
+/// number is written here. No purchase wording. proposed copy
+pub fn replace_phone_consequences(old_name: &str) -> String {
+    format!(
+        "{old_name} will stop backing up and its folders will be paused. Its backups are \
+         kept, and you can restore its files from this phone. Your plan may limit how often \
+         a device can be replaced."
+    )
+}
+
+/// The "this phone was replaced" headline. `replaced_on` is the formatted
+/// date. proposed copy
+pub fn phone_retired_headline(replaced_by: Option<&str>, replaced_on: Option<&str>) -> String {
+    match (replaced_by, replaced_on) {
+        (Some(name), Some(date)) => format!("This phone was replaced by {name} on {date}."),
+        (Some(name), None) => format!("This phone was replaced by {name}."),
+        (None, Some(date)) => format!("This phone was replaced on {date}."),
+        (None, None) => "This phone was replaced by another device.".to_string(),
+    }
+}
+
 /// Phone wording for a desktop string that talks about "this computer".
 ///
 /// Returns `None` for any other text, which the caller shows unchanged. The
@@ -371,9 +584,146 @@ mod tests {
             BIOMETRIC_OFFER_BUSY,
             BIOMETRIC_OFFER_DECLINE,
             BIOMETRIC_OFFER_DONE,
+            ENCRYPTION_TITLE,
+            ENCRYPTION_LEAD,
+            ENCRYPTION_NOT_SENT,
+            ENCRYPTION_PASSWORD_LABEL,
+            ENCRYPTION_MISMATCH,
+            ENCRYPTION_MATCH,
+            CONTINUE_LABEL,
+            ENCRYPTION_BUSY,
+            DEVICE_LOOKUP_TITLE,
+            DEVICE_LOOKUP_LEAD,
+            DEVICE_LOOKUP_FAILED_TITLE,
+            DEVICE_KNOWN_TITLE,
+            DEVICE_KNOWN_LEAD,
+            DEVICE_NEW_TITLE,
+            DEVICE_NEW_LEAD,
+            DEVICE_NAME_LABEL,
+            DEVICE_NAME_HINT,
+            DEVICE_REGISTER_ACTION,
+            DEVICE_REGISTER_BUSY,
+            DEVICE_CHOOSE_TITLE,
+            DEVICE_CHOOSE_LEAD,
+            DEVICE_LIMIT_TITLE,
+            DEVICE_LIMIT_LEAD,
+            DEVICE_NEW_ACTION,
+            DEVICE_NEW_BUSY,
+            DEVICE_LIST_HEADING,
+            DEVICE_LIST_HEADING_LIMIT,
+            DEVICE_REPLACE_PICK,
+            DEVICE_EXISTING_PICK,
+            DEVICE_EXISTING_CONFIRM_TITLE,
+            DEVICE_EXISTING_CONFIRM_BODY,
+            DEVICE_EXISTING_CONFIRM_ACTION,
+            DEVICE_EXISTING_BUSY,
+            DEVICE_REPLACE_CONFIRM,
+            DEVICE_REPLACE_BUSY,
+            CANCEL_LABEL,
+            DEVICE_RESTORE_ONLY_ACTION,
+            DEVICE_TAKE_BACK_ACTION,
+            DEVICE_TAKE_BACK_NOTE,
+            DEVICE_REGISTER_FAILED,
+            DEVICE_NEW_FAILED,
+            DEVICE_REPLACE_FAILED,
+            STORAGE_TITLE,
+            STORAGE_LEAD,
+            STORAGE_EXISTING_HEADING,
+            STORAGE_NEW_HEADING,
+            STORAGE_LOADING,
+            STORAGE_USE_EXISTING,
+            STORAGE_S3_LABEL,
+            STORAGE_SFTP_LABEL,
+            S3_NAME_LABEL,
+            S3_ACCESS_KEY_LABEL,
+            S3_SECRET_LABEL,
+            S3_SECRET_HINT,
+            S3_REGION_LABEL,
+            S3_REGION_HINT,
+            S3_BUCKET_LABEL,
+            S3_BUCKET_HINT,
+            S3_TEST_ACTION,
+            S3_TEST_BUSY,
+            S3_SAVE_BUSY,
+            STORAGE_SKIP,
+            FOLDER_TITLE,
+            FOLDER_LEAD,
+            FOLDER_LABEL,
+            FOLDER_NONE,
+            FOLDER_PICK,
+            FOLDER_SAVE,
+            FOLDER_SAVE_BUSY,
+            FOLDER_LATER,
+            FOLDER_LATER_NOTE,
+            FIRST_BACKUP_TITLE,
+            FIRST_BACKUP_LEAD,
+            FIRST_BACKUP_START,
+            FIRST_BACKUP_BUSY,
+            FIRST_BACKUP_LATER,
         ];
         for text in all.iter().chain(&BACKUPS_SEGMENTS).chain(&TAB_LABELS) {
             assert!(!text.to_lowercase().contains("computer"), "{text}");
         }
+    }
+
+    /// A blank or missing device name falls back to "Unnamed <platform>
+    /// device", never "computer"; a real name is trimmed and kept.
+    #[test]
+    fn phone_device_name_falls_back_without_computer() {
+        assert_eq!(phone_device_name(Some("  Pixel 8 "), "android"), "Pixel 8");
+        assert_eq!(phone_device_name(Some("   "), "ios"), "Unnamed ios device");
+        assert_eq!(phone_device_name(None, "macos"), "Unnamed macos device");
+    }
+
+    /// The prefilled name is per platform and never the OS host name
+    /// "mobile-device".
+    #[test]
+    fn default_phone_name_is_never_mobile_device() {
+        assert_eq!(default_phone_name("ios"), "My iPhone");
+        assert_eq!(default_phone_name("android"), "My Android phone");
+        assert_eq!(default_phone_name("linux"), "My phone");
+        for platform in ["ios", "android", "", "mobile-device"] {
+            assert_ne!(default_phone_name(platform), "mobile-device");
+        }
+    }
+
+    /// The replace texts name the old device, say its backups are kept, and
+    /// carry no purchase wording and no fixed cooldown number (the server's
+    /// own message is shown if it refuses).
+    #[test]
+    fn replace_texts_name_the_device_without_purchase_wording() {
+        assert_eq!(
+            replace_phone_title("Old Pixel"),
+            "Replace Old Pixel with this phone?"
+        );
+        let text = replace_phone_consequences("Old Pixel");
+        assert!(text.starts_with("Old Pixel will stop backing up"));
+        assert!(text.contains("backups are kept"));
+        let lower = text.to_lowercase();
+        for word in ["upgrade", "buy", "purchase", "computer"] {
+            assert!(!lower.contains(word), "{word}");
+        }
+        assert!(!text.chars().any(|c| c.is_ascii_digit()));
+    }
+
+    /// Every combination of successor name and date gives a full sentence.
+    #[test]
+    fn retired_headline_covers_every_combination() {
+        assert_eq!(
+            phone_retired_headline(Some("New Phone"), Some("3 Dec 2026")),
+            "This phone was replaced by New Phone on 3 Dec 2026."
+        );
+        assert_eq!(
+            phone_retired_headline(Some("New Phone"), None),
+            "This phone was replaced by New Phone."
+        );
+        assert_eq!(
+            phone_retired_headline(None, Some("3 Dec 2026")),
+            "This phone was replaced on 3 Dec 2026."
+        );
+        assert_eq!(
+            phone_retired_headline(None, None),
+            "This phone was replaced by another device."
+        );
     }
 }

@@ -45,6 +45,10 @@ pub fn FlowScreen(
     /// Shows a back button in the app bar that runs this.
     #[prop(optional)]
     on_back: Option<Callback<()>>,
+    /// When set, the back button shows only while this is true (for screens
+    /// where going back depends on their state).
+    #[prop(optional, into)]
+    show_back: Option<Signal<bool>>,
     /// `data-testid` of the screen root.
     #[prop(into)]
     testid: String,
@@ -61,17 +65,22 @@ pub fn FlowScreen(
     viewport::install_keyboard_tracking();
     let online = online_signal();
 
+    // Callback is Copy, so the button can be rebuilt whenever `show_back` changes.
     let back = on_back.map(|cb| {
-        view! {
-            <button
-                type="button"
-                class="mob-icon-btn"
-                aria-label=BACK_LABEL
-                data-testid="mobile-flow-back"
-                on:click=move |_| cb.run(())
-            >
-                <span aria-hidden="true">"‹"</span>
-            </button>
+        move || {
+            show_back.is_none_or(|shown| shown.get()).then(|| {
+                view! {
+                    <button
+                        type="button"
+                        class="mob-icon-btn"
+                        aria-label=BACK_LABEL
+                        data-testid="mobile-flow-back"
+                        on:click=move |_| cb.run(())
+                    >
+                        <span aria-hidden="true">"‹"</span>
+                    </button>
+                }
+            })
         }
     });
     let trailing = trailing.map(|(label, cb)| {
@@ -97,7 +106,11 @@ pub fn FlowScreen(
                             {OFFLINE_NOTICE}
                         </p>
                     })}
-                    {step.map(|s| view! { <p class="mob-step">{move || s.get()}</p> })}
+                    // An empty step line (a screen shown outside the wizard) isn't drawn.
+                    {step.map(|s| move || {
+                        let text = s.get();
+                        (!text.is_empty()).then(|| view! { <p class="mob-step">{text}</p> })
+                    })}
                     <h1 class="mob-flow-title">{move || title.get()}</h1>
                     {lead.map(|l| view! { <p class="mob-flow-lead">{move || l.get()}</p> })}
                     {children()}
@@ -135,6 +148,9 @@ pub fn FlowField(
     /// Hint under the field.
     #[prop(optional)]
     hint: Option<&'static str>,
+    /// `data-testid` of the input.
+    #[prop(optional)]
+    testid: &'static str,
 ) -> impl IntoView {
     view! {
         <div class="mob-field">
@@ -142,6 +158,7 @@ pub fn FlowField(
             <input
                 id=id
                 class="mob-input"
+                data-testid=testid
                 type=input_type
                 autocomplete=autocomplete
                 inputmode=inputmode

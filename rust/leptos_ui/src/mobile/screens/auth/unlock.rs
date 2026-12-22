@@ -296,7 +296,13 @@ pub fn UnlockScreen() -> impl IntoView {
     };
 
     view! {
-        <FlowScreen title=title lead=lead testid="mobile-unlock" on_back=on_back>
+        <FlowScreen
+            title=title
+            lead=lead
+            testid="mobile-unlock"
+            on_back=on_back
+            show_back=Signal::derive(move || mode.get() == UnlockMode::RecoveryKey)
+        >
             {notice.map(|n| view! { <p class="mob-status" role="status">{n}</p> })}
             {body}
             {move || error.get().map(|m| view! { <FlowError message=m /> })}

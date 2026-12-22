@@ -589,17 +589,31 @@ fn PhoneProceed(device: GetLocalDeviceByPhysicalIdResponse) -> impl IntoView {
     // After this render, like the other device steps: the session and phase
     // are changed from a task, not while the view is being built.
     spawn_local(async move {
-        set_session.update(|s| {
-            s.use_device(
-                device.id,
-                device.physical_device_id.clone(),
-                device.display_name.clone(),
-                false,
-            );
-            s.encryption_ready_banner = false;
-        });
-        navigate_after_registration(returning_user, &set_phase, is_unlocked);
+        proceed_with_known_phone(&device, returning_user, set_session, set_phase, is_unlocked);
     });
+}
+
+/// A phone the account already knows and that is still active (`Proceed`):
+/// makes it this session's device and goes on like after registering (setup
+/// continues with storage; a returning user goes to the main screen). Shared
+/// by the desktop component and the phone device screen.
+pub(crate) fn proceed_with_known_phone(
+    device: &GetLocalDeviceByPhysicalIdResponse,
+    returning_user: bool,
+    set_session: WriteSignal<SessionInfo>,
+    set_phase: WriteSignal<AppPhase>,
+    is_unlocked: IsUnlockedSignal,
+) {
+    set_session.update(|s| {
+        s.use_device(
+            device.id,
+            device.physical_device_id.clone(),
+            device.display_name.clone(),
+            false,
+        );
+        s.encryption_ready_banner = false;
+    });
+    navigate_after_registration(returning_user, &set_phase, is_unlocked);
 }
 
 /// What the phone's device lookup shows while it runs.

@@ -33,10 +33,19 @@ struct SetEnabledArgs {
 /// accounts start with the setting on (server default).
 const NEW_ACCOUNT_DEFAULT: bool = true;
 
+/// Heading of the recovery key step.
+pub(crate) const STEP_TITLE: &str = "Save Your Recovery Key";
+
+/// Line under the heading of the recovery key step.
+pub(crate) const STEP_LEAD: &str = "CloudLess cannot reset your encryption password. This key is the only other way to unlock your backup.";
+
 /// Wizard step wrapping [`RecoveryKeyFlow`] in `Create` mode. Moves on to device
 /// registration once the key has been confirmed and stored.
+///
+/// `hide_heading` leaves out the heading and its lead line, for the phone
+/// screen that shows them in its own frame; the desktop wizard shows them.
 #[component]
-pub fn RecoveryKeyStep() -> impl IntoView {
+pub fn RecoveryKeyStep(#[prop(optional)] hide_heading: bool) -> impl IntoView {
     // App always provides PhaseSignal; render nothing rather than panic if it is missing.
     let Some((_, set_phase)) = use_context::<PhaseSignal>() else {
         leptos::logging::error!("RecoveryKeyStep rendered without PhaseSignal context");
@@ -112,10 +121,10 @@ pub fn RecoveryKeyStep() -> impl IntoView {
 
     view! {
         <div>
-            <h2 class="text-2xl md:text-3xl font-display font-bold gradient-text mb-1">"Save Your Recovery Key"</h2>
-            <p class="text-text-secondary mb-6 text-sm">
-                "CloudLess cannot reset your encryption password. This key is the only other way to unlock your backup."
-            </p>
+            {(!hide_heading).then(|| view! {
+                <h2 class="text-2xl md:text-3xl font-display font-bold gradient-text mb-1">{STEP_TITLE}</h2>
+                <p class="text-text-secondary mb-6 text-sm">{STEP_LEAD}</p>
+            })}
             {move || supported.get().then(|| view! {
                 <div class="mb-6 rounded-xl border border-border px-4 py-3" data-testid="setup-recovery-export">
                     <div class="flex items-center justify-between gap-4">
