@@ -1,3 +1,4 @@
+pub mod backup_config_actions;
 pub mod backup_folder_model;
 pub mod backup_outcome_panel;
 pub mod backup_progress_card;

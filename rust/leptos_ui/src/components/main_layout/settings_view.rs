@@ -7,6 +7,10 @@ use crate::components::common::{
 use crate::components::device_card::{
     DeviceCard, ReplaceComputerDialog, device_name, folder_device_name,
 };
+use crate::components::main_layout::backup_config_actions::{
+    list_unreadable_backup_configs, preview_exclusions, rename_backup_config, save_cleanup_type,
+    set_backup_config_active, turn_off_unreadable_config,
+};
 use crate::components::main_layout::unreadable_folders::UnreadableFolders;
 use crate::components::recovery_key_flow::RecoveryKeyFlow;
 use crate::components::storage::connection_probe::ConnectionProbeResult;
@@ -22,11 +26,8 @@ use crate::state::*;
 use api_types::backup_config::{
     BackupExclusionConfig, BackupExclusionEntry, BackupExclusionPreset, BackupExclusionRule,
     BackupExclusionRuleKind, CleanupType, CreateBackupConfigResponse, CreateBackupConfigUiRequest,
-    DecryptedBackupConfigWithRemoteStorage, PreviewBackupExclusionsRequest,
-    PreviewBackupExclusionsResponse, RenameBackupConfigRequest, RenameBackupConfigResponse,
-    ToggleBackupConfigRequest, ToggleBackupConfigResponse, UnreadableBackupConfig,
-    UpdateCleanupTypeRequest, UpdateCleanupTypeResponse, UpdateExclusionConfigResponse,
-    validate_cleanup_days,
+    DecryptedBackupConfigWithRemoteStorage, PreviewBackupExclusionsResponse,
+    UnreadableBackupConfig, UpdateExclusionConfigResponse, validate_cleanup_days,
 };
 use api_types::capabilities::{Capabilities, CapabilitiesResponse, LimitKind};
 use api_types::dashboard::GetDashboardStatsResponse;
@@ -812,9 +813,7 @@ fn format_next_backup(timestamp: &str) -> String {
 /// Reloads the unreadable folders list. A failure is logged and leaves the list
 /// as it was; the readable list and its errors are handled separately.
 async fn refresh_unreadable(set_unreadable: WriteSignal<Vec<UnreadableBackupConfig>>) {
-    match tauri_invoke_no_args::<Vec<UnreadableBackupConfig>>("list_unreadable_backup_configs")
-        .await
-    {
+    match list_unreadable_backup_configs().await {
         Ok(list) => {
             let _ = set_unreadable.try_set(list);
         }
@@ -826,18 +825,9 @@ async fn refresh_unreadable(set_unreadable: WriteSignal<Vec<UnreadableBackupConf
 /// reloads the unreadable list. Failures are shown as a toast.
 fn turn_off_unreadable(config_id: Uuid, set_unreadable: WriteSignal<Vec<UnreadableBackupConfig>>) {
     spawn_local(async move {
-        let req = ToggleBackupConfigRequest {
-            id: config_id,
-            is_active: false,
-        };
-        match tauri_invoke::<_, ToggleBackupConfigResponse>("toggle_backup_config", "request", req)
-            .await
-        {
-            Ok(_) => refresh_unreadable(set_unreadable).await,
-            Err(e) => show_error_toast(format!(
-                "Couldn't turn off this folder. {}",
-                e.user_message()
-            )),
+        match turn_off_unreadable_config(config_id).await {
+            Ok(()) => refresh_unreadable(set_unreadable).await,
+            Err(message) => show_error_toast(message),
         }
     });
 }
@@ -1222,18 +1212,8 @@ fn BackupConfigsSection() -> impl IntoView {
     let save_cleanup = move |config_id: Uuid, new_cleanup: CleanupType| {
         set_cleanup_edit_loading.set(true);
         spawn_local(async move {
-            let req = UpdateCleanupTypeRequest {
-                id: config_id,
-                cleanup_type: new_cleanup,
-            };
-            match tauri_invoke::<_, UpdateCleanupTypeResponse>(
-                "update_cleanup_type",
-                "request",
-                req,
-            )
-            .await
-            {
-                Ok(_) => {
+            match save_cleanup_type(config_id, new_cleanup).await {
+                Ok(()) => {
                     match tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
                         "list_all_backup_configs",
                     )
@@ -1246,11 +1226,8 @@ fn BackupConfigsSection() -> impl IntoView {
                     }
                     let _ = set_editing_cleanup_id.try_set(None);
                 }
-                Err(e) => {
-                    let _ = set_cleanup_edit_error.try_set(Some(format!(
-                        "Couldn't save the cleanup setting. {}",
-                        e.user_message()
-                    )));
+                Err(message) => {
+                    let _ = set_cleanup_edit_error.try_set(Some(message));
                 }
             }
             let _ = set_cleanup_edit_loading.try_set(false);
@@ -1259,39 +1236,24 @@ fn BackupConfigsSection() -> impl IntoView {
 
     // Turn a config on or off, then refresh the list. Failures are shown as a
     // toast (UX-FAIL-01); the card keeps its old state because the list isn't changed.
-    let toggle_config = move |config_id: Uuid, is_active: bool| {
-        spawn_local(async move {
-            let req = ToggleBackupConfigRequest {
-                id: config_id,
-                is_active,
-            };
-            match tauri_invoke::<_, ToggleBackupConfigResponse>(
-                "toggle_backup_config",
-                "request",
-                req,
-            )
-            .await
-            {
-                Ok(_) => match tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
-                    "list_all_backup_configs",
-                )
-                .await
-                {
-                    Ok(resp) => {
-                        let _ = set_configs.try_set(resp);
-                    }
-                    Err(e) => report_refresh_failure("your backups", &e),
-                },
-                Err(e) => {
-                    let action = if is_active { "enable" } else { "disable" };
-                    show_error_toast(format!(
-                        "Couldn't {action} this backup. {}",
-                        e.user_message()
-                    ));
+    let toggle_config =
+        move |config_id: Uuid, is_active: bool| {
+            spawn_local(async move {
+                match set_backup_config_active(config_id, is_active).await {
+                    Ok(()) => match tauri_invoke_no_args::<
+                        Vec<DecryptedBackupConfigWithRemoteStorage>,
+                    >("list_all_backup_configs")
+                    .await
+                    {
+                        Ok(resp) => {
+                            let _ = set_configs.try_set(resp);
+                        }
+                        Err(e) => report_refresh_failure("your backups", &e),
+                    },
+                    Err(message) => show_error_toast(message),
                 }
-            }
-        });
-    };
+            });
+        };
 
     let input_class = "w-full bg-input border border-border rounded-xl px-4 py-2.5 text-text-primary text-sm focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all";
     let label_class = "block text-sm font-medium text-text-secondary mb-1.5";
@@ -1681,17 +1643,12 @@ fn BackupConfigsSection() -> impl IntoView {
                                                     if source_dir.get_untracked().is_empty() { return; }
                                                     set_wiz_preview_loading.set(true);
                                                     set_wiz_preview_error.set(None);
-                                                    let req = PreviewBackupExclusionsRequest {
-                                                        source_directory: source_dir.get_untracked(),
-                                                        exclusions: build_wiz_exclusion_config(),
-                                                        sample_limit: 10,
-                                                    };
+                                                    let source = source_dir.get_untracked();
+                                                    let exclusions = build_wiz_exclusion_config();
                                                     spawn_local(async move {
-                                                        match tauri_invoke::<_, PreviewBackupExclusionsResponse>(
-                                                            "preview_backup_exclusions", "request", req,
-                                                        ).await {
+                                                        match preview_exclusions(source, exclusions).await {
                                                             Ok(r) => set_wiz_preview_result.set(Some(r)),
-                                                            Err(e) => set_wiz_preview_error.set(Some(e.user_message().to_string())),
+                                                            Err(message) => set_wiz_preview_error.set(Some(message)),
                                                         }
                                                         set_wiz_preview_loading.set(false);
                                                     });
@@ -1953,16 +1910,8 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                     if new_name.trim().is_empty() { return; }
                                                                     set_rename_loading.set(true);
                                                                     spawn_local(async move {
-                                                                        let req = RenameBackupConfigRequest {
-                                                                            id: config_id,
-                                                                            display_name: new_name,
-                                                                        };
-                                                                        match tauri_invoke::<_, RenameBackupConfigResponse>(
-                                                                            "rename_backup_config",
-                                                                            "request",
-                                                                            req,
-                                                                        ).await {
-                                                                            Ok(_) => {
+                                                                        match rename_backup_config(config_id, new_name).await {
+                                                                            Ok(()) => {
                                                                                 match tauri_invoke_no_args::<Vec<DecryptedBackupConfigWithRemoteStorage>>(
                                                                                     "list_all_backup_configs",
                                                                                 ).await {
@@ -1974,10 +1923,7 @@ fn BackupConfigsSection() -> impl IntoView {
                                                                                 let _ = set_renaming_id.try_set(None);
                                                                             }
                                                                             // Keep the rename box open so the new name isn't lost.
-                                                                            Err(e) => show_error_toast(format!(
-                                                                                "Couldn't rename this backup. {}",
-                                                                                e.user_message()
-                                                                            )),
+                                                                            Err(message) => show_error_toast(message),
                                                                         }
                                                                         let _ = set_rename_loading.try_set(false);
                                                                     });
