@@ -1,6 +1,7 @@
 package app.tauri.folderpicker
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -100,6 +101,52 @@ class FolderPickerPlugin(private val activity: Activity) : Plugin(activity) {
             invoke.reject(message)
         }
     }
+
+    /**
+     * Reports whether picked folders can be read: "All files access"
+     * (MANAGE_EXTERNAL_STORAGE) on Android 11+. Below Android 11 that
+     * permission does not exist, so the answer is granted, as before.
+     */
+    @Command
+    fun folderAccessStatus(invoke: Invoke) {
+        val ret = JSObject()
+        ret.put("granted", hasAllFilesAccess())
+        invoke.resolve(ret)
+    }
+
+    /**
+     * Opens the system "All files access" page for this app, so the user can
+     * turn it on after reading the in-app explainer. Falls back to the list
+     * of all apps when a device has no per-app page. The UI checks the status
+     * again when the app becomes visible; this call does not wait for it.
+     */
+    @Command
+    fun openFolderAccessSettings(invoke: Invoke) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            invoke.reject("All files access does not exist before Android 11")
+            return
+        }
+        try {
+            val appPage = Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:" + activity.packageName)
+            )
+            try {
+                activity.startActivity(appPage)
+            } catch (ex: ActivityNotFoundException) {
+                activity.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+            }
+            invoke.resolve()
+        } catch (ex: Exception) {
+            val message = ex.message ?: "Failed to open the All files access settings"
+            Logger.error(message)
+            invoke.reject(message)
+        }
+    }
+
+    /** True when the app may read shared storage paths. */
+    private fun hasAllFilesAccess(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()
 
     @Command
     fun restoreAccess(invoke: Invoke) {

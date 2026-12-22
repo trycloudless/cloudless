@@ -165,6 +165,8 @@ pub fn run() {
             get_restore_job_detail,
             get_latest_restore_job,
             pick_directory,
+            folder_access_status,
+            open_folder_access_settings,
             resolve_standard_dir,
             default_restore_dir,
             open_path_in_explorer,

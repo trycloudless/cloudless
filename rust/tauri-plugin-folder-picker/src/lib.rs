@@ -7,8 +7,10 @@ use tauri::{
 mod mobile;
 
 mod error;
+mod models;
 
 pub use error::{Error, Result};
+pub use models::AccessStatus;
 
 #[cfg(mobile)]
 pub use mobile::FolderPicker;

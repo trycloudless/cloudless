@@ -23,6 +23,18 @@ class FolderPickerPlugin: Plugin {
         }
     }
 
+    /// iOS has no app-wide folder permission: every pick carries its own
+    /// security-scoped access, so the status is always granted.
+    @objc public func folderAccessStatus(_ invoke: Invoke) {
+        invoke.resolve(["granted": true])
+    }
+
+    /// There is no "All files access" page on iOS; the call is refused so
+    /// the caller never waits for a page that will not open.
+    @objc public func openFolderAccessSettings(_ invoke: Invoke) {
+        invoke.reject("Folder access settings are not available on iOS")
+    }
+
     @objc public func restoreAccess(_ invoke: Invoke) {
         guard let bookmarks = UserDefaults.standard.dictionary(forKey: Self.bookmarkKey) else {
             invoke.resolve([:])

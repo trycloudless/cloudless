@@ -15,6 +15,7 @@ pub mod encrypted_dek;
 pub mod encryption;
 pub mod error;
 pub mod file_filter;
+pub mod folder_access;
 pub mod gc;
 pub mod local_device;
 pub mod media;

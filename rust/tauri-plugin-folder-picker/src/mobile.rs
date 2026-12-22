@@ -45,6 +45,22 @@ impl<R: Runtime> FolderPicker<R> {
         Ok(response.path)
     }
 
+    /// Reports whether picked folders can be read: Android "All files
+    /// access" (granted below Android 11), always granted on iOS.
+    pub fn folder_access_status(&self) -> crate::Result<crate::AccessStatus> {
+        Ok(self
+            .0
+            .run_mobile_plugin::<crate::AccessStatus>("folderAccessStatus", ())?)
+    }
+
+    /// Opens the system "All files access" page for this app (Android).
+    /// Returns the plugin's error on iOS, where there is no such page.
+    pub fn open_folder_access_settings(&self) -> crate::Result<()> {
+        self.0
+            .run_mobile_plugin::<serde_json::Value>("openFolderAccessSettings", ())?;
+        Ok(())
+    }
+
     /// Restores security-scoped access to previously bookmarked folders (iOS only, no-op on Android).
     pub fn restore_access(&self) -> crate::Result<()> {
         self.0

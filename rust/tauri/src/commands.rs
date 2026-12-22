@@ -2764,6 +2764,69 @@ pub async fn pick_directory(app: tauri::AppHandle) -> TauriResult<Option<String>
     }
 }
 
+/// Whether the phone lets the app read the folders the user picks (Android
+/// "All files access"). The Add folder screen asks this before it opens the
+/// picker, so the picker is never shown while access is denied. Desktop and
+/// iOS have no app-wide folder permission and always answer granted.
+#[tauri::command]
+pub async fn folder_access_status(
+    app: tauri::AppHandle,
+) -> TauriResult<api_types::folder_access::FolderAccessStatusResponse> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = app;
+        Ok(desktop_folder_access_status())
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        use tauri::Manager;
+        let picker = app.state::<tauri_plugin_folder_picker::FolderPicker<tauri::Wry>>();
+        let picker = picker.inner().clone();
+        let status = tokio::task::spawn_blocking(move || picker.folder_access_status())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok(api_types::folder_access::FolderAccessStatusResponse {
+            granted: status.granted,
+        })
+    }
+}
+
+/// The desktop answer of [`folder_access_status`]: desktop folder pickers
+/// need no extra permission. Separate so the answer is unit tested.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn desktop_folder_access_status() -> api_types::folder_access::FolderAccessStatusResponse {
+    api_types::folder_access::FolderAccessStatusResponse { granted: true }
+}
+
+/// Opens the system "All files access" page for CloudLess (Android). It
+/// returns as soon as the page is shown; the UI checks
+/// [`folder_access_status`] again when the app is visible again. Refused on
+/// iOS and desktop, which have no such page.
+#[tauri::command]
+pub async fn open_folder_access_settings(app: tauri::AppHandle) -> TauriResult<()> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = app;
+        Err(TauriError::Validation {
+            message: "Folder access settings exist only on Android".to_string(),
+        })
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        use tauri::Manager;
+        let picker = app.state::<tauri_plugin_folder_picker::FolderPicker<tauri::Wry>>();
+        let picker = picker.inner().clone();
+        tokio::task::spawn_blocking(move || picker.open_folder_access_settings())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
 /// Resolve a well-known directory label ("Home", "Desktop", "Documents", "Pictures",
 /// "Downloads") to its absolute path without opening any OS file picker dialog.
 #[tauri::command(rename_all = "snake_case")]
@@ -4348,6 +4411,13 @@ mod tests {
     async fn get_app_info_uses_the_reported_platform() {
         let info = get_app_info().await.expect("never fails");
         assert_eq!(info.platform, crate::platform::current());
+    }
+
+    /// Desktop pickers need no permission: the status is granted, so the
+    /// phone preview on a desktop window never blocks Add folder.
+    #[test]
+    fn desktop_folder_access_is_granted() {
+        assert!(desktop_folder_access_status().granted);
     }
 
     /// Dropbox credentials for the account-check tests (fake token).
