@@ -2,16 +2,21 @@
 //! type (the mobile-data warning) and keep-awake (the "keep the screen on"
 //! switch).
 //!
-//! Both need native code that lands with S7 (plan §3, A4 and A6). Until then
-//! the screen asks these functions and they give the safe answer: the network
-//! type is unknown, so no warning is shown, and keep-awake is unavailable, so
-//! the switch is hidden. The decisions themselves are pure functions so unit
-//! tests can drive every branch with a mocked probe result.
+//! The native side lives in the device plugin (plan §3, A4 and A6) and is
+//! reached through the `get_network_type` and `set_keep_awake` commands. A
+//! failed call gives the safe answer: the network type is unknown, so no
+//! warning is shown, and a failed keep-awake call is logged and otherwise
+//! ignored. The decisions themselves are pure functions so unit tests can
+//! drive every branch with a mocked probe result.
+
+use leptos::task::spawn_local;
+
+use crate::components::common::{is_mobile_platform, tauri_invoke, tauri_invoke_no_args};
 
 /// What the phone is connected through, as far as the app can tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetworkType {
-    /// The probe failed or is not available (always the case before S7).
+    /// The probe failed, answered "other"/"none", or is not available.
     Unknown,
     /// Wi-Fi or Ethernet: no warning.
     Wifi,
@@ -30,12 +35,17 @@ pub fn parse_network_type(raw: &str) -> NetworkType {
     }
 }
 
-/// The phone's current network type.
-///
-/// Seam: the native network-type command arrives with S7. Until then this
-/// does not call anything and answers [`NetworkType::Unknown`].
+/// The phone's current network type, asked from the `get_network_type`
+/// command. A failed call is logged and answers [`NetworkType::Unknown`], so
+/// the warning never appears by mistake and never blocks a backup.
 pub async fn network_type() -> NetworkType {
-    NetworkType::Unknown
+    match tauri_invoke_no_args::<String>("get_network_type").await {
+        Ok(raw) => parse_network_type(&raw),
+        Err(e) => {
+            leptos::logging::warn!("network type probe failed: {e}");
+            NetworkType::Unknown
+        }
+    }
 }
 
 /// What tapping "Back up now" does.
@@ -66,13 +76,23 @@ pub fn start_gate_for(network: NetworkType) -> StartGate {
     }
 }
 
-/// Whether the phone can keep its screen on during a backup. `false` until
-/// the native keep-awake code lands (S7, ON decision: native code, no new
-/// dependency), so the switch on screen 25 stays hidden.
-pub const KEEP_AWAKE_AVAILABLE: bool = false;
+/// Whether the phone can keep its screen on during a backup: true on the
+/// phone app (Android and iOS, native code in the device plugin, no new
+/// dependency), false elsewhere so the switch on screen 25 stays hidden.
+pub fn keep_awake_available(platform: &str) -> bool {
+    is_mobile_platform(platform)
+}
 
-/// Turn keep-awake on or off. Seam: does nothing until S7.
-pub fn set_keep_awake(_on: bool) {}
+/// Turn keep-awake on or off through the `set_keep_awake` command. Runs in
+/// the background; a failure is logged, because the backup itself must carry
+/// on whether or not the screen stays on.
+pub fn set_keep_awake(on: bool) {
+    spawn_local(async move {
+        if let Err(e) = tauri_invoke::<_, ()>("set_keep_awake", "enabled", on).await {
+            leptos::logging::warn!("keep-awake ({on}) failed: {e}");
+        }
+    });
+}
 
 #[cfg(test)]
 mod tests {
@@ -105,11 +125,13 @@ mod tests {
         assert_eq!(start_gate_for(NetworkType::Unknown), StartGate::Start);
     }
 
-    /// Until S7 the keep-awake switch is hidden and setting it is harmless.
+    /// The keep-awake switch shows only in the phone app; desktop and an
+    /// unknown platform (still loading) never see it.
     #[test]
-    fn keep_awake_is_inert_before_native_code() {
-        const { assert!(!KEEP_AWAKE_AVAILABLE) };
-        set_keep_awake(true);
-        set_keep_awake(false);
+    fn keep_awake_is_offered_only_on_phones() {
+        assert!(keep_awake_available("android"));
+        assert!(keep_awake_available("ios"));
+        assert!(!keep_awake_available("macos"));
+        assert!(!keep_awake_available(""));
     }
 }
