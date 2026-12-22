@@ -1,5 +1,7 @@
 use crate::components::auth::unlock_form::load_configs_and_navigate;
-use crate::components::common::{format_local_date, tauri_invoke, tauri_invoke_no_args};
+use crate::components::common::{
+    TauriClientError, format_local_date, is_mobile_platform, tauri_invoke, tauri_invoke_no_args,
+};
 use crate::components::device_card::{
     DeviceCard, ReplaceComputerDialog, device_name, retired_headline,
 };
@@ -14,7 +16,7 @@ use wasm_bindgen_futures::spawn_local;
 
 /// Navigates to the correct phase after device registration completes.
 /// Returning users go to Dashboard; new users continue the setup wizard.
-fn navigate_after_registration(
+pub(crate) fn navigate_after_registration(
     returning_user: bool,
     set_phase: &WriteSignal<AppPhase>,
     is_unlocked: IsUnlockedSignal,
@@ -30,7 +32,9 @@ fn navigate_after_registration(
 /// The session form of a device the server looked up, for
 /// [`continue_with_device`] (restore-only from a replaced device, or "This is my
 /// existing phone"). `was_created` is false: nothing was registered.
-fn looked_up_device(device: &GetLocalDeviceByPhysicalIdResponse) -> GetOrCreateLocalDeviceResponse {
+pub(crate) fn looked_up_device(
+    device: &GetLocalDeviceByPhysicalIdResponse,
+) -> GetOrCreateLocalDeviceResponse {
     GetOrCreateLocalDeviceResponse {
         id: device.id,
         physical_device_id: device.physical_device_id.clone(),
@@ -46,12 +50,65 @@ fn looked_up_device(device: &GetLocalDeviceByPhysicalIdResponse) -> GetOrCreateL
 /// Whether a device card on the replace step offers "This is my existing
 /// phone" (MOB-DEV-1): only in the phone app, and only for an active device of
 /// this phone's platform. The Tauri command checks the same again.
-fn offers_existing_phone_pick(card: &DeviceSummary, on_phone: bool, platform: &str) -> bool {
+pub(crate) fn offers_existing_phone_pick(
+    card: &DeviceSummary,
+    on_phone: bool,
+    platform: &str,
+) -> bool {
     on_phone && card.platform == platform && card.retired_at.is_none()
 }
 
-fn is_mobile_platform(platform: &str) -> bool {
-    platform == "android" || platform == "ios"
+/// Asks the app which device step this phone needs (MOB-DEV-1). `Err` is the
+/// message to show with a Retry; a failed lookup never falls through to
+/// registering a new device.
+pub(crate) async fn resolve_phone_device() -> Result<DeviceStep, String> {
+    tauri_invoke_no_args::<DeviceStep>("resolve_mobile_device")
+        .await
+        .map_err(|e| e.ui_message("Couldn't look up this device"))
+}
+
+/// "This is my existing phone": the user says this phone is the device with
+/// `physical_device_id` (for example after reinstalling the app). The Tauri
+/// command checks the platform and that the device is active again. `Err` is
+/// the message to show.
+pub(crate) async fn confirm_existing_phone(
+    physical_device_id: String,
+) -> Result<GetOrCreateLocalDeviceResponse, String> {
+    tauri_invoke::<_, GetLocalDeviceByPhysicalIdResponse>(
+        "confirm_mobile_device",
+        "physical_device_id",
+        physical_device_id,
+    )
+    .await
+    .map(|device| looked_up_device(&device))
+    .map_err(|e| e.ui_message("Couldn't use that device"))
+}
+
+/// Registers this device under `display_name` (or returns it when the server
+/// already knows it). The server enforces the plan's device limit and says so
+/// in its error; callers pick the heading for the message.
+pub(crate) async fn register_device(
+    display_name: String,
+) -> Result<GetOrCreateLocalDeviceResponse, TauriClientError> {
+    tauri_invoke::<_, GetOrCreateLocalDeviceResponse>(
+        "get_or_create_device",
+        "display_name",
+        display_name,
+    )
+    .await
+}
+
+/// Records a phone the wizard just registered as this session's device.
+pub(crate) fn record_registered_phone(
+    set_session: WriteSignal<SessionInfo>,
+    device: &GetOrCreateLocalDeviceResponse,
+) {
+    set_session.update(|s| {
+        s.device_display_name = device.display_name.clone();
+        s.local_device_id = Some(device.id);
+        s.physical_device_id = device.physical_device_id.clone();
+        s.device_registered = true;
+    });
 }
 
 #[component]
@@ -124,13 +181,7 @@ fn DesktopDeviceRegistration() -> impl IntoView {
         set_error.set(None);
 
         spawn_local(async move {
-            match tauri_invoke::<_, GetOrCreateLocalDeviceResponse>(
-                "get_or_create_device",
-                "display_name",
-                display_name.get_untracked(),
-            )
-            .await
-            {
+            match register_device(display_name.get_untracked()).await {
                 Ok(resp) => {
                     set_session.update(|s| {
                         s.device_display_name = resp.display_name.clone();
@@ -197,7 +248,7 @@ fn replace_step_intro(allow_new: bool) -> &'static str {
 
 /// After the device step picked a device: make it this session's device and
 /// continue like a normal unlock (configs, tray, policy gate).
-async fn continue_with_device(
+pub(crate) async fn continue_with_device(
     device: GetOrCreateLocalDeviceResponse,
     set_session: WriteSignal<SessionInfo>,
     set_phase: WriteSignal<AppPhase>,
@@ -273,25 +324,13 @@ fn ReplaceComputerStep(replaceable: Vec<DeviceSummary>, allow_new: bool) -> impl
         set_loading.set(true);
         set_error.set(None);
         spawn_local(async move {
-            match tauri_invoke::<_, GetLocalDeviceByPhysicalIdResponse>(
-                "confirm_mobile_device",
-                "physical_device_id",
-                physical_device_id,
-            )
-            .await
-            {
+            match confirm_existing_phone(physical_device_id).await {
                 Ok(device) => {
-                    continue_with_device(
-                        looked_up_device(&device),
-                        set_session,
-                        set_phase,
-                        set_error,
-                        set_loading,
-                    )
-                    .await;
+                    continue_with_device(device, set_session, set_phase, set_error, set_loading)
+                        .await;
                 }
-                Err(e) => {
-                    let _ = set_error.try_set(Some(e.ui_message("Couldn't use that device")));
+                Err(message) => {
+                    let _ = set_error.try_set(Some(message));
                     let _ = set_loading.try_set(false);
                 }
             }
@@ -304,13 +343,7 @@ fn ReplaceComputerStep(replaceable: Vec<DeviceSummary>, allow_new: bool) -> impl
         set_loading.set(true);
         set_error.set(None);
         spawn_local(async move {
-            match tauri_invoke::<_, GetOrCreateLocalDeviceResponse>(
-                "get_or_create_device",
-                "display_name",
-                display_name.get_untracked(),
-            )
-            .await
-            {
+            match register_device(display_name.get_untracked()).await {
                 Ok(device) => {
                     continue_with_device(device, set_session, set_phase, set_error, set_loading)
                         .await;
@@ -587,9 +620,9 @@ fn PhoneDeviceResolution() -> impl IntoView {
     let resolve = move || {
         set_state.set(PhoneResolution::Loading);
         spawn_local(async move {
-            let next = match tauri_invoke_no_args::<DeviceStep>("resolve_mobile_device").await {
+            let next = match resolve_phone_device().await {
                 Ok(step) => PhoneResolution::Step(Box::new(step)),
-                Err(e) => PhoneResolution::Failed(e.ui_message("Couldn't look up this device")),
+                Err(message) => PhoneResolution::Failed(message),
             };
             let _ = set_state.try_set(next);
         });
@@ -641,20 +674,9 @@ fn MobileNewDeviceForm() -> impl IntoView {
         set_error.set(None);
 
         spawn_local(async move {
-            match tauri_invoke::<_, GetOrCreateLocalDeviceResponse>(
-                "get_or_create_device",
-                "display_name",
-                display_name.get_untracked(),
-            )
-            .await
-            {
+            match register_device(display_name.get_untracked()).await {
                 Ok(resp) => {
-                    set_session.update(|s| {
-                        s.device_display_name = resp.display_name.clone();
-                        s.local_device_id = Some(resp.id);
-                        s.physical_device_id = resp.physical_device_id.clone();
-                        s.device_registered = true;
-                    });
+                    record_registered_phone(set_session, &resp);
                     navigate_after_registration(returning_user, &set_phase, is_unlocked);
                     return;
                 }

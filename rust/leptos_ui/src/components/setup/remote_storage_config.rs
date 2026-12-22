@@ -96,13 +96,70 @@ pub(crate) fn connected_storage_text(name: Option<&str>) -> String {
 
 /// Records the storage created in this step in the session, so Back → Continue
 /// reuses it instead of creating a second one (UX-SETUP-04).
-fn record_connected_storage(set_session: WriteSignal<SessionInfo>, id: Uuid, label: String) {
+pub(crate) fn record_connected_storage(
+    set_session: WriteSignal<SessionInfo>,
+    id: Uuid,
+    label: String,
+) {
     set_session.update(|s| {
         s.storage_id = Some(id);
         s.storage_display_name = Some(label);
         // SETUP-01: the dashboard's "not set up" banner reads this.
         s.storage_configured = true;
     });
+}
+
+/// Region the S3 form starts with.
+pub(crate) const DEFAULT_S3_REGION: &str = "us-east-1";
+
+/// Provider name shown for an S3 storage left unnamed.
+pub(crate) const S3_PROVIDER_LABEL: &str = "Amazon S3";
+
+/// What the S3 form collects. The secret only passes through to the Tauri
+/// command, which stores it encrypted; it is never logged.
+#[derive(Clone)]
+pub(crate) struct S3Fields {
+    pub storage_name: String,
+    pub access_key: String,
+    pub secret: String,
+    pub region: String,
+    pub bucket: String,
+}
+
+/// Runs the write/read/delete test against the bucket (UX-SETUP-03). `Err` is
+/// the message to show when the test couldn't run at all.
+pub(crate) async fn probe_s3(fields: &S3Fields) -> Result<ConnectionProbeReport, String> {
+    let req = TestS3ConnectionRequest {
+        s3_access_key: fields.access_key.clone(),
+        s3_secret: fields.secret.clone(),
+        s3_region: fields.region.clone(),
+        s3_bucket: fields.bucket.clone(),
+    };
+    tauri_invoke::<_, ConnectionProbeReport>("test_s3_connection", "request", req)
+        .await
+        .map_err(|e| storage_error_message(&e))
+}
+
+/// Saves the S3 storage and records it in the session as this setup's storage
+/// (see [`record_connected_storage`]). `Err` is the message to show. Shared by
+/// the desktop step and the phone storage screen.
+pub(crate) async fn add_s3_storage(
+    fields: S3Fields,
+    set_session: WriteSignal<SessionInfo>,
+) -> Result<(), String> {
+    let label = connected_storage_label(&fields.storage_name, S3_PROVIDER_LABEL);
+    let req = AddRemoteStorageRequest {
+        storage_name: fields.storage_name,
+        s3_access_key: fields.access_key,
+        s3_secret: fields.secret,
+        s3_region: fields.region,
+        s3_bucket: fields.bucket,
+    };
+    let resp = tauri_invoke::<_, CreateRemoteStorageResponse>("add_remote_storage", "request", req)
+        .await
+        .map_err(|e| e.ui_message("Couldn't save this storage"))?;
+    record_connected_storage(set_session, resp.id, label);
+    Ok(())
 }
 
 #[component]
@@ -118,7 +175,7 @@ pub fn RemoteStorageConfig() -> impl IntoView {
     let (storage_name, set_storage_name) = signal(String::new());
     let (access_key, set_access_key) = signal(String::new());
     let (secret, set_secret) = signal(String::new());
-    let (region, set_region) = signal("us-east-1".to_string());
+    let (region, set_region) = signal(DEFAULT_S3_REGION.to_string());
     let (bucket, set_bucket) = signal(String::new());
     let (show_secret, set_show_secret) = signal(false);
 
@@ -160,24 +217,15 @@ pub fn RemoteStorageConfig() -> impl IntoView {
         set_testing.set(true);
         set_s3_probe.set(None);
 
+        let fields = S3Fields {
+            storage_name: String::new(),
+            access_key: access_key.get_untracked(),
+            secret: secret.get_untracked(),
+            region: region.get_untracked(),
+            bucket: bucket.get_untracked(),
+        };
         spawn_local(async move {
-            let req = TestS3ConnectionRequest {
-                s3_access_key: access_key.get_untracked(),
-                s3_secret: secret.get_untracked(),
-                s3_region: region.get_untracked(),
-                s3_bucket: bucket.get_untracked(),
-            };
-
-            match tauri_invoke::<_, ConnectionProbeReport>("test_s3_connection", "request", req)
-                .await
-            {
-                Ok(report) => {
-                    let _ = set_s3_probe.try_set(Some(Ok(report)));
-                }
-                Err(e) => {
-                    let _ = set_s3_probe.try_set(Some(Err(storage_error_message(&e))));
-                }
-            }
+            let _ = set_s3_probe.try_set(Some(probe_s3(&fields).await));
             let _ = set_testing.try_set(false);
         });
     };
@@ -221,36 +269,21 @@ pub fn RemoteStorageConfig() -> impl IntoView {
         set_loading.set(true);
         set_error.set(None);
 
+        let fields = S3Fields {
+            storage_name: storage_name.get_untracked(),
+            access_key: access_key.get_untracked(),
+            secret: secret.get_untracked(),
+            region: region.get_untracked(),
+            bucket: bucket.get_untracked(),
+        };
         spawn_local(async move {
-            let req = AddRemoteStorageRequest {
-                storage_name: storage_name.get_untracked(),
-                s3_access_key: access_key.get_untracked(),
-                s3_secret: secret.get_untracked(),
-                s3_region: region.get_untracked(),
-                s3_bucket: bucket.get_untracked(),
-            };
-
-            match tauri_invoke::<_, CreateRemoteStorageResponse>(
-                "add_remote_storage",
-                "request",
-                req,
-            )
-            .await
-            {
-                Ok(resp) => {
-                    record_connected_storage(
-                        set_session,
-                        resp.id,
-                        connected_storage_label(&storage_name.get_untracked(), "Amazon S3"),
-                    );
-                    set_phase.set(AppPhase::Setup(SetupStep::BackupConfig));
-                    return;
-                }
-                Err(e) => {
-                    let _ = set_error.try_set(Some(e.ui_message("Couldn't save this storage")));
+            match add_s3_storage(fields, set_session).await {
+                Ok(()) => set_phase.set(AppPhase::Setup(SetupStep::BackupConfig)),
+                Err(message) => {
+                    let _ = set_error.try_set(Some(message));
+                    let _ = set_loading.try_set(false);
                 }
             }
-            let _ = set_loading.try_set(false);
         });
     };
 

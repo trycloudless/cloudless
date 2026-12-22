@@ -8,7 +8,7 @@ use super::recovery_key_step::RecoveryKeyStep;
 use super::remote_storage_config::RemoteStorageConfig;
 
 /// Position of a step in the wizard's progress dots (0-based).
-fn step_index(s: SetupStep) -> usize {
+pub(crate) fn step_index(s: SetupStep) -> usize {
     match s {
         SetupStep::EncryptionPassword => 0,
         SetupStep::RecoveryKey => 1,
@@ -19,7 +19,7 @@ fn step_index(s: SetupStep) -> usize {
 }
 
 /// Labels and steps shown in the progress indicator, in order.
-fn wizard_steps() -> Vec<(&'static str, SetupStep)> {
+pub(crate) fn wizard_steps() -> Vec<(&'static str, SetupStep)> {
     vec![
         ("Encryption", SetupStep::EncryptionPassword),
         ("Recovery key", SetupStep::RecoveryKey),
@@ -118,7 +118,7 @@ pub(crate) fn show_back(step: SetupStep, folder_saved: bool) -> bool {
 }
 
 /// Screen-reader text for the current position, e.g. "Step 4 of 5: Storage".
-fn step_position_text(current_idx: usize, total: usize, label: &str) -> String {
+pub(crate) fn step_position_text(current_idx: usize, total: usize, label: &str) -> String {
     format!("Step {} of {}: {}", current_idx + 1, total, label)
 }
 

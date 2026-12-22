@@ -497,6 +497,12 @@ pub fn format_bytes(bytes: u64) -> String {
     shared_ui::utils::format_bytes(bytes)
 }
 
+/// Whether `platform` (the value `get_platform` returns) is a phone: Android or
+/// iOS. The unlock and device steps branch on this, so it lives here once.
+pub(crate) fn is_mobile_platform(platform: &str) -> bool {
+    platform == "android" || platform == "ios"
+}
+
 /// Reads a value from localStorage, returning `None` if absent or unavailable.
 pub fn read_local_storage(key: &str) -> Option<String> {
     web_sys::window()
@@ -952,5 +958,22 @@ mod tauri_client_error_tests {
             parse("not_found", "n"),
             Ok(TauriClientError::NotFound { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::is_mobile_platform;
+
+    /// Only the two phone platforms count as mobile. Desktop names, an empty
+    /// string (platform not loaded yet) and other casing must not, so a desktop
+    /// never takes the phone device path by accident.
+    #[test]
+    fn only_android_and_ios_are_mobile() {
+        assert!(is_mobile_platform("android"));
+        assert!(is_mobile_platform("ios"));
+        for other in ["macos", "windows", "linux", "", "Android", "IOS"] {
+            assert!(!is_mobile_platform(other), "{other} must not be mobile");
+        }
     }
 }
