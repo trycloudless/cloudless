@@ -38,8 +38,8 @@ const LOAD_SITES: &[(&str, &str, &str)] = &[
         "let load_section = move",
     ),
     (
-        "settings_view.rs storage refresh",
-        include_str!("components/main_layout/settings_view.rs"),
+        "settings_view/storage.rs storage refresh",
+        include_str!("components/main_layout/settings_view/storage.rs"),
         "let refresh_storages = move",
     ),
     (
