@@ -42,6 +42,16 @@
 //! 11. The brand is spelled "CloudLess", UX-COPY-04: the word "Cloudless" never
 //!     appears in leptos_ui, shared_ui or the Tauri commands (strings the user
 //!     sees, including OS prompts).
+//!
+//! Phone shell rules (MOB-UI S1), scoped to `leptos_ui/src/mobile/`:
+//! 12. No upgrade or purchase links: no `upgrade_url`, `open_plan_page` or
+//!     `LimitNote`.
+//! 13. No "computer" wording (any case) outside `mobile/copy.rs`; phone
+//!     screens say device or phone.
+//! 14. No desktop-only settings: `AutoBackupSection`, the "Device ID" row,
+//!     `UpdateSection`, `GcHistorySection`, `DisplayDensitySection`.
+//! 15. Every `<Sheet` has a `title=` prop, its accessible name (this one
+//!     also covers the rest of leptos_ui and shared_ui).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1096,4 +1106,203 @@ fn wrong_brand_case_finds_only_the_word() {
     assert_eq!(wrong_brand_case(r#""Unlock your Cloudless key""#).len(), 1);
     assert!(wrong_brand_case(r#""Unlock your CloudLess key""#).is_empty());
     assert!(wrong_brand_case("struct CloudlessThing;").is_empty());
+}
+
+// ── Mobile shell rules (MOB-UI S1, rules 12-15) ────────────────────
+
+/// Every file of the phone shell starts with this label prefix.
+const MOBILE_PREFIX: &str = "leptos_ui/src/mobile/";
+/// The one phone file allowed to say "computer": it holds the desktop strings
+/// next to their phone wording (`copy::phone_wording`).
+const MOBILE_COPY_FILE: &str = "leptos_ui/src/mobile/copy.rs";
+/// Rule 12: names that lead to plan or purchase pages. The phone apps never
+/// link to purchases or say "buy on the website".
+const MOBILE_UPGRADE_NAMES: &[&str] = &["upgrade_url", "open_plan_page", "LimitNote"];
+/// Rule 14: desktop-only settings that the phone shell must not render
+/// (scheduled auto backup, Device ID row, app updates, cleanup history,
+/// display density).
+const MOBILE_DESKTOP_ONLY: &[&str] = &[
+    "AutoBackupSection",
+    "\"Device ID\"",
+    "UpdateSection",
+    "GcHistorySection",
+    "DisplayDensitySection",
+];
+
+/// The scanned phone shell files (labels under [`MOBILE_PREFIX`]). They are
+/// read from disk, so the rules hold whether or not the `mobile` feature is on.
+fn mobile_sources() -> Vec<Source> {
+    let sources: Vec<Source> = leptos_sources()
+        .into_iter()
+        .filter(|s| s.label.starts_with(MOBILE_PREFIX))
+        .collect();
+    assert!(!sources.is_empty(), "no files under {MOBILE_PREFIX}");
+    sources
+}
+
+/// Byte offsets of every `needle` in `code`, for each needle, sorted.
+fn find_any(code: &str, needles: &[&str]) -> Vec<usize> {
+    let mut hits: Vec<usize> = needles.iter().flat_map(|n| find_all(code, n)).collect();
+    hits.sort_unstable();
+    hits
+}
+
+/// Rule 13 matcher: offsets of "computer" in any letter case (also catches
+/// "Computers" and "computer's").
+fn computer_wording(code: &str) -> Vec<usize> {
+    find_all(&code.to_ascii_lowercase(), "computer")
+}
+
+/// The attribute text of the view tag opening at `start` (from just after
+/// the tag name to its closing `>` or `/>`), or `None` if the tag never ends.
+/// Brackets and string literals are skipped, and the `>` of `=>` / `->`
+/// doesn't end the tag, so closures in props are read whole.
+fn tag_attrs(code: &str, start: usize, name_len: usize) -> Option<&str> {
+    let b = code.as_bytes();
+    let from = start + name_len;
+    let mut depth = 0usize;
+    let mut i = from;
+    while i < b.len() {
+        let c = b[i];
+        let at_word_start = i == 0 || !is_word_byte(b[i - 1]);
+        if let Some(len) = string_literal_len(b, i).filter(|_| at_word_start) {
+            i += len;
+            continue;
+        }
+        match c {
+            b'(' | b'{' | b'[' => depth += 1,
+            b')' | b'}' | b']' => depth = depth.saturating_sub(1),
+            b'>' if depth == 0 && i > 0 && b[i - 1] != b'=' && b[i - 1] != b'-' => {
+                return Some(&code[from..i]);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Rule 15 matcher: offsets of `<Sheet` view tags without a `title=` prop.
+/// `<SheetSnap` and other longer names are not Sheet tags.
+fn untitled_sheets(code: &str) -> Vec<usize> {
+    const TAG: &str = "<Sheet";
+    let b = code.as_bytes();
+    find_all(code, TAG)
+        .into_iter()
+        .filter(|&p| b.get(p + TAG.len()).is_some_and(|&c| !is_word_byte(c)))
+        .filter(|&p| tag_attrs(code, p, TAG.len()).is_none_or(|a| attr_value(a, "title").is_none()))
+        .collect()
+}
+
+/// Rule 12 (MOB-UI): the phone shell has no upgrade, plan-page or limit-note
+/// links. Plans are not sold in the phone apps.
+#[test]
+fn mobile_shell_has_no_upgrade_links() {
+    let violations: Vec<String> = mobile_sources()
+        .iter()
+        .flat_map(|src| {
+            find_any(&src.code, MOBILE_UPGRADE_NAMES)
+                .into_iter()
+                .map(move |p| report(src, p))
+        })
+        .collect();
+    assert_no_violations("upgrade/plan link in the phone shell", &violations);
+}
+
+/// Rule 13 (MOB-UI): phone screens say "device" or "phone", never
+/// "computer". Only `mobile/copy.rs` (which maps the desktop wording) may
+/// contain the word.
+#[test]
+fn mobile_shell_never_says_computer() {
+    let violations: Vec<String> = mobile_sources()
+        .iter()
+        .filter(|src| src.label != MOBILE_COPY_FILE)
+        .flat_map(|src| {
+            computer_wording(&src.code)
+                .into_iter()
+                .map(move |p| report(src, p))
+        })
+        .collect();
+    assert_no_violations(
+        "\"computer\" in the phone shell (use device/phone wording from mobile/copy.rs)",
+        &violations,
+    );
+}
+
+/// Rule 14 (MOB-UI): desktop-only settings sections are not rendered by the
+/// phone shell.
+#[test]
+fn mobile_shell_has_no_desktop_only_settings() {
+    let violations: Vec<String> = mobile_sources()
+        .iter()
+        .flat_map(|src| {
+            find_any(&src.code, MOBILE_DESKTOP_ONLY)
+                .into_iter()
+                .map(move |p| report(src, p))
+        })
+        .collect();
+    assert_no_violations("desktop-only setting in the phone shell", &violations);
+}
+
+/// Rule 15 (MOB-UI): every bottom sheet has a title, which is its accessible
+/// name (`aria-labelledby` points at it).
+#[test]
+fn every_sheet_has_a_title() {
+    let violations: Vec<String> = leptos_sources()
+        .iter()
+        .chain(shared_ui_sources().iter())
+        .flat_map(|src| {
+            untitled_sheets(&src.code)
+                .into_iter()
+                .map(move |p| report(src, p))
+        })
+        .collect();
+    assert_no_violations("`<Sheet` without a `title=` prop", &violations);
+}
+
+/// The mobile scan really sees the phone shell files, so the rules above
+/// can't pass on an empty list.
+#[test]
+fn mobile_scanner_finds_the_shell() {
+    let labels: Vec<String> = mobile_sources().into_iter().map(|s| s.label).collect();
+    assert!(labels.iter().any(|l| l == "leptos_ui/src/mobile/shell.rs"));
+    assert!(labels.iter().any(|l| l == MOBILE_COPY_FILE));
+}
+
+/// Rule 12 and 14 matcher: every listed name is found, in order.
+#[test]
+fn find_any_reports_each_name() {
+    let code = r#"let a = upgrade_url(); view! { <LimitNote/> <span>"Device ID"</span> }"#;
+    assert_eq!(find_any(code, MOBILE_UPGRADE_NAMES).len(), 2);
+    assert_eq!(find_any(code, MOBILE_DESKTOP_ONLY).len(), 1);
+    assert!(find_any("let device_id = 1;", MOBILE_DESKTOP_ONLY).is_empty());
+}
+
+/// Rule 13 matcher: any letter case and plural forms are caught; "device"
+/// and "phone" are fine.
+#[test]
+fn computer_wording_ignores_case() {
+    assert_eq!(computer_wording(r#""This computer""#).len(), 1);
+    assert_eq!(computer_wording(r#""Computers you own""#).len(), 1);
+    assert!(computer_wording(r#""This phone" "Other devices""#).is_empty());
+}
+
+/// Rule 15 matcher: a titled sheet passes, an untitled one is reported, and a
+/// closure with `=>` / `->` inside a prop doesn't end the tag early.
+#[test]
+fn untitled_sheet_matcher() {
+    let titled = r#"<Sheet on_close=Callback::new(move |_| ()) title="Restore">"#;
+    assert!(untitled_sheets(titled).is_empty());
+    let closure_first =
+        r#"<Sheet on_close=Callback::new(move |x| match x { _ => () }) title=t.clone()>"#;
+    assert!(untitled_sheets(closure_first).is_empty());
+    let untitled = r#"<Sheet on_close=close initial_snap=SheetSnap::Full>"#;
+    assert_eq!(untitled_sheets(untitled), vec![0]);
+    // `subtitle=` is not `title=`.
+    assert_eq!(
+        untitled_sheets(r#"<Sheet subtitle="x" on_close=c>"#),
+        vec![0]
+    );
+    // Longer names and types are not sheet tags.
+    assert!(untitled_sheets("let s: Vec<SheetId> = vec![]; <SheetSnap/>").is_empty());
 }
