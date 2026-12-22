@@ -3,8 +3,8 @@
 //! The webview gets only the permissions it uses: app commands and event
 //! listening (`core:default`) and the opener plugin's URL opening for links
 //! with `target="_blank"`. Plugins called only from Rust (store, biometry,
-//! dialog, folder picker) need no webview permission, and granting them would
-//! let any script in the webview call them directly.
+//! dialog, folder picker, device plugin) need no webview permission, and
+//! granting them would let any script in the webview call them directly.
 //!
 //! These tests fail if the permission list changes without updating them, or
 //! if UI code starts calling a plugin or a `window.__TAURI__` namespace the

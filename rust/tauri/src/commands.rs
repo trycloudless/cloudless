@@ -2989,13 +2989,80 @@ pub async fn open_path_in_explorer(app: tauri::AppHandle, path: String) -> Tauri
     Ok(())
 }
 
+/// Opens a local file in the app the OS picks. Phones go through the device
+/// plugin (FileProvider + `ACTION_VIEW` on Android, Quick Look on iOS) after
+/// the path is checked; desktop uses the opener plugin as before.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn open_file(app: tauri::AppHandle, path: String) -> TauriResult<()> {
-    use tauri_plugin_opener::OpenerExt;
-    app.opener()
-        .open_path(&path, None::<&str>)
-        .map_err(|e| TauriError::from(format!("Cannot open file: {}", e)))?;
-    Ok(())
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        open_local_file_on_phone(&app, &path).await
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        app.opener()
+            .open_path(&path, None::<&str>)
+            .map_err(|e| TauriError::from(format!("Cannot open file: {}", e)))?;
+        Ok(())
+    }
+}
+
+/// Checks a phone file path and opens it through the device plugin.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+async fn open_local_file_on_phone(app: &tauri::AppHandle, path: &str) -> TauriResult<()> {
+    let path = crate::device_actions::checked_file(path)?;
+    crate::device_actions::run(app, move |device| device.open_file(path)).await
+}
+
+/// Opens the share sheet for a restored file (phones only): Android
+/// `ACTION_SEND` with a read grant, iOS `UIActivityViewController`.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn share_file(app: tauri::AppHandle, path: String) -> TauriResult<()> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let path = crate::device_actions::checked_file(&path)?;
+        crate::device_actions::run(&app, move |device| device.share_file(path)).await
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = (app, path);
+        Err(TauriError::user_facing(PHONE_ONLY_MESSAGE))
+    }
+}
+
+/// Opens the share sheet for plain text (phones only). Used for the recovery
+/// key's "Save to Files / share": the text goes to the sheet and is never
+/// written to a file by the app.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn share_text(app: tauri::AppHandle, text: String) -> TauriResult<()> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let text = crate::device_actions::checked_share_text(&text)?;
+        crate::device_actions::run(&app, move |device| device.share_text(text)).await
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = (app, text);
+        Err(TauriError::user_facing(PHONE_ONLY_MESSAGE))
+    }
+}
+
+/// Shows the phone's default restore folder in the system files app:
+/// "Show in Downloads" on Android, "Open in Files" on iOS. Takes no path
+/// from the webview: the folder is always [`default_restore_dir`].
+#[tauri::command(rename_all = "snake_case")]
+pub async fn show_restore_folder(app: tauri::AppHandle) -> TauriResult<()> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let dir = default_restore_dir(app.clone()).await?;
+        crate::device_actions::run(&app, move |device| device.show_folder(dir)).await
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = app;
+        Err(TauriError::user_facing(PHONE_ONLY_MESSAGE))
+    }
 }
 
 /// Opens a restored file from the actual restore destination recorded in the
@@ -3011,10 +3078,16 @@ pub async fn open_restored_file(
     use tauri_plugin_opener::OpenerExt;
 
     if destination_type != "configured_storage" {
-        app.opener()
-            .open_path(&destination_path, None::<&str>)
-            .map_err(|e| TauriError::from(format!("Cannot open restored file: {}", e)))?;
-        return Ok(());
+        // Phones open local files through the device plugin.
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        return open_local_file_on_phone(&app, &destination_path).await;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            app.opener()
+                .open_path(&destination_path, None::<&str>)
+                .map_err(|e| TauriError::from(format!("Cannot open restored file: {}", e)))?;
+            return Ok(());
+        }
     }
 
     let storage_id = destination_storage_id.ok_or_else(|| {

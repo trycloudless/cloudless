@@ -52,3 +52,5 @@ docs/sales-and-mark/
 
 # Claude runtime
 .claude/scheduled_tasks.lock
+# Gradle/Kotlin build output of the device plugin
+rust/tauri-plugin-cloudless-device/android/build/

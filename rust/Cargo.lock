@@ -1749,6 +1749,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-autostart",
  "tauri-plugin-biometry",
+ "tauri-plugin-cloudless-device",
  "tauri-plugin-dialog",
  "tauri-plugin-folder-picker",
  "tauri-plugin-log",
@@ -8962,6 +8963,17 @@ dependencies = [
  "tauri-plugin",
  "thiserror 2.0.18",
  "windows 0.61.3",
+]
+
+[[package]]
+name = "tauri-plugin-cloudless-device"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-plugin",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

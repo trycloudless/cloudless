@@ -6,6 +6,7 @@ mod capabilities_lint;
 #[cfg(test)]
 mod command_args_lint;
 pub mod commands;
+mod device_actions;
 pub mod dropbox_auth;
 pub mod error;
 pub mod google_auth;
@@ -60,6 +61,13 @@ pub fn run() {
                 api.prevent_close();
             }
         });
+    }
+
+    // Open/share and other phone features from the OS (Rust-only calls, no
+    // webview permission). Desktop does not register it.
+    #[cfg(mobile)]
+    {
+        builder = builder.plugin(tauri_plugin_cloudless_device::init());
     }
 
     builder
@@ -172,6 +180,9 @@ pub fn run() {
             default_restore_dir,
             open_path_in_explorer,
             open_file,
+            share_file,
+            share_text,
+            show_restore_folder,
             open_restored_file,
             enable_auto_backup,
             disable_auto_backup,
