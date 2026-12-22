@@ -4187,9 +4187,7 @@ pub struct UpdateInfo {
 /// Returns `Some(UpdateInfo)` if an update is available, `None` if already current.
 /// No-op stub on mobile (updater is desktop-only).
 #[tauri::command]
-pub async fn check_for_updates(
-    #[cfg(not(any(target_os = "android", target_os = "ios")))] app: AppHandle,
-) -> TauriResult<Option<UpdateInfo>> {
+pub async fn check_for_updates(app: AppHandle) -> TauriResult<Option<UpdateInfo>> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         use tauri_plugin_updater::UpdaterExt;
@@ -4210,6 +4208,10 @@ pub async fn check_for_updates(
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
+        // The handle is injected by Tauri on every platform; the cfg lives
+        // in the body because `#[tauri::command]` ignores a `#[cfg]` on an
+        // argument and fails to compile for phone targets.
+        let _ = app;
         Ok(None)
     }
 }
@@ -4240,9 +4242,7 @@ pub(crate) const fn restart_after_install() -> bool {
 ///   quit and reopen CloudLess.
 /// - No-op stub on mobile.
 #[tauri::command]
-pub async fn install_update(
-    #[cfg(not(any(target_os = "android", target_os = "ios")))] app: AppHandle,
-) -> TauriResult<()> {
+pub async fn install_update(app: AppHandle) -> TauriResult<()> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         use tauri_plugin_updater::UpdaterExt;
@@ -4270,6 +4270,8 @@ pub async fn install_update(
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
+        // See `check_for_updates`: the argument is kept on every platform.
+        let _ = app;
         Ok(())
     }
 }
@@ -4416,6 +4418,9 @@ pub async fn set_tray_configs(
         *tray_state.configs.write().await = configs;
         rebuild_tray_menu(&app_handle).await?;
     }
+    // Phones have no tray: the list is accepted and dropped.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = configs;
     let _ = app_handle;
     Ok(())
 }
