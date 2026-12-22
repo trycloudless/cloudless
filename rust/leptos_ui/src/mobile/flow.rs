@@ -9,7 +9,9 @@
 //! - an action bar pinned to the bottom of the screen, above the safe area and
 //!   the on-screen keyboard (`--mob-kb`), so the primary action stays in the
 //!   bottom third and is never hidden by the keyboard;
-//! - an offline banner while the phone has no network.
+//! - an offline banner while the phone has no network;
+//! - the Android back button, which runs the same back as the app bar button
+//!   and, on a screen without one, leaves the app ([`super::flow_back`]).
 //!
 //! The fields here bind to signals with `prop:value`, so clearing a signal
 //! also clears what is on screen ([`clear_secrets_when_hidden`]).
@@ -20,6 +22,7 @@ use shared_ui::forms::password_toggle_label;
 use wasm_bindgen::JsValue;
 
 use super::copy::{BACK_LABEL, OFFLINE_NOTICE};
+use super::flow_back;
 use super::viewport;
 
 /// Buttons pinned to the bottom of a [`FlowScreen`]. Put the primary action
@@ -64,6 +67,9 @@ pub fn FlowScreen(
     // The action bar follows the keyboard, which needs the inset published.
     viewport::install_keyboard_tracking();
     let online = online_signal();
+    if let Some(cb) = on_back {
+        route_system_back(cb, show_back);
+    }
 
     // Callback is Copy, so the button can be rebuilt whenever `show_back` changes.
     let back = on_back.map(|cb| {
@@ -119,6 +125,31 @@ pub fn FlowScreen(
             {flow_actions.map(|a| view! { <div class="mob-flow-actions">{(a.children)()}</div> })}
         </div>
     }
+}
+
+/// Make the Android back button run `on_back` while this screen shows its
+/// back button (always, or while `show_back` is true), and stop when the
+/// screen goes away. A screen whose back is hidden registers nothing, so a
+/// back press there leaves the app like on the first screen.
+fn route_system_back(on_back: Callback<()>, show_back: Option<Signal<bool>>) {
+    let registered = StoredValue::new(None::<u64>);
+    Effect::new(move |_| {
+        let shown = show_back.is_none_or(|s| s.get());
+        let current = registered.get_value();
+        match (shown, current) {
+            (true, None) => registered.set_value(Some(flow_back::register(on_back))),
+            (false, Some(id)) => {
+                flow_back::unregister(id);
+                registered.set_value(None);
+            }
+            _ => {}
+        }
+    });
+    on_cleanup(move || {
+        if let Some(id) = registered.try_get_value().flatten() {
+            flow_back::unregister(id);
+        }
+    });
 }
 
 /// A labelled text field bound to `value`.

@@ -17,6 +17,7 @@ use super::biometric_offer::BiometricOffer;
 use super::copy::{TAB_GLYPHS, TAB_LABELS, TAB_TEST_IDS};
 use super::diagnostics::{DiagnosticsConsent, DiagnosticsOffer};
 use super::files_store::FilesStore;
+use super::flow_back;
 use super::history;
 use super::keep_awake::KeepAwake;
 use super::nav::{BackAction, HistorySync, NavState, Route, SheetId, Tab};
@@ -257,23 +258,23 @@ pub fn MobileShell() -> impl IntoView {
 
     // Keep the browser history as deep as the navigation, so the next back
     // press always arrives as a popstate while the app can still go back.
-    let sync = StoredValue::new(HistorySync::default());
+    // The counter is shared with the sign-in and setup screens: the entry the
+    // last of them pushed may still be on its way out, and its popstate must
+    // not be taken for a back press here.
+    flow_back::set_shell_active(true);
     Effect::new(move |_| {
         let depth = nav.state.with(NavState::depth);
-        let mut op = None;
-        sync.update_value(|h| op = Some(h.plan(depth)));
-        if let Some(op) = op {
-            history::apply(op);
-        }
+        history::apply(flow_back::with_history_sync(|h| h.plan(depth)));
     });
     let popstate = window_event_listener(leptos::ev::popstate, move |_| {
-        let mut is_back_press = false;
-        sync.update_value(|h| is_back_press = h.on_popstate());
-        if is_back_press {
+        if flow_back::with_history_sync(HistorySync::on_popstate) {
             nav.back();
         }
     });
-    on_cleanup(move || popstate.remove());
+    on_cleanup(move || {
+        popstate.remove();
+        flow_back::set_shell_active(false);
+    });
 
     viewport::install_keyboard_tracking();
 

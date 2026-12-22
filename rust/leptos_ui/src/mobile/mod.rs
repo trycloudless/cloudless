@@ -15,6 +15,7 @@ pub mod diagnostics;
 pub mod files_model;
 pub mod files_store;
 pub mod flow;
+pub mod flow_back;
 pub mod folder_access;
 pub mod history;
 pub mod keep_awake;
