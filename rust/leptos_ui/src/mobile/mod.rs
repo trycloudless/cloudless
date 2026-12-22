@@ -17,6 +17,7 @@ pub mod files_store;
 pub mod flow;
 pub mod folder_access;
 pub mod history;
+pub mod keep_awake;
 pub mod nav;
 pub mod restore_model;
 pub mod run_seams;

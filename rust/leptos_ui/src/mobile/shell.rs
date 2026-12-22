@@ -18,6 +18,7 @@ use super::copy::{TAB_GLYPHS, TAB_LABELS, TAB_TEST_IDS};
 use super::diagnostics::{DiagnosticsConsent, DiagnosticsOffer};
 use super::files_store::FilesStore;
 use super::history;
+use super::keep_awake::KeepAwake;
 use super::nav::{BackAction, HistorySync, NavState, Route, SheetId, Tab};
 use super::screens::add_folder::AddFolderScreen;
 use super::screens::backups::BackupsScreen;
@@ -249,6 +250,10 @@ pub fn MobileShell() -> impl IntoView {
     // The diagnostics consent sheet: Home offers failed backups, the
     // sheet itself offers a crash of the previous run.
     DiagnosticsOffer::provide();
+    // Keep-awake for a whole backup run: held here, not by Back up now, so
+    // leaving that screen doesn't turn the screen off mid-run; released when
+    // the run stops or this shell unmounts (Lock, Sign out).
+    KeepAwake::provide();
 
     // Keep the browser history as deep as the navigation, so the next back
     // press always arrives as a popstate while the app can still go back.

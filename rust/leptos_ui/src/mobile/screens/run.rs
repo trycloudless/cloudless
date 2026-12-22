@@ -7,8 +7,9 @@
 //!
 //! Device seams ([`crate::mobile::run_seams`]): the informational mobile-data
 //! question (only when the device plugin answers "cellular") and the
-//! keep-screen-on switch (phone app only), released when the run stops or
-//! the screen goes away.
+//! keep-screen-on switch (phone app only). The switch hands the run to the
+//! shell's [`KeepAwake`] holder, which keeps the screen on until the run
+//! stops or the app is locked, even after leaving this screen.
 
 use api_types::backup_config::DecryptedBackupConfigWithRemoteStorage;
 use api_types::backup_job::{
@@ -43,10 +44,9 @@ use crate::mobile::copy::{
 use crate::mobile::files_model::short_source_path;
 use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::{FlowError, online_signal};
+use crate::mobile::keep_awake::KeepAwake;
 use crate::mobile::nav::{Route, SettingsPage};
-use crate::mobile::run_seams::{
-    StartGate, keep_awake_available, network_type, set_keep_awake, start_gate_for,
-};
+use crate::mobile::run_seams::{StartGate, keep_awake_available, network_type, start_gate_for};
 use crate::mobile::shell::{MobileNav, PhoneConfirmSheet};
 use crate::state::{
     BackupOutcome, BackupProgress, BackupProgressSignal, LoadState, STORED_EXPLANATION,
@@ -102,13 +102,6 @@ pub(crate) fn run_view(bp: &BackupProgress, chosen: Uuid, started_here: bool) ->
     } else {
         RunView::Idle
     }
-}
-
-/// Whether the keep-awake this screen holds should be released now: only
-/// when it is held and the backup is no longer running. A screen that never
-/// turned it on never turns it off.
-pub(crate) fn release_keep_awake(held: bool, running: bool) -> bool {
-    held && !running
 }
 
 /// The keep-open note: iOS says that switching apps pauses the backup
@@ -399,10 +392,7 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
     let start_error = RwSignal::new(None::<String>);
     let ask_mobile_data = RwSignal::new(false);
     let keep_awake = RwSignal::new(false);
-    // Whether this screen turned keep-awake on, so it is released exactly
-    // once (when the run stops or the screen goes away) and never turned off
-    // on behalf of someone else.
-    let awake_held = RwSignal::new(false);
+    let awake_holder = KeepAwake::from_context();
     let can_keep_awake =
         keep_awake_available(&session.with_untracked(|s| s.device_platform.clone()));
 
@@ -416,9 +406,13 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
             match start_backup(id, set_bp).await {
                 Ok(()) => {
                     let _ = started_here.try_set(true);
-                    if can_keep_awake && keep_awake.get_untracked() {
-                        set_keep_awake(true);
-                        let _ = awake_held.try_set(true);
+                    if can_keep_awake
+                        && keep_awake.try_get_untracked().unwrap_or(false)
+                        && let Some(holder) = awake_holder
+                    {
+                        // Held by the shell until the run stops or the app
+                        // locks, wherever the user goes meanwhile.
+                        holder.take(bp.try_with_untracked(|p| p.is_running).unwrap_or(false));
                     }
                 }
                 Err(e) => {
@@ -442,21 +436,6 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
             }
         });
     };
-    // Keep-awake is released when the run stops (done, failed or cancelled).
-    Effect::new(move || {
-        if release_keep_awake(awake_held.get_untracked(), bp.with(|p| p.is_running)) {
-            set_keep_awake(false);
-            awake_held.set(false);
-        }
-    });
-    // ...and when the screen goes away (lock, sign-out, another tab), so the
-    // screen never stays on after leaving Back up now.
-    on_cleanup(move || {
-        if awake_held.try_get_untracked().unwrap_or(false) {
-            set_keep_awake(false);
-        }
-    });
-
     let chooser = move || {
         let list = folders.with(|f| f.ready().cloned().unwrap_or_default());
         (config_id.is_none() && list.len() > 1).then(|| {
@@ -721,19 +700,6 @@ mod tests {
         assert_eq!(run_view(&ended, me, true), RunView::Live);
         // An outcome of an earlier run (not started here) shows the button.
         assert_eq!(run_view(&ended, me, false), RunView::Idle);
-    }
-
-    /// Keep-awake that this screen turned on is released once the run
-    /// stops; a screen that never turned it on leaves it alone.
-    #[test]
-    fn keep_awake_is_released_only_when_held_and_stopped() {
-        // Held while running: keep the screen on.
-        assert!(!release_keep_awake(true, true));
-        // Held and the run ended: release it.
-        assert!(release_keep_awake(true, false));
-        // Never held: nothing to release, whether running or not.
-        assert!(!release_keep_awake(false, false));
-        assert!(!release_keep_awake(false, true));
     }
 
     /// iOS gets the pause warning; Android the short note.
