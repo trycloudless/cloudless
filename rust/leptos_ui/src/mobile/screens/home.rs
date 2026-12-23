@@ -52,11 +52,12 @@ use crate::components::main_layout::dashboard_status::{
 };
 use crate::components::main_layout::interrupted_restore_banner::interrupted_restore_message;
 use crate::mobile::copy::{
-    BACK_UP_NOW_LABEL, BROWSE_FILES_LABEL, HOME_ACTIVITY_HEAD, HOME_INTERRUPTED_TITLE,
-    HOME_KEEP_OPEN, HOME_NO_ACTIVITY, HOME_OFFLINE_LAST_OK, HOME_RESTORE_OPEN, HOME_STALE_DETAIL,
-    HOME_STALE_TITLE, HOME_STATS_LABEL, NOTHING_SAVED_SEE_REPORT, OFFLINE_NOTICE,
-    PHONE_RETIRED_MESSAGE, RESUME_LABEL, TAB_LABELS, count_text, files_backed_up,
+    BACK_UP_NOW_LABEL, BROWSE_FILES_LABEL, HOME_ACTIVITY_HEAD, HOME_ACTIVITY_RUNNING,
+    HOME_INTERRUPTED_TITLE, HOME_NO_ACTIVITY, HOME_OFFLINE_LAST_OK, HOME_RESTORE_OPEN,
+    HOME_STALE_DETAIL, HOME_STALE_TITLE, HOME_STATS_LABEL, NOTHING_SAVED_SEE_REPORT,
+    OFFLINE_NOTICE, PHONE_RETIRED_MESSAGE, RESUME_LABEL, TAB_LABELS, count_text, files_backed_up,
     home_files_protected, home_folder_needs_attention, home_interrupted_detail, home_stored,
+    keep_open_note, session_platform,
 };
 use crate::mobile::flow::{FlowError, online_signal};
 use crate::mobile::folder_readable::{
@@ -71,8 +72,8 @@ use crate::mobile::screens::run::PhoneCancelBackupButton;
 use crate::mobile::screens::run::runnable_folders;
 use crate::mobile::shell::MobileNav;
 use crate::state::{
-    BackupProgressSignal, IsUnlockedSignal, LoadState, RestoreOutcome, RestoreProgressSignal,
-    SessionSignal,
+    BackupProgress, BackupProgressSignal, IsUnlockedSignal, LoadState, RestoreOutcome,
+    RestoreProgressSignal, SessionSignal,
 };
 
 // ── View model (pure, unit tested) ───────────────────────────────────
@@ -348,6 +349,32 @@ pub(crate) fn backup_activity_text(
         format!("Backup: {}", backup_status_label(status, cancelled)),
         detail,
     )
+}
+
+/// F-15: the activity row's detail while `job` runs, in place of the
+/// job's zero counters: the live "4 of 6 files done" when this phone runs
+/// that folder's backup now, otherwise "Running...". `None` once the job is
+/// no longer running (the row then shows its report's numbers).
+pub(crate) fn running_activity_detail(
+    job: &BackupJobSummary,
+    bp: &BackupProgress,
+) -> Option<String> {
+    if !matches!(job.status.as_str(), "running" | "in_progress") {
+        return None;
+    }
+    let live_here = bp.is_running
+        && bp
+            .active_config_id
+            .is_none_or(|id| id == job.backup_config_id);
+    let progress = if live_here {
+        bp.files_done_text()
+    } else {
+        HOME_ACTIVITY_RUNNING.to_string()
+    };
+    Some(format!(
+        "{progress} \u{b7} {}",
+        format_relative_time(&job.started_at)
+    ))
 }
 
 /// "Restore: Completed" / "3 files, 4 MB · yesterday" of the restore
@@ -995,7 +1022,7 @@ fn HomeRunningCard(
                 <MobileProgressBar value=Signal::derive(move || backup_progress.with(|bp| bp.processed_percent())) />
                 {move || eta.get().as_ref().map(|d| view! { <span class="mob-hint">{eta_line(d)}</span> })}
             </button>
-            <p class="mob-hint">{HOME_KEEP_OPEN}</p>
+            <p class="mob-hint">{keep_open_note(session_platform())}</p>
         </div>
     }
     .into_any()
@@ -1115,6 +1142,7 @@ fn HomeActivity(
     on_retry: Callback<()>,
     nav: MobileNav,
 ) -> impl IntoView {
+    let backup_progress = use_context::<BackupProgressSignal>().map(|(bp, _)| bp);
     view! {
         <h2 class="mob-list-head">{HOME_ACTIVITY_HEAD}</h2>
         {move || match activity.get() {
@@ -1132,7 +1160,12 @@ fn HomeActivity(
                         let id = job.id;
                         // Only this row follows the report's answer.
                         let text = Memo::new(move |_| {
-                            backup_activity_text(&job, outcomes.get(job.id, &job.status))
+                            let (label, detail) =
+                                backup_activity_text(&job, outcomes.get(job.id, &job.status));
+                            // F-15: a running job shows the live count, not zeros.
+                            let live = backup_progress
+                                .and_then(|bp| bp.with(|p| running_activity_detail(&job, p)));
+                            (label, live.unwrap_or(detail))
                         });
                         move || {
                             let (label, detail) = text.get();
@@ -1492,6 +1525,58 @@ mod tests {
             deduplicated_chunks: 0,
             status: "failed".to_string(),
             error_message: Some(error.to_string()),
+        }
+    }
+
+    /// F-15: while a job runs its row showed "0 files backed up · 0 B
+    /// uploaded" under a card saying "4 of 6 files done". The row now shows
+    /// the live count when this phone runs that folder, "Running..." when
+    /// it doesn't follow that run, and nothing special once the job ended.
+    #[test]
+    fn running_activity_row_shows_live_progress() {
+        let folder = Uuid::now_v7();
+        let running = job(folder, "running", Duration::minutes(1));
+        let live = BackupProgress {
+            is_running: true,
+            active_config_id: Some(folder),
+            total_files: 6,
+            completed_files: 4,
+            ..BackupProgress::default()
+        };
+        let text = running_activity_detail(&running, &live).unwrap_or_default();
+        assert!(text.starts_with("4 of 6 files done \u{b7} "), "{text}");
+        assert!(!text.contains("0 B uploaded"), "{text}");
+
+        // The run did not say which folder: still this phone's live run.
+        let unnamed = BackupProgress {
+            active_config_id: None,
+            ..live.clone()
+        };
+        let text = running_activity_detail(&running, &unnamed).unwrap_or_default();
+        assert!(text.starts_with("4 of 6 files done"), "{text}");
+
+        // This phone runs another folder, or nothing (another device's
+        // run, or a job left "running"): no guessed numbers.
+        let other = BackupProgress {
+            active_config_id: Some(Uuid::now_v7()),
+            ..live.clone()
+        };
+        let text = running_activity_detail(&running, &other).unwrap_or_default();
+        assert!(text.starts_with("Running... \u{b7} "), "{text}");
+        let idle = BackupProgress::default();
+        let text = running_activity_detail(&running, &idle).unwrap_or_default();
+        assert!(text.starts_with(HOME_ACTIVITY_RUNNING), "{text}");
+
+        // "in_progress" is a running job too.
+        let in_progress = job(folder, "in_progress", Duration::minutes(1));
+        assert!(running_activity_detail(&in_progress, &live).is_some());
+
+        // An ended job keeps the report's numbers.
+        for status in ["completed", "completed_with_errors", "failed"] {
+            assert_eq!(
+                running_activity_detail(&job(folder, status, Duration::minutes(1)), &live),
+                None
+            );
         }
     }
 

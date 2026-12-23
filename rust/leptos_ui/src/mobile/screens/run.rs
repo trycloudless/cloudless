@@ -40,15 +40,17 @@ use crate::components::main_layout::backup_progress_card::{
 use crate::components::main_layout::backup_report_model::BACKUP_CANCELLED_SUMMARY;
 use crate::components::main_layout::dashboard_status::VIEW_REPORT_LABEL;
 use crate::mobile::copy::{
-    ACTIVE_JOB_TITLE, BACK_UP_NOW_LABEL, HOME_KEEP_OPEN, NOTHING_SAVED_SEE_REPORT, OFFLINE_NOTICE,
+    ACTIVE_JOB_TITLE, BACK_UP_NOW_LABEL, NOTHING_SAVED_SEE_REPORT, OFFLINE_NOTICE,
     PHONE_REPLACED_FOLDERS_NOTE, REPORT_NOT_FOUND, RUN_CANCELLED_DETAIL, RUN_CHECKING_FOLDER,
-    RUN_CHOOSE_FOLDER, RUN_CONTINUE, RUN_CONTINUE_LABEL, RUN_KEEP_OPEN_IOS, RUN_KEEP_SCREEN_ON,
+    RUN_CHOOSE_FOLDER, RUN_CONTINUE, RUN_CONTINUE_LABEL, RUN_KEEP_SCREEN_ON,
     RUN_KEEP_SCREEN_ON_HINT, RUN_MOBILE_DATA_BODY, RUN_MOBILE_DATA_TITLE, RUN_NO_FOLDER,
     RUN_NOTHING_RUNNING, RUN_RECONNECT_STORAGE, RUN_STOP_BODY, RUN_STOP_CONFIRM, RUN_STOP_KEEP,
     RUN_STOP_TITLE, RUN_UP_TO_DATE_DETAIL, RUN_UP_TO_DATE_TITLE, reports_load_error,
     run_finished_files, run_resumable_error, run_resumable_note,
 };
-use crate::mobile::copy::{current_file_text, folder_location_text, session_platform};
+use crate::mobile::copy::{
+    current_file_text, folder_location_text, keep_open_note, session_platform,
+};
 use crate::mobile::diagnostics::{
     DiagnosticsOffer, already_asked, failure_offer, is_failure_outcome,
 };
@@ -124,16 +126,6 @@ pub(crate) fn run_view(bp: &BackupProgress, chosen: Uuid, ran_here: Option<Uuid>
         RunView::Finished
     } else {
         RunView::Idle
-    }
-}
-
-/// The keep-open note: iOS says that switching apps pauses the backup
-/// (wireframe 25); other phones get the short note.
-pub(crate) fn keep_open_note(platform: &str) -> &'static str {
-    if platform == "ios" {
-        RUN_KEEP_OPEN_IOS
-    } else {
-        HOME_KEEP_OPEN
     }
 }
 
@@ -674,9 +666,7 @@ pub(crate) fn ActiveJobPanel(
 /// the Running button of a folder row.
 #[component]
 pub fn ActiveJobScreen() -> impl IntoView {
-    let (Some(store), Some((session, _))) =
-        (FilesStore::from_context(), use_context::<SessionSignal>())
-    else {
+    let Some(store) = FilesStore::from_context() else {
         leptos::logging::error!("ActiveJobScreen: context missing");
         return ().into_any();
     };
@@ -686,7 +676,7 @@ pub fn ActiveJobScreen() -> impl IntoView {
             .configs
             .with(|c| c.ready().cloned().unwrap_or_default())
     });
-    let keep_open = keep_open_note(&session.with_untracked(|s| s.device_platform.clone()));
+    let keep_open = keep_open_note(session_platform());
     view! {
         <section class="mob-screen" data-testid="mobile-active-job">
             <ScreenHeader title=ACTIVE_JOB_TITLE can_go_back=true />
@@ -714,7 +704,7 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
     store.ensure_configs();
     let online = online_signal();
     let restore_only = Memo::new(move |_| session.with(|s| s.restore_only));
-    let keep_open = keep_open_note(&session.with_untracked(|s| s.device_platform.clone()));
+    let keep_open = keep_open_note(session_platform());
 
     let all_configs = Signal::derive(move || {
         store
@@ -1390,13 +1380,6 @@ mod tests {
         assert_eq!(RUN_STOP_BODY, "Files already uploaded are kept.");
         assert_eq!(RUN_STOP_CONFIRM, "Stop backup");
         assert_eq!(RUN_STOP_KEEP, "Keep going");
-    }
-
-    /// iOS gets the pause warning; Android the short note.
-    #[test]
-    fn keep_open_note_depends_on_platform() {
-        assert_eq!(keep_open_note("ios"), RUN_KEEP_OPEN_IOS);
-        assert_eq!(keep_open_note("android"), HOME_KEEP_OPEN);
     }
 
     /// The outcome card uses the desktop panel's wording, the report's

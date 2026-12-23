@@ -45,6 +45,19 @@ pub const HOME_STALE_TITLE: &str = "Backups are older than 7 days";
 pub const HOME_STALE_DETAIL: &str = "This phone's folders haven't been backed up for more than 7 days. Phones don't back up in the background yet; open CloudLess and back up.";
 /// Note under a running backup (wireframes 13 and 14). proposed copy
 pub const HOME_KEEP_OPEN: &str = "Keep CloudLess open until the backup finishes.";
+/// Detail of Home's Recent activity row for a running backup whose live
+/// progress this phone does not follow (F-15).
+pub const HOME_ACTIVITY_RUNNING: &str = "Running...";
+
+/// The keep-open note under a running backup, the one copy for Home's
+/// running card and the run screens (F-15): iOS also says that switching
+/// apps pauses the backup (wireframe 25); other phones get the short note.
+pub fn keep_open_note(platform: PhonePlatform) -> &'static str {
+    match platform {
+        PhonePlatform::Ios => RUN_KEEP_OPEN_IOS,
+        PhonePlatform::Android | PhonePlatform::Other => HOME_KEEP_OPEN,
+    }
+}
 /// Headline of a backup that stopped before it finished (wireframe 13).
 pub const HOME_INTERRUPTED_TITLE: &str = "Backup interrupted";
 /// Button that continues an interrupted or cancelled backup (wireframe 13).
@@ -1911,6 +1924,16 @@ mod tests {
         assert_eq!(storage_type_label(&T::GoogleDrive), "Google Drive");
         assert_eq!(storage_type_label(&T::OneDrive), "OneDrive");
         assert_eq!(storage_type_label(&T::Dropbox), "Dropbox");
+    }
+
+    /// F-15: Home's running card and the run screens share one keep-open
+    /// note: iOS gets the pause warning, other phones the short note.
+    #[test]
+    fn keep_open_note_depends_on_platform() {
+        assert_eq!(keep_open_note(PhonePlatform::Ios), RUN_KEEP_OPEN_IOS);
+        assert!(keep_open_note(PhonePlatform::Ios).contains("iOS pauses the backup"));
+        assert_eq!(keep_open_note(PhonePlatform::Android), HOME_KEEP_OPEN);
+        assert_eq!(keep_open_note(PhonePlatform::Other), HOME_KEEP_OPEN);
     }
 
     /// No phone copy talks about a computer (decision 9).
