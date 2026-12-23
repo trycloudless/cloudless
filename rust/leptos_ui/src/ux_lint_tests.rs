@@ -52,6 +52,10 @@
 //!     `UpdateSection`, `GcHistorySection`, `DisplayDensitySection`.
 //! 15. Every `<Sheet` has a `title=` prop, its accessible name (this one
 //!     also covers the rest of leptos_ui and shared_ui).
+//! 16. The phone stylesheets (`input-mobile.css`, `shared_ui/mobile.css`)
+//!     give text sizes in rem, never px, so larger system text scales them.
+//! 17. The phone stylesheets set no fixed `height` on a text container; only
+//!     the shapes and the virtual-list row in `FIXED_HEIGHT_ALLOWED` may.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1305,4 +1309,207 @@ fn untitled_sheet_matcher() {
     );
     // Longer names and types are not sheet tags.
     assert!(untitled_sheets("let s: Vec<SheetId> = vec![]; <SheetSnap/>").is_empty());
+}
+
+/// The two phone stylesheets, as `(label, text)`: the phone shell's own rules
+/// and the shared phone component styles. Only the phone build includes them.
+fn phone_stylesheets() -> Vec<(&'static str, String)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    [
+        ("leptos_ui/input-mobile.css", root.join("input-mobile.css")),
+        ("shared_ui/mobile.css", root.join("../shared_ui/mobile.css")),
+    ]
+    .into_iter()
+    .map(|(label, path)| {
+        let text = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("can't read {}: {e}", path.display()));
+        (label, text)
+    })
+    .collect()
+}
+
+/// One declaration of a CSS rule: the rule's selector, the property and the
+/// value, all trimmed.
+#[derive(Debug, PartialEq, Eq)]
+struct CssDecl {
+    selector: String,
+    property: String,
+    value: String,
+}
+
+/// Every declaration in `css`, with comments removed. Enough for the flat
+/// phone stylesheets: an at-rule's own `{` is skipped, so the rules inside a
+/// `@media` block are still read with their own selectors.
+fn css_declarations(css: &str) -> Vec<CssDecl> {
+    let mut text = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(start) = rest.find("/*") {
+        text.push_str(&rest[..start]);
+        rest = rest[start..]
+            .find("*/")
+            .map_or("", |end| &rest[start + end + 2..]);
+    }
+    text.push_str(rest);
+
+    let mut out = Vec::new();
+    let mut selector_start = 0;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                let selector = text[selector_start..i].trim();
+                let Some(close) = text[i + 1..].find(['{', '}']).map(|p| i + 1 + p) else {
+                    break;
+                };
+                if bytes[close] == b'{' {
+                    // An at-rule (`@media ...`): its body holds rules, read on.
+                    selector_start = i + 1;
+                    i += 1;
+                    continue;
+                }
+                for decl in text[i + 1..close].split(';') {
+                    if let Some((p, v)) = decl.split_once(':') {
+                        out.push(CssDecl {
+                            selector: selector.to_string(),
+                            property: p.trim().to_string(),
+                            value: v.trim().to_string(),
+                        });
+                    }
+                }
+                selector_start = close + 1;
+                i = close + 1;
+            }
+            b'}' => {
+                selector_start = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// Rule 16 matcher: font sizes (and the `--mob-*-size` text tokens) given in
+/// px, which don't follow the root font size.
+fn px_text_sizes(decls: &[CssDecl]) -> Vec<&CssDecl> {
+    decls
+        .iter()
+        .filter(|d| {
+            let is_text_size = d.property == "font-size"
+                || (d.property.starts_with("--mob-") && d.property.ends_with("-size"));
+            is_text_size && d.value.contains("px")
+        })
+        .collect()
+}
+
+/// Rule 17: the only rules allowed a fixed `height`. None of them holds
+/// wrapping text: bars and controls drawn as shapes, a skeleton line, a list
+/// panel that scrolls, and the virtual-list row whose height the scroll maths
+/// depends on (its two texts are one line each and ellipsized).
+const FIXED_HEIGHT_ALLOWED: &[&str] = &[
+    ".mob-progress",
+    ".mob-skeleton-line",
+    ".mob-sheet-handle",
+    ".mob-check-box",
+    ".mob-switch-track",
+    ".mob-switch-track::after",
+    ".mob-tick input",
+    ".mob-vlist-panel",
+    ".mob-vrow",
+];
+
+/// Rule 17 matcher: `height` set to a fixed length (px, a variable or a
+/// `min()` of them) outside [`FIXED_HEIGHT_ALLOWED`]. Percent and `auto`
+/// heights size to a parent and are fine; `min-height` is what text
+/// containers use.
+fn fixed_text_heights(decls: &[CssDecl]) -> Vec<&CssDecl> {
+    decls
+        .iter()
+        .filter(|d| d.property == "height")
+        .filter(|d| d.value.contains("px") || d.value.contains("var("))
+        .filter(|d| !FIXED_HEIGHT_ALLOWED.contains(&d.selector.as_str()))
+        .collect()
+}
+
+/// Rule 16 (MOB-UI): phone text sizes are in rem (or a token in rem), so
+/// larger system text (130 %) scales every label, not only some.
+#[test]
+fn phone_text_sizes_are_not_px() {
+    let violations: Vec<String> = phone_stylesheets()
+        .iter()
+        .flat_map(|(label, css)| {
+            px_text_sizes(&css_declarations(css))
+                .into_iter()
+                .map(|d| format!("{label}: {} {{ {}: {} }}", d.selector, d.property, d.value))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_no_violations(
+        "px font size in the phone stylesheets (use rem)",
+        &violations,
+    );
+}
+
+/// Rule 17 (MOB-UI): no fixed height on a text container in the phone
+/// stylesheets, so text at 130 % grows its row instead of being clipped.
+#[test]
+fn phone_text_containers_have_no_fixed_height() {
+    let violations: Vec<String> = phone_stylesheets()
+        .iter()
+        .flat_map(|(label, css)| {
+            fixed_text_heights(&css_declarations(css))
+                .into_iter()
+                .map(|d| format!("{label}: {} {{ height: {} }}", d.selector, d.value))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_no_violations(
+        "fixed height in the phone stylesheets (use min-height, or add a non-text rule to FIXED_HEIGHT_ALLOWED)",
+        &violations,
+    );
+}
+
+/// The CSS reader keeps selectors with their declarations, skips comments
+/// and reads the rules inside an at-rule.
+#[test]
+fn css_reader_pairs_selectors_and_declarations() {
+    let css = "/* a { height: 1px } */ .a { height: 2px; font-size: 1rem }\n\
+               @media (min-width: 1px) { .b { min-height: 3px } }";
+    let decls = css_declarations(css);
+    let got: Vec<(&str, &str, &str)> = decls
+        .iter()
+        .map(|d| (d.selector.as_str(), d.property.as_str(), d.value.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (".a", "height", "2px"),
+            (".a", "font-size", "1rem"),
+            (".b", "min-height", "3px"),
+        ]
+    );
+}
+
+/// Rule 16 and 17 matchers: px font sizes and px text tokens are caught, rem
+/// is fine; a fixed height is caught unless allowed, percent heights and
+/// `min-height` are fine.
+#[test]
+fn phone_css_matchers() {
+    let decls = css_declarations(
+        ":root { --mob-title-size: 17px; --mob-touch: 44px }\n\
+         .t { font-size: 13px } .u { font-size: 0.8125rem }\n\
+         .row { height: 52px } .box { height: var(--mob-touch) }\n\
+         .full { height: 100% } .grow { min-height: 52px } .mob-progress { height: 8px }",
+    );
+    let sizes: Vec<&str> = px_text_sizes(&decls)
+        .iter()
+        .map(|d| d.selector.as_str())
+        .collect();
+    assert_eq!(sizes, vec![":root", ".t"]);
+    let heights: Vec<&str> = fixed_text_heights(&decls)
+        .iter()
+        .map(|d| d.selector.as_str())
+        .collect();
+    assert_eq!(heights, vec![".row", ".box"]);
 }

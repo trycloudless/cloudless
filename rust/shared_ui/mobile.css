@@ -15,10 +15,12 @@
     --mob-row-tall-h: 56px;
     --mob-touch: 44px;
     --mob-seg-h: 36px;
-    --mob-title-size: 17px;
-    --mob-large-title-size: 30px;
-    --mob-tab-label-size: 11px;
-    --mob-tab-glyph-size: 18px;
+    /* Text sizes are in rem (16 px = 1 rem) so they follow the root font
+     * size; bars and rows use min-height so larger text makes them grow. */
+    --mob-title-size: 1.0625rem;
+    --mob-large-title-size: 1.875rem;
+    --mob-tab-label-size: 0.6875rem;
+    --mob-tab-glyph-size: 1.125rem;
     --mob-scrim: rgba(15, 23, 42, 0.45);
     --mob-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
 
@@ -99,17 +101,17 @@
 }
 
 .mob-row-label {
-    font-size: 15px;
+    font-size: 0.9375rem;
 }
 
 .mob-row-detail {
-    font-size: 13px;
+    font-size: 0.8125rem;
     color: var(--color-text-secondary);
 }
 
 .mob-row-chevron {
     color: var(--color-text-secondary);
-    font-size: 20px;
+    font-size: 1.25rem;
 }
 
 /* ── Segmented control ─────────────────────────────────────────── */
@@ -126,7 +128,7 @@
 .mob-seg-item {
     min-height: var(--mob-seg-h);
     border-radius: var(--radius-sm);
-    font-size: 13px;
+    font-size: 0.8125rem;
     color: var(--color-text-secondary);
     background: none;
     border: 0;
@@ -202,8 +204,8 @@
 }
 
 .mob-sheet-close {
-    width: var(--mob-touch);
-    height: var(--mob-touch);
+    min-width: var(--mob-touch);
+    min-height: var(--mob-touch);
     display: flex;
     align-items: center;
     justify-content: center;

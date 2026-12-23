@@ -69,12 +69,12 @@
 }
 
 .mob-icon-btn {
-    width: var(--mob-touch);
-    height: var(--mob-touch);
+    min-width: var(--mob-touch);
+    min-height: var(--mob-touch);
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 28px;
+    font-size: 1.75rem;
     color: var(--color-primary);
     background: none;
     border: 0;
@@ -96,7 +96,7 @@
 
 .mob-list-head {
     padding: 16px 14px 6px;
-    font-size: 12px;
+    font-size: 0.75rem;
     text-transform: uppercase;
     letter-spacing: 0.04em;
     color: var(--color-text-secondary);
@@ -118,7 +118,7 @@
 }
 
 .mob-preview-notice {
-    font-size: 13px;
+    font-size: 0.8125rem;
     color: var(--color-text-secondary);
     text-align: center;
 }
@@ -129,7 +129,7 @@
 }
 
 .mob-footnote {
-    font-size: 13px;
+    font-size: 0.8125rem;
     color: var(--color-text-secondary);
 }
 
@@ -148,7 +148,7 @@
 }
 
 .mob-step {
-    font-size: 13px;
+    font-size: 0.8125rem;
     color: var(--color-text-secondary);
 }
 
@@ -189,7 +189,7 @@
 }
 
 .mob-label {
-    font-size: 14px;
+    font-size: 0.875rem;
     font-weight: 500;
     color: var(--color-text-secondary);
 }
@@ -199,7 +199,7 @@
     width: 100%;
     min-height: var(--mob-touch);
     padding: 10px 12px;
-    font-size: 16px;
+    font-size: 1rem;
     border-radius: var(--radius-sm);
     border: 1px solid var(--color-border);
     background: var(--color-input);
@@ -230,7 +230,7 @@
 }
 
 .mob-hint {
-    font-size: 13px;
+    font-size: 0.8125rem;
     color: var(--color-text-secondary);
     line-height: 1.4;
 }
@@ -243,7 +243,7 @@
     justify-content: center;
     padding: 0 16px;
     border-radius: var(--radius-sm);
-    font-size: 16px;
+    font-size: 1rem;
     font-weight: 600;
     text-align: center;
     border: 0;
@@ -291,7 +291,7 @@
 }
 
 .mob-card-title {
-    font-size: 18px;
+    font-size: 1.125rem;
     font-weight: 600;
 }
 
@@ -315,7 +315,7 @@
     border-radius: var(--radius-sm);
     background: var(--color-warning-tint);
     border: 1px solid var(--color-warning-border);
-    font-size: 14px;
+    font-size: 0.875rem;
 }
 
 /* Stacked text and buttons inside a sheet. */
@@ -351,7 +351,7 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
-    font-size: 14px;
+    font-size: 0.875rem;
     list-style: none;
     padding: 0;
     margin: 0;
@@ -397,7 +397,7 @@
 
 /* The prominent "Last successful backup" line (decision 6). */
 .mob-home-last-ok {
-    font-size: 17px;
+    font-size: 1.0625rem;
     font-weight: 600;
 }
 
@@ -443,7 +443,7 @@
     justify-content: space-between;
     gap: 12px;
     color: var(--color-text-secondary);
-    font-size: 14px;
+    font-size: 0.875rem;
 }
 
 /* Placeholder blocks while Home loads. */
@@ -491,7 +491,7 @@
 }
 
 .mob-breadcrumb {
-    font-size: 13px;
+    font-size: 0.8125rem;
     color: var(--color-text-secondary);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -513,7 +513,7 @@
     border: 1px solid var(--color-border);
     background: var(--color-surface);
     color: var(--color-text-primary);
-    font-size: 14px;
+    font-size: 0.875rem;
 }
 
 .mob-chip[aria-pressed="true"] {
@@ -543,6 +543,14 @@
     right: 0;
     height: var(--mob-row-tall-h);
     min-height: 0;
+    /* The virtual list needs a fixed row height (FILE_ROW_HEIGHT_PX), so the
+     * two one-line texts get the whole row: no vertical padding and a tight
+     * line height keep them inside it at 130 % text size. */
+    padding-block: 0;
+}
+
+.mob-vrow .mob-row-text {
+    line-height: 1.25;
 }
 
 .mob-vrow .mob-row-label,
@@ -696,7 +704,7 @@
 .mob-row-reason {
     flex: none;
     max-width: 45%;
-    font-size: 13px;
+    font-size: 0.8125rem;
     color: var(--color-text-secondary);
     text-align: right;
 }
@@ -850,7 +858,7 @@
     max-height: 45vh;
     overflow: auto;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 12px;
+    font-size: 0.75rem;
     line-height: 1.4;
     white-space: pre-wrap;
     overflow-wrap: anywhere;

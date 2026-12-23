@@ -302,6 +302,15 @@ pub fn sheet_drag_transform(dy: f64) -> String {
     format!("translateY({}px)", dy.max(0.0))
 }
 
+/// `aria-expanded` of the sheet's drag handle: `"true"` at full height, so a
+/// screen reader says which snap point the handle button moves the sheet to.
+pub fn sheet_handle_expanded(snap: SheetSnap) -> &'static str {
+    match snap {
+        SheetSnap::Half => "false",
+        SheetSnap::Full => "true",
+    }
+}
+
 /// Accessible bottom sheet for the phone shell, the phone counterpart of
 /// [`Modal`]. Mount it while open, unmount to close, as with `Modal`.
 ///
@@ -401,6 +410,7 @@ pub fn Sheet(
                                 <button
                                     type="button"
                                     class="mob-sheet-handle"
+                                    aria-expanded=move || sheet_handle_expanded(snap.get())
                                     aria-label=move || match snap.get() {
                                         SheetSnap::Half => "Expand", // proposed copy
                                         SheetSnap::Full => "Shrink", // proposed copy
@@ -673,6 +683,14 @@ mod tests {
         assert_eq!(SheetSnap::Full.toggled(), SheetSnap::Half);
         assert_eq!(SheetSnap::Half.attr(), "half");
         assert_eq!(SheetSnap::Full.attr(), "full");
+    }
+
+    /// The handle reports itself expanded only at full height, matching its
+    /// label (it expands at half height and returns to half at full height).
+    #[test]
+    fn handle_is_expanded_only_at_full_height() {
+        assert_eq!(sheet_handle_expanded(SheetSnap::Half), "false");
+        assert_eq!(sheet_handle_expanded(SheetSnap::Full), "true");
     }
 
     /// The source of one component, from `pub fn <name>(` to the next `pub fn`
