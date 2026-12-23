@@ -78,7 +78,7 @@ use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::{
-    adapters::sqlite_local_index::SqliteLocalIndex,
+    adapters::{file_lock, sqlite_local_index::SqliteLocalIndex},
     model::{app_error::AppError, base::AppResult, local_index::LocalIndexEntry},
     ports::local_index::LocalIndexPort,
 };
@@ -307,6 +307,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 /// Takes an exclusive lock on `path` (created if missing), released when the
 /// returned file is dropped. Blocks a worker thread, not the async runtime.
+/// Uses [`file_lock::lock_exclusive`] because `File::lock` is unsupported on Android.
 async fn lock_file(path: PathBuf) -> AppResult<std::fs::File> {
     tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
         let file = std::fs::OpenOptions::new()
@@ -314,7 +315,7 @@ async fn lock_file(path: PathBuf) -> AppResult<std::fs::File> {
             .truncate(false)
             .write(true)
             .open(&path)?;
-        file.lock()?;
+        file_lock::lock_exclusive(&file)?;
         Ok(file)
     })
     .await
