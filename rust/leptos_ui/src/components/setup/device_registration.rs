@@ -1,7 +1,5 @@
 use crate::components::auth::unlock_form::load_configs_and_navigate;
-use crate::components::common::{
-    DeviceResolutionResult, format_local_date, tauri_invoke, tauri_invoke_no_args,
-};
+use crate::components::common::{format_local_date, tauri_invoke, tauri_invoke_no_args};
 use crate::components::device_card::{
     DeviceCard, ReplaceComputerDialog, device_name, retired_headline,
 };
@@ -13,15 +11,6 @@ use api_types::local_device::{
 use leptos::prelude::*;
 use shared_ui::display::ErrorAlert;
 use wasm_bindgen_futures::spawn_local;
-
-/// Represents the resolution state for mobile device registration.
-#[derive(Debug, Clone)]
-enum MobileResolutionState {
-    Loading,
-    MultipleFound(Vec<DeviceSummary>),
-    /// No device found, or user chose "This is a new device" from the picker.
-    NoneFound,
-}
 
 /// Navigates to the correct phase after device registration completes.
 /// Returning users go to Dashboard; new users continue the setup wizard.
@@ -38,16 +27,27 @@ fn navigate_after_registration(
     }
 }
 
-/// Helper to update session state after a device is resolved.
-fn apply_device_to_session(set_session: &WriteSignal<SessionInfo>, device: &DeviceSummary) {
-    let device = device.clone();
-    set_session.update(|s| {
-        s.device_display_name = device.display_name;
-        s.local_device_id = Some(device.id);
-        s.physical_device_id = device.physical_device_id;
-        s.device_registered = true;
-        s.encryption_ready_banner = false;
-    });
+/// The session form of a device the server looked up, for
+/// [`continue_with_device`] (restore-only from a replaced device, or "This is my
+/// existing phone"). `was_created` is false: nothing was registered.
+fn looked_up_device(device: &GetLocalDeviceByPhysicalIdResponse) -> GetOrCreateLocalDeviceResponse {
+    GetOrCreateLocalDeviceResponse {
+        id: device.id,
+        physical_device_id: device.physical_device_id.clone(),
+        display_name: device.display_name.clone(),
+        platform: device.platform.clone(),
+        created_at: device.created_at,
+        was_created: false,
+        retired_at: device.retired_at,
+        replaced_by_device_id: device.replaced_by_device_id,
+    }
+}
+
+/// Whether a device card on the replace step offers "This is my existing
+/// phone" (MOB-DEV-1): only in the phone app, and only for an active device of
+/// this phone's platform. The Tauri command checks the same again.
+fn offers_existing_phone_pick(card: &DeviceSummary, on_phone: bool, platform: &str) -> bool {
+    on_phone && card.platform == platform && card.retired_at.is_none()
 }
 
 fn is_mobile_platform(platform: &str) -> bool {
@@ -59,28 +59,27 @@ pub fn DeviceRegistration() -> impl IntoView {
     let (session, _) = use_context::<SessionSignal>().unwrap();
     let platform = session.get_untracked().device_platform.clone();
 
-    let body = if is_mobile_platform(&platform) {
-        MobileDeviceRegistration().into_any()
-    } else {
-        match session.get_untracked().device_step {
-            // DEV-1: after unlock on a computer the account doesn't know yet, or one
-            // that was replaced.
-            Some(DeviceStep::ChooseNewOrReplace { replaceable }) => {
-                view! { <ReplaceComputerStep replaceable=replaceable allow_new=true /> }.into_any()
-            }
-            Some(DeviceStep::MustReplace { replaceable }) => {
-                view! { <ReplaceComputerStep replaceable=replaceable allow_new=false /> }.into_any()
-            }
-            Some(DeviceStep::Retired {
-                device,
-                replaced_by,
-            }) => {
-                view! { <RetiredComputerStep device=device replaced_by=replaced_by /> }.into_any()
-            }
-            // First-run setup wizard (and the two steps the unlock flow handles itself).
-            Some(DeviceStep::Proceed { .. }) | Some(DeviceStep::RegisterNew) | None => {
-                DesktopDeviceRegistration().into_any()
-            }
+    let on_phone = is_mobile_platform(&platform);
+
+    let body = match session.get_untracked().device_step {
+        // DEV-1: after unlock on a computer the account doesn't know yet, or one
+        // that was replaced. MOB-DEV-1: a phone gets the same steps.
+        Some(step) if on_phone => view! { <PhoneDeviceStep step=step /> }.into_any(),
+        // Phone setup wizard: look the phone up first, never register silently.
+        None if on_phone => PhoneDeviceResolution().into_any(),
+        Some(DeviceStep::ChooseNewOrReplace { replaceable }) => {
+            view! { <ReplaceComputerStep replaceable=replaceable allow_new=true /> }.into_any()
+        }
+        Some(DeviceStep::MustReplace { replaceable }) => {
+            view! { <ReplaceComputerStep replaceable=replaceable allow_new=false /> }.into_any()
+        }
+        Some(DeviceStep::Retired {
+            device,
+            replaced_by,
+        }) => view! { <RetiredComputerStep device=device replaced_by=replaced_by /> }.into_any(),
+        // First-run setup wizard (and the two steps the unlock flow handles itself).
+        Some(DeviceStep::Proceed { .. }) | Some(DeviceStep::RegisterNew) | None => {
+            DesktopDeviceRegistration().into_any()
         }
     };
 
@@ -245,23 +244,59 @@ fn DeviceStepSignOut() -> impl IntoView {
 /// up as a new computer. Replacing asks for confirmation first.
 #[component]
 fn ReplaceComputerStep(replaceable: Vec<DeviceSummary>, allow_new: bool) -> impl IntoView {
-    let (_, set_session) = use_context::<SessionSignal>().unwrap();
+    let (session, set_session) = use_context::<SessionSignal>().unwrap();
     let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
+    let platform = session.get_untracked().device_platform.clone();
+    let on_phone = is_mobile_platform(&platform);
 
     let (display_name, set_display_name) = signal(String::new());
     let (error, set_error) = signal(Option::<String>::None);
     let (loading, set_loading) = signal(false);
     let (confirm, set_confirm) = signal(Option::<DeviceSummary>::None);
 
-    spawn_local(async move {
-        match tauri_invoke_no_args::<String>("get_hostname").await {
-            Ok(name) => {
-                let _ = set_display_name.try_set(name);
+    // A phone has no useful host name ("mobile-device"): its field starts empty.
+    if !on_phone {
+        spawn_local(async move {
+            match tauri_invoke_no_args::<String>("get_hostname").await {
+                Ok(name) => {
+                    let _ = set_display_name.try_set(name);
+                }
+                // The field just stays empty for the user to fill in.
+                Err(e) => leptos::logging::warn!("Couldn't read the computer name: {e:?}"),
             }
-            // The field just stays empty for the user to fill in.
-            Err(e) => leptos::logging::warn!("Couldn't read the computer name: {e:?}"),
-        }
-    });
+        });
+    }
+
+    // "This is my existing phone" (MOB-DEV-1): the user says this phone is that
+    // device, e.g. after reinstalling the app. Only on the user's click.
+    let on_existing_phone = move |physical_device_id: String| {
+        set_loading.set(true);
+        set_error.set(None);
+        spawn_local(async move {
+            match tauri_invoke::<_, GetLocalDeviceByPhysicalIdResponse>(
+                "confirm_mobile_device",
+                "physical_device_id",
+                physical_device_id,
+            )
+            .await
+            {
+                Ok(device) => {
+                    continue_with_device(
+                        looked_up_device(&device),
+                        set_session,
+                        set_phase,
+                        set_error,
+                        set_loading,
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    let _ = set_error.try_set(Some(e.ui_message("Couldn't use that device")));
+                    let _ = set_loading.try_set(false);
+                }
+            }
+        });
+    };
 
     // "Set up as a new computer": the server still enforces the plan's limit and
     // says so if it's reached.
@@ -307,8 +342,21 @@ fn ReplaceComputerStep(replaceable: Vec<DeviceSummary>, allow_new: bool) -> impl
         .into_iter()
         .map(|device| {
             let for_confirm = device.clone();
+            let existing_phone_id = offers_existing_phone_pick(&device, on_phone, &platform)
+                .then(|| device.physical_device_id.clone());
             view! {
                 <DeviceCard device=device>
+                    {existing_phone_id.map(|id| view! {
+                        <button
+                            type="button"
+                            class="px-4 py-2 rounded-xl text-sm font-medium text-text-primary border border-border hover:bg-bg transition-all disabled:opacity-50"
+                            data-testid="device-step-existing-phone"
+                            disabled=move || loading.get()
+                            on:click=move |_| on_existing_phone(id.clone())
+                        >
+                            "This is my existing phone"
+                        </button>
+                    })}
                     <button
                         type="button"
                         class="px-4 py-2 rounded-xl text-sm font-medium text-text-primary border border-border hover:bg-bg transition-all disabled:opacity-50"
@@ -335,6 +383,7 @@ fn ReplaceComputerStep(replaceable: Vec<DeviceSummary>, allow_new: bool) -> impl
                 <input
                     type="text"
                     id="device-step-name"
+                    placeholder=on_phone.then_some("e.g. My iPhone")
                     class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
                     prop:value=move || display_name.try_get().unwrap_or_default()
                     on:input=move |ev| set_display_name.set(event_target_value(&ev))
@@ -403,16 +452,7 @@ fn RetiredComputerStep(
     // Only an active successor can be replaced back.
     let take_back_from = replaced_by.filter(|d| d.retired_at.is_none());
 
-    let restore_device = GetOrCreateLocalDeviceResponse {
-        id: device.id,
-        physical_device_id: device.physical_device_id.clone(),
-        display_name: device.display_name.clone(),
-        platform: device.platform.clone(),
-        created_at: device.created_at,
-        was_created: false,
-        retired_at: device.retired_at,
-        replaced_by_device_id: device.replaced_by_device_id,
-    };
+    let restore_device = looked_up_device(&device);
     let on_restore_only = move |_| {
         set_loading.set(true);
         set_error.set(None);
@@ -485,174 +525,101 @@ fn RetiredComputerStep(
 const TAKE_BACK_NOTE: &str =
     "This computer's folders stay paused until you turn them back on in Settings \u{203a} Backups.";
 
-/// Mobile device registration — interactive resolution flow.
-/// Automatically resolves the device if possible, otherwise shows a picker or new-device form.
+/// Phone device step from unlock or from [`PhoneDeviceResolution`] (MOB-DEV-1):
+/// the desktop step screens, plus "This is my existing phone" on matching cards.
+/// `Proceed` (wizard only; unlock handles it itself) carries on with the device.
 #[component]
-fn MobileDeviceRegistration() -> impl IntoView {
-    let (session, set_session) = use_context::<SessionSignal>().unwrap();
-    let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
-    let is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
-
-    let (state, set_state) = signal(MobileResolutionState::Loading);
-    let (error, set_error) = signal(Option::<String>::None);
-
-    let returning_user = session.get_untracked().returning_user;
-
-    // On mount, call resolve_mobile_device
-    spawn_local({
-        async move {
-            match tauri_invoke_no_args::<DeviceResolutionResult>("resolve_mobile_device").await {
-                Ok(DeviceResolutionResult::Resolved { device }) => {
-                    apply_device_to_session(&set_session, &device);
-                    navigate_after_registration(returning_user, &set_phase, is_unlocked);
-                }
-                Ok(DeviceResolutionResult::MultipleFound { devices }) => {
-                    set_state.set(MobileResolutionState::MultipleFound(devices));
-                }
-                Ok(DeviceResolutionResult::NoneFound) => {
-                    set_state.set(MobileResolutionState::NoneFound);
-                }
-                Err(e) => {
-                    let _ = set_error.try_set(Some(e.ui_message("Couldn't look up this device")));
-                    set_state.set(MobileResolutionState::NoneFound);
-                }
-            }
+fn PhoneDeviceStep(step: DeviceStep) -> impl IntoView {
+    match step {
+        DeviceStep::Proceed { device } => view! { <PhoneProceed device=device /> }.into_any(),
+        DeviceStep::RegisterNew => MobileNewDeviceForm().into_any(),
+        DeviceStep::ChooseNewOrReplace { replaceable } => {
+            view! { <ReplaceComputerStep replaceable=replaceable allow_new=true /> }.into_any()
         }
-    });
-
-    view! {
-        {move || error.try_get().flatten().map(|e| view! {
-            <ErrorAlert message=e />
-        })}
-
-        {move || match state.get() {
-            MobileResolutionState::Loading => {
-                view! {
-                    <div class="text-center py-8">
-                        <h2 class="text-3xl font-display font-bold gradient-text mb-2">"Detecting Device"</h2>
-                        <p class="text-text-secondary">"Looking up your device..."</p>
-                    </div>
-                }.into_any()
-            }
-            MobileResolutionState::MultipleFound(ref devices) => {
-                let devices = devices.clone();
-                view! {
-                    <MobileDevicePicker devices=devices set_parent_state=set_state />
-                }.into_any()
-            }
-            MobileResolutionState::NoneFound => {
-                view! {
-                    <MobileNewDeviceForm />
-                }.into_any()
-            }
-        }}
+        DeviceStep::MustReplace { replaceable } => {
+            view! { <ReplaceComputerStep replaceable=replaceable allow_new=false /> }.into_any()
+        }
+        DeviceStep::Retired {
+            device,
+            replaced_by,
+        } => view! { <RetiredComputerStep device=device replaced_by=replaced_by /> }.into_any(),
     }
 }
 
-/// Dropdown picker for selecting from multiple matching devices.
-/// Includes a "This is a new device" option.
+/// A known, active phone in the setup wizard: use it and go on, as before.
 #[component]
-fn MobileDevicePicker(
-    devices: Vec<DeviceSummary>,
-    set_parent_state: WriteSignal<MobileResolutionState>,
-) -> impl IntoView {
+fn PhoneProceed(device: GetLocalDeviceByPhysicalIdResponse) -> impl IntoView {
     let (session, set_session) = use_context::<SessionSignal>().unwrap();
     let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
     let is_unlocked = use_context::<IsUnlockedSignal>().unwrap();
-
     let returning_user = session.get_untracked().returning_user;
-    let (selected, set_selected) = signal(String::new());
-    let (loading, set_loading) = signal(false);
-    let (error, set_error) = signal(Option::<String>::None);
-
-    let devices_for_lookup = devices.clone();
-
-    let device_options = devices
-        .iter()
-        .map(|d| {
-            let id = d.id.to_string();
-            let label = d.display_name.clone().unwrap_or_else(|| {
-                format!("{} ({})", d.platform, format_local_date(&d.created_at))
-            });
-            view! {
-                <option value={id}>{label}</option>
-            }
-        })
-        .collect_view();
-
-    let on_confirm = move |ev: leptos::ev::SubmitEvent| {
-        ev.prevent_default();
-        let selected_id = selected.get_untracked();
-
-        if selected_id == "__new__" {
-            // Transition parent state to NoneFound, which renders the new device form
-            set_parent_state.set(MobileResolutionState::NoneFound);
-            return;
-        }
-
-        let device = devices_for_lookup
-            .iter()
-            .find(|d| d.id.to_string() == selected_id)
-            .cloned();
-
-        let Some(device) = device else {
-            let _ = set_error.try_set(Some("Please select a device".to_string()));
-            return;
-        };
-
-        set_loading.set(true);
-        set_error.set(None);
-
-        spawn_local(async move {
-            match tauri_invoke::<_, ()>(
-                "confirm_mobile_device",
-                "physical_device_id",
+    // After this render, like the other device steps: the session and phase
+    // are changed from a task, not while the view is being built.
+    spawn_local(async move {
+        set_session.update(|s| {
+            s.use_device(
+                device.id,
                 device.physical_device_id.clone(),
-            )
-            .await
-            {
-                Ok(()) => {
-                    apply_device_to_session(&set_session, &device);
-                    navigate_after_registration(returning_user, &set_phase, is_unlocked);
-                }
-                Err(e) => {
-                    let _ = set_error.try_set(Some(e.ui_message("Couldn't confirm this device")));
-                    let _ = set_loading.try_set(false);
-                }
-            }
+                device.display_name.clone(),
+                false,
+            );
+            s.encryption_ready_banner = false;
+        });
+        navigate_after_registration(returning_user, &set_phase, is_unlocked);
+    });
+}
+
+/// What the phone's device lookup shows while it runs.
+#[derive(Debug, Clone)]
+enum PhoneResolution {
+    Loading,
+    Step(Box<DeviceStep>),
+    /// The lookup failed: show why and offer Retry. Never falls through to
+    /// registering a new device.
+    Failed(String),
+}
+
+/// Phone setup wizard: asks Tauri for this phone's device step and shows it.
+#[component]
+fn PhoneDeviceResolution() -> impl IntoView {
+    let (state, set_state) = signal(PhoneResolution::Loading);
+
+    let resolve = move || {
+        set_state.set(PhoneResolution::Loading);
+        spawn_local(async move {
+            let next = match tauri_invoke_no_args::<DeviceStep>("resolve_mobile_device").await {
+                Ok(step) => PhoneResolution::Step(Box::new(step)),
+                Err(e) => PhoneResolution::Failed(e.ui_message("Couldn't look up this device")),
+            };
+            let _ = set_state.try_set(next);
         });
     };
+    resolve();
 
     view! {
-        <form on:submit=on_confirm>
-            <h2 class="text-3xl font-display font-bold gradient-text mb-2">"Select Device"</h2>
-            <p class="text-text-secondary mb-6">"Multiple devices found on this platform. Please select yours."</p>
-
-            <div class="mb-5">
-                <label class="block text-sm font-medium text-text-secondary mb-2">"Your Device"</label>
-                <select
-                    class="w-full bg-input border border-border rounded-xl px-4 py-3 text-text-primary focus:outline-none focus:border-primary focus-visible:ring-2 focus-visible:ring-primary transition-all"
-                    on:change=move |ev| set_selected.set(event_target_value(&ev))
-                    required
-                >
-                    <option value="" disabled selected>"Choose a device..."</option>
-                    {device_options}
-                    <option value="__new__">"This is a new device"</option>
-                </select>
-            </div>
-
-            {move || error.try_get().flatten().map(|e| view! {
-                <ErrorAlert message=e />
-            })}
-
-            <button
-                type="submit"
-                class="w-full btn-gradient text-white py-3 rounded-xl font-semibold text-lg shadow-lg shadow-primary-tint hover:shadow-xl hover:shadow-primary-glow hover:-translate-y-0.5 active:translate-y-0 transition-all disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none"
-                disabled=move || loading.try_get().unwrap_or(false)
-            >
-                {move || if loading.try_get().unwrap_or(false) { "Confirming..." } else { "Continue" }}
-            </button>
-        </form>
+        {move || match state.get() {
+            PhoneResolution::Loading => view! {
+                <div class="text-center py-8">
+                    <h2 class="text-3xl font-display font-bold gradient-text mb-2">"Detecting Device"</h2>
+                    <p class="text-text-secondary">"Looking up your device..."</p>
+                </div>
+            }.into_any(),
+            PhoneResolution::Step(step) => view! { <PhoneDeviceStep step=*step /> }.into_any(),
+            PhoneResolution::Failed(message) => view! {
+                <div>
+                    <ErrorAlert message=message />
+                    <button
+                        type="button"
+                        class="mt-4 w-full btn-gradient text-white py-3 rounded-xl font-semibold text-lg shadow-lg shadow-primary-tint transition-all"
+                        data-testid="device-step-retry"
+                        on:click=move |_| resolve()
+                    >
+                        "Try again"
+                    </button>
+                    <DeviceStepSignOut />
+                </div>
+            }.into_any(),
+        }}
     }
 }
 
@@ -745,6 +712,76 @@ mod tests {
         assert!(at_limit.contains("choose the computer it replaces"));
         assert!(at_limit.contains("backups are kept"));
         assert!(!at_limit.contains("new computer"));
+    }
+
+    /// A device summary of `platform`, active or replaced.
+    fn card(platform: &str, retired: bool) -> DeviceSummary {
+        DeviceSummary {
+            id: uuid::Uuid::now_v7(),
+            physical_device_id: "phone-id".into(),
+            display_name: Some("Pixel".into()),
+            platform: platform.into(),
+            created_at: chrono::Utc::now(),
+            retired_at: retired.then(chrono::Utc::now),
+            replaced_by_device_id: None,
+            last_backup_at: None,
+        }
+    }
+
+    /// MOB-DEV-1: "This is my existing phone" is offered only in the phone app,
+    /// only on active devices of this phone's platform. The desktop never shows it.
+    #[test]
+    fn existing_phone_pick_only_for_active_same_platform_cards_on_phones() {
+        assert!(offers_existing_phone_pick(
+            &card("android", false),
+            true,
+            "android"
+        ));
+        assert!(!offers_existing_phone_pick(
+            &card("ios", false),
+            true,
+            "android"
+        ));
+        assert!(!offers_existing_phone_pick(
+            &card("macos", false),
+            true,
+            "android"
+        ));
+        assert!(!offers_existing_phone_pick(
+            &card("android", true),
+            true,
+            "android"
+        ));
+        assert!(!offers_existing_phone_pick(
+            &card("macos", false),
+            false,
+            "macos"
+        ));
+    }
+
+    /// A looked-up device keeps its identity and replaced state, and says that
+    /// nothing was created.
+    #[test]
+    fn looked_up_device_keeps_identity_and_retired_state() {
+        let device = GetLocalDeviceByPhysicalIdResponse {
+            id: uuid::Uuid::now_v7(),
+            physical_device_id: "phone-id".into(),
+            display_name: Some("Pixel".into()),
+            platform: "android".into(),
+            created_at: chrono::Utc::now(),
+            retired_at: Some(chrono::Utc::now()),
+            replaced_by_device_id: Some(uuid::Uuid::now_v7()),
+        };
+        let session_device = looked_up_device(&device);
+        assert_eq!(session_device.id, device.id);
+        assert_eq!(session_device.physical_device_id, "phone-id");
+        assert_eq!(session_device.display_name.as_deref(), Some("Pixel"));
+        assert_eq!(session_device.retired_at, device.retired_at);
+        assert_eq!(
+            session_device.replaced_by_device_id,
+            device.replaced_by_device_id
+        );
+        assert!(!session_device.was_created);
     }
 
     /// D5: the take-back dialog says the folders stay paused.

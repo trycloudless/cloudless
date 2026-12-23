@@ -1,58 +1,16 @@
+use crate::components::common::{TauriClientError, tauri_invoke};
 use crate::state::*;
-use api_types::password_reset::PasswordResetRequest;
 use leptos::prelude::*;
 use shared_ui::forms::ForgotPasswordFormView;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
-const API_BASE_URL: &str = match option_env!("API_BASE_URL") {
-    Some(url) => url,
-    None => "http://localhost:9000",
-};
-
-/// Text of a browser/JS failure for the log line in `ForgotPasswordForm`. Never
-/// shown to the user: `reset_request_feedback` maps every error to fixed text.
-fn js_detail(value: &wasm_bindgen::JsValue) -> String {
-    value.as_string().unwrap_or_else(|| format!("{value:?}"))
-}
-
-/// POSTs the reset request; the `Err` text is for logs only.
-async fn request_password_reset(email: &str) -> Result<(), String> {
-    let url = format!("{}/password-reset/request", API_BASE_URL);
-
-    let req = PasswordResetRequest {
-        email: email.to_string(),
-    };
-    let body = serde_wasm_bindgen::to_value(&req).map_err(|e| e.to_string())?;
-    let body = js_sys::JSON::stringify(&body)
-        .map_err(|v| js_detail(&v))?
-        .as_string()
-        .ok_or("Failed to stringify JSON")?;
-
-    let opts = web_sys::RequestInit::new();
-    opts.set_method("POST");
-    opts.set_body(&wasm_bindgen::JsValue::from_str(&body));
-
-    let headers = web_sys::Headers::new().map_err(|v| js_detail(&v))?;
-    headers
-        .set("Content-Type", "application/json")
-        .map_err(|v| js_detail(&v))?;
-    opts.set_headers(&headers);
-
-    let request =
-        web_sys::Request::new_with_str_and_init(&url, &opts).map_err(|v| js_detail(&v))?;
-
-    let window = web_sys::window().ok_or("No window")?;
-    let resp_value = wasm_bindgen_futures::JsFuture::from(window.fetch_with_request(&request))
-        .await
-        .map_err(|v| js_detail(&v))?;
-
-    let resp: web_sys::Response = resp_value.unchecked_into();
-    if !resp.ok() {
-        return Err("Request failed".to_string());
-    }
-
-    Ok(())
+/// Asks the app to request a reset link (MOB-DEV-1). The request goes
+/// through the Rust API client and the app's base URL, so it works in the
+/// phone apps too; the WebView `fetch` with a build-time URL did not. The
+/// `Err` is for logs only.
+async fn request_password_reset(email: String) -> Result<(), TauriClientError> {
+    tauri_invoke::<_, ()>("request_password_reset", "email", email).await
 }
 
 /// Message after a reset request the server accepted. The server answers the same
@@ -65,10 +23,11 @@ const RESET_FAILED_MESSAGE: &str =
     "Couldn't send the reset request. Check your connection and try again.";
 
 /// Success or error text for a reset request (UX-FAIL-01). The server returns 200
-/// for every email (`password_reset::application::request_reset`), so an `Err`
-/// here is always a network or server failure and is safe to show: it can't be
-/// used to probe which emails have accounts.
-fn reset_request_feedback(result: &Result<(), String>) -> Result<&'static str, &'static str> {
+/// for every email (`password_reset::application::request_reset`) and the app
+/// command returns `Ok(())` for every accepted request, so an `Err` here is
+/// always a network or server failure and is safe to show: it can't be used to
+/// probe which emails have accounts. The error's own text is never shown.
+fn reset_request_feedback<E>(result: &Result<(), E>) -> Result<&'static str, &'static str> {
     match result {
         Ok(()) => Ok(RESET_SENT_MESSAGE),
         Err(_) => Err(RESET_FAILED_MESSAGE),
@@ -106,7 +65,7 @@ pub fn ForgotPasswordForm() -> impl IntoView {
         };
 
         spawn_local(async move {
-            let result = request_password_reset(&email).await;
+            let result = request_password_reset(email).await;
             if let Err(e) = &result {
                 leptos::logging::warn!("Password reset request failed: {e}");
             }
@@ -155,16 +114,27 @@ mod tests {
     /// Accepted request: the neutral "if that email exists" message, never an error.
     #[test]
     fn accepted_request_shows_neutral_success() {
-        assert_eq!(reset_request_feedback(&Ok(())), Ok(RESET_SENT_MESSAGE));
+        assert_eq!(
+            reset_request_feedback(&Ok::<(), TauriClientError>(())),
+            Ok(RESET_SENT_MESSAGE)
+        );
     }
 
     /// Network or server failure: say so instead of pretending a link was sent
     /// (the old code showed success either way, so users waited for nothing).
+    /// Whatever the error says, only the fixed text is shown.
     #[test]
     fn failed_request_shows_error() {
-        assert_eq!(
-            reset_request_feedback(&Err("offline".into())),
-            Err(RESET_FAILED_MESSAGE)
-        );
+        let errors = [
+            TauriClientError::Network {
+                message: "offline".into(),
+            },
+            TauriClientError::Internal {
+                message: "500 from server".into(),
+            },
+        ];
+        for e in errors {
+            assert_eq!(reset_request_feedback(&Err(e)), Err(RESET_FAILED_MESSAGE));
+        }
     }
 }

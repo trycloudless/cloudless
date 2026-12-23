@@ -1,6 +1,5 @@
 use crate::components::common::{
-    DeviceResolutionResult, TauriClientError, tauri_invoke, tauri_invoke_no_args,
-    tauri_invoke_with_args,
+    TauriClientError, tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args,
 };
 use crate::state::*;
 use api_types::backup_config::DecryptedBackupConfigWithRemoteStorage;
@@ -134,26 +133,48 @@ pub(crate) async fn load_configs_and_navigate(
     set_phase.set(AppPhase::PolicyAcceptance);
 }
 
-/// Desktop part of the post-unlock flow (DEV-1): asks Tauri which device step this
-/// computer needs and acts on it.
+/// Whether unlock may register this device on its own for `step`: only on the
+/// desktop, and only when the account has no active computer (`RegisterNew`).
+/// A phone never registers or adopts a device without the user's choice
+/// (MOB-DEV-1), so there `RegisterNew` opens the Device screen too.
+fn registers_silently(step: &DeviceStep, on_phone: bool) -> bool {
+    !on_phone && matches!(step, DeviceStep::RegisterNew)
+}
+
+/// The device-step command and the error heading for this platform.
+fn device_step_command(on_phone: bool) -> (&'static str, &'static str) {
+    if on_phone {
+        ("resolve_mobile_device", "Couldn't look up this device")
+    } else {
+        ("resolve_desktop_device", "Couldn't check this computer")
+    }
+}
+
+/// Device part of the post-unlock flow (DEV-1, and MOB-DEV-1 for phones): asks
+/// Tauri which device step this device needs and acts on it.
 ///
-/// - `Proceed`: a known computer (active, or `restore_only` is false) carries on as
+/// - `Proceed`: a known device (active, or `restore_only` is false) carries on as
 ///   before.
-/// - `RegisterNew`: the account has no active computer, so this one is registered
-///   silently under its hostname, exactly like the old flow (the first-run
-///   wizard and its e2e specs are unchanged).
-/// - Anything else (new computer on an account that already has computers, or a
-///   replaced computer) opens the Device screen with the step.
-async fn desktop_device_step(
+/// - `RegisterNew` on the desktop: the account has no active computer, so this one
+///   is registered silently under its hostname, exactly like the old flow (the
+///   first-run wizard and its e2e specs are unchanged).
+/// - Anything else (new computer on an account that already has computers, a
+///   replaced device, or any step but `Proceed` on a phone) opens the Device
+///   screen with the step.
+///
+/// A failed lookup is shown on the unlock screen; pressing Unlock tries again.
+async fn device_step_after_unlock(
+    on_phone: bool,
     set_session: WriteSignal<SessionInfo>,
     set_phase: WriteSignal<AppPhase>,
     set_error: WriteSignal<Option<String>>,
     set_loading: WriteSignal<bool>,
 ) {
-    let step = match tauri_invoke_no_args::<DeviceStep>("resolve_desktop_device").await {
+    let (command, error_heading) = device_step_command(on_phone);
+    let step = match tauri_invoke_no_args::<DeviceStep>(command).await {
         Ok(step) => step,
         Err(e) => {
-            let _ = set_error.try_set(Some(e.ui_message("Couldn't check this computer")));
+            let _ = set_error.try_set(Some(e.ui_message(error_heading)));
             let _ = set_loading.try_set(false);
             return;
         }
@@ -178,7 +199,7 @@ async fn desktop_device_step(
             )
             .await;
         }
-        DeviceStep::RegisterNew => {
+        step if registers_silently(&step, on_phone) => {
             let hostname = tauri_invoke_no_args::<String>("get_hostname")
                 .await
                 .unwrap_or_else(|_| "My Device".to_string());
@@ -304,42 +325,14 @@ pub fn UnlockForm() -> impl IntoView {
 
         let platform = session.get_untracked().device_platform.clone();
 
-        if is_mobile_platform(&platform) {
-            match tauri_invoke_no_args::<DeviceResolutionResult>("resolve_mobile_device").await {
-                Ok(DeviceResolutionResult::Resolved { device }) => {
-                    set_session.update(|s| {
-                        s.device_display_name = device.display_name.clone();
-                        s.local_device_id = Some(device.id);
-                        s.device_registered = true;
-                        s.physical_device_id = device.physical_device_id.clone();
-                    });
-                    load_configs_and_navigate(
-                        device.physical_device_id,
-                        set_session,
-                        set_phase,
-                        set_error,
-                        set_loading,
-                    )
-                    .await;
-                }
-                Ok(DeviceResolutionResult::MultipleFound { .. })
-                | Ok(DeviceResolutionResult::NoneFound) => {
-                    set_session.update(|s| {
-                        s.returning_user = true;
-                    });
-                    set_phase.set(AppPhase::Setup(SetupStep::Device));
-                }
-                Err(e) => {
-                    let _ = set_error.try_set(Some(format!(
-                        "Failed to resolve device: {}",
-                        e.user_message()
-                    )));
-                    let _ = set_loading.try_set(false);
-                }
-            }
-        } else {
-            desktop_device_step(set_session, set_phase, set_error, set_loading).await;
-        }
+        device_step_after_unlock(
+            is_mobile_platform(&platform),
+            set_session,
+            set_phase,
+            set_error,
+            set_loading,
+        )
+        .await;
     }
 
     // Password unlock handler
@@ -679,6 +672,40 @@ mod tests {
     }
 
     use super::*;
+
+    /// MOB-DEV-1: only the desktop registers on its own, and only for
+    /// `RegisterNew`. On a phone every step but `Proceed` (handled before this
+    /// check) goes to the Device screen, so nothing is registered or adopted
+    /// without the user's choice.
+    #[test]
+    fn only_the_desktop_registers_silently() {
+        assert!(registers_silently(&DeviceStep::RegisterNew, false));
+        assert!(!registers_silently(&DeviceStep::RegisterNew, true));
+        let choose = DeviceStep::ChooseNewOrReplace {
+            replaceable: vec![],
+        };
+        let must = DeviceStep::MustReplace {
+            replaceable: vec![],
+        };
+        for on_phone in [false, true] {
+            assert!(!registers_silently(&choose, on_phone));
+            assert!(!registers_silently(&must, on_phone));
+        }
+    }
+
+    /// Each platform asks its own command; the desktop wording is unchanged and a
+    /// phone's error doesn't talk about a computer.
+    #[test]
+    fn device_step_command_per_platform() {
+        assert_eq!(
+            device_step_command(false),
+            ("resolve_desktop_device", "Couldn't check this computer")
+        );
+        assert_eq!(
+            device_step_command(true),
+            ("resolve_mobile_device", "Couldn't look up this device")
+        );
+    }
 
     /// UX-AUTH-02: a failed config load is reported on the unlock screen with the
     /// reason and how to retry, instead of silently continuing with no backups.

@@ -1,4 +1,3 @@
-use api_types::local_device::DeviceSummary;
 use api_types::remote_storage::{RemoteStorageType, UNSUPPORTED_STORAGE_TYPE_MESSAGE};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -240,17 +239,6 @@ pub fn copy_to_clipboard(text: &str) {
                 write_fn.call1(&clipboard, &wasm_bindgen::JsValue::from_str(text))
             });
     }
-}
-
-/// Mirrors the `DeviceResolutionResult` enum from tauri/src/models.rs.
-/// Used by both DeviceRegistration and UnlockForm to deserialize the
-/// result of the `resolve_mobile_device` Tauri command.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type")]
-pub enum DeviceResolutionResult {
-    Resolved { device: DeviceSummary },
-    MultipleFound { devices: Vec<DeviceSummary> },
-    NoneFound,
 }
 
 #[wasm_bindgen]

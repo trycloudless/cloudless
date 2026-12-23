@@ -79,6 +79,12 @@ impl UserApiPort for UnusedUserApi {
     ) -> ApiResult<ResendVerificationResponse> {
         unimplemented!()
     }
+    async fn request_password_reset(
+        &self,
+        _: api_types::password_reset::PasswordResetRequest,
+    ) -> ApiResult<api_types::password_reset::PasswordResetResponse> {
+        unimplemented!()
+    }
 }
 
 /// Encrypted-key API that serves the one stored v0.7.0 row, the way the

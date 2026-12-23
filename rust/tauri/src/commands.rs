@@ -29,8 +29,8 @@ use api_types::{
     local_device::{
         CreateLocalDeviceRequest, CreateLocalDeviceResponse, DeviceStep,
         GetLocalDeviceByPhysicalIdResponse, GetOrCreateLocalDeviceRequest,
-        GetOrCreateLocalDeviceResponse, ListAllDevicesResponse, ListDevicesByPlatformRequest,
-        ReplaceLocalDeviceRequest, ReplaceLocalDeviceResponse, RETIRED_DEVICE_MESSAGE,
+        GetOrCreateLocalDeviceResponse, ListAllDevicesResponse, ReplaceLocalDeviceRequest,
+        ReplaceLocalDeviceResponse, RETIRED_DEVICE_MESSAGE,
     },
     policy::{
         AcceptPolicyRequest, AcceptPolicyResponse, GetPendingPoliciesResponse, SkipPolicyRequest,
@@ -87,37 +87,102 @@ use tauri::{AppHandle, Emitter, State};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
-// ── Mobile device ID persistence (store-based) ────────────────────
+// ── Phone device id (per account, see `account_state`) ─────────────
 
+/// Opens the store holding the phone's per-account device id.
 #[cfg(any(target_os = "android", target_os = "ios"))]
-const DEVICE_STORE_PATH: &str = "device.json";
-#[cfg(any(target_os = "android", target_os = "ios"))]
-const DEVICE_STORE_KEY: &str = "physical_device_id";
-
-/// Reads the physical_device_id from the local store, if present.
-#[cfg(any(target_os = "android", target_os = "ios"))]
-fn read_device_id_from_store(app: &AppHandle) -> Option<String> {
-    use tauri_plugin_store::StoreExt;
-    let store = app.store(DEVICE_STORE_PATH).ok()?;
-    let value = store.get(DEVICE_STORE_KEY)?;
-    value
-        .as_str()
-        .map(|s| s.to_string())
-        .filter(|s| !s.is_empty())
+fn phone_device_store(app: &AppHandle) -> TauriResult<PluginKeyValueStore<tauri::Wry>> {
+    PluginKeyValueStore::open(app, crate::account_state::PHONE_DEVICE_STORE)
 }
 
-/// Persists the physical_device_id to the local store so it survives app restarts.
+/// The signed-in account and this phone's saved device id for it (`None` when
+/// nothing is saved for this account; another account's id is never used).
 #[cfg(any(target_os = "android", target_os = "ios"))]
-fn save_device_id_to_store(app: &AppHandle, device_id: &str) -> TauriResult<()> {
-    use tauri_plugin_store::StoreExt;
-    let store = app
-        .store(DEVICE_STORE_PATH)
-        .map_err(|e| TauriError::from(format!("Failed to open device store: {}", e)))?;
-    store.set(DEVICE_STORE_KEY.to_string(), serde_json::json!(device_id));
-    store
-        .save()
-        .map_err(|e| TauriError::from(format!("Failed to save device store: {}", e)))?;
-    tracing::info!("Saved device ID to store: {}", device_id);
+async fn phone_account_device_id(
+    state: &AppState,
+    app: &AppHandle,
+) -> TauriResult<(uuid::Uuid, Option<String>)> {
+    let user = KeySlots::of(state).current_user().await?;
+    let store = phone_device_store(app)?;
+    Ok((
+        user,
+        crate::account_state::stored_phone_device_id(&store, user),
+    ))
+}
+
+/// Saves `physical_device_id` as this phone's id for `user`, after the server
+/// accepted it (register or replace). A failed save is logged, not returned:
+/// the server change is done, and failing here would make the user retry with
+/// a new id, which registers a duplicate device or hits "already replaced".
+/// The next unlock then offers "This is my existing phone" instead.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn persist_phone_device_id_after_success(
+    app: &AppHandle,
+    user: uuid::Uuid,
+    physical_device_id: &str,
+) {
+    let saved = phone_device_store(app).and_then(|store| {
+        crate::account_state::save_phone_device_id(&store, user, physical_device_id)
+    });
+    if let Err(e) = saved {
+        tracing::error!(
+            "The server registered this phone but its device id couldn't be saved: {e}"
+        );
+    }
+}
+
+/// Resolves this phone's device step for `user` (MOB-DEV-1). `resolve` is
+/// the core `resolve_device_step` with the looked-up id; it is a parameter so
+/// the store handling is tested on the host.
+///
+/// Never registers or adopts a device: a phone with no id saved for this
+/// account (or a legacy id the server doesn't know for it) gets a step that
+/// asks the user. A failed lookup is returned as the error with the store left
+/// unchanged, so the UI retries instead of falling through to a guess.
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+async fn resolve_phone_device_step<S, F, Fut>(
+    store: &S,
+    user: uuid::Uuid,
+    resolve: F,
+) -> TauriResult<DeviceStep>
+where
+    S: crate::account_state::KeyValueStore,
+    F: FnOnce(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = TauriResult<DeviceStep>>,
+{
+    let candidate = crate::account_state::phone_device_candidate(store, user);
+    let step = resolve(candidate.physical_device_id()).await?;
+    crate::account_state::settle_phone_device_candidate(
+        store,
+        user,
+        &candidate,
+        session_device_for_step(&step).is_some(),
+    );
+    Ok(step)
+}
+
+/// Shown when the user picks a device of another platform as "my existing phone".
+pub(crate) const PICK_OTHER_PLATFORM_MESSAGE: &str =
+    "That device isn't this kind of phone. Pick a device of this platform, or set this phone up as new.";
+
+/// Shown when the user picks a replaced device as "my existing phone".
+pub(crate) const PICK_RETIRED_MESSAGE: &str =
+    "That device was replaced, so it can't back up any more. Pick another device, or replace one with this phone.";
+
+/// Checks the device the user picked as "This is my existing phone": it must
+/// be of this platform and not replaced. (It is on this account: the lookup
+/// is account-scoped.)
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+pub(crate) fn check_existing_phone_pick(
+    device: &GetLocalDeviceByPhysicalIdResponse,
+    platform: &str,
+) -> TauriResult<()> {
+    if device.platform != platform {
+        return Err(TauriError::user_facing(PICK_OTHER_PLATFORM_MESSAGE));
+    }
+    if device.retired_at.is_some() {
+        return Err(TauriError::user_facing(PICK_RETIRED_MESSAGE));
+    }
     Ok(())
 }
 
@@ -131,6 +196,20 @@ pub async fn create_user(
 ) -> TauriResult<UserCreateResponse> {
     tracing::info!("Received create_user command");
     Ok(cloudless_core::applications::user::application::create_user(&*state.env, request).await?)
+}
+
+/// "Forgot password": asks the server to email a reset link (MOB-DEV-1).
+/// Goes through the app's API client and base URL like every other call, so
+/// it works in the phone apps too (the WebView `fetch` it replaces did not).
+/// Gives the same `Ok(())` whether or not the email has an account; only a
+/// failed request is an error.
+#[tauri::command]
+#[tracing::instrument(skip(state, email), fields(email = %crate::logging::mask_email(&email)))]
+pub async fn request_password_reset(state: State<'_, AppState>, email: String) -> TauriResult<()> {
+    Ok(
+        cloudless_core::applications::user::application::request_password_reset(&*state.env, email)
+            .await?,
+    )
 }
 
 #[tauri::command]
@@ -303,12 +382,18 @@ pub(crate) async fn close_stale_backup_jobs(state: &AppState, device_id: uuid::U
     }
 }
 
+/// Whether this is the Android or iOS app.
+pub(crate) const ON_PHONE: bool = cfg!(any(target_os = "android", target_os = "ios"));
+
 /// Whether the auto-backup scheduler may be started right now, before asking the
 /// server about the account's capabilities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SchedulerStartGate {
     /// Everything local is in place: go on to the capabilities check.
     CheckCapabilities,
+    /// The phone apps never run the scheduler (MOB-DEV-1): background work
+    /// there needs OS support the app doesn't have yet.
+    NotOnPhones,
     /// Auto-backup is not turned on in this app's settings.
     AutoBackupOff,
     /// The encryption key is not unlocked (locked or signed out meanwhile).
@@ -322,14 +407,19 @@ pub(crate) enum SchedulerStartGate {
 /// Decides whether the scheduler may start. Pure so the rules can be unit-tested:
 /// the scheduler needs an unlocked key AND a resolved, active device. Starting it
 /// before the device is known used to fail (or, with a stale id, could back up as
-/// the wrong device state), and a replaced computer must never run it.
+/// the wrong device state), and a replaced computer must never run it. On a
+/// phone (`on_phone`, see [`ON_PHONE`]) the answer is always "never", whatever
+/// the saved setting says.
 pub(crate) fn scheduler_start_gate(
+    on_phone: bool,
     auto_backup_enabled: bool,
     unlocked: bool,
     device_resolved: bool,
     restore_only: bool,
 ) -> SchedulerStartGate {
-    if !auto_backup_enabled {
+    if on_phone {
+        SchedulerStartGate::NotOnPhones
+    } else if !auto_backup_enabled {
         SchedulerStartGate::AutoBackupOff
     } else if !unlocked {
         SchedulerStartGate::NotUnlocked
@@ -365,6 +455,7 @@ pub(crate) async fn auto_start_scheduler_if_enabled(state: &AppState, app_handle
     let restore_only = state.restore_only.load(std::sync::atomic::Ordering::SeqCst);
 
     let gate = scheduler_start_gate(
+        ON_PHONE,
         settings.enabled,
         dek.is_some(),
         device_resolved,
@@ -494,9 +585,16 @@ pub async fn get_or_create_device(
         let _ = &app;
         crate::machine_id::get().unwrap_or_default()
     };
+    // A phone uses the id saved for this account, or a new one that is saved
+    // only once the server has registered it.
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    let physical_device_id =
-        read_device_id_from_store(&app).unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+    let (phone_user, physical_device_id) = {
+        let (user, stored) = phone_account_device_id(&state, &app).await?;
+        (
+            user,
+            stored.unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
+        )
+    };
 
     let request = GetOrCreateLocalDeviceRequest {
         physical_device_id: physical_device_id.clone(),
@@ -516,9 +614,9 @@ pub async fn get_or_create_device(
     // machine may restore but not back up, so switch to restore-only.
     set_restore_only(&state, response.retired_at.is_some()).await;
 
-    // On mobile, persist the physical_device_id to store for future sessions
+    // On a phone, remember the id for this account now that the server has it.
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    save_device_id_to_store(&app, &response.physical_device_id)?;
+    persist_phone_device_id_after_success(&app, phone_user, &response.physical_device_id);
 
     // The device is now known (registered or found): auto-backup may start. The gate
     // refuses a retired device, which is restore-only.
@@ -820,52 +918,31 @@ pub async fn resolve_desktop_device(
     state: State<'_, AppState>,
     app_handle: AppHandle,
 ) -> TauriResult<DeviceStep> {
-    use cloudless_core::model::app_error::AppError;
-    use cloudless_core::ports::api::capabilities_api_port::CapabilitiesApiPort;
-
     let physical_device_id = desktop_physical_device_id()?;
-    let this_machine = match cloudless_core::applications::config::application::get_local_device(
+    let step = cloudless_core::applications::config::application::resolve_device_step(
         &*state.env,
-        physical_device_id,
+        state.env.capabilities_api(),
+        Some(physical_device_id),
     )
-    .await
-    {
-        Ok(device) => Some(device),
-        Err(AppError::NotFound { .. }) => None,
-        Err(e) => return Err(e.into()),
-    };
-
-    let step = match this_machine {
-        // Fast path: a known, active machine goes straight through.
-        Some(device) if device.retired_at.is_none() => DeviceStep::Proceed { device },
-        this_machine => {
-            let devices =
-                cloudless_core::applications::config::application::list_all_devices(&*state.env)
-                    .await?
-                    .devices;
-            let capabilities = state
-                .env
-                .capabilities_api()
-                .get_capabilities()
-                .await?
-                .capabilities;
-            cloudless_core::applications::config::application::decide_device_step(
-                this_machine,
-                &devices,
-                &capabilities,
-            )
-        }
-    };
-
-    if let Some((device_id, restore_only)) = session_device_for_step(&step) {
-        close_stale_backup_jobs(&state, device_id).await;
-        *state.device_id_cache.write().await = Some(device_id);
-        set_restore_only(&state, restore_only).await;
-        // Only reached with a resolved device; the gate also refuses restore-only.
-        auto_start_scheduler_if_enabled(&state, &app_handle).await;
-        export_recovery_after_unlock(&state, &app_handle).await;
-    }
+    .await?;
+    start_session_for_step(&state, &app_handle, &step).await;
     Ok(step)
+}
+
+/// Starts the session for a resolved device step (desktop and phone): closes
+/// stale jobs, caches the device id, sets restore-only, then the scheduler gate
+/// and the recovery export. A pending step (register / choose / must replace)
+/// starts nothing. Restore-only is set before the scheduler gate, so a replaced
+/// device never starts a backup.
+async fn start_session_for_step(state: &AppState, app_handle: &AppHandle, step: &DeviceStep) {
+    if let Some((device_id, restore_only)) = session_device_for_step(step) {
+        close_stale_backup_jobs(state, device_id).await;
+        *state.device_id_cache.write().await = Some(device_id);
+        set_restore_only(state, restore_only).await;
+        // Only reached with a resolved device; the gate also refuses restore-only.
+        auto_start_scheduler_if_enabled(state, app_handle).await;
+        export_recovery_after_unlock(state, app_handle).await;
+    }
 }
 
 /// Replaces the computer `replaced_device_id` with this one (DEV-1). The server
@@ -882,7 +959,18 @@ pub async fn replace_device(
     replaced_device_id: uuid::Uuid,
     display_name: String,
 ) -> TauriResult<ReplaceLocalDeviceResponse> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let physical_device_id = desktop_physical_device_id()?;
+    // A phone replaces with the id saved for this account, or a new one that is
+    // saved only once the server has done the replace (MOB-DEV-1).
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let (phone_user, physical_device_id) = {
+        let (user, stored) = phone_account_device_id(&state, &app_handle).await?;
+        (
+            user,
+            stored.unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
+        )
+    };
     let display_name = Some(display_name.trim().to_string()).filter(|n| !n.is_empty());
     let response = cloudless_core::applications::config::application::replace_local_device(
         &*state.env,
@@ -895,6 +983,13 @@ pub async fn replace_device(
     )
     .await?;
 
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    persist_phone_device_id_after_success(
+        &app_handle,
+        phone_user,
+        &response.device.physical_device_id,
+    );
+
     close_stale_backup_jobs(&state, response.device.id).await;
     *state.device_id_cache.write().await = Some(response.device.id);
     set_restore_only(&state, false).await;
@@ -904,104 +999,94 @@ pub async fn replace_device(
     Ok(response)
 }
 
-// ── Mobile device resolution ───────────────────────────────────────
+// ── Phone device resolution (MOB-DEV-1) ────────────────────────────
 
-/// Resolves the current mobile device by:
-/// 1. Checking the local store for a saved physical_device_id
-/// 2. If found, looking it up on the server
-/// 3. If not found (or server lookup fails), querying devices by platform
-/// Returns a `DeviceResolutionResult` for the UI to act on.
+/// Shown when a phone-only device command is called from the desktop app.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const PHONE_ONLY_MESSAGE: &str = "This is only available in the phone app.";
+
+/// Decides what the phone app does with this phone after unlock: the same
+/// [`DeviceStep`] the desktop app gets, from the same resolver.
+///
+/// Looks up the id saved for this account (or, once, the id an older build
+/// saved: it becomes this account's only if the server knows it for this
+/// account). A known active phone proceeds; a replaced one is restore-only,
+/// set before the scheduler or the recovery export could start. Anything else
+/// asks the user (new phone, replace a device, or "This is my existing phone");
+/// nothing is registered or adopted here. A failed lookup is returned as an
+/// error for the UI to retry.
 #[tauri::command]
 pub async fn resolve_mobile_device(
     state: State<'_, AppState>,
     app: tauri::AppHandle,
-) -> TauriResult<DeviceResolutionResult> {
-    let platform = std::env::consts::OS.to_string();
-
-    // 1. Try the local store first
+) -> TauriResult<DeviceStep> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    if let Some(stored_id) = read_device_id_from_store(&app) {
-        tracing::debug!(physical_device_id = %stored_id, "Found device ID in store, looking up on server");
-        let lookup = cloudless_core::applications::config::application::get_local_device(
-            &*state.env,
-            stored_id,
-        )
-        .await;
-
-        if let Ok(device) = lookup {
-            close_stale_backup_jobs(&state, device.id).await;
-            *state.device_id_cache.write().await = Some(device.id);
-            auto_start_scheduler_if_enabled(&state, &app).await;
-            export_recovery_after_unlock(&state, &app).await;
-            return Ok(DeviceResolutionResult::Resolved {
-                device: api_types::local_device::DeviceSummary {
-                    id: device.id,
-                    physical_device_id: device.physical_device_id,
-                    display_name: device.display_name,
-                    platform: device.platform,
-                    created_at: device.created_at,
-                    retired_at: device.retired_at,
-                    replaced_by_device_id: device.replaced_by_device_id,
-                    last_backup_at: None,
-                },
-            });
-        }
-        tracing::debug!("Stored device ID not found on server, falling through to platform query");
+    {
+        let user = KeySlots::of(&state).current_user().await?;
+        let store = phone_device_store(&app)?;
+        let env = &*state.env;
+        let step = resolve_phone_device_step(&store, user, |physical_device_id| async move {
+            Ok(
+                cloudless_core::applications::config::application::resolve_device_step(
+                    env,
+                    env.capabilities_api(),
+                    physical_device_id,
+                )
+                .await?,
+            )
+        })
+        .await?;
+        start_session_for_step(&state, &app, &step).await;
+        Ok(step)
     }
-
-    // Suppress unused variable warning on desktop
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let _ = &app;
-
-    // 2. Query server for all devices on this platform
-    let response = cloudless_core::applications::config::application::list_devices_by_platform(
-        &*state.env,
-        ListDevicesByPlatformRequest {
-            platform: platform.clone(),
-        },
-    )
-    .await?;
-
-    match response.devices.len() {
-        0 => Ok(DeviceResolutionResult::NoneFound),
-        1 => {
-            let device = response
-                .devices
-                .into_iter()
-                .next()
-                .expect("checked len == 1");
-
-            close_stale_backup_jobs(&state, device.id).await;
-            *state.device_id_cache.write().await = Some(device.id);
-
-            // Auto-select and save to store
-            #[cfg(any(target_os = "android", target_os = "ios"))]
-            save_device_id_to_store(&app, &device.physical_device_id)?;
-
-            auto_start_scheduler_if_enabled(&state, &app).await;
-            export_recovery_after_unlock(&state, &app).await;
-            Ok(DeviceResolutionResult::Resolved { device })
-        }
-        _ => Ok(DeviceResolutionResult::MultipleFound {
-            devices: response.devices,
-        }),
+    {
+        let _ = (state, app);
+        Err(TauriError::user_facing(PHONE_ONLY_MESSAGE))
     }
 }
 
-/// Called after the user picks an existing device from the dropdown.
-/// Saves the physical_device_id to the local store for future sessions.
+/// "This is my existing phone": the user says this phone is the device with
+/// `physical_device_id` (e.g. after reinstalling the app). An explicit choice
+/// only; never made for the user.
+///
+/// The device is looked up on the server (account-scoped, so another account's
+/// device is "not found"). It must be of this platform and not replaced. Its id
+/// is then saved for this account, failing loudly if it can't be (otherwise the
+/// next unlock would ask again), and the session starts as for any resolved
+/// device. Returns the device.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn confirm_mobile_device(
+    state: State<'_, AppState>,
     app: tauri::AppHandle,
     physical_device_id: String,
-) -> TauriResult<()> {
+) -> TauriResult<GetLocalDeviceByPhysicalIdResponse> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    save_device_id_to_store(&app, &physical_device_id)?;
-
+    {
+        let user = KeySlots::of(&state).current_user().await?;
+        let device = cloudless_core::applications::config::application::get_local_device(
+            &*state.env,
+            physical_device_id,
+        )
+        .await?;
+        check_existing_phone_pick(&device, std::env::consts::OS)?;
+        let store = phone_device_store(&app)?;
+        crate::account_state::save_phone_device_id(&store, user, &device.physical_device_id)?;
+        start_session_for_step(
+            &state,
+            &app,
+            &DeviceStep::Proceed {
+                device: device.clone(),
+            },
+        )
+        .await;
+        Ok(device)
+    }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let _ = (app, physical_device_id);
-
-    Ok(())
+    {
+        let _ = (state, app, physical_device_id);
+        Err(TauriError::user_facing(PHONE_ONLY_MESSAGE))
+    }
 }
 
 // ── Host info commands ─────────────────────────────────────────────
@@ -1021,15 +1106,22 @@ pub async fn get_hostname() -> TauriResult<String> {
 }
 
 #[tauri::command]
-pub async fn get_machine_id(app: tauri::AppHandle) -> TauriResult<String> {
+pub async fn get_machine_id(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> TauriResult<String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        let _ = app;
+        let _ = (state, app);
         crate::machine_id::get().map_err(|e| TauriError::from(e.to_string()))
     }
+    // The id saved for the signed-in account; "" when none (or signed out).
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        Ok(read_device_id_from_store(&app).unwrap_or_default())
+        match phone_account_device_id(&state, &app).await {
+            Ok((_, id)) => Ok(id.unwrap_or_default()),
+            Err(_) => Ok(String::new()),
+        }
     }
 }
 
@@ -2831,19 +2923,34 @@ fn save_auto_backup_settings(
     save_auto_backup(&store, user, settings)
 }
 
-/// Resolves the physical device ID for the current platform.
-async fn resolve_physical_device_id(app: &AppHandle) -> TauriResult<String> {
+/// Resolves the physical device ID for the current platform. On a phone it is
+/// the id saved for the signed-in account.
+async fn resolve_physical_device_id(state: &AppState, app: &AppHandle) -> TauriResult<String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        let _ = app;
+        let _ = (state, app);
         crate::machine_id::get().map_err(|e| TauriError::from(e.to_string()))
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        read_device_id_from_store(app).ok_or_else(|| {
+        phone_account_device_id(state, app).await?.1.ok_or_else(|| {
             TauriError::user_facing("Device ID not found. Please register your device first.")
         })
     }
+}
+
+/// Shown when automatic backups are turned on in the phone app.
+pub(crate) const NO_SCHEDULER_ON_PHONES_MESSAGE: &str =
+    "Automatic backups aren't available on phones yet.";
+
+/// Refuses to start the scheduler on a phone (`on_phone`), with a message the
+/// user can read. Every start goes through [`start_scheduler_internal`], so
+/// this covers the auto-start and "turn on automatic backups" alike.
+pub(crate) fn ensure_scheduler_allowed_here(on_phone: bool) -> TauriResult<()> {
+    if on_phone {
+        return Err(TauriError::user_facing(NO_SCHEDULER_ON_PHONES_MESSAGE));
+    }
+    Ok(())
 }
 
 /// Internal helper to start the scheduler. Used by both `enable_auto_backup`
@@ -2856,10 +2963,12 @@ pub(crate) async fn start_scheduler_internal(
 ) -> TauriResult<()> {
     // Stop any existing scheduler first
     stop_scheduler_internal(state).await;
+    // Phones never run the scheduler (MOB-DEV-1), also when asked directly.
+    ensure_scheduler_allowed_here(ON_PHONE)?;
     // A replaced computer can't back up: don't start a loop that would only fail.
     ensure_can_back_up(&state.restore_only)?;
 
-    let physical_device_id = resolve_physical_device_id(app_handle).await?;
+    let physical_device_id = resolve_physical_device_id(state, app_handle).await?;
     // Every cycle uses the index of the account signed in now; after lock,
     // sign-out or sign-in the loop's index calls fail until it is stopped.
     let env_clone = backup_env(state).await?;
@@ -3194,6 +3303,8 @@ pub async fn enable_auto_backup(
     interval_minutes: u64,
 ) -> TauriResult<()> {
     use cloudless_core::ports::api::capabilities_api_port::CapabilitiesApiPort;
+    // Refused on phones before anything is saved, so the setting isn't turned on.
+    ensure_scheduler_allowed_here(ON_PHONE)?;
     let resp = state.env.capabilities_api().get_capabilities().await?;
     if !resp.capabilities.scheduled_backups {
         // Also reached when the user changes the interval of a running schedule.
@@ -3726,7 +3837,7 @@ async fn spawn_device_export(state: &AppState, app_handle: &AppHandle, reason: &
     let Some(ctx) = crate::recovery_export::ExportContext::capture(state).await else {
         return;
     };
-    match resolve_physical_device_id(app_handle).await {
+    match resolve_physical_device_id(state, app_handle).await {
         Ok(physical_device_id) => ctx.spawn_for_device(
             physical_device_id,
             reason,
@@ -3739,7 +3850,7 @@ async fn spawn_device_export(state: &AppState, app_handle: &AppHandle, reason: &
 /// After the device is resolved on unlock, exports this device's storages
 /// that have no successful export yet, in the background.
 async fn export_recovery_after_unlock(state: &AppState, app_handle: &AppHandle) {
-    let physical_device_id = resolve_physical_device_id(app_handle).await;
+    let physical_device_id = resolve_physical_device_id(state, app_handle).await;
     crate::recovery_export::export_missing_after_unlock(state, physical_device_id).await;
 }
 
@@ -3748,7 +3859,7 @@ async fn recovery_export_device_storages(
     state: &AppState,
     app_handle: &AppHandle,
 ) -> TauriResult<Vec<uuid::Uuid>> {
-    let physical_device_id = resolve_physical_device_id(app_handle).await?;
+    let physical_device_id = resolve_physical_device_id(state, app_handle).await?;
     Ok(crate::recovery_export::device_storages(&state.env, physical_device_id).await?)
 }
 
@@ -4476,7 +4587,7 @@ mod tests {
     #[test]
     fn scheduler_gate_passes_for_unlocked_resolved_active_device() {
         assert_eq!(
-            scheduler_start_gate(true, true, true, false),
+            scheduler_start_gate(false, true, true, true, false),
             SchedulerStartGate::CheckCapabilities
         );
     }
@@ -4486,7 +4597,7 @@ mod tests {
     #[test]
     fn scheduler_gate_refuses_while_device_step_pending() {
         assert_eq!(
-            scheduler_start_gate(true, true, false, false),
+            scheduler_start_gate(false, true, true, false, false),
             SchedulerStartGate::DeviceNotResolved
         );
     }
@@ -4495,7 +4606,7 @@ mod tests {
     #[test]
     fn scheduler_gate_refuses_restore_only_computer() {
         assert_eq!(
-            scheduler_start_gate(true, true, true, true),
+            scheduler_start_gate(false, true, true, true, true),
             SchedulerStartGate::RestoreOnly
         );
     }
@@ -4504,7 +4615,7 @@ mod tests {
     #[test]
     fn scheduler_gate_refuses_when_not_unlocked() {
         assert_eq!(
-            scheduler_start_gate(true, false, true, false),
+            scheduler_start_gate(false, true, false, true, false),
             SchedulerStartGate::NotUnlocked
         );
     }
@@ -4517,7 +4628,7 @@ mod tests {
             for resolved in [false, true] {
                 for restore_only in [false, true] {
                     assert_eq!(
-                        scheduler_start_gate(false, unlocked, resolved, restore_only),
+                        scheduler_start_gate(false, false, unlocked, resolved, restore_only),
                         SchedulerStartGate::AutoBackupOff
                     );
                 }
@@ -4525,24 +4636,69 @@ mod tests {
         }
     }
 
-    /// Exhaustive: only one combination of the four inputs may lead to a start.
+    /// Exhaustive: only one combination of the five inputs may lead to a start,
+    /// and it is never on a phone.
     #[test]
     fn scheduler_gate_has_exactly_one_passing_combination() {
-        let mut passing = 0;
-        for enabled in [false, true] {
-            for unlocked in [false, true] {
-                for resolved in [false, true] {
-                    for restore_only in [false, true] {
-                        if scheduler_start_gate(enabled, unlocked, resolved, restore_only)
-                            == SchedulerStartGate::CheckCapabilities
-                        {
-                            passing += 1;
+        let mut passing = Vec::new();
+        for on_phone in [false, true] {
+            for enabled in [false, true] {
+                for unlocked in [false, true] {
+                    for resolved in [false, true] {
+                        for restore_only in [false, true] {
+                            if scheduler_start_gate(
+                                on_phone,
+                                enabled,
+                                unlocked,
+                                resolved,
+                                restore_only,
+                            ) == SchedulerStartGate::CheckCapabilities
+                            {
+                                passing.push((on_phone, enabled, unlocked, resolved, restore_only));
+                            }
                         }
                     }
                 }
             }
         }
-        assert_eq!(passing, 1);
+        assert_eq!(passing, vec![(false, true, true, true, false)]);
+    }
+
+    /// MOB-DEV-1: on a phone the gate says "never", whatever the saved
+    /// setting, the key, the device or restore-only say. Even with auto-backup
+    /// switched on and everything in place, nothing starts.
+    #[test]
+    fn scheduler_gate_is_never_on_phones() {
+        for enabled in [false, true] {
+            for unlocked in [false, true] {
+                for resolved in [false, true] {
+                    for restore_only in [false, true] {
+                        assert_eq!(
+                            scheduler_start_gate(true, enabled, unlocked, resolved, restore_only),
+                            SchedulerStartGate::NotOnPhones
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The direct start path (turning automatic backups on, or any other caller
+    /// of `start_scheduler_internal`) refuses on a phone with a readable
+    /// message, and is a no-op check on the desktop.
+    #[test]
+    fn scheduler_start_is_refused_on_phones_with_a_message() {
+        assert!(ensure_scheduler_allowed_here(false).is_ok());
+        let err = ensure_scheduler_allowed_here(true).expect_err("refused on a phone");
+        assert!(err.to_string().contains(NO_SCHEDULER_ON_PHONES_MESSAGE));
+    }
+
+    /// This test binary runs on the desktop host, where `ON_PHONE` must be off:
+    /// the desktop gate keeps its old behaviour.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn host_build_is_not_a_phone() {
+        const { assert!(!ON_PHONE) };
     }
 
     /// The device step decides the gate's inputs: only `Proceed` gives a resolved,
@@ -4551,8 +4707,8 @@ mod tests {
     #[test]
     fn device_steps_map_to_the_scheduler_gate() {
         let gate_for = |step: &DeviceStep| match session_device_for_step(step) {
-            Some((_, restore_only)) => scheduler_start_gate(true, true, true, restore_only),
-            None => scheduler_start_gate(true, true, false, false),
+            Some((_, restore_only)) => scheduler_start_gate(false, true, true, true, restore_only),
+            None => scheduler_start_gate(false, true, true, false, false),
         };
         assert_eq!(
             gate_for(&DeviceStep::Proceed {
@@ -4931,5 +5087,159 @@ mod tests {
         let err = read_plan_limits(&offline).await.expect_err("offline");
         let wire = serde_json::to_value(&err).expect("serialise");
         assert_eq!(wire["network"], serde_json::json!(true), "{wire}");
+    }
+
+    // ── Phone device resolution (MOB-DEV-1) ───────────────────
+    //
+    // `resolve_phone_device_step` is the phone's store handling around the core
+    // resolver (`resolve_device_step`, tested in cloudless_core). The resolver is
+    // scripted here, so these tests check what is looked up and what is saved.
+
+    use crate::account_state::test_support::FakeStore;
+    use crate::account_state::{save_phone_device_id, stored_phone_device_id, KeyValueStore};
+
+    /// A device row of `platform`, active or replaced.
+    fn phone_row(platform: &str, retired: bool) -> GetLocalDeviceByPhysicalIdResponse {
+        let mut device = device_row(retired);
+        device.platform = platform.to_string();
+        device.physical_device_id = "phone-id".to_string();
+        device
+    }
+
+    /// A failed lookup (network or server) is returned as the error: no step,
+    /// so nothing can be registered or adopted, and the store is not touched.
+    #[tokio::test]
+    async fn phone_lookup_error_is_returned_and_store_is_unchanged() {
+        let store = FakeStore::default();
+        let user = uuid::Uuid::now_v7();
+        store.set("physical_device_id", serde_json::json!("legacy-id"));
+
+        let result = resolve_phone_device_step(&store, user, |id| async move {
+            assert_eq!(id.as_deref(), Some("legacy-id"));
+            Err::<DeviceStep, _>(TauriError::from("network down"))
+        })
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(stored_phone_device_id(&store, user), None);
+        assert_eq!(
+            store.get("physical_device_id"),
+            Some(serde_json::json!("legacy-id"))
+        );
+    }
+
+    /// Nothing saved for this account: the resolver is asked with no id, so it
+    /// can only return a step that asks the user, and nothing is saved.
+    #[tokio::test]
+    async fn phone_without_saved_id_asks_the_user_and_saves_nothing() {
+        let store = FakeStore::default();
+        let user = uuid::Uuid::now_v7();
+        // Another account's id must not be looked up for this one.
+        save_phone_device_id(&store, uuid::Uuid::now_v7(), "someone-else").expect("save");
+
+        let step = resolve_phone_device_step(&store, user, |id| async move {
+            assert_eq!(id, None, "no id for this account: nothing to look up");
+            Ok(DeviceStep::RegisterNew)
+        })
+        .await
+        .expect("step");
+
+        assert_eq!(step, DeviceStep::RegisterNew);
+        assert_eq!(stored_phone_device_id(&store, user), None);
+    }
+
+    /// The account's own saved id is the one looked up; a known active phone
+    /// proceeds and the store stays as it was.
+    #[tokio::test]
+    async fn phone_with_saved_id_looks_it_up() {
+        let store = FakeStore::default();
+        let user = uuid::Uuid::now_v7();
+        save_phone_device_id(&store, user, "phone-id").expect("save");
+        let device = phone_row("android", false);
+
+        let step = resolve_phone_device_step(&store, user, |id| {
+            let device = device.clone();
+            async move {
+                assert_eq!(id.as_deref(), Some("phone-id"));
+                Ok(DeviceStep::Proceed { device })
+            }
+        })
+        .await
+        .expect("step");
+
+        assert!(matches!(step, DeviceStep::Proceed { .. }));
+        assert_eq!(
+            stored_phone_device_id(&store, user).as_deref(),
+            Some("phone-id")
+        );
+    }
+
+    /// A legacy id the server knows for this account, even replaced, becomes the
+    /// account's id. The step is `Retired`, which the session maps to
+    /// restore-only before the scheduler gate or the recovery export run.
+    #[tokio::test]
+    async fn phone_legacy_id_known_and_retired_is_adopted_and_restore_only() {
+        let store = FakeStore::default();
+        let user = uuid::Uuid::now_v7();
+        store.set("physical_device_id", serde_json::json!("phone-id"));
+        let device = phone_row("ios", true);
+
+        let step = resolve_phone_device_step(&store, user, |_| {
+            let device = device.clone();
+            async move {
+                Ok(DeviceStep::Retired {
+                    device,
+                    replaced_by: None,
+                })
+            }
+        })
+        .await
+        .expect("step");
+
+        assert_eq!(
+            stored_phone_device_id(&store, user).as_deref(),
+            Some("phone-id")
+        );
+        assert_eq!(store.get("physical_device_id"), None);
+        assert_eq!(
+            session_device_for_step(&step).map(|(_, restore_only)| restore_only),
+            Some(true)
+        );
+    }
+
+    /// A legacy id the server doesn't know for this account is not adopted and
+    /// stays where it was (it may belong to another account on this phone).
+    #[tokio::test]
+    async fn phone_legacy_id_unknown_to_this_account_is_not_adopted() {
+        let store = FakeStore::default();
+        let user = uuid::Uuid::now_v7();
+        store.set("physical_device_id", serde_json::json!("legacy-id"));
+
+        let step =
+            resolve_phone_device_step(&store, user, |_| async move { Ok(DeviceStep::RegisterNew) })
+                .await
+                .expect("step");
+
+        assert_eq!(step, DeviceStep::RegisterNew);
+        assert_eq!(stored_phone_device_id(&store, user), None);
+        assert_eq!(
+            store.get("physical_device_id"),
+            Some(serde_json::json!("legacy-id"))
+        );
+    }
+
+    /// "This is my existing phone" accepts an active device of this platform
+    /// only: another platform and a replaced device get a readable refusal.
+    #[test]
+    fn existing_phone_pick_checks_platform_and_retired() {
+        assert!(check_existing_phone_pick(&phone_row("android", false), "android").is_ok());
+
+        let other = check_existing_phone_pick(&phone_row("macos", false), "android")
+            .expect_err("another platform");
+        assert!(other.to_string().contains(PICK_OTHER_PLATFORM_MESSAGE));
+
+        let retired = check_existing_phone_pick(&phone_row("android", true), "android")
+            .expect_err("replaced device");
+        assert!(retired.to_string().contains(PICK_RETIRED_MESSAGE));
     }
 }
