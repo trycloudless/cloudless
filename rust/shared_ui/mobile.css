@@ -37,6 +37,18 @@
     --mob-kb: var(--kb, 0px);
 }
 
+/* Bottom sheets sit over the page, so their background must be opaque. The
+ * shared --color-surface is the desktop's translucent glass and lets the
+ * content behind a sheet show through. These are the surface's own colours
+ * at full opacity. */
+[data-theme="light"] {
+    --mob-sheet-bg: #ffffff;
+}
+
+[data-theme="dark"] {
+    --mob-sheet-bg: #1e293b;
+}
+
 /* ── Tab bar ───────────────────────────────────────────────────── */
 .mob-tabbar {
     display: grid;
@@ -155,7 +167,7 @@
     width: 100%;
     display: flex;
     flex-direction: column;
-    background: var(--color-surface);
+    background: var(--mob-sheet-bg);
     border-radius: var(--radius-lg) var(--radius-lg) 0 0;
     padding: 0 16px calc(16px + var(--mob-safe-bottom) + var(--mob-kb));
     outline: none;

@@ -190,6 +190,10 @@ mod tests {
         let mut classes: Vec<&str> = Vec::new();
         for text in [src, dialog] {
             for (i, _) in text.match_indices("mob-") {
+                // `--mob-*` names are CSS custom properties, not classes.
+                if text[..i].ends_with("--") {
+                    continue;
+                }
                 let end = text[i..]
                     .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
                     .map_or(text.len(), |e| i + e);
@@ -204,6 +208,48 @@ mod tests {
             assert!(
                 css.contains(&format!(".{class}")),
                 "{class} is not styled in mobile.css"
+            );
+        }
+    }
+
+    /// Returns the declarations of the first rule whose selector is exactly
+    /// `selector` in `css` (test helper; mobile.css has no nested rules).
+    fn rule_body<'a>(css: &'a str, selector: &str) -> Option<&'a str> {
+        let head = format!("\n{selector} {{");
+        let start = css.find(&head)? + head.len();
+        let end = css[start..].find('}')? + start;
+        Some(&css[start..end])
+    }
+
+    /// Bottom sheets cover the page, so their background must be opaque in
+    /// both themes. They once used the desktop's translucent `--color-surface`
+    /// and the screen behind "Stop this backup?" showed through. The sheet now
+    /// reads `--mob-sheet-bg`, which each theme sets to a plain `#rrggbb`
+    /// colour (no alpha channel, so it can't be see-through).
+    #[test]
+    fn sheet_background_is_opaque_in_both_themes() {
+        let css = include_str!("../mobile.css");
+        let sheet = rule_body(css, ".mob-sheet").expect(".mob-sheet rule");
+        assert!(
+            sheet.contains("background: var(--mob-sheet-bg);"),
+            ".mob-sheet must use the opaque sheet token, got: {sheet}"
+        );
+        assert!(
+            !sheet.contains("--color-surface"),
+            ".mob-sheet must not use the translucent surface token"
+        );
+        for theme in ["light", "dark"] {
+            let body = rule_body(css, &format!("[data-theme=\"{theme}\"]"))
+                .unwrap_or_else(|| panic!("mobile.css has no {theme} theme rule"));
+            let value = body
+                .split(';')
+                .find_map(|d| d.trim().strip_prefix("--mob-sheet-bg:"))
+                .map(str::trim)
+                .unwrap_or_else(|| panic!("{theme} theme does not set --mob-sheet-bg"));
+            let hex = value.strip_prefix('#').unwrap_or("");
+            assert!(
+                hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()),
+                "{theme} --mob-sheet-bg must be an opaque #rrggbb colour, got {value}"
             );
         }
     }
