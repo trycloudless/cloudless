@@ -269,6 +269,17 @@ impl CancelStep {
         }
     }
 
+    /// The step after a progress update. Updates of a running backup never
+    /// change it: the sheet stays open until the user answers. Once the run
+    /// has ended there is nothing left to stop, so an open sheet closes.
+    pub(crate) fn after_progress(self, running: bool) -> Self {
+        if self == Self::Asking && !running {
+            Self::Idle
+        } else {
+            self
+        }
+    }
+
     /// The button text: the desktop's "Cancel backup", or "Cancelling..."
     /// while the request is on its way.
     pub(crate) fn button_label(self) -> &'static str {
@@ -282,46 +293,112 @@ impl CancelStep {
 
 // ── Components ───────────────────────────────────────────────────────
 
+/// The phone's cancel control state, owned by the signed-in shell.
+///
+/// Walkthrough bug: the step lived in each "Cancel backup" button, and the
+/// screens rebuild that button on every progress event (Back up now's body and
+/// the live panel track the whole progress). So an open "Stop this backup?"
+/// sheet vanished after a second or two. The shell never re-renders for
+/// progress: the step and the sheet ([`PhoneCancelSheetHost`]) live there,
+/// and the buttons only read and change the step.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CancelControl {
+    step: RwSignal<CancelStep>,
+}
+
+impl CancelControl {
+    /// Provides the control for the shell's lifetime and closes an open sheet
+    /// when the run ends (see [`CancelStep::after_progress`]).
+    pub(crate) fn provide() {
+        let this = Self {
+            step: RwSignal::new(CancelStep::Idle),
+        };
+        provide_context(this);
+        if let Some((bp, _)) = use_context::<BackupProgressSignal>() {
+            Effect::new(move || {
+                let running = bp.with(|p| p.is_running);
+                this.step.update(|s| *s = s.after_progress(running));
+            });
+        } else {
+            leptos::logging::error!("CancelControl: BackupProgressSignal missing");
+        }
+    }
+
+    /// The shell's control, logged when missing.
+    pub(crate) fn from_context() -> Option<Self> {
+        let found = use_context::<Self>();
+        if found.is_none() {
+            leptos::logging::error!("CancelControl: context missing");
+        }
+        found
+    }
+
+    /// Applies what the user (or the request) did.
+    fn act(self, action: CancelAction) {
+        let _ = self.step.try_update(|s| *s = s.next(action));
+    }
+}
+
 /// "Cancel backup" of a running phone backup. Unlike the desktop button it
-/// asks first in a sheet ("Stop this backup?"); "Stop backup" then cancels
-/// through the desktop's [`cancel_running_backup`] (same toasts), "Keep
-/// going" closes the sheet.
+/// asks first: a tap opens the shell's "Stop this backup?" sheet
+/// ([`PhoneCancelSheetHost`]). The button can be rebuilt freely: its state is
+/// the shell's [`CancelControl`].
 #[component]
 pub(crate) fn PhoneCancelBackupButton(
     /// Classes of the button.
     class: &'static str,
 ) -> impl IntoView {
-    let step = RwSignal::new(CancelStep::Idle);
-    let act = move |action: CancelAction| step.update(|s| *s = s.next(action));
-    let confirm = move |_| {
-        act(CancelAction::Confirm);
-        spawn_local(async move {
-            cancel_running_backup().await;
-            let _ = step.try_update(|s| *s = s.next(CancelAction::Done));
-        });
+    let Some(control) = CancelControl::from_context() else {
+        return ().into_any();
     };
     view! {
         <button
             type="button"
             data-testid="cancel-backup-button"
             class=class
-            disabled=move || step.get() == CancelStep::Cancelling
-            on:click=move |_| act(CancelAction::Tap)
+            disabled=move || control.step.get() == CancelStep::Cancelling
+            on:click=move |_| control.act(CancelAction::Tap)
         >
-            {move || step.get().button_label()}
+            {move || control.step.get().button_label()}
         </button>
-        {move || (step.get() == CancelStep::Asking).then(|| view! {
-            <PhoneConfirmSheet
-                title=RUN_STOP_TITLE
-                body=RUN_STOP_BODY
-                confirm_label=RUN_STOP_CONFIRM
-                destructive=true
-                cancel_label=RUN_STOP_KEEP
-                on_confirm=Callback::new(confirm)
-                on_cancel=Callback::new(move |_| act(CancelAction::Keep))
-            />
-        })}
     }
+    .into_any()
+}
+
+/// The "Stop this backup?" sheet, mounted once by the shell. "Stop backup"
+/// cancels through the desktop's [`cancel_running_backup`] (same toasts);
+/// "Keep going" (or back, drag, backdrop) closes it with the run going on.
+#[component]
+pub(crate) fn PhoneCancelSheetHost() -> impl IntoView {
+    let Some(control) = CancelControl::from_context() else {
+        return ().into_any();
+    };
+    let confirm = move |_| {
+        control.act(CancelAction::Confirm);
+        spawn_local(async move {
+            cancel_running_backup().await;
+            control.act(CancelAction::Done);
+        });
+    };
+    // Memo: only opening and closing re-render the sheet, never a progress
+    // update or a step change that keeps it open.
+    let open = Memo::new(move |_| control.step.get() == CancelStep::Asking);
+    (move || {
+        open.get().then(|| {
+            view! {
+                <PhoneConfirmSheet
+                    title=RUN_STOP_TITLE
+                    body=RUN_STOP_BODY
+                    confirm_label=RUN_STOP_CONFIRM
+                    destructive=true
+                    cancel_label=RUN_STOP_KEEP
+                    on_confirm=Callback::new(confirm)
+                    on_cancel=Callback::new(move |_| control.act(CancelAction::Keep))
+                />
+            }
+        })
+    })
+    .into_any()
 }
 
 /// Opens the report of the run that just ended: the newest job of
@@ -1039,6 +1116,24 @@ mod tests {
         assert_eq!(CancelStep::Idle.button_label(), "Cancel backup");
         assert_eq!(CancelStep::Asking.button_label(), "Cancel backup");
         assert_eq!(cancelling.button_label(), "Cancelling...");
+    }
+
+    /// Walkthrough bug: the sheet closed by itself while a run progressed.
+    /// Progress updates of a running backup never change the step, however
+    /// many arrive; only the run ending closes an open sheet (nothing left to
+    /// stop), and a cancel on its way is left to finish.
+    #[test]
+    fn open_sheet_survives_progress_updates() {
+        let mut step = CancelStep::Idle.next(CancelAction::Tap);
+        for _ in 0..500 {
+            step = step.after_progress(true);
+        }
+        assert_eq!(step, CancelStep::Asking);
+        assert_eq!(step.after_progress(false), CancelStep::Idle);
+        let cancelling = step.next(CancelAction::Confirm);
+        assert_eq!(cancelling.after_progress(true), CancelStep::Cancelling);
+        assert_eq!(cancelling.after_progress(false), CancelStep::Cancelling);
+        assert_eq!(CancelStep::Idle.after_progress(true), CancelStep::Idle);
     }
 
     /// The confirm sheet's words.

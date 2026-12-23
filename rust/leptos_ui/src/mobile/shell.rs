@@ -33,7 +33,7 @@ use super::screens::home::HomeScreen;
 use super::screens::interrupted_restore::InterruptedRestoreScreen;
 use super::screens::reports::{BackupReportScreen, RestoreReportScreen};
 use super::screens::restore_progress::RestoreProgressScreen;
-use super::screens::run::{ActiveJobScreen, BackUpNowScreen};
+use super::screens::run::{ActiveJobScreen, BackUpNowScreen, CancelControl, PhoneCancelSheetHost};
 use super::screens::settings::{SettingsPageScreen, SettingsScreen};
 use super::screens::unreadable::UnreadableScreen;
 use super::viewport;
@@ -258,6 +258,9 @@ pub fn MobileShell() -> impl IntoView {
     // leaving that screen doesn't turn the screen off mid-run; released when
     // the run stops or this shell unmounts (Lock, Sign out).
     KeepAwake::provide();
+    // "Cancel backup" state and its "Stop this backup?" sheet: held here, as
+    // the screens rebuild their Cancel buttons on every progress event.
+    CancelControl::provide();
 
     // Keep the browser history as deep as the navigation, so the next back
     // press always arrives as a popstate while the app can still go back.
@@ -349,6 +352,7 @@ pub fn MobileShell() -> impl IntoView {
             <TabBar items=tab_items() active=active on_select=on_select />
             <BiometricOffer />
             <DiagnosticsConsent />
+            <PhoneCancelSheetHost />
         </div>
     }
 }
