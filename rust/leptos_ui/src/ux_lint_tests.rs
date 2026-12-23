@@ -1311,6 +1311,26 @@ fn untitled_sheet_matcher() {
     assert!(untitled_sheets("let s: Vec<SheetId> = vec![]; <SheetSnap/>").is_empty());
 }
 
+/// The destructive phone button (`.mob-btn-danger`, e.g. "Stop backup")
+/// takes its colours from the phone tokens in `shared_ui/mobile.css`, whose
+/// contrast is tested there. White on the dark theme's `--color-error` is
+/// under 4.5:1, so it must not go back to that token.
+#[test]
+fn phone_danger_button_uses_the_contrast_tested_tokens() {
+    let sheets = phone_stylesheets();
+    let (_, shell) = sheets
+        .iter()
+        .find(|(label, _)| *label == "leptos_ui/input-mobile.css")
+        .expect("input-mobile.css");
+    let start = shell
+        .find("\n.mob-btn-danger {")
+        .expect(".mob-btn-danger rule");
+    let body = &shell[start..start + shell[start..].find('}').expect("rule end")];
+    assert!(body.contains("background: var(--mob-danger-bg);"), "{body}");
+    assert!(body.contains("color: var(--mob-danger-text);"), "{body}");
+    assert!(!body.contains("--color-error"), "{body}");
+}
+
 /// The two phone stylesheets, as `(label, text)`: the phone shell's own rules
 /// and the shared phone component styles. Only the phone build includes them.
 fn phone_stylesheets() -> Vec<(&'static str, String)> {

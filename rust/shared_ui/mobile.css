@@ -48,12 +48,31 @@
      * shared_ui/src/mobile.rs recomputes the mix from tokens.css. */
     --mob-toast-error-bg: #fce9e9;
     --mob-toast-success-bg: #e8f6ed;
+    /* Toast text, same hue as --color-error / --color-success / text-primary
+     * but at least 4.5:1 on the toast background above (the desktop tone
+     * colours are 4.13:1 and 4.50:1 here). Also tested in mobile.rs. */
+    --mob-toast-error-text: #ca2121;
+    --mob-toast-success-text: #147c3b;
+    --mob-toast-info-text: #0f172a;
+    /* Destructive buttons (.mob-btn-danger, e.g. "Stop backup"): white text
+     * on red, at least 4.5:1. */
+    --mob-danger-bg: #dc2626;
+    --mob-danger-text: #ffffff;
 }
 
 [data-theme="dark"] {
     --mob-sheet-bg: #1e293b;
     --mob-toast-error-bg: #332c3c;
     --mob-toast-success-bg: #1d353d;
+    /* Dark: the desktop tones are 3.56:1 (error) and 3.91:1 (success) on the
+     * toast background, so the phone uses lighter shades of the same hue. */
+    --mob-toast-error-text: #f37171;
+    --mob-toast-success-text: #18b552;
+    --mob-toast-info-text: #f8fafc;
+    /* White on the dark theme's --color-error (#ef4444) is 3.76:1; the
+     * light theme's red keeps white text above 4.5:1. */
+    --mob-danger-bg: #dc2626;
+    --mob-danger-text: #ffffff;
 }
 
 /* ── Tab bar ───────────────────────────────────────────────────── */
@@ -164,6 +183,8 @@
 /* The desktop toast is glass (bg-surface and translucent tints), so on the
  * phone the list or sheet behind it showed through. These rules only exist in
  * the phone stylesheet; the desktop leaves cl-toast* and data-tone unstyled.
+ * Text uses phone tokens with at least 4.5:1 contrast; borders keep the
+ * desktop tone colours (they are not text).
  *
  * Placement: the stack sits above the tab bar (bar + 1 px border + home
  * indicator) or, when it is taller, the on-screen keyboard. The tab bar is in
@@ -180,14 +201,17 @@
 
 .cl-toast[data-tone="error"] {
     background: var(--mob-toast-error-bg);
+    color: var(--mob-toast-error-text);
 }
 
 .cl-toast[data-tone="success"] {
     background: var(--mob-toast-success-bg);
+    color: var(--mob-toast-success-text);
 }
 
 .cl-toast[data-tone="info"] {
     background: var(--mob-sheet-bg);
+    color: var(--mob-toast-info-text);
 }
 
 /* ── Bottom sheet ──────────────────────────────────────────────── */

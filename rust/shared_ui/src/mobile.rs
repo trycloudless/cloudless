@@ -259,6 +259,94 @@ mod tests {
         }
     }
 
+    /// WCAG 2.x contrast ratio of two opaque sRGB colours (channels 0-255).
+    fn contrast(a: [f64; 3], b: [f64; 3]) -> f64 {
+        let lum = |c: [f64; 3]| {
+            let lin = |v: f64| {
+                let v = v / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+        };
+        let (hi, lo) = {
+            let (x, y) = (lum(a), lum(b));
+            if x > y { (x, y) } else { (y, x) }
+        };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// Minimum contrast for normal-size text (WCAG 2.x AA).
+    const MIN_TEXT_CONTRAST: f64 = 4.5;
+
+    /// The contrast helper matches known WCAG values, so the checks below
+    /// measure what they claim to: black on white is 21:1, a colour on
+    /// itself is 1:1, and #767676 on white is the classic 4.54:1.
+    #[test]
+    fn contrast_helper_matches_known_values() {
+        let white = [255.0, 255.0, 255.0];
+        assert!((contrast([0.0, 0.0, 0.0], white) - 21.0).abs() < 1e-9);
+        assert!((contrast(white, white) - 1.0).abs() < 1e-9);
+        let grey = [118.0, 118.0, 118.0];
+        assert!((contrast(grey, white) - 4.54).abs() < 0.01);
+    }
+
+    /// Toast text must be readable on the opaque toast background: every
+    /// tone's phone text token reaches at least 4.5:1 on its background in
+    /// both themes, and the phone rule actually uses that token. The desktop
+    /// tone colours did not (error 4.13:1 light / 3.56:1 dark, success
+    /// 4.50:1 light / 3.91:1 dark), so the phone has its own shades.
+    #[test]
+    fn toast_text_reaches_aa_contrast_in_both_themes() {
+        let css = include_str!("../mobile.css");
+        for theme in ["light", "dark"] {
+            for (tone, bg_token) in [
+                ("error", "--mob-toast-error-bg"),
+                ("success", "--mob-toast-success-bg"),
+                ("info", "--mob-sheet-bg"),
+            ] {
+                let text_token = format!("--mob-toast-{tone}-text");
+                let text_value = theme_token(css, theme, &text_token);
+                let text = opaque_hex(text_value).unwrap_or_else(|| {
+                    panic!("{theme} {text_token} must be #rrggbb, got {text_value}")
+                });
+                let bg = opaque_hex(theme_token(css, theme, bg_token))
+                    .unwrap_or_else(|| panic!("{theme} {bg_token} is not opaque"));
+                let ratio = contrast(text, bg);
+                assert!(
+                    ratio >= MIN_TEXT_CONTRAST,
+                    "{theme} {tone} toast text {text_value} is {ratio:.2}:1"
+                );
+                let rule = rule_body(css, &format!(".cl-toast[data-tone=\"{tone}\"]"))
+                    .unwrap_or_else(|| panic!("no phone rule for the {tone} toast"));
+                assert!(
+                    rule.contains(&format!("color: var({text_token});")),
+                    "{rule}"
+                );
+            }
+        }
+    }
+
+    /// The destructive button ("Stop backup" in the cancel sheet, styled by
+    /// `.mob-btn-danger` in leptos_ui/input-mobile.css) has white text on red.
+    /// Its tokens reach at least 4.5:1 in both themes; white on the dark
+    /// theme's `--color-error` (#ef4444) was 3.76:1.
+    #[test]
+    fn danger_button_text_reaches_aa_contrast_in_both_themes() {
+        let css = include_str!("../mobile.css");
+        for theme in ["light", "dark"] {
+            let bg = opaque_hex(theme_token(css, theme, "--mob-danger-bg"))
+                .unwrap_or_else(|| panic!("{theme} --mob-danger-bg is not #rrggbb"));
+            let text = opaque_hex(theme_token(css, theme, "--mob-danger-text"))
+                .unwrap_or_else(|| panic!("{theme} --mob-danger-text is not #rrggbb"));
+            let ratio = contrast(text, bg);
+            assert!(ratio >= MIN_TEXT_CONTRAST, "{theme} danger is {ratio:.2}:1");
+        }
+    }
+
     /// Phone toasts must be opaque: over a list or a sheet the desktop's glass
     /// toast let the content behind it show through. Each tone's background
     /// token is a plain `#rrggbb` in both themes, and it is exactly that

@@ -472,8 +472,10 @@
 /* Destructive confirm button (Move to Bin). */
 .mob-btn-danger {
     min-height: 50px;
-    background: var(--color-error);
-    color: #fff;
+    /* Phone tokens (shared_ui/mobile.css): white on the dark theme's error
+     * red is under 4.5:1. */
+    background: var(--mob-danger-bg);
+    color: var(--mob-danger-text);
 }
 
 /* A screen whose list scrolls inside it (the folder browser), so its tools
