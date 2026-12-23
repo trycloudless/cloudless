@@ -52,6 +52,50 @@ mod tests {
         out
     }
 
+    /// Walkfix 7, fix I: the phone text that was under 4.5:1 now reads the
+    /// phone tokens whose contrast `shared_ui/src/mobile.rs` checks (the
+    /// pills, the primary button and pressed chip, the banner action and
+    /// primary glyphs), not the desktop tone colours.
+    #[test]
+    fn low_contrast_phone_rules_use_the_checked_tokens() {
+        let css = include_str!("../../input-mobile.css");
+        let body = |selector: &str| {
+            let head = format!("\n{selector} {{");
+            let start = css
+                .find(&head)
+                .unwrap_or_else(|| panic!("no rule {selector}"))
+                + head.len();
+            let end = css[start..].find('}').map_or(css.len(), |e| e + start);
+            css[start..end].to_string()
+        };
+        for (selector, want) in [
+            (".mob-pill-ok", "color: var(--mob-pill-ok-text);"),
+            (".mob-pill-warn", "color: var(--mob-pill-warn-text);"),
+            (".mob-pill-error", "color: var(--mob-pill-error-text);"),
+            (".mob-btn-primary", "background: var(--mob-primary-bg);"),
+            (
+                ".mob-chip[aria-pressed=\"true\"]",
+                "background: var(--mob-primary-bg);",
+            ),
+            (".mob-banner-action", "color: var(--mob-primary-text);"),
+            (".mob-icon-btn", "color: var(--mob-primary-text);"),
+        ] {
+            let rule = body(selector);
+            assert!(rule.contains(want), "{selector}: {rule}");
+        }
+        // No phone rule paints text in a desktop tone colour any more.
+        for desktop in [
+            "color: var(--color-primary);",
+            "color: var(--color-warning);",
+            "color: var(--color-error);",
+        ] {
+            assert!(
+                !css.contains(desktop),
+                "input-mobile.css still has {desktop}"
+            );
+        }
+    }
+
     /// Every `mob-*` class the phone shell uses is styled in the phone
     /// stylesheet (`input-mobile.css`) or the shared phone styles
     /// (`shared_ui/mobile.css`), so a typo can't leave a screen unstyled.

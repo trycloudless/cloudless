@@ -347,6 +347,106 @@ mod tests {
         }
     }
 
+    /// `tint` (an `rgba()` token of `tokens.css`) mixed over the opaque `base`.
+    fn mix_over(tint: &str, base: [f64; 3]) -> [f64; 3] {
+        let (rgb, alpha) = rgba(tint).unwrap_or_else(|| panic!("{tint} is not rgba()"));
+        let mut out = [0.0; 3];
+        for i in 0..3 {
+            out[i] = (rgb[i] * alpha + base[i] * (1.0 - alpha)).round();
+        }
+        out
+    }
+
+    /// The opaque surfaces phone text sits on in `theme`: the page
+    /// (`--color-bg` from tokens.css) and a sheet (`--mob-sheet-bg`).
+    fn phone_surfaces(css: &str, tokens: &str, theme: &str) -> [(&'static str, [f64; 3]); 2] {
+        let page = opaque_hex(theme_token(tokens, theme, "--color-bg"))
+            .unwrap_or_else(|| panic!("{theme} --color-bg is not #rrggbb"));
+        let sheet = opaque_hex(theme_token(css, theme, "--mob-sheet-bg"))
+            .unwrap_or_else(|| panic!("{theme} --mob-sheet-bg is not #rrggbb"));
+        [("page", page), ("sheet", sheet)]
+    }
+
+    /// Walkfix 7, fix I: the status pills (report and run cards) were below
+    /// 4.5:1 with the desktop tone colours on their tints (light ok 4.29,
+    /// warn 4.47, error 3.97; dark error 4.35). Each phone pill text token
+    /// reaches 4.5:1 on its tint mixed over the page and over a sheet, in
+    /// both themes.
+    #[test]
+    fn status_pill_text_reaches_aa_contrast_in_both_themes() {
+        let css = include_str!("../mobile.css");
+        let tokens = include_str!("../tokens.css");
+        for theme in ["light", "dark"] {
+            for (pill, tint) in [
+                ("ok", "--color-success-tint"),
+                ("warn", "--color-warning-tint"),
+                ("error", "--color-error-tint"),
+            ] {
+                let name = format!("--mob-pill-{pill}-text");
+                let text = opaque_hex(theme_token(css, theme, &name))
+                    .unwrap_or_else(|| panic!("{theme} {name} is not #rrggbb"));
+                for (surface, base) in phone_surfaces(css, tokens, theme) {
+                    let bg = mix_over(theme_token(tokens, theme, tint), base);
+                    let ratio = contrast(text, bg);
+                    assert!(
+                        ratio >= MIN_TEXT_CONTRAST,
+                        "{theme} {pill} pill on the {surface} is {ratio:.2}:1"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Walkfix 7, fix I: white on the primary button was 4.47:1 in the dark
+    /// theme, and primary-coloured text (banner action, current tab) was
+    /// 4.0:1 on the dark page and 3.45:1 on the warning banner. The phone
+    /// primary tokens reach 4.5:1: white on `--mob-primary-bg`, and
+    /// `--mob-primary-text` on the page, a sheet and the warning tint over
+    /// the page (where the folder warning banner sits).
+    #[test]
+    fn primary_button_and_text_reach_aa_contrast_in_both_themes() {
+        let css = include_str!("../mobile.css");
+        let tokens = include_str!("../tokens.css");
+        let white = [255.0, 255.0, 255.0];
+        for theme in ["light", "dark"] {
+            let bg = opaque_hex(theme_token(css, theme, "--mob-primary-bg"))
+                .unwrap_or_else(|| panic!("{theme} --mob-primary-bg is not #rrggbb"));
+            let ratio = contrast(white, bg);
+            assert!(
+                ratio >= MIN_TEXT_CONTRAST,
+                "{theme} primary button {ratio:.2}:1"
+            );
+
+            let text = opaque_hex(theme_token(css, theme, "--mob-primary-text"))
+                .unwrap_or_else(|| panic!("{theme} --mob-primary-text is not #rrggbb"));
+            let [(_, page), (_, sheet)] = phone_surfaces(css, tokens, theme);
+            let banner = mix_over(theme_token(tokens, theme, "--color-warning-tint"), page);
+            for (surface, base) in [("page", page), ("sheet", sheet), ("warning banner", banner)] {
+                let ratio = contrast(text, base);
+                assert!(
+                    ratio >= MIN_TEXT_CONTRAST,
+                    "{theme} primary text on the {surface} is {ratio:.2}:1"
+                );
+            }
+        }
+        let tab = rule_body(css, ".mob-tab[aria-current=\"page\"]").expect("current tab rule");
+        assert!(tab.contains("color: var(--mob-primary-text);"), "{tab}");
+    }
+
+    /// Walkfix 7, fix I: the toast's dismiss cross is `opacity-70` in the
+    /// shared component, which drops it below its tone's text contrast. The
+    /// phone stylesheet puts it back at full strength (the tone colours are
+    /// checked above); the component still renders that button.
+    #[test]
+    fn toast_dismiss_cross_is_full_strength_on_the_phone() {
+        let css = include_str!("../mobile.css");
+        let display = include_str!("display.rs");
+        assert!(display.contains("aria-label=\"Dismiss\""));
+        let rule = rule_body(css, ".cl-toast button[aria-label=\"Dismiss\"]")
+            .expect("phone rule for the toast dismiss button");
+        assert!(rule.contains("opacity: 1;"), "{rule}");
+    }
+
     /// Phone toasts must be opaque: over a list or a sheet the desktop's glass
     /// toast let the content behind it show through. Each tone's background
     /// token is a plain `#rrggbb` in both themes, and it is exactly that
