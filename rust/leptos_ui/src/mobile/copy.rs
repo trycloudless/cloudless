@@ -1189,8 +1189,18 @@ pub fn phone_wording(desktop: &str) -> Option<&'static str> {
 }
 
 /// `text` with any desktop device wording replaced by its phone version.
+///
+/// The whole-sentence replacements of [`phone_wording`] come first. Any other
+/// text that still says "this computer" (error messages written in core and the
+/// Tauri crate for desktop, e.g. "CloudLess couldn't prepare this account's list
+/// of backed-up files on this computer ...") gets "this phone" instead, so the
+/// shared Rust strings stay as they are on desktop.
 pub fn for_phone(text: &str) -> String {
-    phone_wording(text).map_or_else(|| text.to_string(), str::to_string)
+    if let Some(phone) = phone_wording(text) {
+        return phone.to_string();
+    }
+    text.replace("this computer", "this phone")
+        .replace("This computer", "This phone")
 }
 
 /// Detail of the "Backup interrupted" card: which folder stopped and how far
@@ -1290,6 +1300,40 @@ mod tests {
             "Couldn't load your backups."
         );
         assert_eq!(for_phone(RETIRED_DEVICE_MESSAGE), PHONE_RETIRED_MESSAGE);
+    }
+
+    /// Walkthrough bug: errors written for desktop in core and the Tauri crate
+    /// reached the phone saying "this computer". They are copied here verbatim
+    /// (the phone crate can't import them) and must come out saying "this phone"
+    /// with the rest of the sentence unchanged.
+    #[test]
+    fn core_and_tauri_errors_say_this_phone() {
+        let cases = [
+            (
+                // tauri `account_state::INDEX_UNAVAILABLE_MESSAGE`
+                "CloudLess couldn't prepare this account's list of backed-up files on this computer, so backups can't run yet. Check your connection and try again. Restoring files still works.",
+                "CloudLess couldn't prepare this account's list of backed-up files on this phone, so backups can't run yet. Check your connection and try again. Restoring files still works.",
+            ),
+            (
+                // core `version_conflict::UNRESOLVED_VERSION_CONFLICT_MESSAGE`
+                "This file was not backed up: the server's versions of it don't match this computer's records, even after checking the server. Its existing backups are unchanged.",
+                "This file was not backed up: the server's versions of it don't match this phone's records, even after checking the server. Its existing backups are unchanged.",
+            ),
+            (
+                // tauri `biometric.rs`
+                "Biometric unlock couldn't be saved or read on this computer.",
+                "Biometric unlock couldn't be saved or read on this phone.",
+            ),
+            (
+                // a sentence that starts with the words
+                "This computer can't do that.",
+                "This phone can't do that.",
+            ),
+        ];
+        for (desktop, phone) in cases {
+            assert_eq!(for_phone(desktop), phone);
+            assert!(!for_phone(desktop).to_lowercase().contains("computer"));
+        }
     }
 
     /// The tab tables line up: one glyph and one test id per label, in the

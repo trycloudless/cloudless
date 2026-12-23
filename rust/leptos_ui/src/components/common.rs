@@ -89,6 +89,10 @@ impl TryFrom<RawTauriError> for TauriClientError {
     /// caller falls back to `Internal` with the raw value.
     fn try_from(raw: RawTauriError) -> Result<Self, Self::Error> {
         let message = raw.message;
+        // The phone bundle shows core/Tauri errors written for desktop; swap
+        // their "this computer" for "this phone" once, here, for every command.
+        #[cfg(feature = "mobile")]
+        let message = crate::mobile::copy::for_phone(&message);
         Ok(match raw.code.as_str() {
             "not_found" => Self::NotFound { message },
             "unauthorized" => Self::Unauthorized { message },
@@ -901,6 +905,23 @@ mod tauri_client_error_tests {
         let e = parse_flags("internal", true, false);
         assert!(matches!(e, TauriClientError::UserFacing { .. }));
         assert_eq!(e.user_message(), "m");
+    }
+
+    /// Walkthrough bug: a Tauri error written for desktop ("... on this computer
+    /// ...") reached the phone screen as-is. The phone bundle decodes it with
+    /// "this phone"; the desktop bundle keeps the text byte for byte.
+    #[test]
+    fn this_computer_becomes_this_phone_only_in_the_phone_bundle() {
+        let desktop = "CloudLess couldn't prepare this account's list of backed-up files on this computer, so backups can't run yet.";
+        let e = parse("validation", desktop).expect("validation parses");
+        if cfg!(feature = "mobile") {
+            assert_eq!(
+                e.user_message(),
+                "CloudLess couldn't prepare this account's list of backed-up files on this phone, so backups can't run yet."
+            );
+        } else {
+            assert_eq!(e.user_message(), desktop);
+        }
     }
 
     /// `internal` + `network` says "check your connection", never the raw text.

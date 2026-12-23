@@ -44,7 +44,7 @@ use crate::mobile::copy::{
     BACKUP_REPORT_TITLE, BACKUP_REPORTS_EMPTY, BACKUP_REPORTS_NO_MATCH, REPORT_FAILED_FILES,
     REPORT_OPEN, REPORT_RESTORED_FILES, REPORT_UNKNOWN_FOLDER, REPORTS_FILTER_LABEL,
     REPORTS_FILTERS, REPORTS_NEXT, REPORTS_PREV, RESTORE_REPORT_TITLE, RESTORE_REPORTS_EMPTY,
-    RESTORE_REPORTS_NO_MATCH, report_load_error, reports_load_error, reports_page_text,
+    RESTORE_REPORTS_NO_MATCH, for_phone, report_load_error, reports_load_error, reports_page_text,
 };
 use crate::mobile::files_model::{FILE_ROW_HEIGHT_PX, file_name, short_source_path, visible_range};
 use crate::mobile::files_store::FilesStore;
@@ -240,8 +240,8 @@ pub(crate) fn backup_file_rows(job: &DecryptedBackupJobDetail) -> Vec<ReportFile
             name: file_name(&f.file_path).to_string(),
             detail: f
                 .error_message
-                .clone()
-                .unwrap_or_else(|| display_file_status(&f.status).to_string()),
+                .as_deref()
+                .map_or_else(|| display_file_status(&f.status).to_string(), for_phone),
             open: None,
         })
         .collect()
@@ -258,7 +258,7 @@ pub(crate) fn restore_file_rows(
         .map(|f| {
             let completed = f.status == "completed";
             let detail = match (&f.error_message, completed) {
-                (Some(reason), false) => reason.clone(),
+                (Some(reason), false) => for_phone(reason),
                 _ => format!(
                     "{} \u{b7} {}",
                     display_file_status(&f.status),
