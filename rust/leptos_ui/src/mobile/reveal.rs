@@ -10,10 +10,10 @@
 //! [`reveal_when_shown`] scrolls the screen's `.mob-main` container just enough
 //! to bring the panel into the band the user can actually see. The band is
 //! measured, not assumed: it is the scroll container clipped by the sticky app
-//! bar, the sticky screen actions, the tab bar and the visual viewport (which
-//! shrinks when the keyboard opens). Because the keyboard is read from the
-//! visual viewport itself, this agrees with the `--mob-kb` keyboard padding
-//! instead of fighting it.
+//! bar, the sticky screen actions, the flow action bar, the tab bar and the
+//! visual viewport (which shrinks when the keyboard opens). Because the
+//! keyboard is read from the visual viewport itself, this agrees with the
+//! `--mob-kb` keyboard padding instead of fighting it.
 //!
 //! The arithmetic lives in the pure [`visible_band`] and [`reveal_delta`] so it
 //! is unit tested; [`reveal_element`] is the thin DOM glue. `DomRect` and
@@ -161,6 +161,9 @@ pub fn reveal_element(el: &web_sys::Element) {
     covers.extend(rect_of(&main, ".mob-screen-actions"));
     if let Some(doc) = window.document().and_then(|d| d.document_element()) {
         covers.extend(rect_of(&doc, ".mob-tabbar"));
+        // The pinned action bar of sign-in and setup screens sits after
+        // `.mob-main`, not inside it.
+        covers.extend(rect_of(&doc, ".mob-flow-actions"));
     }
     let Some(band) = visible_band(container, appbar, &covers, visual_viewport(&window)) else {
         return;

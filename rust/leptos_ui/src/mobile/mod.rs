@@ -53,6 +53,57 @@ mod tests {
         out
     }
 
+    /// Walkfix 7, fix C: while the keyboard is open the form's secondary
+    /// links and hints hide.
+    #[test]
+    fn keyboard_open_hides_the_secondary_form_links() {
+        // Walk finding F-1: with the keyboard up the form has about 220 pt,
+        // so the links and hints under the pinned primary button and the
+        // body links marked `mob-kb-hide` hide while `data-kb="open"`.
+        let css = include_str!("../../input-mobile.css");
+        let start = css
+            .find(r#"html[data-kb="open"] .mob-flow-actions > .mob-btn-link"#)
+            .expect("the keyboard-open rule exists");
+        let rule = &css[start..start + css[start..].find('}').expect("rule ends")];
+        for sel in [
+            ".mob-flow-actions > .mob-btn-link",
+            ".mob-flow-actions > .mob-hint",
+            ".mob-screen-actions > .mob-btn-link",
+            ".mob-screen-actions > .mob-hint",
+            ".mob-kb-hide",
+        ] {
+            assert!(
+                rule.contains(&format!(r#"html[data-kb="open"] {sel}"#)),
+                "{sel}"
+            );
+        }
+        assert!(rule.contains("display: none"));
+        // The attribute name and value are the ones viewport.rs writes.
+        assert_eq!(super::viewport::KB_OPEN_ATTR, "data-kb");
+        assert_eq!(super::viewport::KB_OPEN_VALUE, "open");
+        // The body links named in the finding carry the marker class.
+        const MARKER: &str = concat!("mob-", "kb-hide");
+        let sign_in = include_str!("screens/auth/sign_in.rs");
+        let unlock = include_str!("screens/auth/unlock.rs");
+        // The line before each link's test id holds its class list.
+        let class_before = |src: &str, testid: &str| -> String {
+            let at = src.find(testid).expect("the link exists");
+            src[..at]
+                .lines()
+                .last()
+                .map(str::to_owned)
+                .unwrap_or_default()
+                + src[..at].lines().rev().nth(1).unwrap_or_default()
+        };
+        for (src, testid) in [
+            (sign_in, "mobile-forgot-link"),
+            (unlock, "mobile-use-recovery-key"),
+            (unlock, "mobile-other-account"),
+        ] {
+            assert!(class_before(src, testid).contains(MARKER), "{testid}");
+        }
+    }
+
     /// Walkfix 7, fix I: the phone text that was under 4.5:1 now reads the
     /// phone tokens whose contrast `shared_ui/src/mobile.rs` checks (the
     /// pills, the primary button and pressed chip, the banner action and

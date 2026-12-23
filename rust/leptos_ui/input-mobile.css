@@ -176,6 +176,19 @@
     background: var(--color-bg);
 }
 
+/* While the keyboard is open (data-kb on <html>, see mobile/viewport.rs)
+ * the form needs the room: the secondary links and hints of the pinned
+ * action bars, and the links marked mob-kb-hide in the body (Forgot
+ * password, Use Recovery Key, Sign in with a different account), go away.
+ * The primary button and secondary buttons (Resend code) stay. */
+html[data-kb="open"] .mob-flow-actions > .mob-btn-link,
+html[data-kb="open"] .mob-flow-actions > .mob-hint,
+html[data-kb="open"] .mob-screen-actions > .mob-btn-link,
+html[data-kb="open"] .mob-screen-actions > .mob-hint,
+html[data-kb="open"] .mob-kb-hide {
+    display: none;
+}
+
 .mob-form {
     display: flex;
     flex-direction: column;

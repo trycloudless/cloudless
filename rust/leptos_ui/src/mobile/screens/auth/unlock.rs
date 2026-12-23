@@ -187,7 +187,7 @@ pub fn UnlockScreen() -> impl IntoView {
             </form>
             <button
                 type="button"
-                class="mob-btn mob-btn-link"
+                class="mob-btn mob-btn-link mob-kb-hide"
                 data-testid="mobile-use-recovery-key"
                 on:click=move |_| switch_to(UnlockMode::RecoveryKey)
             >
@@ -196,7 +196,7 @@ pub fn UnlockScreen() -> impl IntoView {
             <p class="mob-hint" data-testid="no-recovery-key-warning">{NO_RECOVERY_KEY_WARNING}</p>
             <button
                 type="button"
-                class="mob-btn mob-btn-link"
+                class="mob-btn mob-btn-link mob-kb-hide"
                 data-testid="mobile-other-account"
                 on:click=move |_| sign_out.run(())
             >

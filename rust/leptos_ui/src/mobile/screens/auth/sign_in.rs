@@ -93,7 +93,7 @@ pub fn SignInScreen() -> impl IntoView {
             {move || error.get().map(|m| view! { <FlowError message=m /> })}
             <button
                 type="button"
-                class="mob-btn mob-btn-link"
+                class="mob-btn mob-btn-link mob-kb-hide"
                 data-testid="mobile-forgot-link"
                 on:click=move |_| set_auth_mode.set(AuthMode::ForgotPassword)
             >
