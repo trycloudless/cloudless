@@ -59,6 +59,20 @@ enum CopyState {
     Failed,
 }
 
+/// The copy state once the phone's clear timer fires.
+///
+/// `timer_copy` is the copy count when the timer was started and `latest_copy`
+/// the count now. The note goes back to [`CopyState::Idle`] (just the Copy
+/// button) only if no newer copy started its own timer, so a second tap is not
+/// cut short by the first tap's timer. Any other state (a later failure, the
+/// desktop `Copied` note) is left alone.
+fn copy_state_after_clear(state: CopyState, timer_copy: u32, latest_copy: u32) -> CopyState {
+    match state {
+        CopyState::CopiedClears(_) if timer_copy == latest_copy => CopyState::Idle,
+        other => other,
+    }
+}
+
 /// The note after a phone copy (wireframe 10): "Copied. Clears in 60 s".
 pub(crate) fn copied_clears_text(secs: u64) -> String {
     format!("Copied. Clears in {secs} s")
@@ -198,6 +212,8 @@ pub fn RecoveryKeyFlow(
     let (recovery_key, set_recovery_key) = signal(String::new());
     let (error, set_error) = signal(Option::<String>::None);
     let (copy_state, set_copy_state) = signal(CopyState::Idle);
+    // Counts phone copies so only the newest copy's clear timer resets the note.
+    let copy_count = StoredValue::new(0u32);
     let (ack_recover, set_ack_recover) = signal(false);
     let (ack_reset, set_ack_reset) = signal(false);
     let (typed, set_typed) = signal(String::new());
@@ -366,6 +382,29 @@ pub fn RecoveryKeyFlow(
                                             CopyState::Failed
                                         };
                                         let _ = set_copy_state.try_set(state);
+                                        // The phone clears the clipboard after `secs`;
+                                        // drop the "Clears in" note at the same time.
+                                        if let CopyState::CopiedClears(secs) = state {
+                                            let Some(this_copy) = copy_count
+                                                .try_update_value(|n| {
+                                                    *n = n.wrapping_add(1);
+                                                    *n
+                                                })
+                                            else {
+                                                return;
+                                            };
+                                            set_timeout(
+                                                move || {
+                                                    let Some(latest) = copy_count.try_get_value() else {
+                                                        return;
+                                                    };
+                                                    let _ = set_copy_state.try_update(|s| {
+                                                        *s = copy_state_after_clear(*s, this_copy, latest);
+                                                    });
+                                                },
+                                                std::time::Duration::from_secs(secs),
+                                            );
+                                        }
                                     });
                                 }
                             >
@@ -557,6 +596,49 @@ mod tests {
     fn phone_copy_note_names_the_delay() {
         assert_eq!(copied_clears_text(60), "Copied. Clears in 60 s");
         assert_eq!(copied_clears_text(10), "Copied. Clears in 10 s");
+    }
+
+    /// Walkthrough bug: "Copied. Clears in 60 s" stayed after the 60 s. When the
+    /// clear timer of the newest copy fires, the note goes back to the plain Copy
+    /// button (Idle).
+    #[test]
+    fn clear_timer_resets_the_phone_copy_note() {
+        assert_eq!(
+            copy_state_after_clear(CopyState::CopiedClears(60), 1, 1),
+            CopyState::Idle
+        );
+    }
+
+    /// A second copy restarts the countdown: the first copy's timer (copy 1)
+    /// must not hide the note of copy 2, whose own timer resets it later.
+    #[test]
+    fn older_clear_timer_keeps_a_newer_copy_note() {
+        assert_eq!(
+            copy_state_after_clear(CopyState::CopiedClears(60), 1, 2),
+            CopyState::CopiedClears(60)
+        );
+        assert_eq!(
+            copy_state_after_clear(CopyState::CopiedClears(60), 2, 2),
+            CopyState::Idle
+        );
+    }
+
+    /// The timer only clears the phone note: a failure shown since then, the
+    /// desktop "Copied" note and Idle stay as they are.
+    #[test]
+    fn clear_timer_leaves_other_states_alone() {
+        assert_eq!(
+            copy_state_after_clear(CopyState::Failed, 1, 1),
+            CopyState::Failed
+        );
+        assert_eq!(
+            copy_state_after_clear(CopyState::Copied, 1, 1),
+            CopyState::Copied
+        );
+        assert_eq!(
+            copy_state_after_clear(CopyState::Idle, 1, 1),
+            CopyState::Idle
+        );
     }
 
     /// The copy failure points at what exists on each platform: download
