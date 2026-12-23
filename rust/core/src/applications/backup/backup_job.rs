@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use api_types::{
-    backup::BACKUP_CANCELLED_MESSAGE,
+    backup::{BACKUP_CANCELLED_MESSAGE, SOURCE_FOLDER_UNREADABLE_MESSAGE},
     backup_config::GetBackupConfigRequest,
     backup_job::{CompleteBackupJobFileRequest, CompleteBackupJobRequest, CreateBackupJobRequest},
     remote_storage::{
@@ -32,7 +32,10 @@ use crate::{
         backup_file::backup_file,
         cleanup::run_local_cleanup,
         env::BackupEnv,
-        filesystem_scan::{ScanOptions, sync_filesystem_to_index},
+        filesystem_scan::{
+            FilesystemScanResult, ScanOptions, source_folder_unreadable_error,
+            sync_filesystem_to_index,
+        },
         version_conflict::ServerVersionCache,
     },
     applications::restore::storage_factory::ensure_supported_storage_type,
@@ -92,7 +95,7 @@ pub fn start_backup<E: BackupEnv + Send + Sync + 'static>(
 
             if tx
                 .send(BackupResult::Failed {
-                    reason: reason.to_string(),
+                    reason: backup_failure_reason(&reason),
                     file_path: None,
                 })
                 .await
@@ -104,6 +107,50 @@ pub fn start_backup<E: BackupEnv + Send + Sync + 'static>(
     });
 
     rx
+}
+
+/// Text of the `BackupResult::Failed` event for `reason`, shown to the user as is.
+///
+/// A source folder that can't be read carries a message written for the user
+/// (see `source_folder_unreadable_error`), so it is sent without the error
+/// variant's "Not found:" / "Permission denied:" prefix. Every other error keeps
+/// its full `Display` text, as before.
+fn backup_failure_reason(reason: &AppError) -> String {
+    match reason {
+        AppError::NotFound { message, .. } | AppError::PermissionDenied { message, .. }
+            if message.starts_with(SOURCE_FOLDER_UNREADABLE_MESSAGE) =>
+        {
+            message.clone()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Fails a run that found nothing to back up because nothing in the folder could
+/// be read: the scan saw no readable file at all but reported errors.
+///
+/// Without this the run would end `Completed` with zero files, which the UI
+/// shows as "All files are up to date". A folder that is empty or unchanged
+/// (no errors, or some readable files) still completes; unreadable files next to
+/// readable ones stay counted as failed files, as before.
+fn ensure_scan_read_something(
+    scan_result: &FilesystemScanResult,
+    source_directory: &str,
+) -> AppResult<()> {
+    let seen_files =
+        scan_result.new_files + scan_result.modified_files + scan_result.unchanged_files;
+    if seen_files == 0 && !scan_result.errors.is_empty() {
+        return Err(source_folder_unreadable_error(
+            source_directory,
+            &format!(
+                "None of its contents could be read ({} errors), so nothing was backed up.",
+                scan_result.errors.len()
+            ),
+            true,
+            None,
+        ));
+    }
+    Ok(())
 }
 
 /// If the job failed because the storage rejected its credentials
@@ -218,6 +265,8 @@ async fn run_backup<E: BackupEnv + Send + Sync + 'static>(
         .await;
 
     if candidates.is_empty() {
+        // Nothing to upload is "up to date" only if the folder could be read.
+        ensure_scan_read_something(&scan_result, &backup_config.source_directory)?;
         let _ = tx
             .send(BackupResult::Completed {
                 total_files: 0,
@@ -1158,11 +1207,12 @@ mod tests {
     }
     #[async_trait]
     impl BackupJobApiPort for MockBackupJobApi {
+        /// Hands out a fresh job id (used by the `start_backup` tests).
         async fn create_job(
             &self,
             _: CreateBackupJobRequest,
         ) -> ApiResult<CreateBackupJobResponse> {
-            unimplemented!()
+            Ok(CreateBackupJobResponse { id: Uuid::now_v7() })
         }
         async fn create_job_file(
             &self,
@@ -2801,5 +2851,399 @@ mod tests {
             assert_eq!(s.uploads, FILES);
         });
         assert_eq!(job_file_statuses(&fixture.env), vec!["completed"; FILES]);
+    }
+
+    // ── Source folder that can't be read (SCAN-1) ─────────────────────────────
+    //
+    // A missing or unreadable source folder used to scan as empty, wipe the
+    // folder's local index and end `Completed`, shown as "All files are up to
+    // date". These tests drive `start_backup` end to end (config fetch, scan,
+    // candidates, job) against mocks and a local-filesystem storage.
+
+    /// Config API that serves one backup config, encrypted like the server has it.
+    #[derive(Clone)]
+    struct FixedBackupConfigApi {
+        config: BackupConfig,
+    }
+    #[async_trait]
+    impl BackupConfigApiPort for FixedBackupConfigApi {
+        async fn create(
+            &self,
+            _: CreateBackupConfigRequest,
+        ) -> ApiResult<CreateBackupConfigResponse> {
+            unimplemented!()
+        }
+        async fn list_with_remote_storage(
+            &self,
+            _: ListBackupConfigWithRemoteStorageRequest,
+        ) -> ApiResult<ListBackupConfigWithRemoteStorageResponse> {
+            unimplemented!()
+        }
+        async fn get_by_id(&self, _: GetBackupConfigRequest) -> ApiResult<GetBackupConfigResponse> {
+            Ok(GetBackupConfigResponse {
+                config: self.config.clone(),
+            })
+        }
+        async fn list_all(&self) -> ApiResult<ListAllBackupConfigsResponse> {
+            unimplemented!()
+        }
+        async fn toggle_active(
+            &self,
+            _: ToggleBackupConfigRequest,
+        ) -> ApiResult<ToggleBackupConfigResponse> {
+            unimplemented!()
+        }
+        async fn rename(
+            &self,
+            _: RenameBackupConfigRequest,
+        ) -> ApiResult<RenameBackupConfigResponse> {
+            unimplemented!()
+        }
+        async fn update_cleanup_type(
+            &self,
+            _: UpdateCleanupTypeRequest,
+        ) -> ApiResult<UpdateCleanupTypeResponse> {
+            unimplemented!()
+        }
+        async fn update_exclusion_config(
+            &self,
+            _: UpdateExclusionConfigRequest,
+        ) -> ApiResult<UpdateExclusionConfigResponse> {
+            unimplemented!()
+        }
+    }
+
+    /// Storage API that serves one storage, its config encrypted with the DEK.
+    #[derive(Clone)]
+    struct FixedRemoteStorageApi {
+        storage: RemoteStorageEntity,
+    }
+    #[async_trait]
+    impl RemoteStorageApiPort for FixedRemoteStorageApi {
+        async fn create(
+            &self,
+            _: CreateRemoteStorageRequest,
+        ) -> ApiResult<CreateRemoteStorageResponse> {
+            unimplemented!()
+        }
+        async fn get_by_id(
+            &self,
+            _: GetRemoteStorageRequest,
+        ) -> ApiResult<GetRemoteStorageResponse> {
+            Ok(GetRemoteStorageResponse {
+                storage: self.storage.clone(),
+            })
+        }
+        async fn list(&self) -> ApiResult<ListRemoteStoragesResponse> {
+            unimplemented!()
+        }
+        async fn update_status(
+            &self,
+            _: UpdateRemoteStorageStatusRequest,
+        ) -> ApiResult<UpdateRemoteStorageStatusResponse> {
+            unimplemented!()
+        }
+        async fn reauth(
+            &self,
+            _: ReauthRemoteStorageRequest,
+        ) -> ApiResult<ReauthRemoteStorageResponse> {
+            unimplemented!()
+        }
+    }
+
+    /// `TestEnv` plus a fixed backup config and storage, so `start_backup` can
+    /// run from the very start.
+    #[derive(Clone)]
+    struct RunEnv {
+        inner: TestEnv,
+        config_api: FixedBackupConfigApi,
+        storage_api: FixedRemoteStorageApi,
+    }
+
+    impl BackupEnv for RunEnv {
+        type UserApi = StubUserApi;
+        type BackupConfigApi = FixedBackupConfigApi;
+        type LocalIndex = SqliteLocalIndex;
+        type LocalDeviceApi = StubLocalDeviceApi;
+        type RemoteStorageApi = FixedRemoteStorageApi;
+        type RemoteFileVersionApi = MockFileVersionApi;
+        type ChunkApi = MockChunkApi;
+        type BackupJobApi = MockBackupJobApi;
+
+        fn clone_env(&self) -> Self {
+            self.clone()
+        }
+        fn user_api(&self) -> &Self::UserApi {
+            &StubUserApi
+        }
+        fn backup_config_api(&self) -> &Self::BackupConfigApi {
+            &self.config_api
+        }
+        fn local_index(&self) -> &Self::LocalIndex {
+            &self.inner.local_index
+        }
+        fn local_device_api(&self) -> &Self::LocalDeviceApi {
+            &StubLocalDeviceApi
+        }
+        fn remote_storage_api(&self) -> &Self::RemoteStorageApi {
+            &self.storage_api
+        }
+        fn remote_file_version_api(&self) -> &Self::RemoteFileVersionApi {
+            &self.inner.file_version_api
+        }
+        fn chunk_api(&self) -> &Self::ChunkApi {
+            &self.inner.chunk_api
+        }
+        fn backup_job_api(&self) -> &Self::BackupJobApi {
+            &self.inner.backup_job_api
+        }
+    }
+
+    /// Everything one `start_backup` run needs; the temp dirs live as long as it.
+    struct RunFixture {
+        env: RunEnv,
+        dek: Dek,
+        derived_keys: DerivedKeys,
+        config_id: Uuid,
+        _storage_dir: tempfile::TempDir,
+    }
+
+    /// Builds a run of the folder `source_directory` (which need not exist)
+    /// backed up to a fresh local-filesystem storage.
+    async fn run_fixture(source_directory: &str) -> RunFixture {
+        let dek = Dek::generate().unwrap();
+        let derived_keys = DerivedKeys::derive(&dek).unwrap();
+        let config_id = Uuid::now_v7();
+        let storage_id = Uuid::now_v7();
+        let user_id = Uuid::now_v7();
+        let storage_dir = tempfile::tempdir().unwrap();
+
+        let source = crate::domain::metadata_crypto::encrypt_file_path(
+            source_directory,
+            &derived_keys.metadata_key,
+            &derived_keys.index_key,
+        )
+        .unwrap();
+        let config = BackupConfig {
+            id: config_id,
+            user_id,
+            storage_id,
+            local_device_id: Uuid::now_v7(),
+            encrypted_source_dir: source.encrypted_name,
+            source_dir_nonce: source.nonce,
+            source_dir_blind_index: source.blind_index,
+            created_at: None,
+            cleanup_type: CleanupType::NoCleanup,
+            encrypted_exclusion_config: None,
+            exclusion_config_nonce: None,
+        };
+
+        let storage_config = RemoteStorageConfig::LocalFilesystem(LocalFilesystemConfig {
+            root_path: storage_dir.path().to_str().unwrap().to_string(),
+        });
+        let encrypted = AesGcmEncryptor::new(&dek)
+            .unwrap()
+            .encrypt(&serde_json::to_vec(&storage_config).unwrap())
+            .unwrap();
+        let storage = RemoteStorageEntity {
+            id: storage_id,
+            user_id,
+            name: "local".to_string(),
+            storage_type: RemoteStorageType::LocalFilesystem,
+            config: encrypted.into(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        RunFixture {
+            env: RunEnv {
+                inner: TestEnv {
+                    file_version_api: MockFileVersionApi::new(),
+                    chunk_api: MockChunkApi::default(),
+                    backup_job_api: MockBackupJobApi::new(),
+                    local_index: SqliteLocalIndex::open_in_memory().await.unwrap(),
+                },
+                config_api: FixedBackupConfigApi { config },
+                storage_api: FixedRemoteStorageApi { storage },
+            },
+            dek,
+            derived_keys,
+            config_id,
+            _storage_dir: storage_dir,
+        }
+    }
+
+    /// Runs `start_backup` for the fixture and collects every event it sends.
+    async fn run_to_end(f: &RunFixture) -> Vec<BackupResult> {
+        let mut rx = start_backup(
+            f.env.clone(),
+            f.dek.clone(),
+            f.derived_keys.clone(),
+            Uuid::now_v7(),
+            f.config_id,
+            CancellationToken::new(),
+        );
+        let mut events = vec![];
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        events
+    }
+
+    /// The `Failed` reason in `events`, if any.
+    fn failed_reason(events: &[BackupResult]) -> Option<String> {
+        events.iter().find_map(|e| match e {
+            BackupResult::Failed { reason, .. } => Some(reason.clone()),
+            _ => None,
+        })
+    }
+
+    /// A seeded index row for `path`, as an earlier scan would have left it.
+    fn index_row(config_id: Uuid, path: &str) -> LocalIndexEntry {
+        LocalIndexEntry {
+            backup_config_id: config_id,
+            path: path.to_string(),
+            size: 5,
+            mtime: Utc::now(),
+            content_hash: None,
+            encrypted_name: vec![1],
+            encrypted_name_nonce: vec![2],
+            blind_index: vec![3],
+            remote_file_id: None,
+            last_backed_up_version: None,
+            synced_at: None,
+        }
+    }
+
+    /// The bug: a folder whose drive is unplugged ended `Completed` ("All files
+    /// are up to date") and lost its index. Now the run ends `Failed` with a
+    /// plain-words reason (no "Not found:" prefix), never `Completed`, creates
+    /// no job, and the index rows from earlier runs are kept.
+    #[tokio::test]
+    async fn backup_of_missing_folder_fails_and_keeps_index() {
+        let parent = tempfile::tempdir().unwrap();
+        let missing = parent.path().join("unplugged-drive");
+        let missing_str = missing.to_str().unwrap().to_string();
+        let f = run_fixture(&missing_str).await;
+        let backed_up = format!("{missing_str}/a.txt");
+        f.env
+            .local_index()
+            .upsert_file(&index_row(f.config_id, &backed_up))
+            .await
+            .unwrap();
+
+        let events = run_to_end(&f).await;
+
+        let reason = failed_reason(&events).expect("a missing folder must fail the backup");
+        assert!(
+            reason.starts_with(SOURCE_FOLDER_UNREADABLE_MESSAGE),
+            "reason is shown to the user as is: {reason}"
+        );
+        assert!(reason.contains(&missing_str), "{reason}");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, BackupResult::Completed { .. })),
+            "a missing folder must never report Completed: {events:?}"
+        );
+        // Failed before any job: nothing was recorded on the server.
+        assert!(
+            f.env
+                .inner
+                .backup_job_api
+                .completed_jobs
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        let rows = f.env.local_index().list_all(f.config_id).await.unwrap();
+        assert_eq!(rows.len(), 1, "the folder's index must be left untouched");
+        assert_eq!(rows[0].path, backed_up);
+    }
+
+    /// A folder with nothing readable in it (its only sub-folder is locked)
+    /// fails instead of reporting "up to date".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn backup_of_folder_with_nothing_readable_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let source = tempfile::tempdir().unwrap();
+        let locked = source.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("a.txt"), b"hello").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Running as root ignores the mode bits; the case can't be produced then.
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let f = run_fixture(source.path().to_str().unwrap()).await;
+
+        let events = run_to_end(&f).await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let reason = failed_reason(&events).expect("nothing readable must fail the backup");
+        assert!(
+            reason.starts_with(SOURCE_FOLDER_UNREADABLE_MESSAGE),
+            "{reason}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, BackupResult::Completed { .. }))
+        );
+    }
+
+    /// A readable empty folder is still "up to date": `Completed` with zero
+    /// files and no failure.
+    #[tokio::test]
+    async fn backup_of_empty_folder_still_completes_up_to_date() {
+        let source = tempfile::tempdir().unwrap();
+        let f = run_fixture(source.path().to_str().unwrap()).await;
+
+        let events = run_to_end(&f).await;
+
+        assert_eq!(failed_reason(&events), None, "{events:?}");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, BackupResult::Completed { total_files: 0, .. })),
+            "{events:?}"
+        );
+    }
+
+    /// A readable folder with a file backs it up as before.
+    #[tokio::test]
+    async fn backup_of_readable_folder_with_files_is_unchanged() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("a.txt"), b"hello").unwrap();
+        let f = run_fixture(source.path().to_str().unwrap()).await;
+
+        let events = run_to_end(&f).await;
+
+        assert_eq!(failed_reason(&events), None, "{events:?}");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, BackupResult::Completed { total_files: 1, .. })),
+            "{events:?}"
+        );
+    }
+
+    /// Only source-folder errors drop the variant prefix; other errors keep
+    /// their full text, as before.
+    #[test]
+    fn failure_reason_is_plain_only_for_source_folder_errors() {
+        let folder = source_folder_unreadable_error("/x", "It isn't a folder.", false, None);
+        assert_eq!(
+            backup_failure_reason(&folder),
+            format!("{SOURCE_FOLDER_UNREADABLE_MESSAGE}: /x. It isn't a folder.")
+        );
+        let other = AppError::NotFound {
+            message: "Backup config".to_string(),
+            source: None,
+        };
+        assert_eq!(backup_failure_reason(&other), "Not found: Backup config");
     }
 }
