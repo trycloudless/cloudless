@@ -97,12 +97,58 @@ pub fn map_sftp_storage_error(err: &str, fallback: &str) -> String {
     }
 }
 
+/// Hands the form's submit button to a bar outside the form: the phone setup
+/// step pins it in its action bar, which rides above the on-screen keyboard,
+/// so the save stays reachable while typing (with the keyboard up, the form's
+/// own button sat under it).
+///
+/// The pinned button is `type="submit"` with `form=form_id`, so tapping it
+/// runs the same submit as the form's own button. The form writes its state
+/// into the two signals for it. Desktop never passes this.
+#[derive(Debug, Clone, Copy)]
+pub struct PinnedSubmit {
+    /// `id` given to the `<form>`; the pinned button's `form` attribute.
+    pub form_id: &'static str,
+    /// True while the storage is being saved: show the loading label.
+    pub loading: RwSignal<bool>,
+    /// True while the button must not be tapped (saving, or a field missing).
+    pub disabled: RwSignal<bool>,
+}
+
+/// Whether the submit button is disabled: while saving, or while a required
+/// field is missing. Shared by the form's own button and a pinned one.
+pub fn submit_disabled(loading: bool, invalid: bool) -> bool {
+    loading || invalid
+}
+
+/// The submit button's text: the loading label while saving.
+pub fn submit_text(
+    loading: bool,
+    submit_label: &'static str,
+    loading_label: &'static str,
+) -> &'static str {
+    if loading { loading_label } else { submit_label }
+}
+
+/// Whether the form draws its own submit button: not when it was handed to a
+/// pinned bar (two Continue buttons would show).
+pub fn own_submit_shown(pinned: bool) -> bool {
+    !pinned
+}
+
+/// New SFTP storage: the fields, Test Connection with the server identity
+/// check, and the submit that saves it (`add_sftp_storage`). Used on desktop
+/// setup and settings and on the phone; `pinned` moves the submit button out
+/// of the form (see [`PinnedSubmit`]).
 #[component]
 pub fn SftpStorageForm(
     id_prefix: &'static str,
     submit_label: &'static str,
     loading_label: &'static str,
     #[prop(into)] on_success: Callback<CreateRemoteStorageResponse>,
+    /// Submit button drawn by the caller outside the form (phone setup).
+    #[prop(optional)]
+    pinned: Option<PinnedSubmit>,
 ) -> impl IntoView {
     let (storage_name, set_storage_name) = signal(String::new());
     let (host, set_host) = signal(String::new());
@@ -319,8 +365,19 @@ pub fn SftpStorageForm(
     let passphrase_id = format!("{id_prefix}-private-key-passphrase");
     let root_path_id = format!("{id_prefix}-remote-root-path");
 
+    // Keep a pinned submit button in step with the form.
+    if let Some(pinned) = pinned {
+        Effect::new(move || {
+            let busy = loading.get();
+            pinned.loading.set(busy);
+            pinned
+                .disabled
+                .set(submit_disabled(busy, validation_error().is_some()));
+        });
+    }
+
     view! {
-        <form on:submit=on_submit class="space-y-4">
+        <form id=pinned.map(|p| p.form_id) on:submit=on_submit class="space-y-4">
             <div>
                 <label class=label_class for=storage_name_id.clone()>"Storage Name"</label>
                 <input
@@ -533,13 +590,15 @@ pub fn SftpStorageForm(
 
             {move || error.get().map(|e| view! { <ErrorAlert message=e class="" /> })}
 
-            <button
-                type="submit"
-                class="w-full btn-gradient text-white py-3 rounded-xl font-semibold text-lg shadow-lg shadow-primary-tint hover:shadow-xl hover:shadow-primary-glow hover:-translate-y-0.5 active:translate-y-0 transition-all disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none"
-                disabled=move || loading.get() || validation_error().is_some()
-            >
-                {move || if loading.get() { loading_label } else { submit_label }}
-            </button>
+            {own_submit_shown(pinned.is_some()).then(|| view! {
+                <button
+                    type="submit"
+                    class="w-full btn-gradient text-white py-3 rounded-xl font-semibold text-lg shadow-lg shadow-primary-tint hover:shadow-xl hover:shadow-primary-glow hover:-translate-y-0.5 active:translate-y-0 transition-all disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none"
+                    disabled=move || submit_disabled(loading.get(), validation_error().is_some())
+                >
+                    {move || submit_text(loading.get(), submit_label, loading_label)}
+                </button>
+            })}
         </form>
     }
 }
@@ -547,6 +606,23 @@ pub fn SftpStorageForm(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The submit button's disabled state and text, and which of the two
+    /// buttons (the form's own or a pinned one) is drawn.
+    #[test]
+    fn submit_button_rules() {
+        // Disabled while saving or while a field is missing (same as before
+        // the rule was shared with the phone's pinned button).
+        assert!(!submit_disabled(false, false));
+        assert!(submit_disabled(true, false));
+        assert!(submit_disabled(false, true));
+        assert_eq!(submit_text(false, "Continue", "Saving..."), "Continue");
+        assert_eq!(submit_text(true, "Continue", "Saving..."), "Saving...");
+        // Desktop (no pinned bar) keeps the form's own button; the phone setup
+        // step pins it instead, so only one shows.
+        assert!(own_submit_shown(false));
+        assert!(!own_submit_shown(true));
+    }
 
     /// Known SFTP failure kinds become actionable advice, whatever the fallback.
     #[test]

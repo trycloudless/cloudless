@@ -34,7 +34,8 @@ use crate::components::setup::remote_storage_config::{
 };
 use crate::components::storage::connection_probe::ConnectionProbeResult;
 use crate::components::storage::sftp_storage_form::{
-    CreateRemoteStorageResponse as SftpCreateRemoteStorageResponse, SftpStorageForm,
+    CreateRemoteStorageResponse as SftpCreateRemoteStorageResponse, PinnedSubmit, SftpStorageForm,
+    submit_text,
 };
 use crate::mobile::copy::*;
 use crate::mobile::flow::{FlowActions, FlowError, FlowField, FlowScreen, SecretField};
@@ -42,6 +43,8 @@ use crate::state::*;
 
 /// Id of the S3 form, so the submit button in the action bar can submit it.
 pub(crate) const S3_FORM_ID: &str = "mobile-storage-s3-form";
+/// `id` of the SFTP form, so its submit button can sit in the action bar.
+pub(crate) const SFTP_FORM_ID: &str = "mobile-storage-sftp-form";
 
 /// Label recorded for a new SFTP storage, as on the desktop.
 const SFTP_CONNECTED_LABEL: &str = "SFTP server";
@@ -255,6 +258,12 @@ pub fn StorageScreen() -> impl IntoView {
         }
     };
 
+    // The SFTP form's submit button lives in the action bar (see SFTP_FORM_ID).
+    let sftp_submit = PinnedSubmit {
+        form_id: SFTP_FORM_ID,
+        loading: RwSignal::new(false),
+        disabled: RwSignal::new(true),
+    };
     let sftp_saved = Callback::new(move |resp: SftpCreateRemoteStorageResponse| {
         record_connected_storage(set_session, resp.id, SFTP_CONNECTED_LABEL.to_string());
         set_phase.set(AppPhase::Setup(SetupStep::BackupConfig));
@@ -289,6 +298,7 @@ pub fn StorageScreen() -> impl IntoView {
                         submit_label=CONTINUE_LABEL
                         loading_label=S3_SAVE_BUSY
                         on_success=sftp_saved
+                        pinned=sftp_submit
                     />
                 }
                 .into_any(),
@@ -318,9 +328,21 @@ pub fn StorageScreen() -> impl IntoView {
                         </button>
                     }
                     .into_any(),
-                    // The SFTP form has its own submit button (it checks the
-                    // server's host key first).
-                    StorageMode::Sftp => ().into_any(),
+                    // The SFTP form's submit, pinned here so it stays above
+                    // the keyboard; the form runs it (Test Connection and the
+                    // server identity check stay in the form).
+                    StorageMode::Sftp => view! {
+                        <button
+                            type="submit"
+                            form=SFTP_FORM_ID
+                            class="mob-btn mob-btn-primary"
+                            data-testid="mobile-storage-sftp-submit"
+                            disabled=move || sftp_submit.disabled.get()
+                        >
+                            {move || submit_text(sftp_submit.loading.get(), CONTINUE_LABEL, S3_SAVE_BUSY)}
+                        </button>
+                    }
+                    .into_any(),
                 }}
                 <button
                     type="button"
