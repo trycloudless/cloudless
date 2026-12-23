@@ -49,6 +49,9 @@ use crate::mobile::copy::{
     run_finished_files, run_resumable_error, run_resumable_note,
 };
 use crate::mobile::copy::{current_file_text, folder_location_text, session_platform};
+use crate::mobile::diagnostics::{
+    DiagnosticsOffer, already_asked, failure_offer, is_failure_outcome,
+};
 use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::{FlowError, online_signal};
 use crate::mobile::folder_readable::{
@@ -432,6 +435,53 @@ pub(crate) fn PhoneCancelSheetHost() -> impl IntoView {
     .into_any()
 }
 
+thread_local! {
+    /// A diagnostics-offer lookup is on its way (the outcome views render
+    /// again on every progress update; one lookup is enough).
+    static DIAGNOSTICS_LOOKUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// F-18: offers diagnostics for the run that just failed, from its outcome
+/// card. Finds the run's job (as View report does), then offers only if the
+/// card still shows that failure and the job was never offered
+/// ([`failure_offer`]). Does nothing for a success, a cancel or "up to date".
+fn offer_diagnostics_after_run(bp: ReadSignal<BackupProgress>, config_id: Option<Uuid>) {
+    let shows_failure =
+        |p: &BackupProgress| !p.is_running && is_failure_outcome(p.outcome.as_ref());
+    if !bp.with_untracked(shows_failure) || DIAGNOSTICS_LOOKUP.with(|f| f.replace(true)) {
+        return;
+    }
+    let Some(offer) = DiagnosticsOffer::from_context() else {
+        DIAGNOSTICS_LOOKUP.with(|f| f.set(false));
+        return;
+    };
+    spawn_local(async move {
+        let result = tauri_invoke::<_, ListBackupJobsResponse>(
+            "list_backup_jobs",
+            "request",
+            ListBackupJobsRequest {
+                page: 1,
+                page_size: 10,
+            },
+        )
+        .await;
+        DIAGNOSTICS_LOOKUP.with(|f| f.set(false));
+        let job = match result {
+            Ok(resp) => report_job_for(&resp.jobs, config_id),
+            // Not offering is the safe side: the report is still in About.
+            Err(e) => {
+                leptos::logging::warn!("Diagnostics offer: job lookup failed: {e:?}");
+                None
+            }
+        };
+        // The run may have moved on while the list loaded.
+        let still_failed = bp.try_with_untracked(shows_failure).unwrap_or(false);
+        if let Some(job) = failure_offer(job, still_failed, already_asked) {
+            offer.offer_failed_backup(job);
+        }
+    });
+}
+
 /// Opens the report of the run that just ended: the newest job of
 /// `config_id` (or the newest job when `None`). Shows a retryable error in
 /// `report_error` when the list can't be loaded or has no such job.
@@ -480,6 +530,9 @@ fn FinishedRunCardView(card: FinishedRunCard, config_id: Uuid, reconnect: bool) 
     let report_error = RwSignal::new(None::<String>);
     let opening = RwSignal::new(false);
     let open_report = move || open_finished_report(nav, Some(config_id), opening, report_error);
+    if let Some((bp, _)) = use_context::<BackupProgressSignal>() {
+        offer_diagnostics_after_run(bp, Some(config_id));
+    }
     view! {
         <div class=card.class role="status" data-testid="mobile-run-outcome">
             <p class="mob-card-title">{card.title}</p>
@@ -576,7 +629,11 @@ pub(crate) fn ActiveJobPanel(
             .into_any();
         }
         let reason = RunFailures::from_context().and_then(|f| f.shared());
-        match bp.with(|p| outcome_card(p, reason)) {
+        let card = bp.with(|p| outcome_card(p, reason));
+        if card.is_some() {
+            offer_diagnostics_after_run(bp, bp.with_untracked(|p| p.active_config_id));
+        }
+        match card {
             None => view! { <p class="mob-hint" data-testid="mobile-active-job-none">{RUN_NOTHING_RUNNING}</p> }
                 .into_any(),
             Some((class, title, detail)) => view! {

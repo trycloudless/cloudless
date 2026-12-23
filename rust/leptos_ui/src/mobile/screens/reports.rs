@@ -49,6 +49,9 @@ use crate::mobile::copy::{
     report_load_error, reports_load_error, reports_page_text,
 };
 use crate::mobile::copy::{folder_location_text, session_platform};
+use crate::mobile::diagnostics::{
+    DiagnosticsOffer, already_asked, failure_offer, report_shows_failure,
+};
 use crate::mobile::files_model::{FILE_ROW_HEIGHT_PX, file_name, visible_range};
 use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::FlowError;
@@ -927,7 +930,9 @@ pub fn BackupReportScreen(id: Uuid) -> impl IntoView {
     // sentence is simply left out (never a guessed number).
     let history: RwSignal<(bool, Option<u64>)> = RwSignal::new((false, None));
 
-    let load_history = move |config_id: Uuid| {
+    // `(status, cancelled)` of the job: the newest-job answer also decides
+    // the diagnostics offer (F-18, only for the folder's newest failure).
+    let load_history = move |config_id: Uuid, (status, cancelled): (String, bool)| {
         spawn_local(async move {
             let newest = tauri_invoke::<_, ListBackupJobsResponse>(
                 "list_backup_jobs",
@@ -941,6 +946,15 @@ pub fn BackupReportScreen(id: Uuid) -> impl IntoView {
             .ok()
             .and_then(|r| is_newest_job_of_config(&r.jobs, config_id, id))
             .unwrap_or(false);
+            if let Some(offer) = DiagnosticsOffer::from_context()
+                && let Some(job) = failure_offer(
+                    Some(id),
+                    report_shows_failure(&status, cancelled, newest),
+                    already_asked,
+                )
+            {
+                offer.offer_failed_backup(job);
+            }
             let protected = if newest {
                 fetch_protected_count(config_id).await
             } else {
@@ -973,10 +987,13 @@ pub fn BackupReportScreen(id: Uuid) -> impl IntoView {
                     report_nothing_saved(job, NOTHING_SAVED_SEE_BELOW).is_some(),
                 );
             }
-            let config_id = result.as_ref().ok().map(|job| job.backup_config_id);
+            let loaded = result.as_ref().ok().map(|job| {
+                let cancelled = is_cancelled_backup(&job.status, job.error_message.as_deref());
+                (job.backup_config_id, (job.status.clone(), cancelled))
+            });
             let _ = report.try_set(LoadState::from_result(result));
-            if let Some(config_id) = config_id {
-                load_history(config_id);
+            if let Some((config_id, failure)) = loaded {
+                load_history(config_id, failure);
             }
         });
     };

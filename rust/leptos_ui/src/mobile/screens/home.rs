@@ -36,7 +36,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use super::ScreenHeader;
 use crate::components::common::{
-    TauriClientError, format_relative_time, read_local_storage, tauri_invoke, tauri_invoke_no_args,
+    TauriClientError, format_relative_time, tauri_invoke, tauri_invoke_no_args,
 };
 use crate::components::main_layout::backup_progress_card::{
     eta_line, running_backup_identity, use_backup_eta,
@@ -58,7 +58,6 @@ use crate::mobile::copy::{
     PHONE_RETIRED_MESSAGE, RESUME_LABEL, TAB_LABELS, count_text, files_backed_up,
     home_files_protected, home_folder_needs_attention, home_interrupted_detail, home_stored,
 };
-use crate::mobile::diagnostics::{DiagnosticsOffer, OfferReason, asked_key, offer_job};
 use crate::mobile::flow::{FlowError, online_signal};
 use crate::mobile::folder_readable::{
     FolderReadable, FolderUnreadableNote, StartRefused, check_folder_readable, start_phone_backup,
@@ -634,39 +633,6 @@ pub fn HomeScreen() -> impl IntoView {
     Effect::new(move || {
         if let LoadState::Ready((Some(job), _)) = activity.get() {
             outcomes.request(job.id, &job.status);
-        }
-    });
-    // The sole failed job's answer, as the diagnostics offer and the
-    // Attention card read it: a "cancel" is a cancel without real failures.
-    let latest_cancel = Memo::new(move |_| {
-        let LoadState::Ready((configs, jobs, _)) = status.get() else {
-            return None;
-        };
-        let device_id = session.get_untracked().physical_device_id;
-        let id = sole_failed_latest_job(&configs, &device_id, &jobs)?;
-        outcomes
-            .get(id, "failed")
-            .map(|o| (id, o.cancelled && o.real_failures == 0))
-    });
-
-    // S8: after a failed backup, offer to send diagnostics (once per job,
-    // never for a cancel; the sheet lives in the shell).
-    Effect::new(move || {
-        let LoadState::Ready((configs, jobs, _)) = status.get() else {
-            return;
-        };
-        let Some(offer) = DiagnosticsOffer::from_context() else {
-            return;
-        };
-        let device_id = session.get_untracked().physical_device_id;
-        let job = offer_job(
-            attention_report_job(&configs, &device_id, &jobs),
-            sole_failed_latest_job(&configs, &device_id, &jobs),
-            latest_cancel.get(),
-            |id| read_local_storage(&asked_key(id)).is_some(),
-        );
-        if let Some(job) = job {
-            offer.offer(OfferReason::FailedBackup(job));
         }
     });
 

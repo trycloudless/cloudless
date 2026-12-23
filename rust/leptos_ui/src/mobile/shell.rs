@@ -254,8 +254,8 @@ pub fn MobileShell() -> impl IntoView {
     FilesStore::new().provide();
     // The Backups tab's own data (unreadable folders, protected counts).
     provide_context(BackupsStore::new());
-    // The diagnostics consent sheet: Home offers failed backups, the
-    // sheet itself offers a crash of the previous run.
+    // The diagnostics consent sheet: a failed run's outcome card or report
+    // offers that failure; the sheet itself offers a crash of the previous run.
     DiagnosticsOffer::provide();
     // Keep-awake for a whole backup run: held here, not by Back up now, so
     // leaving that screen doesn't turn the screen off mid-run; released when

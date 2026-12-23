@@ -24,7 +24,7 @@ use crate::components::common::{
 use crate::mobile::copy::*;
 use crate::mobile::flow::FlowError;
 use crate::mobile::shell::PhoneSheet;
-use crate::state::{LoadState, SessionSignal, show_toast};
+use crate::state::{BackupOutcome, BackupProgressSignal, LoadState, SessionSignal, show_toast};
 
 /// Whether this build can send diagnostics. `false` until the upload is
 /// approved and built; while `false` nothing is ever sent.
@@ -52,33 +52,55 @@ pub fn write_always_send(on: bool) {
 /// Why the consent sheet opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfferReason {
-    /// The newest failed backup of this phone (asked once per job).
+    /// A failed backup, from its outcome card or report (asked once per
+    /// job, see [`failure_offer`]).
     FailedBackup(Uuid),
     /// The previous run crashed (the app remembers it once).
     Crash,
 }
 
-/// The failed backup to ask about, from what Home knows:
-/// - `report`: the newest failed latest job of this phone's folders;
-/// - `sole`: the job when it is the only failed latest job, whose cancel
-///   check (`latest_cancel`, `(job, was_cancelled)`) Home runs. A cancel
-///   (a Lock, the Cancel button) is not a failure worth a report, and while
-///   the answer is unknown nothing is offered yet;
-/// - `asked`: whether a job was already asked about.
-pub fn offer_job(
-    report: Option<Uuid>,
-    sole: Option<Uuid>,
-    latest_cancel: Option<(Uuid, bool)>,
+/// Whether an ended run's outcome is a failure the consent sheet may ask
+/// about: "Backup failed" or "Completed with errors" (including a run that
+/// saved nothing). A success, "up to date" and a cancel are not.
+pub fn is_failure_outcome(outcome: Option<&BackupOutcome>) -> bool {
+    matches!(
+        outcome,
+        Some(BackupOutcome::Failed(_) | BackupOutcome::CompletedWithErrors { .. })
+    )
+}
+
+/// The trigger rule of the failed-backup offer (F-18): the consent sheet
+/// opens only while the failure it is about is on screen (the run's outcome
+/// card or that job's report), and only once per job.
+/// - `job`: the failed job the screen shows (`None` until it is known);
+/// - `failure_on_screen`: the screen still shows that failure (a run that
+///   started or ended well since then makes this `false`);
+/// - `asked`: whether that job was already offered.
+pub fn failure_offer(
+    job: Option<Uuid>,
+    failure_on_screen: bool,
     asked: impl Fn(Uuid) -> bool,
 ) -> Option<Uuid> {
-    let job = report?;
-    if sole == Some(job) {
-        match latest_cancel {
-            Some((known, false)) if known == job => {}
-            _ => return None,
-        }
-    }
-    (!asked(job)).then_some(job)
+    let job = job?;
+    (failure_on_screen && !asked(job)).then_some(job)
+}
+
+/// Whether a report shows a failure worth the offer: a failed or
+/// completed-with-errors job that was not a cancel, and the newest job of
+/// its folder (an old failure in the history is not asked about).
+pub fn report_shows_failure(status: &str, cancelled: bool, newest_of_folder: bool) -> bool {
+    !cancelled && newest_of_folder && matches!(status, "failed" | "completed_with_errors")
+}
+
+/// Whether a pending failed-backup offer must close because the run state
+/// moved on: a new run started, or the latest run ended well or was
+/// cancelled. Never shown over a successful result.
+pub fn withdraws_failed_offer(running: bool, outcome: Option<&BackupOutcome>) -> bool {
+    running
+        || matches!(
+            outcome,
+            Some(BackupOutcome::Succeeded | BackupOutcome::Cancelled)
+        )
 }
 
 /// Whether to ask before sending: always, unless "Always send" is on and
@@ -139,8 +161,9 @@ fn session_device_id() -> String {
         .unwrap_or_default()
 }
 
-/// Shared "open the consent sheet" state: Home offers a failed backup, the
-/// shell offers a crash. The first offer wins until it is answered.
+/// Shared "open the consent sheet" state: a failed run's outcome card or
+/// report offers that failure, the shell offers a crash. The first offer
+/// wins until it is answered.
 #[derive(Debug, Clone, Copy)]
 pub struct DiagnosticsOffer(RwSignal<Option<OfferReason>>);
 
@@ -163,10 +186,34 @@ impl DiagnosticsOffer {
             self.0.set(Some(reason));
         }
     }
+
+    /// Opens the sheet for the failed backup `job` unless one is already
+    /// open, and records the job as asked right away: the same failure is
+    /// never offered twice, even if the sheet is closed by leaving.
+    pub fn offer_failed_backup(&self, job: Uuid) {
+        if self.0.get_untracked().is_none() {
+            write_local_storage(&asked_key(job), "1");
+            self.0.set(Some(OfferReason::FailedBackup(job)));
+        }
+    }
+
+    /// Closes a pending failed-backup offer (a crash offer stays).
+    pub fn withdraw_failed_backup(&self) {
+        if matches!(self.0.get_untracked(), Some(OfferReason::FailedBackup(_))) {
+            self.0.set(None);
+        }
+    }
+}
+
+/// Whether the failed backup `job` was already offered on this phone.
+pub fn already_asked(job: Uuid) -> bool {
+    read_local_storage(&asked_key(job)).is_some()
 }
 
 /// The consent sheet (design S1), mounted once in the shell. On mount it
-/// asks whether the previous run crashed; Home offers failed backups.
+/// asks whether the previous run crashed; failed backups are offered by
+/// their outcome card or report, and the offer closes when a new run starts
+/// or the latest run ends well (F-18).
 #[component]
 pub fn DiagnosticsConsent() -> impl IntoView {
     let Some(offer) = DiagnosticsOffer::from_context() else {
@@ -174,6 +221,17 @@ pub fn DiagnosticsConsent() -> impl IntoView {
         return ().into_any();
     };
     let state = offer.0;
+
+    // F-18: never over a successful result. Once a run starts or ends well
+    // or is cancelled, a pending failed-backup offer is gone.
+    if let Some((bp, _)) = use_context::<BackupProgressSignal>() {
+        Effect::new(move || {
+            let moved_on = bp.with(|p| withdraws_failed_offer(p.is_running, p.outcome.as_ref()));
+            if moved_on {
+                offer.withdraw_failed_backup();
+            }
+        });
+    }
 
     spawn_local(async move {
         match tauri_invoke_no_args::<bool>("take_previous_crash").await {
@@ -409,38 +467,88 @@ mod tests {
         assert!(asked_key(a).ends_with(&a.to_string()));
     }
 
-    /// Which failed backup is offered.
+    /// F-18: the offer follows the failure on screen, once per job.
     #[test]
-    fn offer_job_rules() {
+    fn failure_offer_rules() {
         let job = Uuid::now_v7();
-        let other = Uuid::now_v7();
         let never = |_| false;
-        // Nothing failed: nothing to offer.
-        assert_eq!(offer_job(None, None, None, never), None);
-        // Several folders failed (no single cancel check): offered.
-        assert_eq!(offer_job(Some(job), None, None, never), Some(job));
-        // The only failure, still being checked for a cancel: wait.
-        assert_eq!(offer_job(Some(job), Some(job), None, never), None);
-        // The check answered for another job: wait.
-        assert_eq!(
-            offer_job(Some(job), Some(job), Some((other, false)), never),
-            None
-        );
-        // A cancel (a Lock) is not offered.
-        assert_eq!(
-            offer_job(Some(job), Some(job), Some((job, true)), never),
-            None
-        );
-        // A real failure is offered...
-        assert_eq!(
-            offer_job(Some(job), Some(job), Some((job, false)), never),
-            Some(job)
-        );
-        // ...once.
-        assert_eq!(
-            offer_job(Some(job), Some(job), Some((job, false)), |_| true),
-            None
-        );
+        // The job isn't known yet (the lookup is on its way): nothing.
+        assert_eq!(failure_offer(None, true, never), None);
+        // The failure is on screen and was never offered: offered.
+        assert_eq!(failure_offer(Some(job), true, never), Some(job));
+        // The screen moved on (a later run succeeded): not offered.
+        assert_eq!(failure_offer(Some(job), false, never), None);
+        // Already offered for this job: never twice.
+        assert_eq!(failure_offer(Some(job), true, |_| true), None);
+        // Asked about another job only: this one is still offered.
+        let other = Uuid::now_v7();
+        assert_eq!(failure_offer(Some(job), true, |id| id == other), Some(job));
+    }
+
+    /// Only a failure or a run with failed files is a failure outcome; a
+    /// success, a cancel and "no run ended" are not.
+    #[test]
+    fn which_outcomes_are_failures() {
+        assert!(is_failure_outcome(Some(&BackupOutcome::Failed(
+            "Network error: SFTP server not reachable".to_string()
+        ))));
+        assert!(is_failure_outcome(Some(
+            &BackupOutcome::CompletedWithErrors {
+                failed: 4,
+                total: 4
+            }
+        )));
+        assert!(is_failure_outcome(Some(
+            &BackupOutcome::CompletedWithErrors {
+                failed: 1,
+                total: 4
+            }
+        )));
+        assert!(!is_failure_outcome(Some(&BackupOutcome::Succeeded)));
+        assert!(!is_failure_outcome(Some(&BackupOutcome::Cancelled)));
+        assert!(!is_failure_outcome(None));
+    }
+
+    /// A report offers only for the folder's newest job that failed (not a
+    /// cancel, not an old failure in the history).
+    #[test]
+    fn report_offer_rules() {
+        assert!(report_shows_failure("failed", false, true));
+        assert!(report_shows_failure("completed_with_errors", false, true));
+        assert!(!report_shows_failure("completed", false, true));
+        assert!(!report_shows_failure("failed", true, true));
+        assert!(!report_shows_failure("failed", false, false));
+        assert!(!report_shows_failure("running", false, true));
+    }
+
+    /// The pending failed-backup offer closes when the run state moves on:
+    /// the walkthrough saw it over the next run's "Completed".
+    #[test]
+    fn offer_closes_when_the_run_moves_on() {
+        // A new run started.
+        assert!(withdraws_failed_offer(true, None));
+        // The next run ended well, or was cancelled.
+        assert!(withdraws_failed_offer(
+            false,
+            Some(&BackupOutcome::Succeeded)
+        ));
+        assert!(withdraws_failed_offer(
+            false,
+            Some(&BackupOutcome::Cancelled)
+        ));
+        // Still the failure (or nothing ran this session): it stays.
+        assert!(!withdraws_failed_offer(
+            false,
+            Some(&BackupOutcome::Failed("Storage full".to_string()))
+        ));
+        assert!(!withdraws_failed_offer(
+            false,
+            Some(&BackupOutcome::CompletedWithErrors {
+                failed: 4,
+                total: 4
+            })
+        ));
+        assert!(!withdraws_failed_offer(false, None));
     }
 
     /// Each reason has its own headline; both say what is removed.
