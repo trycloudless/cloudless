@@ -35,7 +35,7 @@ use super::ScreenHeader;
 use crate::components::common::{
     TauriClientError, format_relative_time, read_local_storage, tauri_invoke, tauri_invoke_no_args,
 };
-use crate::components::main_layout::backup_outcome_panel::{CancelBackupButton, start_backup};
+use crate::components::main_layout::backup_outcome_panel::start_backup;
 use crate::components::main_layout::backup_progress_card::{
     eta_line, running_backup_identity, use_backup_eta,
 };
@@ -58,6 +58,7 @@ use crate::mobile::copy::{
 use crate::mobile::diagnostics::{DiagnosticsOffer, OfferReason, asked_key, offer_job};
 use crate::mobile::flow::{FlowError, online_signal};
 use crate::mobile::nav::{Route, Tab};
+use crate::mobile::screens::run::PhoneCancelBackupButton;
 use crate::mobile::shell::MobileNav;
 use crate::state::{
     BackupProgressSignal, IsUnlockedSignal, LoadState, RestoreOutcome, RestoreProgressSignal,
@@ -721,7 +722,7 @@ fn HomeRunningCard(
         <div class="mob-card mob-home-card" role="status" data-testid="mobile-home-running">
             <div class="mob-home-running-head">
                 <span class="mob-card-title">{move || backup_progress.with(|bp| bp.phase.clone())}</span>
-                <CancelBackupButton class="mob-btn mob-btn-secondary" />
+                <PhoneCancelBackupButton class="mob-btn mob-btn-secondary" />
             </div>
             <button
                 type="button"

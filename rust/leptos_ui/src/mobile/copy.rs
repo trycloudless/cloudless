@@ -472,6 +472,14 @@ pub const RUN_MOBILE_DATA_TITLE: &str = "You're on mobile data. Continue?";
 pub const RUN_MOBILE_DATA_BODY: &str = "The backup uploads over your mobile data plan.";
 /// Buttons of the mobile-data question (wireframe 25).
 pub const RUN_CONTINUE_LABEL: &str = "Continue";
+/// Title of the sheet that confirms "Cancel backup".
+pub const RUN_STOP_TITLE: &str = "Stop this backup?";
+/// Body of the "Cancel backup" confirmation.
+pub const RUN_STOP_BODY: &str = "Files already uploaded are kept.";
+/// Confirm button of the "Cancel backup" sheet.
+pub const RUN_STOP_CONFIRM: &str = "Stop backup";
+/// Dismiss button of the "Cancel backup" sheet: the backup keeps running.
+pub const RUN_STOP_KEEP: &str = "Keep going";
 /// Keep-screen-on switch (wireframe 25), hidden until keep-awake lands. proposed copy
 pub const RUN_KEEP_SCREEN_ON: &str = "Keep screen on while backing up";
 /// Hint under the switch (wireframe 25). proposed copy
@@ -1723,6 +1731,10 @@ mod tests {
             RUN_NOTHING_RUNNING,
             RUN_UP_TO_DATE_TITLE,
             RUN_UP_TO_DATE_DETAIL,
+            RUN_STOP_TITLE,
+            RUN_STOP_BODY,
+            RUN_STOP_CONFIRM,
+            RUN_STOP_KEEP,
             BACKUP_REPORTS_EMPTY,
             RESTORE_REPORTS_EMPTY,
             BACKUP_REPORTS_NO_MATCH,

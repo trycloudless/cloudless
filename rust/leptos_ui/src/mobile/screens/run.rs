@@ -3,7 +3,9 @@
 //! Both read the shared `BackupProgressSignal`, which the app-wide
 //! `backup-progress` listener keeps up to date, so the phone shows the same
 //! progress and outcome as the desktop card and panel. Starting goes through
-//! the desktop's [`start_backup`], cancelling through [`CancelBackupButton`].
+//! the desktop's [`start_backup`]; cancelling goes through
+//! [`PhoneCancelBackupButton`], which asks first and then uses the desktop's
+//! [`cancel_running_backup`].
 //!
 //! Device seams ([`crate::mobile::run_seams`]): the informational mobile-data
 //! question (only when the device plugin answers "cellular") and the
@@ -26,7 +28,7 @@ use super::home::{MobileProgressBar, start_error_message};
 use crate::components::common::tauri_invoke;
 use crate::components::main_layout::backup_folder_model::run_now_blocked_reason;
 use crate::components::main_layout::backup_outcome_panel::{
-    CancelBackupButton, PanelState, PanelTone, panel_state, start_backup,
+    PanelState, PanelTone, cancel_running_backup, panel_state, start_backup,
 };
 use crate::components::main_layout::backup_progress_card::{
     eta_line, running_backup_identity, use_backup_eta,
@@ -38,8 +40,9 @@ use crate::mobile::copy::{
     PHONE_REPLACED_FOLDERS_NOTE, REPORT_NOT_FOUND, RUN_CHOOSE_FOLDER, RUN_CONTINUE,
     RUN_CONTINUE_LABEL, RUN_KEEP_OPEN_IOS, RUN_KEEP_SCREEN_ON, RUN_KEEP_SCREEN_ON_HINT,
     RUN_MOBILE_DATA_BODY, RUN_MOBILE_DATA_TITLE, RUN_NO_FOLDER, RUN_NOTHING_RUNNING,
-    RUN_RECONNECT_STORAGE, RUN_UP_TO_DATE_DETAIL, RUN_UP_TO_DATE_TITLE, reports_load_error,
-    run_resumable_error, run_resumable_note,
+    RUN_RECONNECT_STORAGE, RUN_STOP_BODY, RUN_STOP_CONFIRM, RUN_STOP_KEEP, RUN_STOP_TITLE,
+    RUN_UP_TO_DATE_DETAIL, RUN_UP_TO_DATE_TITLE, reports_load_error, run_resumable_error,
+    run_resumable_note,
 };
 use crate::mobile::files_model::short_source_path;
 use crate::mobile::files_store::FilesStore;
@@ -170,7 +173,96 @@ pub(crate) fn report_job_for(
         .map(|j| j.id)
 }
 
+/// Where the phone's "Cancel backup" control is: the button alone, its
+/// confirm sheet open, or the cancel request on its way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancelStep {
+    Idle,
+    Asking,
+    Cancelling,
+}
+
+/// What the user (or the finished request) did to the cancel control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancelAction {
+    /// "Cancel backup" tapped.
+    Tap,
+    /// "Keep going" (or the sheet closed by back, drag or backdrop).
+    Keep,
+    /// "Stop backup" tapped.
+    Confirm,
+    /// The cancel request returned.
+    Done,
+}
+
+impl CancelStep {
+    /// The next step. Cancelling never runs straight from a tap: only
+    /// "Stop backup" in the sheet sends it. A tap while a request is on its way
+    /// is ignored (the button is disabled then too).
+    pub(crate) fn next(self, action: CancelAction) -> Self {
+        match (self, action) {
+            (Self::Idle, CancelAction::Tap) => Self::Asking,
+            (Self::Asking, CancelAction::Keep) => Self::Idle,
+            (Self::Asking, CancelAction::Confirm) => Self::Cancelling,
+            (Self::Cancelling, CancelAction::Done) => Self::Idle,
+            (step, _) => step,
+        }
+    }
+
+    /// The button text: the desktop's "Cancel backup", or "Cancelling..."
+    /// while the request is on its way.
+    pub(crate) fn button_label(self) -> &'static str {
+        if self == Self::Cancelling {
+            "Cancelling..."
+        } else {
+            "Cancel backup"
+        }
+    }
+}
+
 // ── Components ───────────────────────────────────────────────────────
+
+/// "Cancel backup" of a running phone backup. Unlike the desktop button it
+/// asks first in a sheet ("Stop this backup?"); "Stop backup" then cancels
+/// through the desktop's [`cancel_running_backup`] (same toasts), "Keep
+/// going" closes the sheet.
+#[component]
+pub(crate) fn PhoneCancelBackupButton(
+    /// Classes of the button.
+    class: &'static str,
+) -> impl IntoView {
+    let step = RwSignal::new(CancelStep::Idle);
+    let act = move |action: CancelAction| step.update(|s| *s = s.next(action));
+    let confirm = move |_| {
+        act(CancelAction::Confirm);
+        spawn_local(async move {
+            cancel_running_backup().await;
+            let _ = step.try_update(|s| *s = s.next(CancelAction::Done));
+        });
+    };
+    view! {
+        <button
+            type="button"
+            data-testid="cancel-backup-button"
+            class=class
+            disabled=move || step.get() == CancelStep::Cancelling
+            on:click=move |_| act(CancelAction::Tap)
+        >
+            {move || step.get().button_label()}
+        </button>
+        {move || (step.get() == CancelStep::Asking).then(|| view! {
+            <PhoneConfirmSheet
+                title=RUN_STOP_TITLE
+                body=RUN_STOP_BODY
+                confirm_label=RUN_STOP_CONFIRM
+                destructive=true
+                cancel_label=RUN_STOP_KEEP
+                on_confirm=Callback::new(confirm)
+                on_cancel=Callback::new(move |_| act(CancelAction::Keep))
+            />
+        })}
+    }
+}
 
 /// Live progress of the running backup and, once it stops, its outcome with
 /// View report (wireframe 14). Shared by screens 14 and 25.
@@ -248,7 +340,7 @@ pub(crate) fn ActiveJobPanel(
                 </div>
                 <p class="mob-footnote">{keep_open}</p>
                 <div class="mob-screen-actions">
-                    <CancelBackupButton class="mob-btn mob-btn-danger" />
+                    <PhoneCancelBackupButton class="mob-btn mob-btn-danger" />
                 </div>
             }
             .into_any();
@@ -785,5 +877,34 @@ mod tests {
         assert_eq!(report_job_for(&jobs, Some(a)), Some(jobs[1].id));
         assert_eq!(report_job_for(&jobs, None), Some(jobs[0].id));
         assert_eq!(report_job_for(&jobs, Some(Uuid::now_v7())), None);
+    }
+
+    /// "Cancel backup" asks first: a tap opens the sheet, "Keep going" closes
+    /// it with the backup still running, and only "Stop backup" sends the
+    /// cancel. Taps while it is on its way are ignored.
+    #[test]
+    fn cancel_asks_before_stopping() {
+        use CancelAction::*;
+        let asking = CancelStep::Idle.next(Tap);
+        assert_eq!(asking, CancelStep::Asking);
+        assert_eq!(asking.next(Keep), CancelStep::Idle);
+        let cancelling = asking.next(Confirm);
+        assert_eq!(cancelling, CancelStep::Cancelling);
+        assert_eq!(cancelling.next(Tap), CancelStep::Cancelling);
+        assert_eq!(cancelling.next(Done), CancelStep::Idle);
+        // A stray confirm without the sheet does nothing.
+        assert_eq!(CancelStep::Idle.next(Confirm), CancelStep::Idle);
+        assert_eq!(CancelStep::Idle.button_label(), "Cancel backup");
+        assert_eq!(CancelStep::Asking.button_label(), "Cancel backup");
+        assert_eq!(cancelling.button_label(), "Cancelling...");
+    }
+
+    /// The confirm sheet's words.
+    #[test]
+    fn cancel_sheet_wording() {
+        assert_eq!(RUN_STOP_TITLE, "Stop this backup?");
+        assert_eq!(RUN_STOP_BODY, "Files already uploaded are kept.");
+        assert_eq!(RUN_STOP_CONFIRM, "Stop backup");
+        assert_eq!(RUN_STOP_KEEP, "Keep going");
     }
 }

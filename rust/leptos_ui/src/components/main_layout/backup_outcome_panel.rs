@@ -49,14 +49,24 @@ pub(crate) async fn start_backup(
 /// Desktop look of [`CancelBackupButton`].
 const CANCEL_BUTTON_DESKTOP_CLASS: &str = "px-3 py-1.5 rounded-lg text-xs font-medium border border-border text-text-secondary hover:bg-error-tint hover:text-error hover:border-error-border transition-all disabled:opacity-50";
 
-/// "Cancel backup" button for the live progress card (D5). Asks the backend to
-/// stop the running backup; the engine then ends with `BackupResult::Cancelled`,
-/// which the result panel shows. If no backup was running (it may just have
-/// finished) an info toast says so; errors are shown as an error toast.
+/// Ask the backend to stop the running backup (D5); the engine then ends with
+/// `BackupResult::Cancelled`, which the result panel shows. If no backup was
+/// running (it may just have finished) an info toast says so; errors are shown
+/// as an error toast. Shared by [`CancelBackupButton`] and the phone's
+/// confirmed cancel, so both report the result the same way.
+pub(crate) async fn cancel_running_backup() {
+    match tauri_invoke_no_args::<bool>("cancel_backup_command").await {
+        Ok(true) => {}
+        Ok(false) => show_toast(ToastTone::Info, "No backup is running"),
+        Err(e) => show_error_toast(format!("Couldn't cancel the backup: {}", e.user_message())),
+    }
+}
+
+/// "Cancel backup" button for the live progress card (D5). Cancels at once
+/// through [`cancel_running_backup`].
 #[component]
 pub(crate) fn CancelBackupButton(
-    /// Classes of the button; the desktop look when not given (the phone
-    /// shell passes its own).
+    /// Classes of the button; the desktop look when not given.
     #[prop(optional)]
     class: Option<&'static str>,
 ) -> impl IntoView {
@@ -64,13 +74,7 @@ pub(crate) fn CancelBackupButton(
     let on_cancel = move |_| {
         busy.set(true);
         spawn_local(async move {
-            match tauri_invoke_no_args::<bool>("cancel_backup_command").await {
-                Ok(true) => {}
-                Ok(false) => show_toast(ToastTone::Info, "No backup is running"),
-                Err(e) => {
-                    show_error_toast(format!("Couldn't cancel the backup: {}", e.user_message()))
-                }
-            }
+            cancel_running_backup().await;
             let _ = busy.try_set(false);
         });
     };

@@ -161,6 +161,9 @@ pub fn PhoneConfirmSheet(
     /// Disables both buttons while the confirmed action runs.
     #[prop(optional, into)]
     busy: Signal<bool>,
+    /// The dismiss button's text; "Cancel" when not given.
+    #[prop(optional)]
+    cancel_label: Option<&'static str>,
     on_confirm: Callback<()>,
     on_cancel: Callback<()>,
 ) -> impl IntoView {
@@ -188,7 +191,7 @@ pub fn PhoneConfirmSheet(
                     disabled=move || busy.get()
                     on:click=move |_| on_cancel.run(())
                 >
-                    {super::copy::CANCEL_LABEL}
+                    {cancel_label.unwrap_or(super::copy::CANCEL_LABEL)}
                 </button>
             </div>
         </PhoneSheet>
