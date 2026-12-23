@@ -70,3 +70,9 @@ pub enum BackupResult {
 /// `cancelled` job status (that would need a migration, D9.12), so the UI matches
 /// this text to show "Cancelled" instead of "Failed".
 pub const BACKUP_CANCELLED_MESSAGE: &str = "Cancelled by user";
+
+/// Start of the `BackupResult::Failed` reason for a backup whose source folder
+/// could not be read (missing, unplugged drive, not a folder, no permission, or
+/// nothing in it readable). The full reason is this text, the folder path and a
+/// plain-words hint; it is shown to the user as is.
+pub const SOURCE_FOLDER_UNREADABLE_MESSAGE: &str = "Source folder can't be read";
