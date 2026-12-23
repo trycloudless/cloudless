@@ -61,6 +61,16 @@ pub fn access_note_text(gate: PickGate) -> &'static str {
     }
 }
 
+/// The step error to show under the form. When Open settings fails, its
+/// message ("Open Android Settings › Apps › CloudLess…") is the very text of
+/// the "All files access" note still on screen, so the error is left out
+/// rather than shown twice. Any other error, or the same text once the note
+/// is gone, still shows.
+pub fn step_error_shown(error: Option<String>, note: Option<PickGate>) -> Option<String> {
+    let note_text = note.map(access_note_text);
+    error.filter(|message| Some(message.as_str()) != note_text)
+}
+
 /// The folder screen; switches to the first-backup choice once the folder is
 /// saved (or when returning here after it was).
 #[component]
@@ -294,7 +304,10 @@ pub fn FolderScreen() -> impl IntoView {
                     <p class="mob-hint">{FOLDER_LATER_NOTE}</p>
                     {missing_view}
                     {move || saving.get().then(|| view! { <p class="mob-status" role="status">{FOLDER_SAVE_BUSY}</p> })}
-                    {move || error.get().map(|m| view! { <FlowError message=m /> })}
+                    {move || {
+                        let note = access_note_shown(access_note.get(), !source_dir.get().is_empty());
+                        step_error_shown(error.get(), note).map(|m| view! { <FlowError message=m /> })
+                    }}
                 }
                 .into_any()
             }}
@@ -395,6 +408,33 @@ mod tests {
                 current
             );
         }
+    }
+
+    /// A failed Open settings doesn't repeat the note's text as the step
+    /// error; anything that adds information still shows.
+    #[test]
+    fn step_error_not_repeated_under_the_access_note() {
+        let failed = Some(FOLDER_ACCESS_SETTINGS_UNAVAILABLE.to_string());
+        // Walkthrough bug: Open settings failed while the note was up, and
+        // "Open Android Settings › Apps › CloudLess…" showed twice.
+        assert_eq!(
+            step_error_shown(failed.clone(), Some(PickGate::Explain)),
+            None
+        );
+        // The denied note has other words: the instruction is new, so it shows.
+        assert_eq!(
+            step_error_shown(failed.clone(), Some(PickGate::Denied)),
+            failed
+        );
+        // No note on screen (e.g. a folder was chosen since): it shows.
+        assert_eq!(step_error_shown(failed.clone(), None), failed);
+        // Other errors always show; no error, nothing.
+        let other = Some("Couldn't save the folder.".to_string());
+        assert_eq!(
+            step_error_shown(other.clone(), Some(PickGate::Explain)),
+            other
+        );
+        assert_eq!(step_error_shown(None, Some(PickGate::Explain)), None);
     }
 
     /// Declined shows the denied wording; otherwise the note says where the
