@@ -2363,13 +2363,15 @@ pub async fn count_protected_files(
     backup_config_id: uuid::Uuid,
 ) -> TauriResult<u64> {
     let _timer = crate::logging::CommandTimer::start("count_protected_files");
-    Ok(
-        cloudless_core::applications::backup::browse::count_protected_files(
-            &*state.env,
-            backup_config_id,
-        )
-        .await?,
+    // Phones ask on every launch, before a backup has opened the index: that
+    // "not open yet" answer is logged as not ready, not as a failure.
+    let quiet = cfg!(any(target_os = "android", target_os = "ios"));
+    cloudless_core::applications::backup::browse::count_protected_files(
+        &*state.env,
+        backup_config_id,
     )
+    .await
+    .map_err(|e| crate::error::index_read_error(e, quiet))
 }
 
 // ── Bin operations ─────────────────────────────────────────────────

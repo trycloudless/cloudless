@@ -1,5 +1,6 @@
 use api_types::capabilities::LimitKind;
 use api_types::error::ApiError;
+use cloudless_core::adapters::account_local_index::INDEX_NOT_OPEN_MESSAGE;
 use cloudless_core::model::app_error::AppError;
 use cloudless_core::ports::api::ApiClientError;
 use serde::Serialize;
@@ -264,6 +265,32 @@ impl From<&str> for TauriError {
     }
 }
 
+/// True for core's "this account's local file index isn't open" error.
+///
+/// The index opens lazily, when a backup or an index rebuild starts (see
+/// [`crate::account_state`]); unlocking does not open it. Until then a read
+/// such as `count_protected_files` gets this error: an expected state, not a
+/// failure.
+pub(crate) fn is_index_not_open(e: &AppError) -> bool {
+    matches!(e, AppError::Validation { message, .. } if message == INDEX_NOT_OPEN_MESSAGE)
+}
+
+/// Converts the error of a local-index read for the UI. With `quiet` (phone
+/// builds) the "index isn't open" error is logged at debug as "not ready"
+/// instead of "Command failed" at error level, because the phone asks for the
+/// protected counts on every launch, before any backup has opened the index.
+/// The wire form is the same either way; every other error goes through
+/// `From<AppError>` unchanged.
+pub(crate) fn index_read_error(e: AppError, quiet: bool) -> TauriError {
+    if quiet && is_index_not_open(&e) {
+        tracing::debug!("Command skipped: local file index not open yet");
+        return TauriError::Validation {
+            message: INDEX_NOT_OPEN_MESSAGE.to_string(),
+        };
+    }
+    e.into()
+}
+
 fn is_expected_state_error(msg: &str) -> bool {
     msg.contains("Encryption not unlocked")
         || msg.contains("Derived keys not available")
@@ -406,5 +433,55 @@ mod tests {
     fn other_variants_have_no_reason_key() {
         let v = serde_json::to_value(TauriError::user_facing("x")).expect("serialise");
         assert!(v.get("reason").is_none());
+    }
+
+    /// Core's "index isn't open" error, as `count_protected_files` returns it
+    /// before any backup of this launch has opened the index.
+    fn index_not_open() -> AppError {
+        AppError::Validation {
+            message: INDEX_NOT_OPEN_MESSAGE.to_string(),
+            source: None,
+        }
+    }
+
+    /// Only that exact validation counts as "not open"; another validation
+    /// message or another kind of error is a real failure.
+    #[test]
+    fn index_not_open_is_recognised_exactly() {
+        assert!(is_index_not_open(&index_not_open()));
+        let other = AppError::Validation {
+            message: "Folder name is empty".to_string(),
+            source: None,
+        };
+        assert!(!is_index_not_open(&other));
+        let internal = AppError::Internal {
+            message: INDEX_NOT_OPEN_MESSAGE.to_string(),
+            source: None,
+        };
+        assert!(!is_index_not_open(&internal));
+    }
+
+    /// Quiet (phone) or not (desktop), the UI gets the same answer for "not
+    /// open": only the log level differs, so the desktop is unchanged.
+    #[test]
+    fn index_read_error_keeps_the_wire_form() {
+        let quiet = serde_json::to_value(index_read_error(index_not_open(), true)).expect("q");
+        let loud = serde_json::to_value(index_read_error(index_not_open(), false)).expect("l");
+        assert_eq!(quiet, loud);
+        assert_eq!(quiet["code"], "validation");
+        assert_eq!(quiet["message"], INDEX_NOT_OPEN_MESSAGE);
+    }
+
+    /// Other errors are converted exactly as before, quiet or not.
+    #[test]
+    fn index_read_error_passes_other_errors_through() {
+        let e = || AppError::Internal {
+            message: "disk I/O error".to_string(),
+            source: None,
+        };
+        let quiet = serde_json::to_value(index_read_error(e(), true)).expect("q");
+        let plain = serde_json::to_value(TauriError::from(e())).expect("p");
+        assert_eq!(quiet, plain);
+        assert_eq!(quiet["code"], "internal");
     }
 }
