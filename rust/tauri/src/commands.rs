@@ -3245,7 +3245,7 @@ pub async fn share_text(app: tauri::AppHandle, text: String) -> TauriResult<()> 
 }
 
 /// Turns the privacy screen on or off while the recovery key is visible:
-/// Android `FLAG_SECURE`, iOS a blur in the app switcher. A no-op on
+/// Android `FLAG_SECURE`, iOS an opaque cover in the app switcher. A no-op on
 /// desktop, which has no such screen (the desktop preview still works).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn set_privacy_screen(app: tauri::AppHandle, enabled: bool) -> TauriResult<()> {

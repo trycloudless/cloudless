@@ -14,7 +14,9 @@
 //! plugin, always through Rust commands. Copy goes through `copy_sensitive_text` (a sensitive, local-only clipboard entry
 //! cleared after a short delay), "Save to Files / share" replaces "Download .txt"
 //! (`share_text`, no file written by the app), and the privacy screen
-//! (`set_privacy_screen`) is on while the key is shown or typed back. Key
+//! (`set_privacy_screen`) is on while the key is shown or typed back. The phone
+//! mode also turns on from the session's platform when a caller passes no
+//! `phone_platform` (Settings), see [`flow_phone_platform`]. Key
 //! creation, confirmation and storage are the same commands as on desktop.
 
 use api_types::encryption::{
@@ -114,6 +116,67 @@ pub(crate) fn privacy_note(platform: &str) -> Option<&'static str> {
 #[cfg_attr(not(feature = "mobile"), allow(dead_code))]
 pub(crate) fn phone_platform_for(platform: &str) -> Option<String> {
     is_mobile_platform(platform).then(|| platform.to_string())
+}
+
+/// The phone platform the flow runs with: the caller's `phone_platform`
+/// prop when given, else the session's platform when it is Android or iOS.
+///
+/// The fallback is what makes the privacy screen and the share action
+/// reach every entry point. Settings > Security reuses the desktop
+/// `RecoveryKeyModal`, which never passed the prop, so on iOS the new key
+/// was readable in the app switcher (F-9) and "Download .txt" was shown
+/// (F-10). The desktop build passes no session platform (see
+/// [`session_phone_platform`]), so it keeps the desktop behaviour.
+pub(crate) fn flow_phone_platform(
+    prop: Option<String>,
+    session_platform: Option<&str>,
+) -> Option<String> {
+    prop.or_else(|| session_platform.and_then(phone_platform_for))
+}
+
+/// The session's platform name in the phone build, `None` in the desktop
+/// build or without a session in context.
+fn session_platform_name() -> Option<String> {
+    #[cfg(feature = "mobile")]
+    {
+        use_context::<crate::state::SessionSignal>()
+            .map(|(s, _)| s.with_untracked(|s| s.device_platform.clone()))
+    }
+    #[cfg(not(feature = "mobile"))]
+    {
+        None
+    }
+}
+
+/// The phone platform from the session, for screens that show or type a
+/// recovery key outside [`RecoveryKeyFlow`] (the unlock screen's recovery
+/// step). `None` on desktop.
+#[cfg_attr(not(feature = "mobile"), allow(dead_code))]
+pub(crate) fn session_phone_platform() -> Option<String> {
+    flow_phone_platform(None, session_platform_name().as_deref())
+}
+
+/// Keep the phone's privacy screen on while `wanted` is true, and turn it
+/// off when the calling component goes away (done, cancel, sign-out, lock).
+/// Does nothing unless `phone` is set. The one place every recovery key
+/// screen turns the cover on and off, so they cannot drift apart.
+pub(crate) fn privacy_screen_while(phone: bool, wanted: Signal<bool>) {
+    if !phone {
+        return;
+    }
+    let privacy_on = RwSignal::new(false);
+    Effect::new(move || {
+        let want = wanted.get();
+        if want != privacy_on.get_untracked() {
+            privacy_on.set(want);
+            set_privacy_screen(want);
+        }
+    });
+    on_cleanup(move || {
+        if privacy_on.try_get_untracked().unwrap_or(false) {
+            set_privacy_screen(false);
+        }
+    });
 }
 
 /// Whether the privacy screen should be on in `phase`: while the key is
@@ -220,26 +283,13 @@ pub fn RecoveryKeyFlow(
     let (confirm_error, set_confirm_error) = signal(Option::<String>::None);
     let (busy, set_busy) = signal(false);
     let share_error = RwSignal::new(None::<String>);
+    let phone_platform = flow_phone_platform(phone_platform, session_platform_name().as_deref());
     let phone = phone_platform.is_some();
     let privacy_text = phone_platform.as_deref().and_then(privacy_note);
 
     // Phone: the privacy screen follows the phase, and is turned off when
     // the flow goes away (done, cancel, sign-out or lock).
-    let privacy_on = RwSignal::new(false);
-    if phone {
-        Effect::new(move || {
-            let wanted = privacy_wanted(phase.get());
-            if wanted != privacy_on.get_untracked() {
-                privacy_on.set(wanted);
-                set_privacy_screen(wanted);
-            }
-        });
-        on_cleanup(move || {
-            if privacy_on.try_get_untracked().unwrap_or(false) {
-                set_privacy_screen(false);
-            }
-        });
-    }
+    privacy_screen_while(phone, Signal::derive(move || privacy_wanted(phase.get())));
 
     // Ask the desktop app for a new key. It is held in memory there; nothing is stored.
     let begin = move || {
@@ -689,6 +739,49 @@ mod tests {
         assert!(privacy_wanted(Phase::Display));
         assert!(privacy_wanted(Phase::Confirm));
         assert!(!privacy_wanted(Phase::Success));
+    }
+
+    /// Entry points: each one that shows a key gets the phone behaviour on a
+    /// phone, whether or not it passes the prop.
+    /// - setup and the unlock nudge pass `phone_platform` explicitly;
+    /// - Settings > Security (the shared `RecoveryKeyModal`) passes nothing
+    ///   and relies on the session platform: this was F-9 / F-10;
+    /// - the desktop build has no session platform here and stays desktop.
+    #[test]
+    fn every_entry_point_gets_the_phone_flow_on_a_phone() {
+        // Setup / unlock nudge on iOS: prop given.
+        assert_eq!(
+            flow_phone_platform(Some("ios".into()), Some("ios")).as_deref(),
+            Some("ios")
+        );
+        // Settings replace / create on iOS and Android: no prop, session says phone.
+        assert_eq!(
+            flow_phone_platform(None, Some("ios")).as_deref(),
+            Some("ios")
+        );
+        assert_eq!(
+            flow_phone_platform(None, Some("android")).as_deref(),
+            Some("android")
+        );
+        // Desktop: no prop, desktop or missing platform.
+        assert_eq!(flow_phone_platform(None, Some("macos")), None);
+        assert_eq!(flow_phone_platform(None, None), None);
+    }
+
+    /// The flow resolves its platform through `flow_phone_platform` and
+    /// turns the cover on through the shared `privacy_screen_while`, so a
+    /// new entry point cannot skip either.
+    #[test]
+    fn flow_uses_the_shared_platform_and_privacy_helpers() {
+        let src = include_str!("recovery_key_flow.rs");
+        let body = src
+            .split("pub fn RecoveryKeyFlow(")
+            .nth(1)
+            .expect("component");
+        assert!(body.contains("flow_phone_platform(phone_platform, session_platform_name()"));
+        assert!(body.contains(
+            "privacy_screen_while(phone, Signal::derive(move || privacy_wanted(phase.get())))"
+        ));
     }
 
     /// Whitespace-only input is not a typed key; anything else is (the desktop app

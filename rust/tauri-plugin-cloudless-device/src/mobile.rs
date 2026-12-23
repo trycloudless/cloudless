@@ -99,7 +99,7 @@ impl<R: Runtime> CloudlessDevice<R> {
     }
 
     /// Turns the privacy screen on or off: Android `FLAG_SECURE` (no
-    /// screenshots, blank in recents), iOS a blur over the app while it is
+    /// screenshots, blank in recents), iOS an opaque cover over the app while it is
     /// not active (iOS cannot block screenshots).
     pub fn set_privacy_screen(&self, enabled: bool) -> crate::Result<()> {
         self.0

@@ -1,4 +1,5 @@
 import Network
+import os
 import QuickLook
 import Tauri
 import UIKit
@@ -53,8 +54,11 @@ class CloudlessDevicePlugin: Plugin {
 
     /// Whether the privacy screen is on (main thread only).
     private var privacyOn = false
-    /// The blur shown over the app while it is not active.
-    private var blurView: UIVisualEffectView?
+    /// The opaque cover shown over the app while it is not active.
+    private var coverView: UIView?
+    /// Logs when the privacy screen and its cover turn on or off, so it can
+    /// be checked in Console. Never logs the key or any other content.
+    private let privacyLog = Logger(subsystem: "app.cloudless.device", category: "privacy")
     /// Observers for the app becoming inactive / active again.
     private var observers: [NSObjectProtocol] = []
     /// The pasteboard change count right after the app's own copy.
@@ -172,53 +176,84 @@ class CloudlessDevicePlugin: Plugin {
         }
     }
 
-    /// Turns the privacy screen on or off. While on, the app is covered by a
-    /// blur whenever it resigns active, so the app switcher snapshot does not
-    /// show the recovery key. iOS cannot block screenshots.
+    /// Turns the privacy screen on or off. While on, the app is covered by an
+    /// opaque view whenever it resigns active or enters the background, so
+    /// the app switcher snapshot does not show the recovery key. The cover is
+    /// solid (not a blur) so nothing is readable even mid-transition. iOS
+    /// cannot block screenshots.
     @objc public func setPrivacyScreen(_ invoke: Invoke) {
         guard let args = try? invoke.parseArgs(ToggleArgs.self) else {
             return invoke.reject("Invalid privacy screen arguments")
         }
         DispatchQueue.main.async {
             self.privacyOn = args.enabled
+            self.privacyLog.info("privacy screen \(args.enabled ? "on" : "off", privacy: .public)")
             if args.enabled {
                 if self.observers.isEmpty {
                     let center = NotificationCenter.default
+                    // Both: willResignActive comes first (switcher, Control
+                    // Centre); didEnterBackground is the last chance before
+                    // the snapshot if the first was missed.
+                    let cover: (Notification) -> Void = { [weak self] _ in self?.showCover() }
                     self.observers = [
                         center.addObserver(
                             forName: UIApplication.willResignActiveNotification, object: nil,
-                            queue: .main
-                        ) { [weak self] _ in self?.showBlur() },
+                            queue: .main, using: cover),
+                        center.addObserver(
+                            forName: UIApplication.didEnterBackgroundNotification, object: nil,
+                            queue: .main, using: cover),
                         center.addObserver(
                             forName: UIApplication.didBecomeActiveNotification, object: nil,
                             queue: .main
-                        ) { [weak self] _ in self?.hideBlur() },
+                        ) { [weak self] _ in self?.hideCover() },
                     ]
                 }
             } else {
                 self.observers.forEach { NotificationCenter.default.removeObserver($0) }
                 self.observers = []
-                self.hideBlur()
+                self.hideCover()
             }
             self.done(invoke)
         }
     }
 
-    /// Covers the window with a blur (main thread, privacy screen on only).
-    private func showBlur() {
-        guard privacyOn, blurView == nil, let window = manager.viewController?.view.window
-        else { return }
-        let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
-        blur.frame = window.bounds
-        blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        window.addSubview(blur)
-        blurView = blur
+    /// The window to cover: the web view's own window, else the key window
+    /// of the active scene (the web view's window can be nil while a sheet
+    /// or another controller is presented).
+    private func coverWindow() -> UIWindow? {
+        if let window = manager.viewController?.view.window {
+            return window
+        }
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+        return windows.first(where: { $0.isKeyWindow }) ?? windows.first
     }
 
-    /// Removes the blur (main thread).
-    private func hideBlur() {
-        blurView?.removeFromSuperview()
-        blurView = nil
+    /// Covers the window with an opaque view above everything else (main
+    /// thread, privacy screen on only).
+    private func showCover() {
+        guard privacyOn, coverView == nil else { return }
+        guard let window = coverWindow() else {
+            privacyLog.error("privacy cover: no window to cover")
+            return
+        }
+        let cover = UIView(frame: window.bounds)
+        cover.backgroundColor = UIColor.systemBackground
+        cover.isOpaque = true
+        cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        window.addSubview(cover)
+        window.bringSubviewToFront(cover)
+        coverView = cover
+        privacyLog.info("privacy cover shown")
+    }
+
+    /// Removes the cover (main thread).
+    private func hideCover() {
+        guard let cover = coverView else { return }
+        cover.removeFromSuperview()
+        coverView = nil
+        privacyLog.info("privacy cover removed")
     }
 
     /// Keeps the screen on while a backup runs (the idle timer is off only

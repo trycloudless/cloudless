@@ -17,6 +17,7 @@ use crate::components::auth::unlock_form::{
     NO_RECOVERY_KEY_WARNING, UnlockMode, UnlockSignals, biometric_ready_now, check_new_password,
     recover_with_key, set_password_after_recovery, unlock_with_biometrics, unlock_with_password,
 };
+use crate::components::recovery_key_flow::{privacy_screen_while, session_phone_platform};
 use crate::mobile::copy::*;
 use crate::mobile::flow::{
     FlowActions, FlowError, FlowScreen, SecretField, clear_secrets_when_hidden,
@@ -39,6 +40,13 @@ pub(crate) fn unlock_heading(mode: UnlockMode) -> (&'static str, &'static str) {
     }
 }
 
+/// Whether the privacy screen should be on in this unlock step: only while
+/// the recovery key is typed. The password and new-password steps are
+/// ordinary password fields, which the OS already masks.
+fn unlock_privacy_wanted(mode: UnlockMode) -> bool {
+    mode == UnlockMode::RecoveryKey
+}
+
 /// Unlock screen (05, 06).
 #[component]
 pub fn UnlockScreen() -> impl IntoView {
@@ -56,6 +64,12 @@ pub fn UnlockScreen() -> impl IntoView {
     let (biometric_ready, set_biometric_ready) = signal(false);
     let (biometric_busy, set_biometric_busy) = signal(false);
     clear_secrets_when_hidden(vec![password, recovery_key, new_password, confirm_password]);
+    // The recovery key is typed on the recovery step: keep it out of the app
+    // switcher and screenshots there, like every other recovery key screen.
+    privacy_screen_while(
+        session_phone_platform().is_some(),
+        Signal::derive(move || unlock_privacy_wanted(mode.get())),
+    );
 
     let signals = UnlockSignals {
         session,
@@ -314,6 +328,15 @@ pub fn UnlockScreen() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The privacy screen is on only while the recovery key is typed
+    /// (forgot password > use recovery key), not on the password steps.
+    #[test]
+    fn privacy_screen_is_on_only_while_the_recovery_key_is_typed() {
+        assert!(unlock_privacy_wanted(UnlockMode::RecoveryKey));
+        assert!(!unlock_privacy_wanted(UnlockMode::Password));
+        assert!(!unlock_privacy_wanted(UnlockMode::ChangePassword));
+    }
 
     /// Each step has its own heading; the new-password step says that the
     /// recovery worked, so the user knows the key was accepted.
