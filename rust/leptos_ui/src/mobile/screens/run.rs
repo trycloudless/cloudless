@@ -856,6 +856,8 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
             return ().into_any();
         };
         let id = folder.config_id;
+        // For the can't-read note's Choose folder again (iOS).
+        let start_dir = folder.source_directory.clone();
         let view_now = bp.with(|p| run_view(p, id, ran_here.get()));
         let header = view! {
             <div class="mob-card" data-testid="mobile-run-folder-card">
@@ -889,7 +891,16 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
                 }
                 .into_any(),
                 AfterRun::Unreadable => view! {
-                    <FolderUnreadableNote testid="mobile-run-folder-unreadable" />
+                    <FolderUnreadableNote
+                        testid="mobile-run-folder-unreadable"
+                        source_dir=folder.source_directory.clone()
+                        // The folder was chosen again: drop the stale outcome
+                        // so the form shows and the next start checks again.
+                        on_recheck=Callback::new(move |_| {
+                            ran_here.set(None);
+                            after_check.set(None);
+                        })
+                    />
                 }
                 .into_any(),
                 AfterRun::Outcome => bp
@@ -944,6 +955,7 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
             {move || start_unreadable.get().then(|| view! {
                 <FolderUnreadableNote
                     testid="mobile-run-start-unreadable"
+                    source_dir=start_dir.clone()
                     on_recheck=Callback::new(move |_| start_unreadable.set(false))
                 />
             })}

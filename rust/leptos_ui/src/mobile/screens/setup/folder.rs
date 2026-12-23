@@ -296,7 +296,11 @@ pub fn FolderScreen() -> impl IntoView {
                 view! {
                     <div data-testid="first-backup-choice">
                         {move || start_unreadable.get().then(|| view! {
-                            <FolderUnreadableNote testid="mobile-first-backup-unreadable" />
+                            <FolderUnreadableNote
+                                testid="mobile-first-backup-unreadable"
+                                source_dir=source_dir.get_untracked()
+                                on_recheck=Callback::new(move |_| start_unreadable.set(false))
+                            />
                         })}
                         {move || start_error.get().map(|m| view! { <FlowError message=m /> })}
                     </div>

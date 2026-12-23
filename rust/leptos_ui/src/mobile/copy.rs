@@ -353,16 +353,60 @@ pub const FOLDER_ACCESS_RECHECK: &str = "Checked again when you come back from S
 pub const FOLDER_ACCESS_SETTINGS_UNAVAILABLE: &str = "Open Android Settings \u{203a} Apps \u{203a} CloudLess and allow \u{201c}All files access\u{201d}.";
 /// A picked folder that isn't on the phone's storage (wireframe 23).
 pub const FOLDER_UNUSABLE: &str = "This folder can\u{2019}t be backed up. It belongs to a cloud app, not to this phone\u{2019}s storage. Choose a folder on the phone.";
-/// A picked folder the app can't read by its path. proposed copy
 /// A saved folder the phone can't read now (permission off, folder gone):
 /// shown instead of starting a backup, after a run that found nothing, and
-/// on Home (walkfix 3, fix H).
+/// on Home (walkfix 3, fix H). Android wording; see [`folder_cant_read_copy`].
 pub const FOLDER_CANT_READ: &str =
     "CloudLess can\u{2019}t read this folder. Allow All files access, or choose the folder again.";
+/// The iOS wording of [`FOLDER_CANT_READ`]: iOS has no "All files access",
+/// and Settings can't bring back a moved folder (walkfix 8, F-12). proposed copy
+pub const FOLDER_CANT_OPEN_IOS: &str = "CloudLess can\u{2019}t open this folder. It may have been moved, renamed or deleted, or CloudLess no longer has access to it. Choose it again.";
+/// iOS action of the can't-read note: the folder picker. proposed copy
+pub const FOLDER_CHOOSE_AGAIN: &str = "Choose folder again";
+/// The folder picked with [`FOLDER_CHOOSE_AGAIN`] is not the saved one; a
+/// saved folder can't be pointed at another path. proposed copy
+pub const FOLDER_REPICK_DIFFERENT: &str = "That\u{2019}s a different folder. Choose the same folder to keep backing it up, or add the other one as a new folder.";
+
+/// What the can't-read note's button does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CantReadAction {
+    /// Android: the system "All files access" page.
+    OpenSettings,
+    /// iOS: the folder picker, to give access to the same folder again.
+    ChooseAgain,
+}
+
+/// Text, button label and action of the can't-read note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FolderCantReadCopy {
+    pub text: &'static str,
+    pub action_label: &'static str,
+    pub action: CantReadAction,
+}
+
+/// The can't-read note per platform. Android (and the desktop preview, which
+/// has the Android behaviour) keeps the round 3 text and Open settings; iOS
+/// names what can go wrong there and offers the folder picker.
+pub fn folder_cant_read_copy(platform: PhonePlatform) -> FolderCantReadCopy {
+    match platform {
+        PhonePlatform::Ios => FolderCantReadCopy {
+            text: FOLDER_CANT_OPEN_IOS,
+            action_label: FOLDER_CHOOSE_AGAIN,
+            action: CantReadAction::ChooseAgain,
+        },
+        PhonePlatform::Android | PhonePlatform::Other => FolderCantReadCopy {
+            text: FOLDER_CANT_READ,
+            action_label: FOLDER_ACCESS_OPEN,
+            action: CantReadAction::OpenSettings,
+        },
+    }
+}
+
 /// Home card title for a folder the phone can't read. proposed copy
 pub fn home_folder_needs_attention(name: &str) -> String {
     format!("{name} needs attention")
 }
+/// A picked folder the app can't read by its path. proposed copy
 pub const FOLDER_UNREADABLE: &str =
     "CloudLess can\u{2019}t read this folder. Choose another folder on this phone.";
 /// iOS would not let the app keep access to the folder. proposed copy
@@ -1435,6 +1479,52 @@ pub fn session_platform() -> PhonePlatform {
     use_context::<crate::state::SessionSignal>()
         .map(|(s, _)| PhonePlatform::from_name(&s.with_untracked(|s| s.device_platform.clone())))
         .unwrap_or(PhonePlatform::Other)
+}
+
+#[cfg(test)]
+mod cant_read_tests {
+    use super::*;
+
+    /// Android keeps the round 3 note byte for byte, with Open settings.
+    #[test]
+    fn android_cant_read_note_is_unchanged() {
+        let copy = folder_cant_read_copy(PhonePlatform::Android);
+        assert_eq!(
+            copy.text.as_bytes(),
+            "CloudLess can\u{2019}t read this folder. Allow All files access, or choose the folder again."
+                .as_bytes()
+        );
+        assert_eq!(copy.action_label, "Open settings");
+        assert_eq!(copy.action, CantReadAction::OpenSettings);
+        assert_eq!(
+            folder_cant_read_copy(PhonePlatform::Other),
+            copy,
+            "desktop preview"
+        );
+    }
+
+    /// iOS (F-12): no "All files access" and no Settings anywhere in the
+    /// note; the button reopens the folder picker.
+    #[test]
+    fn ios_cant_read_note_offers_the_picker() {
+        let copy = folder_cant_read_copy(PhonePlatform::Ios);
+        assert_eq!(
+            copy.text,
+            "CloudLess can\u{2019}t open this folder. It may have been moved, renamed or deleted, or CloudLess no longer has access to it. Choose it again."
+        );
+        assert_eq!(copy.action_label, "Choose folder again");
+        assert_eq!(copy.action, CantReadAction::ChooseAgain);
+        for text in [copy.text, copy.action_label, FOLDER_REPICK_DIFFERENT] {
+            let lower = text.to_lowercase();
+            assert!(!lower.contains("all files access"), "{text}");
+            assert!(!lower.contains("settings"), "{text}");
+        }
+        // The Home title is the same on both platforms.
+        assert_eq!(
+            home_folder_needs_attention("Photos"),
+            "Photos needs attention"
+        );
+    }
 }
 
 #[cfg(test)]

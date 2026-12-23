@@ -10,7 +10,11 @@
 //! up, the phone checks the folder itself: the permission (the folder-picker
 //! plugin's status, as the folder step uses) and the folder (it exists and
 //! can be listed, the `check_folder_readable` command). A folder that can't
-//! be read never starts, and shows [`FOLDER_CANT_READ`] with Open settings.
+//! be read never starts, and shows the can't-read note: on Android
+//! [`super::copy::FOLDER_CANT_READ`] with Open settings, on iOS (which has no
+//! app-wide folder permission) [`super::copy::FOLDER_CANT_OPEN_IOS`] with
+//! Choose folder again, which opens the picker so the user can give access to
+//! the same folder again (walkfix 8, F-12).
 //!
 //! A check that itself fails answers [`FolderReadable::Unknown`], which does
 //! not block: a broken check must not stop backups that would work.
@@ -22,8 +26,12 @@ use leptos::prelude::*;
 use uuid::Uuid;
 use wasm_bindgen_futures::spawn_local;
 
-use super::copy::{FOLDER_ACCESS_OPEN, FOLDER_CANT_READ};
-use super::folder_access::{open_folder_access_settings, should_recheck_access};
+use super::copy::{
+    CantReadAction, FOLDER_REPICK_DIFFERENT, folder_cant_read_copy, session_platform,
+};
+use super::folder_access::{
+    PickOutcome, open_folder_access_settings, pick_phone_folder, should_recheck_access,
+};
 use crate::components::common::{TauriClientError, tauri_invoke, tauri_invoke_no_args};
 use crate::components::main_layout::backup_outcome_panel::start_backup;
 use crate::state::BackupProgress;
@@ -132,33 +140,116 @@ pub fn ended_up_to_date(bp: &BackupProgress) -> bool {
     !bp.is_running && matches!(panel_state(bp), PanelState::UpToDate)
 }
 
-/// "CloudLess can't read this folder..." with Open settings (the "All files
-/// access" page). Shown before a start is refused, after a run that could
-/// not read its folder, and on Home.
+/// A folder path as iOS may spell it either way: `/private/var/...` and
+/// `/var/...` are the same place (`/var` links to `/private/var`), and a
+/// trailing slash means nothing.
+fn folder_key(path: &str) -> &str {
+    let path = path.trim();
+    let path = path
+        .strip_suffix('/')
+        .filter(|p| !p.is_empty())
+        .unwrap_or(path);
+    match path.strip_prefix("/private") {
+        Some(rest) if rest.starts_with("/var/") => rest,
+        _ => path,
+    }
+}
+
+/// Whether a folder picked with Choose folder again is the saved folder.
+pub fn same_folder(picked: &str, saved: &str) -> bool {
+    folder_key(picked) == folder_key(saved)
+}
+
+/// What Choose folder again ended with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Repick {
+    /// The saved folder was picked: the picker saved its access again, so the
+    /// screen checks the folder again.
+    Restored,
+    /// Nothing to show (closed the picker).
+    Nothing,
+    /// A message for the user: another folder, or the picker failed.
+    Message(String),
+}
+
+/// Maps a pick to [`Repick`]. Another folder is not saved: there is no
+/// command to point a saved folder at a new path, and removing the folder and
+/// adding the new one would start its backups over without their history.
+pub fn repick_result(outcome: PickOutcome, saved: &str) -> Repick {
+    match outcome {
+        PickOutcome::Picked(path) if same_folder(&path, saved) => Repick::Restored,
+        PickOutcome::Picked(_) => Repick::Message(FOLDER_REPICK_DIFFERENT.to_string()),
+        PickOutcome::Cancelled => Repick::Nothing,
+        // iOS has no folder permission, so this is not expected there.
+        PickOutcome::NeedsAccess(gate) => {
+            leptos::logging::warn!("Choose folder again: picker not opened ({gate:?})");
+            Repick::Nothing
+        }
+        PickOutcome::Failed(message) => Repick::Message(message),
+    }
+}
+
+/// The can't-read note (see the module note): "CloudLess can't read this
+/// folder..." with Open settings on Android, "CloudLess can't open this
+/// folder..." with Choose folder again on iOS. Shown before a start is
+/// refused, after a run that could not read its folder, and on Home.
 #[component]
 pub fn FolderUnreadableNote(
     /// `data-testid` of the note.
     #[prop(into)]
     testid: String,
+    /// The saved folder's path; Choose folder again must pick this folder.
+    #[prop(into)]
+    source_dir: String,
     /// Optional title above the sentence (Home names the folder).
     #[prop(optional, into)]
     title: Option<String>,
-    /// Run when the app is visible again after Open settings, so the screen
-    /// checks the folder again instead of keeping a stale note.
+    /// Run when the app is visible again after Open settings, or after the
+    /// saved folder was chosen again, so the screen checks the folder again
+    /// instead of keeping a stale note.
     #[prop(optional)]
     on_recheck: Option<Callback<()>>,
 ) -> impl IntoView {
+    let copy = folder_cant_read_copy(session_platform());
     let error = RwSignal::new(None::<String>);
     let awaiting_settings = RwSignal::new(false);
+    let busy = RwSignal::new(false);
+    let source_dir = StoredValue::new(source_dir);
     let open = move |_| {
         error.set(None);
-        awaiting_settings.set(true);
-        spawn_local(async move {
-            if let Err(message) = open_folder_access_settings().await {
-                let _ = awaiting_settings.try_set(false);
-                let _ = error.try_set(Some(message));
+        match copy.action {
+            CantReadAction::OpenSettings => {
+                awaiting_settings.set(true);
+                spawn_local(async move {
+                    if let Err(message) = open_folder_access_settings().await {
+                        let _ = awaiting_settings.try_set(false);
+                        let _ = error.try_set(Some(message));
+                    }
+                });
             }
-        });
+            CantReadAction::ChooseAgain => {
+                if busy.get_untracked() {
+                    return;
+                }
+                busy.set(true);
+                let saved = source_dir.get_value();
+                spawn_local(async move {
+                    let result = repick_result(pick_phone_folder().await, &saved);
+                    let _ = busy.try_set(false);
+                    match result {
+                        Repick::Restored => {
+                            if let Some(recheck) = on_recheck {
+                                recheck.run(());
+                            }
+                        }
+                        Repick::Nothing => {}
+                        Repick::Message(message) => {
+                            let _ = error.try_set(Some(message));
+                        }
+                    }
+                });
+            }
+        }
     };
     let visibility = window_event_listener(leptos::ev::visibilitychange, move |_| {
         let state = if document().hidden() {
@@ -177,15 +268,16 @@ pub fn FolderUnreadableNote(
     view! {
         <div class="mob-card mob-home-warning" role="alert" data-testid=testid>
             {title.map(|t| view! { <h2 class="mob-card-title">{t}</h2> })}
-            <p>{FOLDER_CANT_READ}</p>
+            <p>{copy.text}</p>
             <div class="mob-card-actions">
                 <button
                     type="button"
                     class="mob-btn mob-btn-secondary"
                     data-testid="mobile-folder-unreadable-open"
+                    disabled=move || busy.get()
                     on:click=open
                 >
-                    {FOLDER_ACCESS_OPEN}
+                    {copy.action_label}
                 </button>
             </div>
             {move || error.get().map(|m| view! { <p class="mob-hint" role="status">{m}</p> })}
@@ -322,11 +414,63 @@ mod tests {
         assert!(!ended_up_to_date(&with_files));
     }
 
+    /// iOS may report the same folder as `/private/var/...` or `/var/...`,
+    /// with or without a trailing slash; another folder is another folder.
+    #[test]
+    fn same_folder_ignores_ios_spellings() {
+        let saved =
+            "/private/var/mobile/Containers/Shared/AppGroup/ABC/File Provider Storage/Photos";
+        assert!(same_folder(saved, saved));
+        assert!(same_folder(
+            "/var/mobile/Containers/Shared/AppGroup/ABC/File Provider Storage/Photos/",
+            saved
+        ));
+        assert!(!same_folder(
+            "/private/var/mobile/Containers/Shared/AppGroup/ABC/File Provider Storage/Photos 2",
+            saved
+        ));
+        assert!(
+            !same_folder("/private/tmp/x", "/tmp/x"),
+            "only /var is a link"
+        );
+        assert!(same_folder("/", "/"));
+    }
+
+    /// Choose folder again: the same folder re-checks; another folder is not
+    /// saved and says why; a cancel does nothing; a picker failure shows its
+    /// message.
+    #[test]
+    fn repick_keeps_the_saved_folder() {
+        let saved = "/var/mobile/Documents/Photos";
+        assert_eq!(
+            repick_result(
+                PickOutcome::Picked("/private/var/mobile/Documents/Photos".into()),
+                saved
+            ),
+            Repick::Restored
+        );
+        assert_eq!(
+            repick_result(
+                PickOutcome::Picked("/var/mobile/Documents/Moved".into()),
+                saved
+            ),
+            Repick::Message(FOLDER_REPICK_DIFFERENT.to_string())
+        );
+        assert_eq!(
+            repick_result(PickOutcome::Cancelled, saved),
+            Repick::Nothing
+        );
+        assert_eq!(
+            repick_result(PickOutcome::Failed("Picker broke".into()), saved),
+            Repick::Message("Picker broke".into())
+        );
+    }
+
     /// The sentence the walkthrough asked for, word for word.
     #[test]
     fn unreadable_message_wording() {
         assert_eq!(
-            FOLDER_CANT_READ,
+            crate::mobile::copy::FOLDER_CANT_READ,
             "CloudLess can\u{2019}t read this folder. Allow All files access, or choose the folder again."
         );
     }

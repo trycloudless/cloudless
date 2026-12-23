@@ -721,6 +721,17 @@ pub fn HomeScreen() -> impl IntoView {
         );
         let card = unreadable
             .with(|list| home_card_with_folders(card, list.first().map(|(_, name)| name.as_str())));
+        // The flagged folder's path, for the note's Choose folder again (iOS).
+        let unreadable_dir = unreadable
+            .with(|list| {
+                list.first().and_then(|(id, _)| {
+                    configs
+                        .iter()
+                        .find(|c| c.config_id == *id)
+                        .map(|c| c.source_directory.clone())
+                })
+            })
+            .unwrap_or_default();
         let last_ok = home_last_ok_line(&prot);
 
         // The sole failed job and whether it was a cancel, for the Attention card.
@@ -834,6 +845,7 @@ pub fn HomeScreen() -> impl IntoView {
             HomeCard::FolderUnreadable { name } => view! {
                 <FolderUnreadableNote
                     testid="mobile-home-folder-unreadable"
+                    source_dir=unreadable_dir
                     title=home_folder_needs_attention(&name)
                     on_recheck=Callback::new(move |_| check_folders())
                 />
