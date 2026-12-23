@@ -56,7 +56,7 @@ use crate::mobile::copy::{
     BACK_UP_NOW_LABEL, BROWSE_FILES_LABEL, HOME_ACTIVITY_HEAD, HOME_INTERRUPTED_TITLE,
     HOME_KEEP_OPEN, HOME_NO_ACTIVITY, HOME_OFFLINE_LAST_OK, HOME_RESTORE_OPEN, HOME_STALE_DETAIL,
     HOME_STALE_TITLE, HOME_STATS_LABEL, OFFLINE_NOTICE, PHONE_RETIRED_MESSAGE, RESUME_LABEL,
-    TAB_LABELS, home_files_protected, home_interrupted_detail, home_stored,
+    TAB_LABELS, files_backed_up, home_files_protected, home_interrupted_detail, home_stored,
 };
 use crate::mobile::diagnostics::{DiagnosticsOffer, OfferReason, asked_key, offer_job};
 use crate::mobile::flow::{FlowError, online_signal};
@@ -252,25 +252,34 @@ pub(crate) fn home_attention(
     attention_headline(latest_failed, clean_cancel)
 }
 
-/// "Backup: Completed · 142 files · 12 MB uploaded · 2 h ago" detail of the
-/// backup activity row (wireframe 13), as label and detail.
+/// "Backup: Completed" / "142 files backed up · 12 MB uploaded · 2 h ago" of
+/// the backup activity row (wireframe 13), as label and detail.
 ///
 /// `outcome` is the job's report, once Home has it: a run the user stopped is
 /// stored as failed, and the phone must say "Cancelled" for it, as the reports
-/// do ([`backup_status_label`]), never "Failed".
+/// do ([`backup_status_label`]), never "Failed". The files count is files
+/// fully uploaded ([`job_outcome`]); until the report is in it is left out
+/// rather than showing a count with another meaning.
 pub(crate) fn backup_activity_text(
     job: &BackupJobSummary,
     outcome: Option<JobOutcome>,
 ) -> (String, String) {
     let cancelled = outcome.is_some_and(|o| o.cancelled);
+    let size_and_age = format!(
+        "{} uploaded \u{b7} {}",
+        shared_ui::utils::format_bytes(job.uploaded_bytes.max(0) as u64),
+        format_relative_time(&job.started_at)
+    );
+    let detail = match outcome {
+        Some(o) => format!(
+            "{} \u{b7} {size_and_age}",
+            files_backed_up(i64::from(o.files_backed_up))
+        ),
+        None => size_and_age,
+    };
     (
         format!("Backup: {}", backup_status_label(&job.status, cancelled)),
-        format!(
-            "{} files \u{b7} {} uploaded \u{b7} {}",
-            job.total_files.max(0),
-            shared_ui::utils::format_bytes(job.uploaded_bytes.max(0) as u64),
-            format_relative_time(&job.started_at)
-        ),
+        detail,
     )
 }
 
@@ -1323,7 +1332,8 @@ mod tests {
         }
     }
 
-    /// Activity rows follow the wireframe: status label, counts, size, age.
+    /// Activity rows follow the wireframe: status label, files backed up,
+    /// size, age.
     #[test]
     fn activity_rows_read_like_the_wireframe() {
         let j = BackupJobSummary {
@@ -1338,7 +1348,10 @@ mod tests {
         };
         let (label, detail) = backup_activity_text(&j, Some(outcome));
         assert_eq!(label, "Backup: Completed");
-        assert!(detail.starts_with("142 files \u{b7} 12"), "{detail}");
+        assert!(
+            detail.starts_with("142 files backed up \u{b7} 12"),
+            "{detail}"
+        );
         assert!(detail.contains("uploaded \u{b7} "), "{detail}");
     }
 
@@ -1364,6 +1377,44 @@ mod tests {
         assert_eq!(backup_activity_text(&j, Some(failure)).0, "Backup: Failed");
         // No report yet: the stored status.
         assert_eq!(backup_activity_text(&j, None).0, "Backup: Failed");
+    }
+
+    /// Walkfix 3, fix K: after a cancel Home said "1 files" (every file the
+    /// run touched, the interrupted one too) while Back up now said "0 of 4
+    /// files backed up". Both count files fully uploaded now, and until the
+    /// report is in Home leaves the count out instead of showing another one.
+    #[test]
+    fn activity_row_counts_files_fully_uploaded() {
+        let j = BackupJobSummary {
+            total_files: 1,
+            uploaded_bytes: 4 * 1024 * 1024,
+            ..job(Uuid::now_v7(), "failed", Duration::minutes(2))
+        };
+        let report = detail(
+            "failed",
+            Some(BACKUP_CANCELLED_MESSAGE),
+            0,
+            1,
+            vec![failed_file(BACKUP_CANCELLED_MESSAGE)],
+        );
+        let (label, text) = backup_activity_text(&j, Some(job_outcome(&report)));
+        assert_eq!(label, "Backup: Cancelled");
+        assert!(
+            text.starts_with("0 files backed up \u{b7} 4.0 MB uploaded"),
+            "{text}"
+        );
+
+        let one = JobOutcome {
+            cancelled: false,
+            real_failures: 0,
+            files_backed_up: 1,
+        };
+        let (_, text) = backup_activity_text(&j, Some(one));
+        assert!(text.starts_with("1 file backed up \u{b7} "), "{text}");
+
+        let (_, text) = backup_activity_text(&j, None);
+        assert!(text.starts_with("4.0 MB uploaded \u{b7} "), "{text}");
+        assert!(!text.contains("files"), "{text}");
     }
 
     /// A report's outcome: the cancel, the real failures (the interrupted

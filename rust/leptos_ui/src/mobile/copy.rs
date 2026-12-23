@@ -1249,6 +1249,18 @@ pub fn run_finished_files(
     }
 }
 
+/// "1 file backed up" / "142 files backed up": the files fully uploaded by
+/// one backup, on Home's activity row. The Back up now outcome card counts the
+/// same files ([`run_finished_files`]). proposed copy
+pub fn files_backed_up(count: i64) -> String {
+    let n = count.max(0);
+    if n == 1 {
+        "1 file backed up".to_string()
+    } else {
+        format!("{} files backed up", group_thousands(n))
+    }
+}
+
 /// "1,204 files protected" stat (wireframe 13).
 pub fn home_files_protected(count: i64) -> String {
     let n = count.max(0);
@@ -1879,6 +1891,16 @@ mod tests {
             run_finished_files(4, 10, 1, true),
             "4 of 10 files backed up"
         );
+    }
+
+    /// Walkfix 3, fix K: Home's activity row counts the files fully uploaded,
+    /// with the singular for one file ("1 files" was on screen before).
+    #[test]
+    fn files_backed_up_singular_and_plural() {
+        assert_eq!(files_backed_up(0), "0 files backed up");
+        assert_eq!(files_backed_up(1), "1 file backed up");
+        assert_eq!(files_backed_up(1204), "1,204 files backed up");
+        assert_eq!(files_backed_up(-3), "0 files backed up");
     }
 
     /// The two stats read like wireframe 13, with thousands grouped and the
