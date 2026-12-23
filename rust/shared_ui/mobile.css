@@ -43,10 +43,17 @@
  * at full opacity. */
 [data-theme="light"] {
     --mob-sheet-bg: #ffffff;
+    /* Toast tints mixed over --mob-sheet-bg (10% --color-error-tint /
+     * --color-success-tint), written as opaque colours. A test in
+     * shared_ui/src/mobile.rs recomputes the mix from tokens.css. */
+    --mob-toast-error-bg: #fce9e9;
+    --mob-toast-success-bg: #e8f6ed;
 }
 
 [data-theme="dark"] {
     --mob-sheet-bg: #1e293b;
+    --mob-toast-error-bg: #332c3c;
+    --mob-toast-success-bg: #1d353d;
 }
 
 /* ── Tab bar ───────────────────────────────────────────────────── */
@@ -151,6 +158,36 @@
     color: var(--color-text-primary);
     font-weight: 600;
     box-shadow: var(--elevation-3-shadow);
+}
+
+/* ── Toasts (shared_ui ToastStack) ─────────────────────────────── */
+/* The desktop toast is glass (bg-surface and translucent tints), so on the
+ * phone the list or sheet behind it showed through. These rules only exist in
+ * the phone stylesheet; the desktop leaves cl-toast* and data-tone unstyled.
+ *
+ * Placement: the stack sits above the tab bar (bar + 1 px border + home
+ * indicator) or, when it is taller, the on-screen keyboard. The tab bar is in
+ * every shell screen; sign-in and setup have none, where the stack just sits
+ * a bar higher than it needs to. */
+.cl-toast-stack {
+    left: calc(16px + var(--mob-safe-left));
+    right: calc(16px + var(--mob-safe-right));
+    bottom: calc(12px + max(var(--mob-kb), calc(var(--mob-bar-h) + 1px + var(--mob-safe-bottom))));
+    width: auto;
+    max-width: 24rem;
+    margin-left: auto;
+}
+
+.cl-toast[data-tone="error"] {
+    background: var(--mob-toast-error-bg);
+}
+
+.cl-toast[data-tone="success"] {
+    background: var(--mob-toast-success-bg);
+}
+
+.cl-toast[data-tone="info"] {
+    background: var(--mob-sheet-bg);
 }
 
 /* ── Bottom sheet ──────────────────────────────────────────────── */

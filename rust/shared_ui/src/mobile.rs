@@ -221,6 +221,106 @@ mod tests {
         Some(&css[start..end])
     }
 
+    /// Value of the custom property `name` (e.g. `--mob-sheet-bg`) in the
+    /// first `[data-theme="<theme>"]` rule of `css`, trimmed (test helper).
+    fn theme_token<'a>(css: &'a str, theme: &str, name: &str) -> &'a str {
+        let body = rule_body(css, &format!("[data-theme=\"{theme}\"]"))
+            .unwrap_or_else(|| panic!("no {theme} theme rule"));
+        body.split(';')
+            // A declaration may follow a `/* ... */` comment; skip it.
+            .map(|d| d.rsplit("*/").next().unwrap_or(d))
+            .find_map(|d| d.trim().strip_prefix(&format!("{name}:")))
+            .map(str::trim)
+            .unwrap_or_else(|| panic!("{theme} theme does not set {name}"))
+    }
+
+    /// Parses an opaque `#rrggbb` colour; `None` for anything else (alpha,
+    /// short forms, `rgba()`), which the opacity tests treat as a failure.
+    fn opaque_hex(value: &str) -> Option<[f64; 3]> {
+        let hex = value.strip_prefix('#')?;
+        if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let ch = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok().map(f64::from);
+        Some([ch(0)?, ch(2)?, ch(4)?])
+    }
+
+    /// Parses `rgba(r, g, b, a)` into its channels and alpha.
+    fn rgba(value: &str) -> Option<([f64; 3], f64)> {
+        let inner = value.strip_prefix("rgba(")?.strip_suffix(')')?;
+        let parts: Vec<f64> = inner
+            .split(',')
+            .map(|p| p.trim().parse::<f64>())
+            .collect::<Result<_, _>>()
+            .ok()?;
+        match parts.as_slice() {
+            [r, g, b, a] => Some(([*r, *g, *b], *a)),
+            _ => None,
+        }
+    }
+
+    /// Phone toasts must be opaque: over a list or a sheet the desktop's glass
+    /// toast let the content behind it show through. Each tone's background
+    /// token is a plain `#rrggbb` in both themes, and it is exactly that
+    /// tone's tint from `tokens.css` mixed over the opaque sheet colour, so a
+    /// change to a tint can't leave the phone colour stale. The info tone uses
+    /// the sheet colour itself.
+    #[test]
+    fn toast_backgrounds_are_opaque_tint_mixes_in_both_themes() {
+        let css = include_str!("../mobile.css");
+        let tokens = include_str!("../tokens.css");
+        for theme in ["light", "dark"] {
+            let base = opaque_hex(theme_token(css, theme, "--mob-sheet-bg"))
+                .unwrap_or_else(|| panic!("{theme} sheet colour is not opaque"));
+            for (tone, tint) in [
+                ("error", "--color-error-tint"),
+                ("success", "--color-success-tint"),
+            ] {
+                let name = format!("--mob-toast-{tone}-bg");
+                let value = theme_token(css, theme, &name);
+                let got = opaque_hex(value).unwrap_or_else(|| {
+                    panic!("{theme} {name} must be an opaque #rrggbb colour, got {value}")
+                });
+                let (rgb, alpha) = rgba(theme_token(tokens, theme, tint))
+                    .unwrap_or_else(|| panic!("{theme} {tint} is not rgba()"));
+                for i in 0..3 {
+                    let want = (rgb[i] * alpha + base[i] * (1.0 - alpha)).round();
+                    assert_eq!(got[i], want, "{theme} {name} channel {i}: {value}");
+                }
+                let rule = rule_body(css, &format!(".cl-toast[data-tone=\"{tone}\"]"))
+                    .unwrap_or_else(|| panic!("no phone rule for the {tone} toast"));
+                assert!(
+                    rule.contains(&format!("background: var({name});")),
+                    "{rule}"
+                );
+            }
+        }
+        let info = rule_body(css, ".cl-toast[data-tone=\"info\"]").expect("info toast rule");
+        assert!(info.contains("background: var(--mob-sheet-bg);"), "{info}");
+    }
+
+    /// The toast hooks the phone stylesheet relies on exist in the shared
+    /// component and are styled here. (The class-coverage test above only
+    /// scans `mob-` classes, so the `cl-toast` hooks are checked separately.)
+    #[test]
+    fn toast_hooks_are_in_the_component_and_styled() {
+        let css = include_str!("../mobile.css");
+        let display = include_str!("display.rs");
+        for class in ["cl-toast-stack", "cl-toast"] {
+            assert!(
+                display.contains(&format!("\"{class} ")),
+                "{class} not in display.rs"
+            );
+            assert!(css.contains(&format!(".{class}")), "{class} not styled");
+        }
+        assert!(display.contains("data-tone=toast_tone_name(t.tone)"));
+        let stack = rule_body(css, ".cl-toast-stack").expect("toast stack rule");
+        // Above the tab bar and home indicator, or the keyboard if taller.
+        for token in ["--mob-kb", "--mob-bar-h", "--mob-safe-bottom"] {
+            assert!(stack.contains(token), "toast stack ignores {token}");
+        }
+    }
+
     /// Bottom sheets cover the page, so their background must be opaque in
     /// both themes. They once used the desktop's translucent `--color-surface`
     /// and the screen behind "Stop this backup?" showed through. The sheet now
