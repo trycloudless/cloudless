@@ -179,6 +179,18 @@ pub(crate) fn privacy_screen_while(phone: bool, wanted: Signal<bool>) {
     });
 }
 
+/// Label of the "save the key" button. On a phone it is the share sheet
+/// (`share_text`), because neither WKWebView nor the Android WebView saves a
+/// `blob:` download: the desktop "Download .txt" silently did nothing there.
+/// Every recovery key screen takes the label from here.
+fn save_action_label(phone: bool) -> &'static str {
+    if phone {
+        "Save to Files / share"
+    } else {
+        "Download .txt"
+    }
+}
+
 /// Whether the privacy screen should be on in `phase`: while the key is
 /// shown and while it is typed back (the typed text is the key too). Off
 /// while generating and once it is saved.
@@ -482,7 +494,7 @@ pub fn RecoveryKeyFlow(
                                             });
                                         }
                                     >
-                                        "Save to Files / share"
+                                        {save_action_label(true)}
                                     </button>
                                 }
                                 .into_any()
@@ -494,7 +506,7 @@ pub fn RecoveryKeyFlow(
                                         aria-label="Download recovery key as text file"
                                         on:click=move |_| download_text_file("cloudless-recovery-key.txt", &key_for_download)
                                     >
-                                        "Download .txt"
+                                        {save_action_label(false)}
                                     </button>
                                 }
                                 .into_any()
@@ -782,6 +794,13 @@ mod tests {
         assert!(body.contains(
             "privacy_screen_while(phone, Signal::derive(move || privacy_wanted(phase.get())))"
         ));
+    }
+
+    /// Phone screens offer the share sheet; desktop keeps its download.
+    #[test]
+    fn save_action_is_share_on_a_phone_and_download_on_desktop() {
+        assert_eq!(save_action_label(true), "Save to Files / share");
+        assert_eq!(save_action_label(false), "Download .txt");
     }
 
     /// Whitespace-only input is not a typed key; anything else is (the desktop app
