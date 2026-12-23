@@ -39,7 +39,9 @@ use crate::components::main_layout::backup_outcome_panel::{CancelBackupButton, s
 use crate::components::main_layout::backup_progress_card::{
     eta_line, running_backup_identity, use_backup_eta,
 };
-use crate::components::main_layout::backup_report_model::{known_cancelled, lookup_cancelled};
+use crate::components::main_layout::backup_report_model::{
+    backup_status_label, known_cancelled, lookup_cancelled,
+};
 use crate::components::main_layout::dashboard_status::{
     FIRST_BACKUP_DETAIL, FIRST_BACKUP_TITLE, NOT_SET_UP_DETAIL, NOT_SET_UP_TITLE, PROTECTED_TITLE,
     ProtectionInputs, ProtectionStatus, RUNNING_TITLE, VIEW_REPORT_LABEL, active_config_ids,
@@ -213,9 +215,13 @@ pub(crate) fn start_error_message(e: &TauriClientError) -> String {
 
 /// "Backup: Completed · 142 files · 12 MB uploaded · 2 h ago" detail of the
 /// backup activity row (wireframe 13), as label and detail.
-pub(crate) fn backup_activity_text(job: &BackupJobSummary) -> (String, String) {
+///
+/// `cancelled` is the cancel lookup's answer for a `failed` job: a run the
+/// user stopped is stored as failed, and the phone must say "Cancelled" for
+/// it, as the reports do ([`backup_status_label`]), never "Failed".
+pub(crate) fn backup_activity_text(job: &BackupJobSummary, cancelled: bool) -> (String, String) {
     (
-        format!("Backup: {}", display_job_status(&job.status)),
+        format!("Backup: {}", backup_status_label(&job.status, cancelled)),
         format!(
             "{} files \u{b7} {} uploaded \u{b7} {}",
             job.total_files.max(0),
@@ -269,14 +275,29 @@ async fn find_interrupted_backup(
     Ok(pick_interrupted(&configs, &found))
 }
 
-/// Latest backup and latest restore of the account, for Recent Activity
-/// (the desktop dashboard's two rows).
-type Activity = (Option<BackupJobSummary>, Option<RestoreJobSummary>);
+/// Latest backup (with whether it was a cancel) and latest restore of the
+/// account, for Recent Activity (the desktop dashboard's two rows).
+type Activity = (Option<(BackupJobSummary, bool)>, Option<RestoreJobSummary>);
+
+/// Whether the latest backup `job` was a cancel. Only a `failed` job can be one,
+/// so only then is the report asked (once per session, cached by
+/// [`lookup_cancelled`]). If the answer can't be had it stays a failure, the
+/// same fallback the reports list uses.
+async fn latest_backup_cancelled(job: &BackupJobSummary) -> bool {
+    if job.status != "failed" {
+        return false;
+    }
+    match lookup_cancelled(job.id).await {
+        Some(cancelled) => cancelled,
+        // Another screen's lookup is on its way: use its answer if it is in.
+        None => known_cancelled(job.id).unwrap_or(false),
+    }
+}
 
 /// Load [`Activity`]; the error is the desktop "Couldn't load recent
 /// activity." sentence.
 async fn load_activity_rows() -> Result<Activity, String> {
-    async {
+    let activity = async {
         let backup =
             tauri_invoke_no_args::<GetLatestBackupJobResponse>("get_latest_backup_job").await?;
         let restore =
@@ -284,7 +305,16 @@ async fn load_activity_rows() -> Result<Activity, String> {
         Ok::<_, TauriClientError>((backup.job, restore.job))
     }
     .await
-    .map_err(|e| format!("Couldn't load recent activity. {}", e.user_message()))
+    .map_err(|e| format!("Couldn't load recent activity. {}", e.user_message()))?;
+    let (backup, restore) = activity;
+    let backup = match backup {
+        Some(job) => {
+            let cancelled = latest_backup_cancelled(&job).await;
+            Some((job, cancelled))
+        }
+        None => None,
+    };
+    Ok((backup, restore))
 }
 
 // ── Screen ───────────────────────────────────────────────────────────
@@ -840,8 +870,8 @@ fn HomeActivity(
             LoadState::Ready((None, None)) => view! { <p class="mob-hint">{HOME_NO_ACTIVITY}</p> }.into_any(),
             LoadState::Ready((backup, restore)) => view! {
                 <div class="mob-list" data-testid="mobile-home-activity">
-                    {backup.map(|job| {
-                        let (label, detail) = backup_activity_text(&job);
+                    {backup.map(|(job, cancelled)| {
+                        let (label, detail) = backup_activity_text(&job, cancelled);
                         let id = job.id;
                         view! {
                             <ListRow
@@ -1142,9 +1172,19 @@ mod tests {
             uploaded_bytes: 12 * 1024 * 1024,
             ..job(Uuid::now_v7(), "completed", Duration::hours(2))
         };
-        let (label, detail) = backup_activity_text(&j);
+        let (label, detail) = backup_activity_text(&j, false);
         assert_eq!(label, "Backup: Completed");
         assert!(detail.starts_with("142 files \u{b7} 12"), "{detail}");
         assert!(detail.contains("uploaded \u{b7} "), "{detail}");
+    }
+
+    /// Walkthrough bug: a run the user stopped is stored as `failed`, and the
+    /// Home row said "Backup: Failed". With the cancel lookup's answer it says
+    /// "Cancelled"; a real failure still says "Failed".
+    #[test]
+    fn cancelled_backup_activity_row_says_cancelled() {
+        let j = job(Uuid::now_v7(), "failed", Duration::hours(1));
+        assert_eq!(backup_activity_text(&j, true).0, "Backup: Cancelled");
+        assert_eq!(backup_activity_text(&j, false).0, "Backup: Failed");
     }
 }

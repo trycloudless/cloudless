@@ -10,11 +10,12 @@
 
 use std::collections::HashMap;
 
+use api_types::backup::BACKUP_CANCELLED_MESSAGE;
 use api_types::backup_config::DecryptedBackupConfigWithRemoteStorage;
 use api_types::backup_job::{
     BackupJobSummary, DecryptedBackupJobDetail, DecryptedBackupJobDetailResponse,
-    GetBackupJobDetailRequest, ListBackupJobsRequest, ListBackupJobsResponse, display_file_status,
-    display_job_status,
+    DecryptedBackupJobFileSummary, GetBackupJobDetailRequest, ListBackupJobsRequest,
+    ListBackupJobsResponse, display_file_status, display_job_status,
 };
 use api_types::restore_job::{
     DecryptedRestoreJobDetail, DecryptedRestoreJobDetailResponse, GetRestoreJobDetailRequest,
@@ -183,6 +184,30 @@ pub(crate) fn backup_report_sentence(
     })
 }
 
+/// Whether backup file `f` only "failed" because the user stopped the run:
+/// the backup engine marks the file that was uploading at the cancel as
+/// `failed` with [`BACKUP_CANCELLED_MESSAGE`]. Nothing went wrong with it, and
+/// the next run picks it up, so the phone neither counts nor lists it as a
+/// failure. The report data itself is unchanged.
+pub(crate) fn interrupted_by_cancel(f: &DecryptedBackupJobFileSummary) -> bool {
+    f.status == "failed" && f.error_message.as_deref() == Some(BACKUP_CANCELLED_MESSAGE)
+}
+
+/// "Files failed" of a backup report on the phone: the stored count minus the
+/// files the user's cancel only interrupted ([`interrupted_by_cancel`]).
+pub(crate) fn backup_files_failed(job: &DecryptedBackupJobDetail) -> i32 {
+    let interrupted = job
+        .files
+        .iter()
+        .filter(|f| interrupted_by_cancel(f))
+        .count();
+    let interrupted = i32::try_from(interrupted).unwrap_or(i32::MAX);
+    job.total_files_failed
+        .max(0)
+        .saturating_sub(interrupted)
+        .max(0)
+}
+
 /// Label/value pairs of a backup report's summary (desktop labels).
 pub(crate) fn backup_summary(job: &DecryptedBackupJobDetail) -> Vec<(&'static str, String)> {
     let mut rows = vec![
@@ -191,7 +216,7 @@ pub(crate) fn backup_summary(job: &DecryptedBackupJobDetail) -> Vec<(&'static st
             "Files completed",
             job.total_files_succeeded.max(0).to_string(),
         ),
-        ("Files failed", job.total_files_failed.max(0).to_string()),
+        ("Files failed", backup_files_failed(job).to_string()),
         (
             "Original size",
             format_bytes(job.original_bytes.max(0) as u64),
@@ -231,11 +256,12 @@ pub(crate) struct ReportFileRow {
     pub(crate) open: Option<OpenRestoredFileArgs>,
 }
 
-/// The failed files of a backup, with their reason (wireframe 27).
+/// The failed files of a backup, with their reason (wireframe 27). Files the
+/// user's cancel only interrupted are left out ([`interrupted_by_cancel`]).
 pub(crate) fn backup_file_rows(job: &DecryptedBackupJobDetail) -> Vec<ReportFileRow> {
     job.files
         .iter()
-        .filter(|f| f.status == "failed")
+        .filter(|f| f.status == "failed" && !interrupted_by_cancel(f))
         .map(|f| ReportFileRow {
             name: file_name(&f.file_path).to_string(),
             detail: f
@@ -982,6 +1008,54 @@ mod tests {
                 .iter()
                 .any(|(l, v)| *l == "Files failed" && v == "1")
         );
+    }
+
+    /// Walkthrough bug: the cancelled report listed "<file> Cancelled by user"
+    /// under "Failed files · 1" and counted it in "Files failed". A file the
+    /// cancel only interrupted is neither listed nor counted; a file that really
+    /// failed in the same run still is.
+    #[test]
+    fn cancel_interrupted_file_is_not_a_failure() {
+        let mut job = detail(
+            "failed",
+            Some(BACKUP_CANCELLED_MESSAGE),
+            vec![
+                backup_file("/DCIM/IMG_1.HEIC", "completed", None),
+                backup_file("/DCIM/IMG_2.HEIC", "failed", Some(BACKUP_CANCELLED_MESSAGE)),
+            ],
+        );
+        job.total_files_failed = 1;
+        assert!(backup_file_rows(&job).is_empty());
+        assert_eq!(backup_files_failed(&job), 0);
+        assert!(
+            backup_summary(&job)
+                .iter()
+                .any(|(l, v)| *l == "Files failed" && v == "0")
+        );
+
+        // A real failure before the cancel stays a failure.
+        job.files.push(backup_file(
+            "/DCIM/IMG_3.HEIC",
+            "failed",
+            Some("Permission denied"),
+        ));
+        job.total_files_failed = 2;
+        let rows = backup_file_rows(&job);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "IMG_3.HEIC");
+        assert_eq!(backup_files_failed(&job), 1);
+    }
+
+    /// The count never goes below zero, even if the stored total is behind
+    /// the file list.
+    #[test]
+    fn files_failed_never_goes_negative() {
+        let job = detail(
+            "failed",
+            Some(BACKUP_CANCELLED_MESSAGE),
+            vec![backup_file("/a", "failed", Some(BACKUP_CANCELLED_MESSAGE))],
+        );
+        assert_eq!(backup_files_failed(&job), 0);
     }
 
     /// Completed restored files get Open with the path the job wrote, or the
