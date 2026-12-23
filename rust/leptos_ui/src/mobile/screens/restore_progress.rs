@@ -22,9 +22,7 @@ use crate::components::common::{
     TauriClientError, tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args,
 };
 use crate::components::main_layout::backup_report_model::OpenRestoredFileArgs;
-use crate::components::main_layout::file_browser_model::{
-    request_cancel_restore, restore_progress_label,
-};
+use crate::components::main_layout::file_browser_model::request_cancel_restore;
 use crate::mobile::copy::{
     RESTORE_CANCEL, RESTORE_DONE, RESTORE_FILES_HEAD, RESTORE_KEEP_OPEN, RESTORE_NONE,
     RESTORE_OPEN_FILE, RESTORE_OVERALL, RESTORE_PROGRESS_TITLE, RESTORE_RESUME_OR_DISCARD,
@@ -35,7 +33,8 @@ use crate::mobile::history;
 use crate::mobile::nav::Route;
 use crate::mobile::restore_model::{
     PhonePlatform, can_open_restore_folder, can_share_restored_file, containing_folder,
-    is_this_restore, open_failed_message, openable_files, restore_folder_label,
+    is_this_restore, open_failed_message, openable_files, phone_restore_progress_label,
+    restore_file_counts, restore_folder_label,
 };
 use crate::mobile::shell::MobileNav;
 use crate::state::{
@@ -101,10 +100,10 @@ async fn load_restore_dir() -> Option<String> {
     }
 }
 
-/// "12 restored · 40 total" under the bar, or `None` until the engine has
-/// reported the total (never "0 / 0").
+/// "12 of 40 files" under the bar, or `None` until the engine has reported
+/// the total (never "0 of 0"); see `restore_model::restore_file_counts`.
 fn running_counts(rp: &RestoreProgress) -> Option<String> {
-    rp.known_file_count_text()
+    restore_file_counts(rp)
 }
 
 /// What Done does: a finished success is cleared (it was seen here); a
@@ -252,7 +251,7 @@ pub fn RestoreProgressScreen() -> impl IntoView {
         view! {
             <div class="mob-card" data-testid="mobile-restore-running">
                 <p class="mob-card-title" role="status">
-                    {move || restore_progress.with(restore_progress_label).unwrap_or_default()}
+                    {move || restore_progress.with(phone_restore_progress_label).unwrap_or_default()}
                 </p>
                 <p class="mob-hint">{RESTORE_OVERALL}</p>
                 <MobileProgressBar
@@ -351,7 +350,7 @@ pub fn RestoreProgressScreen() -> impl IntoView {
         };
         view! {
             <p class=tone role="status" data-testid="mobile-restore-result">
-                {move || restore_progress.with(restore_progress_label).unwrap_or_default()}
+                {move || restore_progress.with(phone_restore_progress_label).unwrap_or_default()}
             </p>
             {succeeded.then(|| view! {
                 {restored_list}
@@ -421,7 +420,7 @@ pub fn FilesRestoreBanner(nav: MobileNav) -> impl IntoView {
             if rp.success_expired(Utc::now()) {
                 None
             } else {
-                restore_progress_label(rp)
+                phone_restore_progress_label(rp)
             }
         })?;
         Some(view! {
@@ -507,6 +506,6 @@ mod tests {
             completed_files: 1,
             ..RestoreProgress::default()
         };
-        assert_eq!(running_counts(&rp).as_deref(), Some("1 / 4 files"));
+        assert_eq!(running_counts(&rp).as_deref(), Some("1 of 4 files"));
     }
 }

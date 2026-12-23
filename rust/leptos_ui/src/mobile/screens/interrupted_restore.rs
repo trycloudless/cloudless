@@ -15,7 +15,6 @@ use wasm_bindgen_futures::spawn_local;
 
 use super::ScreenHeader;
 use crate::components::common::{tauri_invoke, tauri_invoke_no_args};
-use crate::components::main_layout::file_browser_model::restore_progress_label;
 use crate::components::main_layout::interrupted_restore_banner::{
     discard_confirm_message, interrupted_restore_message,
 };
@@ -232,7 +231,7 @@ pub fn InterruptedRestoreScreen() -> impl IntoView {
     let body = move || {
         if restore_progress.with(|rp| rp.is_running) {
             let label = restore_progress
-                .with(restore_progress_label)
+                .with(crate::mobile::restore_model::phone_restore_progress_label)
                 .unwrap_or_default();
             return view! {
                 <button

@@ -19,6 +19,7 @@ use crate::components::main_layout::restore_modal::RestoreSelection;
 use crate::mobile::copy::{
     IOS_CLOUDLESS_FOLDER_LABEL, RESTORE_OPEN_IN_FILES, RESTORE_SHOW_IN_DOWNLOADS,
 };
+use crate::state::{RestoreOutcome, RestoreProgress};
 
 /// The phone the app runs on, for the platform-specific restore choices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +208,64 @@ pub fn selection_bytes(selections: &[RestoreSelection]) -> i64 {
 /// "1 file" / "2 files".
 pub fn file_count(n: usize) -> String {
     crate::mobile::copy::count_text_usize(n, "file", "files")
+}
+
+/// The running restore's counts: "3 of 10 files", plus " (1 skipped,
+/// already there)", or `None` until the engine has reported the total
+/// (never "0 of 0"). The phone's copy of the desktop
+/// `RestoreProgress::known_file_count_text` ("1 / 1 files"), through the
+/// count helpers (F-19).
+pub fn restore_file_counts(rp: &RestoreProgress) -> Option<String> {
+    use crate::mobile::copy::{of_count_text, usize_count};
+    if rp.total_files == 0 {
+        return None;
+    }
+    let base = of_count_text(
+        usize_count(rp.processed_files()),
+        usize_count(rp.total_files),
+        "file",
+        "files",
+    );
+    Some(if rp.skipped_files == 0 {
+        base
+    } else {
+        format!("{base} ({} skipped, already there)", rp.skipped_files)
+    })
+}
+
+/// The restore line of the phone's restore screens and Files banner: the
+/// desktop `restore_progress_label` wording with the count helpers (F-19),
+/// so a one-file restore says "1 of 1 file" and "1 skipped because it
+/// already existed". `None` when no restore runs or ended.
+pub fn phone_restore_progress_label(rp: &RestoreProgress) -> Option<String> {
+    use crate::mobile::copy::{plural, usize_count};
+    if rp.is_running {
+        return Some(match restore_file_counts(rp) {
+            Some(counts) => format!("Restore: {} \u{2014} {counts}", rp.phase),
+            None => format!("Restore: {}", rp.phase),
+        });
+    }
+    let restored = file_count(rp.completed_files);
+    match rp.outcome.as_ref()? {
+        RestoreOutcome::Succeeded if rp.skipped_files > 0 => {
+            let skipped = usize_count(rp.skipped_files);
+            Some(format!(
+                "Restore completed \u{2014} {restored} restored, {} skipped because {} already existed",
+                rp.skipped_files,
+                plural(skipped, "it", "they")
+            ))
+        }
+        RestoreOutcome::Succeeded => {
+            Some(format!("Restore completed \u{2014} {restored} restored"))
+        }
+        RestoreOutcome::Cancelled => Some(format!(
+            "Restore cancelled. {restored} restored; you can resume it."
+        )),
+        RestoreOutcome::Interrupted(reason) => Some(format!(
+            "Restore stopped: {reason}. {restored} restored; you can resume it."
+        )),
+        RestoreOutcome::Failed(reason) => Some(format!("Restore failed: {reason}")),
+    }
 }
 
 /// Shown when the system couldn't open a restored file: where it is, so the
@@ -731,5 +790,94 @@ mod tests {
         );
         let many: Vec<_> = (0..30).map(|_| file("completed", Some("/d/x"))).collect();
         assert_eq!(openable_files(&many).len(), MAX_OPENABLE_FILES);
+    }
+
+    /// A restore progress with the given counts; `running` false leaves the
+    /// outcome to the caller.
+    fn restore(total: usize, done: usize, skipped: usize, running: bool) -> RestoreProgress {
+        RestoreProgress {
+            phase: "Restoring".into(),
+            total_files: total,
+            completed_files: done,
+            skipped_files: skipped,
+            is_running: running,
+            ..RestoreProgress::default()
+        }
+    }
+
+    /// F-19: the running counts agree with the number for 0, 1 and 2 and
+    /// stay hidden until the total is known (never "0 of 0").
+    #[test]
+    fn restore_counts_agree_with_the_number() {
+        assert_eq!(restore_file_counts(&restore(0, 0, 0, true)), None);
+        assert_eq!(
+            restore_file_counts(&restore(1, 0, 0, true)).as_deref(),
+            Some("0 of 1 file")
+        );
+        assert_eq!(
+            restore_file_counts(&restore(1, 1, 0, true)).as_deref(),
+            Some("1 of 1 file")
+        );
+        assert_eq!(
+            restore_file_counts(&restore(2, 1, 1, true)).as_deref(),
+            Some("2 of 2 files (1 skipped, already there)")
+        );
+    }
+
+    /// F-19: the phone restore line says "1 file restored" and "1 skipped
+    /// because it already existed" for one file, plural for more, and
+    /// mirrors the desktop wording otherwise.
+    #[test]
+    fn restore_label_agrees_with_the_number() {
+        assert_eq!(
+            phone_restore_progress_label(&restore(1, 1, 0, true)).as_deref(),
+            Some("Restore: Restoring \u{2014} 1 of 1 file")
+        );
+        assert_eq!(
+            phone_restore_progress_label(&restore(0, 0, 0, true)).as_deref(),
+            Some("Restore: Restoring")
+        );
+        let mut done = restore(1, 1, 0, false);
+        done.outcome = Some(RestoreOutcome::Succeeded);
+        assert_eq!(
+            phone_restore_progress_label(&done).as_deref(),
+            Some("Restore completed \u{2014} 1 file restored")
+        );
+        let mut skipped = restore(2, 1, 1, false);
+        skipped.outcome = Some(RestoreOutcome::Succeeded);
+        assert_eq!(
+            phone_restore_progress_label(&skipped).as_deref(),
+            Some(
+                "Restore completed \u{2014} 1 file restored, 1 skipped because it already existed"
+            )
+        );
+        let mut two_skipped = restore(4, 2, 2, false);
+        two_skipped.outcome = Some(RestoreOutcome::Succeeded);
+        assert_eq!(
+            phone_restore_progress_label(&two_skipped).as_deref(),
+            Some(
+                "Restore completed \u{2014} 2 files restored, 2 skipped because they already existed"
+            )
+        );
+        let mut cancelled = restore(3, 0, 0, false);
+        cancelled.outcome = Some(RestoreOutcome::Cancelled);
+        assert_eq!(
+            phone_restore_progress_label(&cancelled).as_deref(),
+            Some("Restore cancelled. 0 files restored; you can resume it.")
+        );
+        let mut stopped = restore(3, 1, 0, false);
+        stopped.outcome = Some(RestoreOutcome::Interrupted("the app closed".into()));
+        assert_eq!(
+            phone_restore_progress_label(&stopped).as_deref(),
+            Some("Restore stopped: the app closed. 1 file restored; you can resume it.")
+        );
+        let mut failed = restore(3, 1, 0, false);
+        failed.outcome = Some(RestoreOutcome::Failed("disk full".into()));
+        assert_eq!(
+            phone_restore_progress_label(&failed).as_deref(),
+            Some("Restore failed: disk full")
+        );
+        // No restore ran: nothing to say.
+        assert_eq!(phone_restore_progress_label(&restore(0, 0, 0, false)), None);
     }
 }

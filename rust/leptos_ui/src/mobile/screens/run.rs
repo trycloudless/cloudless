@@ -49,7 +49,8 @@ use crate::mobile::copy::{
     run_finished_files, run_resumable_error, run_resumable_note,
 };
 use crate::mobile::copy::{
-    current_file_text, folder_location_text, keep_open_note, session_platform,
+    current_file_text, folder_location_text, keep_open_note, live_files_done, run_all_backed_up,
+    run_some_failed, session_platform,
 };
 use crate::mobile::diagnostics::{
     DiagnosticsOffer, already_asked, failure_offer, is_failure_outcome,
@@ -173,10 +174,17 @@ pub(crate) fn outcome_card(
                 PanelTone::Warning => "mob-status mob-status-warning",
                 PanelTone::Error => "mob-status mob-status-error",
             };
-            let detail = if bp.outcome == Some(BackupOutcome::Cancelled) {
-                BACKUP_CANCELLED_SUMMARY.to_string()
-            } else {
-                detail
+            // The phone's own count sentences (F-19: the desktop panel says
+            // "All 1 files"); a failure keeps the engine's reason.
+            let detail = match &bp.outcome {
+                Some(BackupOutcome::Cancelled) => BACKUP_CANCELLED_SUMMARY.to_string(),
+                Some(BackupOutcome::Succeeded) => {
+                    run_all_backed_up(bp.total_files, bp.cleaned_up_files)
+                }
+                Some(BackupOutcome::CompletedWithErrors { failed, total }) => {
+                    run_some_failed(*failed, *total, bp.cleaned_up_files)
+                }
+                Some(BackupOutcome::Failed(_)) | None => detail,
             };
             Some((class, title, detail))
         }
@@ -593,7 +601,7 @@ pub(crate) fn ActiveJobPanel(
                     <p class="mob-hint">
                         {move || configs.with(|c| bp.with(|p| running_backup_identity(p, c).0))}
                     </p>
-                    <p data-testid="mobile-active-job-files">{move || bp.with(|p| p.files_done_text())}</p>
+                    <p data-testid="mobile-active-job-files">{move || bp.with(|p| live_files_done(p.completed_files, p.total_files, p.failed_files))}</p>
                     <MobileProgressBar value=Signal::derive(move || bp.with(|p| p.processed_percent())) />
                     {move || {
                         // The file inside the folder (F-5), not its sandbox path.
@@ -1332,7 +1340,55 @@ mod tests {
         };
         let card = finished_run_card(&one_saved, reason).expect("card");
         assert_eq!(card.title, "Completed with errors");
-        assert!(card.detail.contains("The others are safe."));
+        // One file was saved: "the other file", not "the others" (F-19).
+        assert!(
+            card.detail
+                .starts_with("3 of 4 files couldn't be backed up. The other file is safe."),
+            "{}",
+            card.detail
+        );
+    }
+
+    /// F-19: a one-file run said "All 1 files were backed up." on the
+    /// result card; the phone now says "1 file was backed up.".
+    #[test]
+    fn one_file_run_says_one_file() {
+        let one = BackupProgress {
+            outcome: Some(BackupOutcome::Succeeded),
+            total_files: 1,
+            completed_files: 1,
+            ..BackupProgress::default()
+        };
+        let card = finished_run_card(&one, None).expect("card");
+        assert_eq!(card.title, "Completed");
+        assert_eq!(card.detail, "1 file was backed up.");
+        assert_eq!(card.files.as_deref(), Some("1 of 1 file backed up"));
+
+        let two = BackupProgress {
+            total_files: 2,
+            completed_files: 2,
+            ..one.clone()
+        };
+        let card = finished_run_card(&two, None).expect("card");
+        assert_eq!(card.detail, "All 2 files were backed up.");
+
+        let one_failed = BackupProgress {
+            outcome: Some(BackupOutcome::CompletedWithErrors {
+                failed: 1,
+                total: 2,
+            }),
+            total_files: 2,
+            completed_files: 1,
+            failed_files: 1,
+            ..BackupProgress::default()
+        };
+        let card = finished_run_card(&one_failed, None).expect("card");
+        assert!(
+            card.detail
+                .starts_with("1 of 2 files couldn't be backed up. The other file is safe."),
+            "{}",
+            card.detail
+        );
     }
 
     /// "Cancel backup" asks first: a tap opens the sheet, "Keep going" closes

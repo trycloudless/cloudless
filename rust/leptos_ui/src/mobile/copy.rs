@@ -835,7 +835,7 @@ pub fn days_text(days: i64) -> String {
 pub fn plan_limits_text(max_devices: Option<u32>, history_days: Option<u32>) -> String {
     let devices = match max_devices {
         Some(1) => "1 device".to_string(),
-        Some(n) => format!("Up to {n} devices"),
+        Some(n) => format!("Up to {}", count_text(i64::from(n), "device", "devices")),
         None => "Unlimited devices".to_string(),
     };
     let history = match history_days {
@@ -1326,8 +1326,9 @@ pub fn home_interrupted_detail(name: &str, done: usize, total: i64) -> String {
         format!("The backup of \u{201c}{}\u{201d}", name.trim())
     };
     if total > 0 {
-        let files = plural(total, "file", "files");
-        format!("{what} stopped before it finished. {done} of {total} {files} were done.")
+        let done = i64::try_from(done).unwrap_or(i64::MAX);
+        let progress = of_count_text(done, total, "file", "files");
+        format!("{what} stopped before it finished. {progress} done.")
     } else {
         format!("{what} stopped before it finished.")
     }
@@ -1343,8 +1344,10 @@ pub fn run_finished_files(
     failed: usize,
     cancelled: bool,
 ) -> String {
-    let noun = plural(i64::try_from(total).unwrap_or(i64::MAX), "file", "files");
-    let done = format!("{completed} of {total} {noun} backed up");
+    let done = format!(
+        "{} backed up",
+        of_count_text(usize_count(completed), usize_count(total), "file", "files")
+    );
     if failed > 0 && !cancelled {
         format!("{done}, {failed} failed")
     } else {
@@ -1386,6 +1389,92 @@ pub fn plural<'a>(n: i64, one: &'a str, many: &'a str) -> &'a str {
 pub fn count_text(n: i64, one: &str, many: &str) -> String {
     let n = n.max(0);
     format!("{} {}", group_thousands(n), plural(n, one, many))
+}
+
+/// "4 of 6 files", "1 of 1 file", "1,204 of 1,204 files": a part of a
+/// counted whole. The noun follows the whole, as in [`count_text`]; both
+/// numbers are grouped and a negative one shows as 0.
+pub fn of_count_text(part: i64, whole: i64, one: &str, many: &str) -> String {
+    format!(
+        "{} of {}",
+        group_thousands(part.max(0)),
+        count_text(whole, one, many)
+    )
+}
+
+/// "was" for exactly one thing, "were" otherwise, to agree with a
+/// [`count_text`] subject ("1 file was", "2 files were").
+pub fn was_were(n: i64) -> &'static str {
+    plural(n, "was", "were")
+}
+
+/// A `usize` count as the `i64` the count helpers take (saturating).
+pub fn usize_count(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// The live files line of a running backup: "4 of 6 files done", plus
+/// ", 1 failed" when files failed, and "Counting files..." until the run
+/// knows how many files it backs up. The phone's copy of the desktop's
+/// `BackupProgress::files_done_text`, through the count helpers (F-19).
+pub fn live_files_done(completed: usize, total: usize, failed: usize) -> String {
+    if total == 0 {
+        return "Counting files...".to_string();
+    }
+    let done = format!(
+        "{} done",
+        of_count_text(usize_count(completed), usize_count(total), "file", "files")
+    );
+    if failed > 0 {
+        format!("{done}, {failed} failed")
+    } else {
+        done
+    }
+}
+
+/// Detail of a run that backed up every file: "All 4 files were backed
+/// up.", or "1 file was backed up." for a one-file run (F-19: the desktop
+/// sentence said "All 1 files"). `cleaned` adds the cleanup note.
+pub fn run_all_backed_up(total: usize, cleaned: usize) -> String {
+    let total = usize_count(total);
+    let lead = if total == 1 {
+        format!("{} was backed up.", count_text(total, "file", "files"))
+    } else {
+        format!("All {} were backed up.", count_text(total, "file", "files"))
+    };
+    format!("{lead}{}", run_cleanup_note(cleaned))
+}
+
+/// Detail of a run that finished with failed files but saved some: "1 of 4
+/// files couldn't be backed up. The others are safe. ..." (the desktop
+/// wording, with the count helpers). `cleaned` adds the cleanup note.
+pub fn run_some_failed(failed: usize, total: usize, cleaned: usize) -> String {
+    let failed_n = usize_count(failed);
+    let total_n = usize_count(total);
+    let others = plural(
+        total_n.saturating_sub(failed_n),
+        "The other file is safe.",
+        "The others are safe.",
+    );
+    format!(
+        "{} couldn't be backed up. {others} Open the report to see which files failed and why.{}",
+        of_count_text(failed_n, total_n, "file", "files"),
+        run_cleanup_note(cleaned)
+    )
+}
+
+/// " 2 local files were removed after backup, as set in cleanup." (with
+/// its leading space), or nothing when cleanup removed no file.
+pub fn run_cleanup_note(cleaned: usize) -> String {
+    if cleaned == 0 {
+        return String::new();
+    }
+    let n = usize_count(cleaned);
+    format!(
+        " {} {} removed after backup, as set in cleanup.",
+        count_text(n, "local file", "local files"),
+        was_were(n)
+    )
 }
 
 /// [`count_text`] for a `usize` count (list lengths).
@@ -1601,8 +1690,8 @@ mod plural_tests {
         assert!(run_resumable_note(58).contains("after 58 files."));
         assert!(phone_cleanup_confirm_body("Docs", 1).contains("1 day after"));
         assert_eq!(run_finished_files(0, 1, 0, false), "0 of 1 file backed up");
-        assert!(home_interrupted_detail("A", 0, 1).ends_with("0 of 1 file were done."));
-        assert!(home_interrupted_detail("A", 1, 6).ends_with("1 of 6 files were done."));
+        assert!(home_interrupted_detail("A", 0, 1).ends_with("0 of 1 file done."));
+        assert!(home_interrupted_detail("A", 1, 6).ends_with("1 of 6 files done."));
         assert_eq!(crate::mobile::restore_model::file_count(1), "1 file");
     }
 
@@ -2354,7 +2443,7 @@ mod tests {
     fn interrupted_detail_names_folder_and_progress() {
         assert_eq!(
             home_interrupted_detail("Documents", 58, 142),
-            "The backup of \u{201c}Documents\u{201d} stopped before it finished. 58 of 142 files were done."
+            "The backup of \u{201c}Documents\u{201d} stopped before it finished. 58 of 142 files done."
         );
         // No total yet: no "0 of 0 files".
         assert_eq!(
@@ -2364,7 +2453,7 @@ mod tests {
         // No name: generic subject instead of empty quotes.
         assert_eq!(
             home_interrupted_detail("  ", 1, 2),
-            "The backup stopped before it finished. 1 of 2 files were done."
+            "The backup stopped before it finished. 1 of 2 files done."
         );
         assert!(!home_interrupted_detail("x", 1, 2).contains("lock"));
     }
@@ -2514,5 +2603,326 @@ mod tests {
             "Couldn't load your restore reports. x"
         );
         assert_eq!(report_load_error("x"), "Couldn't load this report. x");
+    }
+}
+
+/// F-19: every phone count goes through the count helpers
+/// ([`count_text`], [`of_count_text`], [`plural`]). A source scan over
+/// every phone file (tests left out) for the shapes that bypassed them, and
+/// the rendered strings of each count sentence for 0, 1 and 2.
+#[cfg(test)]
+mod count_lint_tests {
+    use super::*;
+
+    /// Every source file of the phone UI, scanned below.
+    const PHONE_SOURCES: &[(&str, &str)] = &[
+        ("backups_store.rs", include_str!("backups_store.rs")),
+        ("biometric_offer.rs", include_str!("biometric_offer.rs")),
+        ("copy.rs", include_str!("copy.rs")),
+        ("diagnostics.rs", include_str!("diagnostics.rs")),
+        ("edge_swipe.rs", include_str!("edge_swipe.rs")),
+        ("files_model.rs", include_str!("files_model.rs")),
+        ("files_store.rs", include_str!("files_store.rs")),
+        ("flow.rs", include_str!("flow.rs")),
+        ("flow_back.rs", include_str!("flow_back.rs")),
+        ("folder_access.rs", include_str!("folder_access.rs")),
+        ("folder_readable.rs", include_str!("folder_readable.rs")),
+        ("history.rs", include_str!("history.rs")),
+        ("keep_awake.rs", include_str!("keep_awake.rs")),
+        ("mod.rs", include_str!("mod.rs")),
+        ("nav.rs", include_str!("nav.rs")),
+        ("restore_model.rs", include_str!("restore_model.rs")),
+        ("reveal.rs", include_str!("reveal.rs")),
+        ("run_outcome.rs", include_str!("run_outcome.rs")),
+        ("run_seams.rs", include_str!("run_seams.rs")),
+        (
+            "screens/add_folder.rs",
+            include_str!("screens/add_folder.rs"),
+        ),
+        ("screens/auth/mod.rs", include_str!("screens/auth/mod.rs")),
+        (
+            "screens/auth/policy.rs",
+            include_str!("screens/auth/policy.rs"),
+        ),
+        (
+            "screens/auth/recovery_reminder.rs",
+            include_str!("screens/auth/recovery_reminder.rs"),
+        ),
+        (
+            "screens/auth/sign_in.rs",
+            include_str!("screens/auth/sign_in.rs"),
+        ),
+        (
+            "screens/auth/unlock.rs",
+            include_str!("screens/auth/unlock.rs"),
+        ),
+        (
+            "screens/auth/verify.rs",
+            include_str!("screens/auth/verify.rs"),
+        ),
+        ("screens/backups.rs", include_str!("screens/backups.rs")),
+        ("screens/bin.rs", include_str!("screens/bin.rs")),
+        ("screens/files.rs", include_str!("screens/files.rs")),
+        ("screens/folder.rs", include_str!("screens/folder.rs")),
+        (
+            "screens/folder_settings.rs",
+            include_str!("screens/folder_settings.rs"),
+        ),
+        ("screens/home.rs", include_str!("screens/home.rs")),
+        (
+            "screens/interrupted_restore.rs",
+            include_str!("screens/interrupted_restore.rs"),
+        ),
+        ("screens/mod.rs", include_str!("screens/mod.rs")),
+        ("screens/reports.rs", include_str!("screens/reports.rs")),
+        ("screens/restore.rs", include_str!("screens/restore.rs")),
+        (
+            "screens/restore_progress.rs",
+            include_str!("screens/restore_progress.rs"),
+        ),
+        ("screens/run.rs", include_str!("screens/run.rs")),
+        (
+            "screens/settings/about.rs",
+            include_str!("screens/settings/about.rs"),
+        ),
+        (
+            "screens/settings/account.rs",
+            include_str!("screens/settings/account.rs"),
+        ),
+        (
+            "screens/settings/appearance.rs",
+            include_str!("screens/settings/appearance.rs"),
+        ),
+        (
+            "screens/settings/devices.rs",
+            include_str!("screens/settings/devices.rs"),
+        ),
+        (
+            "screens/settings/mod.rs",
+            include_str!("screens/settings/mod.rs"),
+        ),
+        (
+            "screens/settings/retention.rs",
+            include_str!("screens/settings/retention.rs"),
+        ),
+        (
+            "screens/settings/security.rs",
+            include_str!("screens/settings/security.rs"),
+        ),
+        (
+            "screens/settings/storage.rs",
+            include_str!("screens/settings/storage.rs"),
+        ),
+        (
+            "screens/setup/device.rs",
+            include_str!("screens/setup/device.rs"),
+        ),
+        (
+            "screens/setup/encryption.rs",
+            include_str!("screens/setup/encryption.rs"),
+        ),
+        (
+            "screens/setup/folder.rs",
+            include_str!("screens/setup/folder.rs"),
+        ),
+        ("screens/setup/mod.rs", include_str!("screens/setup/mod.rs")),
+        (
+            "screens/setup/recovery.rs",
+            include_str!("screens/setup/recovery.rs"),
+        ),
+        (
+            "screens/setup/storage.rs",
+            include_str!("screens/setup/storage.rs"),
+        ),
+        (
+            "screens/unreadable.rs",
+            include_str!("screens/unreadable.rs"),
+        ),
+        ("screens/versions.rs", include_str!("screens/versions.rs")),
+        ("shell.rs", include_str!("shell.rs")),
+        ("viewport.rs", include_str!("viewport.rs")),
+    ];
+
+    /// The nouns a phone sentence counts.
+    const NOUNS: &[&str] = &[
+        "file", "version", "folder", "error", "day", "device", "item", "minute", "hour",
+    ];
+
+    /// Helpers that choose the noun for a count; a line naming a noun
+    /// literal must name one of them (or sit inside such a call).
+    const HELPERS: &[&str] = &[
+        "count_text",
+        "of_count_text",
+        "plural(",
+        "days_text",
+        "file_count(",
+    ];
+
+    /// Placeholders before a noun that are not numbers ("Unnamed iOS
+    /// device"): the only exceptions to the number-before-noun rule.
+    const NOT_COUNTS: &[&str] = &["{platform} device"];
+
+    /// `src` without its `#[cfg(test)]` modules (tests may spell results out).
+    fn without_tests(src: &str) -> String {
+        let mut out = String::new();
+        let mut rest = src;
+        while let Some(at) = rest.find("#[cfg(test)]") {
+            out.push_str(&rest[..at]);
+            let after = &rest[at..];
+            // Skip to the end of the item that follows: its matching brace.
+            let Some(open) = after.find('{') else {
+                return out;
+            };
+            let mut depth = 0usize;
+            let mut end = after.len();
+            for (i, c) in after[open..].char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = open + i + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            rest = &after[end..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// No format string puts a number straight before a noun ("{n} files",
+    /// "{} files", "{total} file"), no "N files were" sentence is
+    /// hand-made, and no noun pair ("file"/"files") is chosen outside the
+    /// helpers. These shapes were the cause of "All 1 files" (F-19) and
+    /// "1 files" (F-6).
+    #[test]
+    fn no_phone_count_bypasses_the_helpers() {
+        let mut found = Vec::new();
+        for (name, src) in PHONE_SOURCES {
+            let code = without_tests(src);
+            let lines: Vec<&str> = code.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                for noun in NOUNS {
+                    if line.contains(&format!("}} {noun}"))
+                        && !NOT_COUNTS.iter().any(|ok| line.contains(ok))
+                    {
+                        found.push(format!("{name}: number before \"{noun}\": {trimmed}"));
+                    }
+                    let pair = format!("\"{noun}s\"");
+                    // rustfmt puts each argument of a long helper call on
+                    // its own line, so look back up to five lines.
+                    let near = lines[i.saturating_sub(5)..=i].join(" ");
+                    if line.contains(&pair) && !HELPERS.iter().any(|h| near.contains(h)) {
+                        found.push(format!("{name}: \"{noun}s\" outside a helper: {trimmed}"));
+                    }
+                }
+                let uses_helper = HELPERS.iter().any(|h| line.contains(h));
+                if !uses_helper && (line.contains("files were") || line.contains("All {")) {
+                    found.push(format!("{name}: hand-made count sentence: {trimmed}"));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "counts that bypass the helpers:\n{}",
+            found.join("\n")
+        );
+    }
+
+    /// The scan sees every phone file: a new file must be added above.
+    #[test]
+    fn scan_covers_every_phone_file() {
+        assert!(PHONE_SOURCES.len() >= 56);
+        assert!(PHONE_SOURCES.iter().any(|(n, _)| *n == "screens/run.rs"));
+    }
+
+    /// The rendered count sentences for 0, 1 and 2: the noun and the verb
+    /// agree with the number every time.
+    #[test]
+    fn count_sentences_for_zero_one_two() {
+        // The one-file run of the iOS walk (F-19).
+        assert_eq!(run_all_backed_up(1, 0), "1 file was backed up.");
+        assert_eq!(run_all_backed_up(2, 0), "All 2 files were backed up.");
+        assert_eq!(
+            run_all_backed_up(1, 1),
+            "1 file was backed up. 1 local file was removed after backup, as set in cleanup."
+        );
+        assert_eq!(
+            run_all_backed_up(2, 2),
+            "All 2 files were backed up. 2 local files were removed after backup, as set in cleanup."
+        );
+        assert_eq!(run_cleanup_note(0), "");
+
+        assert!(
+            run_some_failed(1, 2, 0)
+                .starts_with("1 of 2 files couldn't be backed up. The other file is safe.")
+        );
+        assert!(
+            run_some_failed(1, 3, 0)
+                .starts_with("1 of 3 files couldn't be backed up. The others are safe.")
+        );
+        assert!(run_some_failed(2, 3, 0).starts_with("2 of 3 files couldn't"));
+
+        assert_eq!(live_files_done(0, 0, 0), "Counting files...");
+        assert_eq!(live_files_done(0, 1, 0), "0 of 1 file done");
+        assert_eq!(live_files_done(1, 1, 0), "1 of 1 file done");
+        assert_eq!(live_files_done(1, 2, 1), "1 of 2 files done, 1 failed");
+
+        assert_eq!(run_finished_files(0, 1, 0, false), "0 of 1 file backed up");
+        assert_eq!(
+            run_finished_files(1, 2, 1, false),
+            "1 of 2 files backed up, 1 failed"
+        );
+        assert_eq!(run_finished_files(0, 0, 0, false), "0 of 0 files backed up");
+
+        assert!(home_interrupted_detail("A", 0, 1).ends_with("0 of 1 file done."));
+        assert!(home_interrupted_detail("A", 1, 2).ends_with("1 of 2 files done."));
+
+        for (n, files, protected) in [
+            (0, "0 files backed up", "0 files protected"),
+            (1, "1 file backed up", "1 file protected"),
+            (2, "2 files backed up", "2 files protected"),
+        ] {
+            assert_eq!(files_backed_up(n), files);
+            assert_eq!(home_files_protected(n), protected);
+        }
+        assert_eq!(
+            run_resumable_note(1),
+            "The last backup stopped after 1 file. The next run continues with the rest."
+        );
+        assert!(run_resumable_note(0).contains("after 0 files."));
+        assert!(run_resumable_note(2).contains("after 2 files."));
+
+        assert_eq!(days_text(0), "0 days");
+        assert_eq!(days_text(1), "1 day");
+        assert_eq!(days_text(2), "2 days");
+        assert_eq!(
+            plan_limits_text(Some(1), Some(1)),
+            "1 device \u{00b7} 1 day of history"
+        );
+        assert_eq!(
+            plan_limits_text(Some(2), Some(2)),
+            "Up to 2 devices \u{00b7} 2 days of history"
+        );
+        assert_eq!(
+            plan_limits_text(Some(0), None),
+            "Up to 0 devices \u{00b7} Full history"
+        );
+
+        assert_eq!(
+            of_count_text(1_204, 1_204, "file", "files"),
+            "1,204 of 1,204 files"
+        );
+        assert_eq!(was_were(0), "were");
+        assert_eq!(was_were(1), "was");
+        assert_eq!(was_were(2), "were");
     }
 }

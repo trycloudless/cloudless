@@ -57,7 +57,7 @@ use crate::mobile::copy::{
     HOME_STALE_DETAIL, HOME_STALE_TITLE, HOME_STATS_LABEL, NOTHING_SAVED_SEE_REPORT,
     OFFLINE_NOTICE, PHONE_RETIRED_MESSAGE, RESUME_LABEL, TAB_LABELS, count_text, files_backed_up,
     home_files_protected, home_folder_needs_attention, home_interrupted_detail, home_stored,
-    keep_open_note, session_platform,
+    keep_open_note, live_files_done, session_platform,
 };
 use crate::mobile::flow::{FlowError, online_signal};
 use crate::mobile::folder_readable::{
@@ -367,7 +367,7 @@ pub(crate) fn running_activity_detail(
             .active_config_id
             .is_none_or(|id| id == job.backup_config_id);
     let progress = if live_here {
-        bp.files_done_text()
+        live_files_done(bp.completed_files, bp.total_files, bp.failed_files)
     } else {
         HOME_ACTIVITY_RUNNING.to_string()
     };
@@ -1017,7 +1017,7 @@ fn HomeRunningCard(
                     {move || backup_progress.with(|bp| running_backup_identity(bp, &configs).0)}
                 </span>
                 <span data-testid="mobile-home-running-files">
-                    {move || backup_progress.with(|bp| bp.files_done_text())}
+                    {move || backup_progress.with(|bp| live_files_done(bp.completed_files, bp.total_files, bp.failed_files))}
                 </span>
                 <MobileProgressBar value=Signal::derive(move || backup_progress.with(|bp| bp.processed_percent())) />
                 {move || eta.get().as_ref().map(|d| view! { <span class="mob-hint">{eta_line(d)}</span> })}

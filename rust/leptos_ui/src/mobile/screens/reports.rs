@@ -131,8 +131,13 @@ pub(crate) fn backup_card(
     let (files, stored, saved) = report_row_cells(job, bp);
     let files = match files.parse::<i32>() {
         Ok(n) => files_text(n),
-        // Live text ("58 / 142"): keep it as the progress card says it.
-        Err(_) => format!("{files} files"),
+        // The live row of this phone's run: the progress card's own line
+        // ("58 of 142 files done"), through the count helpers (F-19).
+        Err(_) => crate::mobile::copy::live_files_done(
+            bp.completed_files,
+            bp.total_files,
+            bp.failed_files,
+        ),
     };
     let mut detail = format!(
         "{folder} \u{b7} {files} \u{b7} {} stored",
@@ -1220,6 +1225,41 @@ mod tests {
         assert_eq!(card.status, "Cancelled");
         assert_eq!(card.pill_class, "mob-pill mob-pill-neutral");
         assert!(!card.detail.contains("saved"), "{}", card.detail);
+    }
+
+    /// F-19: the running card of this phone's run counts files like the
+    /// progress card ("1 of 1 file done"), never "1 / 1 files"; a one-file
+    /// job that ended says "1 file".
+    #[test]
+    fn running_backup_card_counts_files_with_the_helper() {
+        let config = Uuid::now_v7();
+        let running = summary(config, "running");
+        let bp = BackupProgress {
+            is_running: true,
+            active_config_id: Some(config),
+            total_files: 1,
+            completed_files: 1,
+            ..BackupProgress::default()
+        };
+        let card = backup_card(&running, &bp, "Documents", false, false);
+        assert!(
+            card.detail
+                .starts_with("Documents \u{b7} 1 of 1 file done \u{b7} "),
+            "{}",
+            card.detail
+        );
+        assert!(!card.detail.contains("files"), "{}", card.detail);
+
+        let one = BackupJobSummary {
+            total_files: 1,
+            ..summary(config, "completed")
+        };
+        let card = backup_card(&one, &BackupProgress::default(), "Documents", false, false);
+        assert!(
+            card.detail.starts_with("Documents \u{b7} 1 file \u{b7} "),
+            "{}",
+            card.detail
+        );
     }
 
     /// A restore card says how much was restored.
