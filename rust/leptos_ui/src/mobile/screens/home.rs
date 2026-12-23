@@ -17,8 +17,11 @@
 //! the interrupted restore banner opens screen 20.
 
 use api_types::backup_config::DecryptedBackupConfigWithRemoteStorage;
+use std::collections::{HashMap, HashSet};
+
 use api_types::backup_job::{
-    BackupJobSummary, GetLatestBackupJobResponse, GetResumableBackupJobRequest,
+    BackupJobSummary, DecryptedBackupJobDetail, DecryptedBackupJobDetailResponse,
+    GetBackupJobDetailRequest, GetLatestBackupJobResponse, GetResumableBackupJobRequest,
     GetResumableBackupJobResponse, ResumableBackupJob, display_job_status,
 };
 use api_types::dashboard::GetDashboardStatsResponse;
@@ -40,7 +43,7 @@ use crate::components::main_layout::backup_progress_card::{
     eta_line, running_backup_identity, use_backup_eta,
 };
 use crate::components::main_layout::backup_report_model::{
-    backup_status_label, known_cancelled, lookup_cancelled,
+    backup_status_label, is_cancelled_backup, remember_cancelled,
 };
 use crate::components::main_layout::dashboard_status::{
     FIRST_BACKUP_DETAIL, FIRST_BACKUP_TITLE, NOT_SET_UP_DETAIL, NOT_SET_UP_TITLE, PROTECTED_TITLE,
@@ -58,6 +61,7 @@ use crate::mobile::copy::{
 use crate::mobile::diagnostics::{DiagnosticsOffer, OfferReason, asked_key, offer_job};
 use crate::mobile::flow::{FlowError, online_signal};
 use crate::mobile::nav::{Route, Tab};
+use crate::mobile::screens::reports::backup_files_failed;
 use crate::mobile::screens::run::PhoneCancelBackupButton;
 use crate::mobile::shell::MobileNav;
 use crate::state::{
@@ -214,13 +218,51 @@ pub(crate) fn start_error_message(e: &TauriClientError) -> String {
     }
 }
 
+/// What Home shows of one backup job's report: whether it was a cancel, how
+/// many files really failed (a cancel's interrupted file does not count, as
+/// in the phone report) and how many were fully uploaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct JobOutcome {
+    pub cancelled: bool,
+    pub real_failures: i32,
+    pub files_backed_up: i32,
+}
+
+/// [`JobOutcome`] of a job's report. "Files backed up" is the files fully
+/// uploaded (`total_files_succeeded`), the definition the Back up now outcome
+/// card uses too (`completed_files`), so the two screens agree.
+pub(crate) fn job_outcome(job: &DecryptedBackupJobDetail) -> JobOutcome {
+    JobOutcome {
+        cancelled: is_cancelled_backup(&job.status, job.error_message.as_deref()),
+        real_failures: backup_files_failed(job),
+        files_backed_up: job.total_files_succeeded.max(0),
+    }
+}
+
+/// Headline of the Attention card, and whether it is neutral (a neutral card
+/// offers Resume). A cancel with no file that really failed is a cancel:
+/// "Your last backup was cancelled..." with Resume. A real failure, a cancel
+/// whose run also had real failures, or a job whose report is not in yet is
+/// "Your latest backup failed" with View report only.
+pub(crate) fn home_attention(
+    latest_failed: bool,
+    outcome: Option<JobOutcome>,
+) -> (&'static str, bool) {
+    let clean_cancel = outcome.map(|o| o.cancelled && o.real_failures == 0);
+    attention_headline(latest_failed, clean_cancel)
+}
+
 /// "Backup: Completed · 142 files · 12 MB uploaded · 2 h ago" detail of the
 /// backup activity row (wireframe 13), as label and detail.
 ///
-/// `cancelled` is the cancel lookup's answer for a `failed` job: a run the
-/// user stopped is stored as failed, and the phone must say "Cancelled" for
-/// it, as the reports do ([`backup_status_label`]), never "Failed".
-pub(crate) fn backup_activity_text(job: &BackupJobSummary, cancelled: bool) -> (String, String) {
+/// `outcome` is the job's report, once Home has it: a run the user stopped is
+/// stored as failed, and the phone must say "Cancelled" for it, as the reports
+/// do ([`backup_status_label`]), never "Failed".
+pub(crate) fn backup_activity_text(
+    job: &BackupJobSummary,
+    outcome: Option<JobOutcome>,
+) -> (String, String) {
+    let cancelled = outcome.is_some_and(|o| o.cancelled);
     (
         format!("Backup: {}", backup_status_label(&job.status, cancelled)),
         format!(
@@ -276,22 +318,88 @@ async fn find_interrupted_backup(
     Ok(pick_interrupted(&configs, &found))
 }
 
-/// Latest backup (with whether it was a cancel) and latest restore of the
-/// account, for Recent Activity (the desktop dashboard's two rows).
-type Activity = (Option<(BackupJobSummary, bool)>, Option<RestoreJobSummary>);
+/// Latest backup and latest restore of the account, for Recent Activity (the
+/// desktop dashboard's two rows). The backup's outcome comes from
+/// [`OutcomeResolver`].
+type Activity = (Option<BackupJobSummary>, Option<RestoreJobSummary>);
 
-/// Whether the latest backup `job` was a cancel. Only a `failed` job can be one,
-/// so only then is the report asked (once per session, cached by
-/// [`lookup_cancelled`]). If the answer can't be had it stays a failure, the
-/// same fallback the reports list uses.
-async fn latest_backup_cancelled(job: &BackupJobSummary) -> bool {
-    if job.status != "failed" {
-        return false;
+/// One answer per backup job and status for all of Home (walkfix 3, fix J).
+///
+/// Before, the activity row and the Attention card each asked "was this job a
+/// cancel?" at once through the shared `lookup_cancelled`, which answers
+/// `None` to the second caller while the first request is out. The card lost
+/// that race, never asked again, and said "failed" for a cancel. Here every
+/// reader reads one map, and a job's report is fetched once.
+///
+/// The key holds the job's status, so a job read while it was running is
+/// asked again once it has finished. A failed request is kept as `None` (no
+/// retry storm) until Home reloads ([`OutcomeResolver::forget_failures`]).
+#[derive(Clone, Copy)]
+struct OutcomeResolver {
+    known: RwSignal<HashMap<(Uuid, String), Option<JobOutcome>>>,
+    pending: StoredValue<HashSet<(Uuid, String)>>,
+}
+
+impl OutcomeResolver {
+    /// An empty resolver, owned by the Home screen.
+    fn new() -> Self {
+        Self {
+            known: RwSignal::new(HashMap::new()),
+            pending: StoredValue::new(HashSet::new()),
+        }
     }
-    match lookup_cancelled(job.id).await {
-        Some(cancelled) => cancelled,
-        // Another screen's lookup is on its way: use its answer if it is in.
-        None => known_cancelled(job.id).unwrap_or(false),
+
+    /// The outcome of job `id` in `status`, if its report is in (tracked).
+    fn get(&self, id: Uuid, status: &str) -> Option<JobOutcome> {
+        self.known
+            .with(|known| known.get(&(id, status.to_string())).copied().flatten())
+    }
+
+    /// Fetch job `id`'s report once, unless it is known or on its way.
+    fn request(&self, id: Uuid, status: &str) {
+        let key = (id, status.to_string());
+        if self.known.with_untracked(|known| known.contains_key(&key)) {
+            return;
+        }
+        let started = self
+            .pending
+            .try_update_value(|pending| pending.insert(key.clone()))
+            .unwrap_or(false);
+        if !started {
+            return;
+        }
+        let (known, pending) = (self.known, self.pending);
+        spawn_local(async move {
+            let result = tauri_invoke::<_, DecryptedBackupJobDetailResponse>(
+                "get_backup_job_detail",
+                "request",
+                GetBackupJobDetailRequest { id },
+            )
+            .await;
+            let outcome = match result {
+                Ok(resp) => {
+                    let outcome = job_outcome(&resp.job);
+                    // The reports list reuses the cancel answer.
+                    remember_cancelled(id, outcome.cancelled);
+                    Some(outcome)
+                }
+                Err(e) => {
+                    leptos::logging::warn!(
+                        "Couldn't load the report of backup {id}: {}",
+                        e.user_message()
+                    );
+                    None
+                }
+            };
+            pending.try_update_value(|pending| pending.remove(&key));
+            let _ = known.try_update(|known| known.insert(key, outcome));
+        });
+    }
+
+    /// Drop the failed lookups, so a reload asks for them again.
+    fn forget_failures(&self) {
+        self.known
+            .update(|known| known.retain(|_, outcome| outcome.is_some()));
     }
 }
 
@@ -307,15 +415,7 @@ async fn load_activity_rows() -> Result<Activity, String> {
     }
     .await
     .map_err(|e| format!("Couldn't load recent activity. {}", e.user_message()))?;
-    let (backup, restore) = activity;
-    let backup = match backup {
-        Some(job) => {
-            let cancelled = latest_backup_cancelled(&job).await;
-            Some((job, cancelled))
-        }
-        None => None,
-    };
-    Ok((backup, restore))
+    Ok(activity)
 }
 
 // ── Screen ───────────────────────────────────────────────────────────
@@ -391,7 +491,10 @@ pub fn HomeScreen() -> impl IntoView {
         });
     };
 
+    let outcomes = OutcomeResolver::new();
+
     let reload_all = move || {
+        outcomes.forget_failures();
         load_status();
         load_stats();
         load_activity();
@@ -421,30 +524,32 @@ pub fn HomeScreen() -> impl IntoView {
 
     // REP-2: is the one failed latest job a cancel (for example a Lock)?
     // Asked once per job; until the answer comes the card keeps the warning.
-    let latest_cancel: RwSignal<Option<(Uuid, bool)>> = RwSignal::new(None);
     Effect::new(move || {
         let LoadState::Ready((configs, jobs, _)) = status.get() else {
             return;
         };
         let device_id = session.get_untracked().physical_device_id;
-        let Some(id) = sole_failed_latest_job(&configs, &device_id, &jobs) else {
-            return;
+        if let Some(id) = sole_failed_latest_job(&configs, &device_id, &jobs) {
+            outcomes.request(id, "failed");
+        }
+    });
+    // The latest backup's report, for its activity row.
+    Effect::new(move || {
+        if let LoadState::Ready((Some(job), _)) = activity.get() {
+            outcomes.request(job.id, &job.status);
+        }
+    });
+    // The sole failed job's answer, as the diagnostics offer and the
+    // Attention card read it: a "cancel" is a cancel without real failures.
+    let latest_cancel = Memo::new(move |_| {
+        let LoadState::Ready((configs, jobs, _)) = status.get() else {
+            return None;
         };
-        if latest_cancel
-            .get_untracked()
-            .is_some_and(|(known, _)| known == id)
-        {
-            return;
-        }
-        if let Some(cancelled) = known_cancelled(id) {
-            latest_cancel.set(Some((id, cancelled)));
-            return;
-        }
-        spawn_local(async move {
-            if let Some(cancelled) = lookup_cancelled(id).await {
-                let _ = latest_cancel.try_set(Some((id, cancelled)));
-            }
-        });
+        let device_id = session.get_untracked().physical_device_id;
+        let id = sole_failed_latest_job(&configs, &device_id, &jobs)?;
+        outcomes
+            .get(id, "failed")
+            .map(|o| (id, o.cancelled && o.real_failures == 0))
     });
 
     // S8: after a failed backup, offer to send diagnostics (once per job,
@@ -524,10 +629,7 @@ pub fn HomeScreen() -> impl IntoView {
 
         // The sole failed job and whether it was a cancel, for the Attention card.
         let sole = sole_failed_latest_job(&configs, &device_id, &jobs);
-        let cancelled = match (sole, latest_cancel.get()) {
-            (Some(id), Some((known, answer))) if known == id => Some(answer),
-            _ => None,
-        };
+        let sole_outcome = sole.and_then(|id| outcomes.get(id, "failed"));
         let sole_config = sole
             .and_then(|id| jobs.iter().find(|j| j.id == id))
             .map(|j| j.backup_config_id);
@@ -600,7 +702,7 @@ pub fn HomeScreen() -> impl IntoView {
                 </div>
             }.into_any(),
             HomeCard::Attention { latest_failed } => {
-                let (headline, neutral) = attention_headline(latest_failed, cancelled);
+                let (headline, neutral) = home_attention(latest_failed, sole_outcome);
                 // A cancelled backup (Lock cancels one) can be continued here.
                 let resume_config = sole_config.filter(|_| neutral && can_back_up);
                 let tone = if neutral { "mob-card mob-home-card" } else { "mob-card mob-home-card mob-home-warning" };
@@ -685,7 +787,12 @@ pub fn HomeScreen() -> impl IntoView {
                 })}
                 <HomeRestoreBanner nav=nav />
                 {status_area}
-                <HomeActivity activity=activity on_retry=Callback::new(move |_| load_activity()) nav=nav />
+                <HomeActivity
+                    activity=activity
+                    outcomes=outcomes
+                    on_retry=Callback::new(move |_| load_activity())
+                    nav=nav
+                />
                 <HomeStats stats=stats on_retry=Callback::new(move |_| load_stats()) />
             </div>
         </section>
@@ -855,6 +962,7 @@ pub(crate) fn HomeRestoreBanner(nav: MobileNav) -> impl IntoView {
 #[component]
 fn HomeActivity(
     activity: RwSignal<LoadState<Activity>>,
+    outcomes: OutcomeResolver,
     on_retry: Callback<()>,
     nav: MobileNav,
 ) -> impl IntoView {
@@ -871,17 +979,23 @@ fn HomeActivity(
             LoadState::Ready((None, None)) => view! { <p class="mob-hint">{HOME_NO_ACTIVITY}</p> }.into_any(),
             LoadState::Ready((backup, restore)) => view! {
                 <div class="mob-list" data-testid="mobile-home-activity">
-                    {backup.map(|(job, cancelled)| {
-                        let (label, detail) = backup_activity_text(&job, cancelled);
+                    {backup.map(|job| {
                         let id = job.id;
-                        view! {
-                            <ListRow
-                                label=label
-                                detail=detail
-                                chevron=true
-                                testid="mobile-home-activity-backup"
-                                on_select=Callback::new(move |_| nav.push(Route::BackupReport(id)))
-                            />
+                        // Only this row follows the report's answer.
+                        let text = Memo::new(move |_| {
+                            backup_activity_text(&job, outcomes.get(job.id, &job.status))
+                        });
+                        move || {
+                            let (label, detail) = text.get();
+                            view! {
+                                <ListRow
+                                    label=label
+                                    detail=detail
+                                    chevron=true
+                                    testid="mobile-home-activity-backup"
+                                    on_select=Callback::new(move |_| nav.push(Route::BackupReport(id)))
+                                />
+                            }
                         }
                     })}
                     {restore.map(|job| {
@@ -928,7 +1042,10 @@ fn HomeStats(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::components::main_layout::dashboard_status::STALE_AFTER_DAYS;
+    use crate::components::main_layout::dashboard_status::{
+        DASHBOARD_CANCELLED_HEADLINE, STALE_AFTER_DAYS,
+    };
+    use api_types::backup::BACKUP_CANCELLED_MESSAGE;
     use api_types::backup_config::CleanupType;
     use api_types::common::{Base64EncryptedData, EncryptionAlgorithm};
     use api_types::remote_storage::RemoteStorageType;
@@ -1165,6 +1282,47 @@ mod tests {
         assert!(text.starts_with("couldn't start the backup"));
     }
 
+    /// A report of `status` with `succeeded`/`failed` counts and `files`.
+    fn detail(
+        status: &str,
+        error: Option<&str>,
+        succeeded: i32,
+        failed: i32,
+        files: Vec<api_types::backup_job::DecryptedBackupJobFileSummary>,
+    ) -> DecryptedBackupJobDetail {
+        DecryptedBackupJobDetail {
+            id: Uuid::now_v7(),
+            backup_config_id: Uuid::now_v7(),
+            status: status.to_string(),
+            total_files: succeeded + failed,
+            total_files_succeeded: succeeded,
+            total_files_failed: failed,
+            original_bytes: 0,
+            uploaded_bytes: 0,
+            deduplicated_bytes: 0,
+            deduplicated_chunks: 0,
+            error_message: error.map(str::to_string),
+            started_at: now(),
+            completed_at: None,
+            files,
+        }
+    }
+
+    /// One file row of a report, `failed` with `error`.
+    fn failed_file(error: &str) -> api_types::backup_job::DecryptedBackupJobFileSummary {
+        api_types::backup_job::DecryptedBackupJobFileSummary {
+            id: Uuid::now_v7(),
+            file_path: "/a/b.txt".to_string(),
+            original_size: 1,
+            uploaded_size: 0,
+            deduplicated_size: 0,
+            total_chunks: 1,
+            deduplicated_chunks: 0,
+            status: "failed".to_string(),
+            error_message: Some(error.to_string()),
+        }
+    }
+
     /// Activity rows follow the wireframe: status label, counts, size, age.
     #[test]
     fn activity_rows_read_like_the_wireframe() {
@@ -1173,19 +1331,112 @@ mod tests {
             uploaded_bytes: 12 * 1024 * 1024,
             ..job(Uuid::now_v7(), "completed", Duration::hours(2))
         };
-        let (label, detail) = backup_activity_text(&j, false);
+        let outcome = JobOutcome {
+            cancelled: false,
+            real_failures: 0,
+            files_backed_up: 142,
+        };
+        let (label, detail) = backup_activity_text(&j, Some(outcome));
         assert_eq!(label, "Backup: Completed");
         assert!(detail.starts_with("142 files \u{b7} 12"), "{detail}");
         assert!(detail.contains("uploaded \u{b7} "), "{detail}");
     }
 
     /// Walkthrough bug: a run the user stopped is stored as `failed`, and the
-    /// Home row said "Backup: Failed". With the cancel lookup's answer it says
+    /// Home row said "Backup: Failed". With the report's answer it says
     /// "Cancelled"; a real failure still says "Failed".
     #[test]
     fn cancelled_backup_activity_row_says_cancelled() {
         let j = job(Uuid::now_v7(), "failed", Duration::hours(1));
-        assert_eq!(backup_activity_text(&j, true).0, "Backup: Cancelled");
-        assert_eq!(backup_activity_text(&j, false).0, "Backup: Failed");
+        let cancel = JobOutcome {
+            cancelled: true,
+            real_failures: 0,
+            files_backed_up: 0,
+        };
+        let failure = JobOutcome {
+            cancelled: false,
+            ..cancel
+        };
+        assert_eq!(
+            backup_activity_text(&j, Some(cancel)).0,
+            "Backup: Cancelled"
+        );
+        assert_eq!(backup_activity_text(&j, Some(failure)).0, "Backup: Failed");
+        // No report yet: the stored status.
+        assert_eq!(backup_activity_text(&j, None).0, "Backup: Failed");
+    }
+
+    /// A report's outcome: the cancel, the real failures (the interrupted
+    /// file does not count) and the files fully uploaded.
+    #[test]
+    fn job_outcome_from_the_report() {
+        let cancel = detail(
+            "failed",
+            Some(BACKUP_CANCELLED_MESSAGE),
+            3,
+            1,
+            vec![failed_file(BACKUP_CANCELLED_MESSAGE)],
+        );
+        assert_eq!(
+            job_outcome(&cancel),
+            JobOutcome {
+                cancelled: true,
+                real_failures: 0,
+                files_backed_up: 3
+            }
+        );
+        let cancel_with_failure = detail(
+            "failed",
+            Some(BACKUP_CANCELLED_MESSAGE),
+            3,
+            2,
+            vec![
+                failed_file(BACKUP_CANCELLED_MESSAGE),
+                failed_file("Permission denied"),
+            ],
+        );
+        assert_eq!(job_outcome(&cancel_with_failure).real_failures, 1);
+        let failure = detail("failed", Some("disk full"), 0, 0, vec![]);
+        assert!(!job_outcome(&failure).cancelled);
+    }
+
+    /// Walkfix 3, fix J: after Stop the card said "Your latest backup failed"
+    /// with only View report. A cancel with no real failure is the neutral
+    /// cancelled headline (the card then offers Resume); a real failure, and a
+    /// cancel whose run also had real failures, stay "failed".
+    #[test]
+    fn attention_banner_for_cancel_and_failure() {
+        let cancel = JobOutcome {
+            cancelled: true,
+            real_failures: 0,
+            files_backed_up: 0,
+        };
+        assert_eq!(
+            home_attention(true, Some(cancel)),
+            (DASHBOARD_CANCELLED_HEADLINE, true)
+        );
+        let failure = JobOutcome {
+            cancelled: false,
+            ..cancel
+        };
+        assert_eq!(
+            home_attention(true, Some(failure)),
+            ("Your latest backup failed", false)
+        );
+        let cancel_with_failures = JobOutcome {
+            real_failures: 2,
+            ..cancel
+        };
+        assert_eq!(
+            home_attention(true, Some(cancel_with_failures)),
+            ("Your latest backup failed", false)
+        );
+        // Report not in yet: the warning, no Resume.
+        assert_eq!(
+            home_attention(true, None),
+            ("Your latest backup failed", false)
+        );
+        // Finished with errors is never a cancel.
+        assert!(!home_attention(false, Some(cancel)).1);
     }
 }
