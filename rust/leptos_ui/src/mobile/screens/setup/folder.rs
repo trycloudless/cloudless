@@ -4,6 +4,11 @@
 //! ([`first_config_ids`], [`create_first_config`],
 //! [`start_backup`]); only the layout and the folder pick
 //! ([`pick_phone_folder`]) differ.
+//!
+//! When Android's "All files access" is off the step shows a note with Open
+//! settings. The note is its own state, not an error: it clears once a check
+//! on returning to the app finds access granted, after a successful pick, and
+//! whenever a folder is chosen.
 
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -15,12 +20,45 @@ use crate::components::setup::backup_config::{
 };
 use crate::mobile::copy::*;
 use crate::mobile::flow::{FlowActions, FlowError, FlowScreen};
-use crate::mobile::folder_access::{PickGate, PickOutcome, pick_phone_folder};
+use crate::mobile::folder_access::{
+    FolderAccess, PickGate, PickOutcome, folder_access_status, open_folder_access_settings,
+    pick_phone_folder, should_recheck_access,
+};
 use crate::state::*;
 
 /// The text in the folder field: the chosen path, or "No folder selected".
 pub fn folder_text(path: &str) -> &str {
     if path.is_empty() { FOLDER_NONE } else { path }
+}
+
+/// The "All files access" note to show, if any. `note` is the gate the last
+/// pick or permission check stopped at; a chosen folder hides it (access was
+/// evidently there when it was picked).
+pub fn access_note_shown(note: Option<PickGate>, folder_chosen: bool) -> Option<PickGate> {
+    if folder_chosen { None } else { note }
+}
+
+/// The note after the permission was checked again (on returning to the
+/// app): granted clears it, declined after the system screen shows the denied
+/// note, and "not asked" keeps whatever was shown.
+pub fn access_note_after_recheck(
+    current: Option<PickGate>,
+    access: FolderAccess,
+) -> Option<PickGate> {
+    match access {
+        FolderAccess::Allowed => None,
+        FolderAccess::Denied => Some(PickGate::Denied),
+        FolderAccess::NotAsked => current,
+    }
+}
+
+/// The note's text: the denied wording after the user declined in Settings,
+/// otherwise where to turn the setting on (setup has no explainer sheet).
+pub fn access_note_text(gate: PickGate) -> &'static str {
+    match gate {
+        PickGate::Denied => FOLDER_ACCESS_DENIED,
+        PickGate::Explain | PickGate::OpenPicker => FOLDER_ACCESS_SETTINGS_UNAVAILABLE,
+    }
 }
 
 /// The folder screen; switches to the first-backup choice once the folder is
@@ -41,6 +79,11 @@ pub fn FolderScreen() -> impl IntoView {
     let missing_step = RwSignal::new(None::<SetupStep>);
     let starting = RwSignal::new(false);
     let start_error = RwSignal::new(None::<String>);
+    // The "All files access" note (see [`access_note_shown`]).
+    let access_note = RwSignal::new(None::<PickGate>);
+    // Set when Open settings sent the user to the system screen, so a return
+    // without granting counts as declined.
+    let awaiting_settings = RwSignal::new(false);
 
     // Finish setup and go Home (Later, Set up later, after a started backup).
     let finish = move || {
@@ -54,22 +97,70 @@ pub fn FolderScreen() -> impl IntoView {
         spawn_local(async move {
             match pick_phone_folder().await {
                 PickOutcome::Picked(path) => {
+                    // Access was there for this pick: drop any stale note or error.
+                    let _ = access_note.try_set(None);
+                    let _ = error.try_set(None);
                     let _ = source_dir.try_set(path);
                 }
                 // The picker was closed without choosing: keep what was there.
                 PickOutcome::Cancelled => {}
-                // Setup has no explainer sheet: say where to allow access.
-                PickOutcome::NeedsAccess(PickGate::Denied) => {
-                    let _ = error.try_set(Some(FOLDER_ACCESS_DENIED.to_string()));
-                }
-                PickOutcome::NeedsAccess(_) => {
-                    let _ = error.try_set(Some(FOLDER_ACCESS_SETTINGS_UNAVAILABLE.to_string()));
+                // Setup has no explainer sheet: a note with Open settings.
+                PickOutcome::NeedsAccess(gate) => {
+                    let _ = access_note.try_set(Some(gate));
                 }
                 PickOutcome::Failed(message) => {
                     let _ = error.try_set(Some(message));
                 }
             }
         });
+    };
+
+    // Back in the app (from Open settings, or from Settings opened by hand):
+    // check the permission again while the note is up.
+    let visibility = window_event_listener(leptos::ev::visibilitychange, move |_| {
+        let state = if document().hidden() {
+            "hidden"
+        } else {
+            "visible"
+        };
+        if should_recheck_access(access_note.get_untracked().is_some(), state) {
+            let after_settings = awaiting_settings.get_untracked();
+            awaiting_settings.set(false);
+            spawn_local(async move {
+                let access = folder_access_status(after_settings).await;
+                let _ =
+                    access_note.try_update(|note| *note = access_note_after_recheck(*note, access));
+            });
+        }
+    });
+    on_cleanup(move || visibility.remove());
+
+    let open_settings = move |_| {
+        awaiting_settings.set(true);
+        spawn_local(async move {
+            if let Err(message) = open_folder_access_settings().await {
+                let _ = awaiting_settings.try_set(false);
+                let _ = error.try_set(Some(message));
+            }
+        });
+    };
+
+    let note_view = move || {
+        access_note_shown(access_note.get(), !source_dir.get().is_empty()).map(|gate| {
+            view! {
+                <div class="mob-card" role="alert" data-testid="mobile-folder-access-note">
+                    <p>{access_note_text(gate)}</p>
+                    <button
+                        type="button"
+                        class="mob-btn mob-btn-secondary"
+                        data-testid="mobile-folder-access-open"
+                        on:click=open_settings
+                    >
+                        {FOLDER_ACCESS_OPEN}
+                    </button>
+                </div>
+            }
+        })
     };
 
     let on_save = move |_| {
@@ -199,6 +290,7 @@ pub fn FolderScreen() -> impl IntoView {
                             {FOLDER_PICK}
                         </button>
                     </div>
+                    {note_view}
                     <p class="mob-hint">{FOLDER_LATER_NOTE}</p>
                     {missing_view}
                     {move || saving.get().then(|| view! { <p class="mob-status" role="status">{FOLDER_SAVE_BUSY}</p> })}
@@ -267,6 +359,52 @@ mod tests {
         assert_eq!(
             folder_text("/storage/emulated/0/DCIM"),
             "/storage/emulated/0/DCIM"
+        );
+    }
+
+    /// The walkthrough bug: the note stayed after access was granted and a
+    /// folder picked. A chosen folder always hides it; with no folder it shows
+    /// whatever gate the last pick or check stopped at.
+    #[test]
+    fn access_note_hidden_once_a_folder_is_chosen() {
+        assert_eq!(access_note_shown(Some(PickGate::Explain), true), None);
+        assert_eq!(access_note_shown(Some(PickGate::Denied), true), None);
+        assert_eq!(
+            access_note_shown(Some(PickGate::Denied), false),
+            Some(PickGate::Denied)
+        );
+        assert_eq!(access_note_shown(None, false), None);
+    }
+
+    /// Returning to the app re-checks the permission: granted clears the note,
+    /// declined after the system screen turns it into the denied note, and a
+    /// plain "not granted yet" leaves it as it was.
+    #[test]
+    fn recheck_clears_the_note_when_granted() {
+        for current in [None, Some(PickGate::Explain), Some(PickGate::Denied)] {
+            assert_eq!(
+                access_note_after_recheck(current, FolderAccess::Allowed),
+                None
+            );
+            assert_eq!(
+                access_note_after_recheck(current, FolderAccess::Denied),
+                Some(PickGate::Denied)
+            );
+            assert_eq!(
+                access_note_after_recheck(current, FolderAccess::NotAsked),
+                current
+            );
+        }
+    }
+
+    /// Declined shows the denied wording; otherwise the note says where the
+    /// setting is (the text the walkthrough saw).
+    #[test]
+    fn access_note_text_per_gate() {
+        assert_eq!(access_note_text(PickGate::Denied), FOLDER_ACCESS_DENIED);
+        assert_eq!(
+            access_note_text(PickGate::Explain),
+            FOLDER_ACCESS_SETTINGS_UNAVAILABLE
         );
     }
 }
