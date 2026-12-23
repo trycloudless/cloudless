@@ -135,6 +135,13 @@ pub fn unregister(id: u64) {
     schedule_reconcile();
 }
 
+/// The back button of the sign-in or setup screen on show, for the iOS edge
+/// swipe ([`super::edge_swipe`]). `None` while the tab shell is mounted or
+/// when the screen shows no back button.
+pub fn visible_back() -> Option<Callback<()>> {
+    PAGE_BACK.with(|p| p.borrow().flow.on_back_press())
+}
+
 /// Bring the history in line with the flow screens on the next turn of the
 /// event loop. Deferred so a screen swap (old one cleaned up, new one mounted
 /// in the same update) settles first and doesn't remove and re-add the entry.

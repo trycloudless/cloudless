@@ -22,6 +22,7 @@ use shared_ui::forms::password_toggle_label;
 use wasm_bindgen::JsValue;
 
 use super::copy::{BACK_LABEL, OFFLINE_NOTICE};
+use super::edge_swipe;
 use super::flow_back;
 use super::viewport;
 
@@ -66,6 +67,8 @@ pub fn FlowScreen(
 ) -> impl IntoView {
     // The action bar follows the keyboard, which needs the inset published.
     viewport::install_keyboard_tracking();
+    // iOS left-edge swipe runs this screen's back button.
+    edge_swipe::install();
     let online = online_signal();
     if let Some(cb) = on_back {
         route_system_back(cb, show_back);

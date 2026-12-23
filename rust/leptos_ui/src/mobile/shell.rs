@@ -8,6 +8,8 @@
 //! in-app back buttons, which call `history.back()`. When the app has nothing
 //! left to go back to there are no entries, and the OS default applies.
 
+use std::rc::Rc;
+
 use leptos::prelude::*;
 use shared_ui::dialog::Sheet;
 use shared_ui::mobile::{TabBar, TabItem};
@@ -16,6 +18,7 @@ use super::backups_store::BackupsStore;
 use super::biometric_offer::BiometricOffer;
 use super::copy::{TAB_GLYPHS, TAB_LABELS, TAB_TEST_IDS};
 use super::diagnostics::{DiagnosticsConsent, DiagnosticsOffer};
+use super::edge_swipe;
 use super::files_store::FilesStore;
 use super::flow_back;
 use super::history;
@@ -277,9 +280,25 @@ pub fn MobileShell() -> impl IntoView {
             nav.back();
         }
     });
+    // iOS left-edge swipe: the same as the screen's Back button, which
+    // goes through the history (`history::back`, then `nav.back` above), so
+    // the top sheet closes first; nothing on a tab root.
+    edge_swipe::install();
+    edge_swipe::set_shell_handler(Some(Rc::new(move || {
+        let ctx = nav
+            .state
+            .with_untracked(|s| edge_swipe::BackContext::Shell {
+                sheets: s.sheets().len(),
+                pushed: s.current().is_some(),
+            });
+        if edge_swipe::swipe_back_action(ctx) == edge_swipe::SwipeBackAction::ShellBack {
+            history::back();
+        }
+    })));
     on_cleanup(move || {
         popstate.remove();
         flow_back::set_shell_active(false);
+        edge_swipe::set_shell_handler(None);
     });
 
     viewport::install_keyboard_tracking();

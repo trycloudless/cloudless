@@ -91,8 +91,17 @@ System back (Android button and gesture):
   no entry, so back leaves the app there. The flow screens and the shell share
   one `HistorySync` (page-wide), so the entry a flow screen leaves behind at
   sign-in is not read as a back press by the shell.
-- iOS has no system back button. WKWebView's edge-swipe navigation is not
-  turned on; each screen has a visible back button.
+- iOS has no system back button. Each screen has a visible back button, and
+  a left-edge swipe runs the same action (`mobile/edge_swipe.rs`): a touch
+  that starts within 20 px of the left edge and travels at least 60 px right,
+  mostly sideways (|dx| > 2·|dy|), goes back once per touch. In the shell it
+  calls `history.back()` like the back button, so the top sheet closes first
+  and a tab root does nothing; on a sign-in or setup screen it runs that
+  screen's back button, or nothing if the screen has none. WKWebView's own
+  back-forward swipe (`allowsBackForwardNavigationGestures`) stays off: it
+  would step the history the app uses as its back counter and can show a
+  blank page. The listeners are installed on every platform but only act
+  when the session platform is `ios`; Android keeps its system back.
 
 ## 4. Sheets
 
@@ -288,8 +297,12 @@ Dynamic Island, unless an item names a platform.
       Home (the hand-over from the flow screens to the tabs).
 - [ ] Files: back goes up one folder level; from restore progress or the
       interrupted-restore screen it returns to the screen before.
-- [ ] iOS edge swipe: note whether WKWebView does anything; if it does, it
-      must go back exactly one level.
+- [ ] iOS edge swipe from the left edge goes back exactly one level, the same
+      as the visible back button: closes an open sheet first, pops a pushed
+      screen, does nothing on a tab root, runs a sign-in or setup screen's
+      back. A swipe starting further in, or mostly vertical, does nothing.
+- [ ] iOS: WKWebView's own back-forward swipe stays off (no blank page or
+      history step from the system gesture).
 - [ ] In-app back buttons do the same step as system back.
 
 ### Sheets and screen readers
