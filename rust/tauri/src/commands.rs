@@ -213,7 +213,7 @@ pub async fn request_password_reset(state: State<'_, AppState>, email: String) -
 }
 
 #[tauri::command]
-#[tracing::instrument(skip(state, request), fields(email = %crate::logging::mask_email(&request.email)))]
+#[tracing::instrument(skip(state, app_handle, request), fields(email = %crate::logging::mask_email(&request.email)))]
 pub async fn signup_and_login(
     state: State<'_, AppState>,
     app_handle: AppHandle,
@@ -252,7 +252,7 @@ pub async fn signup_and_login(
 }
 
 #[tauri::command]
-#[tracing::instrument(skip(state, request), fields(email = %crate::logging::mask_email(&request.email)))]
+#[tracing::instrument(skip(state, app_handle, request), fields(email = %crate::logging::mask_email(&request.email)))]
 pub async fn login(
     state: State<'_, AppState>,
     app_handle: AppHandle,
