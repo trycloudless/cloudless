@@ -5,9 +5,15 @@
 //! The versions come from the folder's loaded files in the shared
 //! [`FilesStore`]; the Bin moves are the desktop's (`file_browser_model`),
 //! so the toasts, Undo and the refreshed Bin are the same.
+//!
+//! Under the list, the desktop's history limit note
+//! ([`history_limit_note`]) when the account's plan limits how far back
+//! versions are listed, read through the shared read-only loader
+//! ([`use_history_days`]).
 
 use api_types::remote_file_version::{BackedUpFile, FileVersionSummary};
 use leptos::prelude::*;
+use shared_ui::history_note::history_limit_note;
 use uuid::Uuid;
 use wasm_bindgen_futures::spawn_local;
 
@@ -17,13 +23,13 @@ use crate::components::main_layout::file_browser_model::{
     move_files_to_bin, move_version_to_bin,
 };
 use crate::components::main_layout::restore_modal::RestoreSelection;
+use crate::components::plan_limits::use_history_days;
 use crate::mobile::copy::{
     BULK_BIN_CONFIRM_TITLE, VERSION_CANT_RESTORE, VERSION_MOVE_TO_BIN, VERSION_NOT_BACKED_UP,
     VERSION_RESTORE, VERSIONS_MOVE_ALL_TO_BIN,
 };
 use crate::mobile::files_model::{file_name, parent_folder};
 use crate::mobile::files_store::FilesStore;
-use crate::mobile::restore_model::{history_note, plan_history_days};
 use crate::mobile::shell::{PhoneConfirmSheet, PhoneSheet};
 
 /// What the sheet's confirmation would move to the Bin.
@@ -124,7 +130,11 @@ pub fn VersionsSheet(
             })
         }
     };
-    let note = history_note(plan_history_days());
+    // The account's version history limit, read once per account through the
+    // read-only `get_plan_limits` (never `get_capabilities`, which can stop the
+    // scheduler). `None` (unlimited, loading or failed) shows no note.
+    let history_days = use_history_days();
+    let note = move || history_limit_note(history_days.get());
 
     let confirm_bin = Callback::new(move |()| {
         let Some(target) = confirm.get_untracked() else {
@@ -214,7 +224,6 @@ pub fn VersionsSheet(
 
     let title = StoredValue::new(title);
     let header = StoredValue::new(header);
-    let note = StoredValue::new(note);
     (move || match confirm.get() {
         // One sheet at a time: the confirmation replaces the versions sheet,
         // and Cancel (or back) brings it back.
@@ -245,7 +254,7 @@ pub fn VersionsSheet(
                 <div class="mob-sheet-stack" data-testid="mobile-versions-sheet">
                     <p class="mob-hint">{move || header.with_value(|h| h())}</p>
                     <div class="mob-list">{versions_view}</div>
-                    {note.get_value().map(|n| view! { <p class="mob-footnote" data-testid="mobile-history-note">{n}</p> })}
+                    {move || note().map(|n| view! { <p class="mob-footnote" data-testid="mobile-history-note">{n}</p> })}
                     <button
                         type="button"
                         class="mob-btn mob-btn-secondary"
@@ -339,5 +348,21 @@ mod tests {
         let s = selection_for(&f, &v);
         assert_eq!((s.version_id, s.version, s.size), (v.version_id, 3, 1024));
         assert_eq!(s.file_path, "/src/a.pdf");
+    }
+
+    /// The versions sheet shows the shared history limit note, with its
+    /// limit read through the read-only `get_plan_limits` loader. Calling
+    /// `get_capabilities` here would stop the scheduler on accounts without
+    /// scheduled backups, so the sheet must never name it.
+    #[test]
+    fn history_note_comes_from_the_read_only_plan_limits() {
+        let src = include_str!("versions.rs");
+        assert!(src.contains("use_history_days()"));
+        assert!(src.contains("history_limit_note(history_days.get())"));
+        let call = ["(\"", "get_capabilities", "\")"].concat();
+        assert!(
+            !src.contains(&call),
+            "versions sheet must not invoke get_capabilities"
+        );
     }
 }

@@ -211,23 +211,6 @@ pub fn file_count(n: usize) -> String {
     }
 }
 
-/// The version sheet's note when the plan only shows recent versions
-/// (wireframe 17). No upgrade wording on any phone build. proposed copy
-pub fn history_note(history_days: Option<i32>) -> Option<String> {
-    history_days
-        .filter(|d| *d > 0)
-        .map(|n| format!("Your plan shows the last {n} days of versions. Older versions are kept."))
-}
-
-/// The plan's version history limit for the note above.
-///
-/// Seam: the only source today is `get_capabilities`, which also triggers
-/// scheduler work (S3 DEC-9), so the phone does not call it and the note
-/// stays hidden. Returns `None` until a side-effect-free source exists.
-pub fn plan_history_days() -> Option<i32> {
-    None
-}
-
 /// Shown when the system couldn't open a restored file: where it is, so the
 /// user can find it in the Files app (wireframe 19). proposed copy
 pub fn open_failed_message(path: &str) -> String {
@@ -570,21 +553,6 @@ mod tests {
         );
         assert!(selection_summary(&[selection(1)]).starts_with("Selected: 1 file, "));
         assert_eq!(selection_bytes(&[selection(-5), selection(10)]), 10);
-    }
-
-    /// The history note names the days and never mentions upgrading; no
-    /// limit (or the seam's `None`) hides it.
-    #[test]
-    fn history_note_has_no_upgrade_wording() {
-        let note = history_note(Some(30)).expect("note");
-        assert_eq!(
-            note,
-            "Your plan shows the last 30 days of versions. Older versions are kept."
-        );
-        assert!(!note.to_lowercase().contains("upgrade"));
-        assert_eq!(history_note(None), None);
-        assert_eq!(history_note(Some(0)), None);
-        assert_eq!(plan_history_days(), None);
     }
 
     /// The open failure says where the file is.
