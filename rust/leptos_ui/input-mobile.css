@@ -716,6 +716,25 @@
     overflow-wrap: anywhere;
 }
 
+/* A restored file (wireframe 19, F-3): name and location take the full
+   width and wrap; Open and Share sit on their own row under them, so a long
+   location never runs under the buttons or off the screen. */
+.mob-restore-file {
+    flex-wrap: wrap;
+    row-gap: 8px;
+}
+
+.mob-restore-file > .mob-row-text {
+    flex: 1 1 100%;
+}
+
+.mob-restore-file-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    min-width: 0;
+}
+
 /* The primary action of a pushed screen (Save, Add folder): pinned to the
    bottom of the screen and lifted above the on-screen keyboard. */
 .mob-screen-actions {

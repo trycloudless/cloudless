@@ -24,6 +24,7 @@ use crate::mobile::folder_access::{
     pick_gate, pick_phone_folder, should_recheck_access, validate_picked_path,
 };
 use crate::mobile::history;
+use crate::mobile::restore_model::PhonePlatform;
 use crate::mobile::shell::PhoneSheet;
 use crate::state::{LoadState, SessionSignal};
 
@@ -85,6 +86,7 @@ pub fn AddFolderScreen() -> impl IntoView {
         return ().into_any();
     };
     let platform = session.with_untracked(|s| s.device_platform.clone());
+    let phone_platform = PhonePlatform::from_name(&platform);
     let online = online_signal();
 
     let path = RwSignal::new(String::new());
@@ -355,7 +357,11 @@ pub fn AddFolderScreen() -> impl IntoView {
                     <p class="mob-card mob-card-title mob-wrap" data-testid="mobile-add-folder-path">
                         {move || {
                             let p = path.get();
-                            if p.is_empty() { FOLDER_NONE.to_string() } else { p }
+                            if p.is_empty() {
+                                FOLDER_NONE.to_string()
+                            } else {
+                                friendly_location(&p, phone_platform)
+                            }
                         }}
                     </p>
                     {move || is_downloads_subfolder(&path.get()).then(|| view! {

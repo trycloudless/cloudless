@@ -47,7 +47,8 @@ use crate::mobile::copy::{
     REPORTS_FILTERS, REPORTS_NEXT, REPORTS_PREV, RESTORE_REPORT_TITLE, RESTORE_REPORTS_EMPTY,
     RESTORE_REPORTS_NO_MATCH, for_phone, report_load_error, reports_load_error, reports_page_text,
 };
-use crate::mobile::files_model::{FILE_ROW_HEIGHT_PX, file_name, short_source_path, visible_range};
+use crate::mobile::copy::{folder_location_text, session_platform};
+use crate::mobile::files_model::{FILE_ROW_HEIGHT_PX, file_name, visible_range};
 use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::FlowError;
 use crate::mobile::nav::Route;
@@ -813,7 +814,7 @@ pub fn RestoreReportScreen(id: Uuid) -> impl IntoView {
                 <div class="mob-card" data-testid="mobile-report-head">
                     <span class=pill_class(&job.status, false)>{display_job_status(&job.status)}</span>
                     <p class="mob-card-title">{name}</p>
-                    {(!source.is_empty()).then(|| view! { <p class="mob-hint">{short_source_path(&source)}</p> })}
+                    {(!source.is_empty()).then(|| view! { <p class="mob-hint mob-wrap">{folder_location_text(&source, session_platform())}</p> })}
                     <p class="mob-hint">{when_line(job.started_at, job.completed_at)}</p>
                 </div>
                 {sentence.map(|s| view! { <p data-testid="mobile-report-sentence">{s}</p> })}

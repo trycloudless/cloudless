@@ -48,7 +48,7 @@ use crate::mobile::copy::{
     RUN_STOP_TITLE, RUN_UP_TO_DATE_DETAIL, RUN_UP_TO_DATE_TITLE, reports_load_error,
     run_finished_files, run_resumable_error, run_resumable_note,
 };
-use crate::mobile::files_model::short_source_path;
+use crate::mobile::copy::{current_file_text, folder_location_text, session_platform};
 use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::{FlowError, online_signal};
 use crate::mobile::folder_readable::{
@@ -524,8 +524,13 @@ pub(crate) fn ActiveJobPanel(
                     <p data-testid="mobile-active-job-files">{move || bp.with(|p| p.files_done_text())}</p>
                     <MobileProgressBar value=Signal::derive(move || bp.with(|p| p.processed_percent())) />
                     {move || {
+                        // The file inside the folder (F-5), not its sandbox path.
                         let current = bp.with(|p| p.current_file.clone());
-                        (!current.is_empty()).then(|| view! { <p class="mob-hint mob-ellipsis">{current}</p> })
+                        let folder = configs.with(|c| bp.with(|p| running_backup_identity(p, c).1));
+                        (!current.is_empty()).then(|| {
+                            let shown = current_file_text(&current, folder.as_deref());
+                            view! { <p class="mob-hint mob-ellipsis">{shown}</p> }
+                        })
                     }}
                     <p class="mob-hint">
                         {move || bp.with(|p| match p.processed_text() {
@@ -799,7 +804,7 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
                             >
                                 <span class="mob-row-text">
                                     <span class="mob-row-label">{c.display_name.clone()}</span>
-                                    <span class="mob-row-detail">{short_source_path(&c.source_directory)}</span>
+                                    <span class="mob-row-detail">{folder_location_text(&c.source_directory, session_platform())}</span>
                                 </span>
                             </button>
                         }
@@ -855,7 +860,7 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
         let header = view! {
             <div class="mob-card" data-testid="mobile-run-folder-card">
                 <p class="mob-card-title">{folder.display_name.clone()}</p>
-                <p class="mob-hint">{short_source_path(&folder.source_directory)}</p>
+                <p class="mob-hint mob-wrap">{folder_location_text(&folder.source_directory, session_platform())}</p>
             </div>
         };
         if view_now == RunView::Live {

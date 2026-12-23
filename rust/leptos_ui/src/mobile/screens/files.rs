@@ -16,10 +16,12 @@ use crate::components::device_card::{folder_device, show_folder_in_files};
 use crate::mobile::copy::{
     FILES_ALL_DEVICES_NOTE, FILES_EMPTY, FILES_THIS_DEVICE, TAB_LABELS, phone_folder_device_label,
 };
-use crate::mobile::files_model::{order_folders, short_source_path};
+use crate::mobile::copy::{folder_location_text, session_platform};
+use crate::mobile::files_model::order_folders;
 use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::FlowError;
 use crate::mobile::nav::Route;
+use crate::mobile::restore_model::PhonePlatform;
 use crate::mobile::shell::MobileNav;
 use crate::state::{LoadState, SessionSignal};
 
@@ -33,9 +35,15 @@ struct FolderRow {
 }
 
 /// Second line of a folder row: whose folder it is and where it was backed up
-/// from. The device part is left out when the device is unknown.
-fn folder_row_detail(device: Option<String>, source_directory: &str) -> String {
-    let path = short_source_path(source_directory);
+/// from, as the owning device's Files app names it ([`folder_location_text`];
+/// `platform` is that device's). The device part is left out when the device
+/// is unknown.
+fn folder_row_detail(
+    device: Option<String>,
+    source_directory: &str,
+    platform: PhonePlatform,
+) -> String {
+    let path = folder_location_text(source_directory, platform);
     match device {
         Some(device) => format!("{device} · {path}"),
         None => path,
@@ -57,6 +65,7 @@ pub fn FilesScreen() -> impl IntoView {
 
     // The rows, in wireframe order, with the device labels. Folders of a
     // removed device are hidden the same way as on desktop.
+    let my_platform = session_platform();
     let rows = Memo::new(move |_| {
         let me = session.with(|s| s.physical_device_id.clone());
         let devices = store.devices.get();
@@ -78,9 +87,18 @@ pub fn FilesScreen() -> impl IntoView {
                         } else {
                             phone_folder_device_label(device, false)
                         };
+                        // Paths are named the way the folder's own device
+                        // shows them, which may differ from this phone.
+                        let platform = if is_current {
+                            my_platform
+                        } else {
+                            device
+                                .map(|d| PhonePlatform::from_name(&d.platform))
+                                .unwrap_or(PhonePlatform::Other)
+                        };
                         Some(FolderRow {
                             config_id: cfg.config_id,
-                            detail: folder_row_detail(label, &cfg.source_directory),
+                            detail: folder_row_detail(label, &cfg.source_directory, platform),
                             name: cfg.display_name,
                         })
                     })
@@ -162,10 +180,32 @@ mod tests {
         assert_eq!(
             folder_row_detail(
                 Some("This device".into()),
-                "/storage/emulated/0/DCIM/Camera"
+                "/storage/emulated/0/DCIM/Camera",
+                PhonePlatform::Android,
             ),
-            "This device · …/DCIM/Camera"
+            "This device · Internal storage › DCIM › Camera"
         );
-        assert_eq!(folder_row_detail(None, "/Docs"), "/Docs");
+        // An iPhone folder seen from the iPhone (F-2).
+        assert_eq!(
+            folder_row_detail(
+                Some("This device".into()),
+                "/private/var/mobile/Containers/Shared/AppGroup/0F6B/File Provider Storage/CloudlessIOS",
+                PhonePlatform::Ios,
+            ),
+            "This device · On My iPhone › CloudlessIOS"
+        );
+        // A computer's folder keeps the short path.
+        assert_eq!(
+            folder_row_detail(
+                Some("MacBook".into()),
+                "/Users/a/Docs/Work",
+                PhonePlatform::Other
+            ),
+            "MacBook · …/Docs/Work"
+        );
+        assert_eq!(
+            folder_row_detail(None, "/Docs", PhonePlatform::Other),
+            "/Docs"
+        );
     }
 }

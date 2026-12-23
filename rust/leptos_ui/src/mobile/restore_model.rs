@@ -16,7 +16,9 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::components::main_layout::file_browser_model::format_size;
 use crate::components::main_layout::restore_modal::RestoreSelection;
-use crate::mobile::copy::{RESTORE_OPEN_IN_FILES, RESTORE_SHOW_IN_DOWNLOADS};
+use crate::mobile::copy::{
+    IOS_CLOUDLESS_FOLDER_LABEL, RESTORE_OPEN_IN_FILES, RESTORE_SHOW_IN_DOWNLOADS,
+};
 
 /// The phone the app runs on, for the platform-specific restore choices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,7 +139,7 @@ pub fn destination_row_text(
     match choice {
         DestinationChoice::CloudLessFolder => match platform {
             PhonePlatform::Ios => (
-                "On this iPhone › CloudLess",
+                IOS_CLOUDLESS_FOLDER_LABEL,
                 "Visible in the Files app".to_string(),
             ),
             PhonePlatform::Android | PhonePlatform::Other => (

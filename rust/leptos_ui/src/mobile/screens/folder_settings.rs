@@ -235,7 +235,9 @@ pub fn FolderSettingsScreen(config_id: Uuid) -> impl IntoView {
                 <div class="mob-row">
                     <span class="mob-row-text">
                         <span class="mob-row-label">{FOLDER_ROW_SOURCE}</span>
-                        <span class="mob-row-detail mob-wrap">{config.source_directory.clone()}</span>
+                        <span class="mob-row-detail mob-wrap">
+                            {friendly_location(&config.source_directory, session_platform())}
+                        </span>
                     </span>
                 </div>
                 <div class="mob-row">

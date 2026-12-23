@@ -28,7 +28,7 @@ use crate::components::main_layout::file_browser_model::{
 use crate::mobile::copy::{
     RESTORE_CANCEL, RESTORE_DONE, RESTORE_FILES_HEAD, RESTORE_KEEP_OPEN, RESTORE_NONE,
     RESTORE_OPEN_FILE, RESTORE_OVERALL, RESTORE_PROGRESS_TITLE, RESTORE_RESUME_OR_DISCARD,
-    RESTORE_SHARE_FILE,
+    RESTORE_SHARE_FILE, friendly_location,
 };
 use crate::mobile::flow::FlowError;
 use crate::mobile::history;
@@ -191,8 +191,10 @@ pub fn RestoreProgressScreen() -> impl IntoView {
             };
             if let Err(e) = tauri_invoke_with_args::<_, ()>("open_restored_file", &args).await {
                 leptos::logging::warn!("open_restored_file failed: {}", e);
-                let _ =
-                    open_error.try_set(Some(open_failed_message(containing_folder(&file.path))));
+                let _ = open_error.try_set(Some(open_failed_message(&friendly_location(
+                    containing_folder(&file.path),
+                    platform,
+                ))));
             }
         });
     };
@@ -296,7 +298,8 @@ pub fn RestoreProgressScreen() -> impl IntoView {
                     .into_iter()
                     .map(|file| {
                         let name = file.name.clone();
-                        let path = file.path.clone();
+                        // Display only; Open and Share still use the real path.
+                        let path = friendly_location(&file.path, platform);
                         let share = can_share_restored_file(platform, &file.destination_type)
                             .then(|| {
                                 let path = file.path.clone();
@@ -312,19 +315,21 @@ pub fn RestoreProgressScreen() -> impl IntoView {
                                 }
                             });
                         view! {
-                            <div class="mob-row mob-row-tall" data-testid="mobile-restore-file">
+                            <div class="mob-row mob-row-tall mob-restore-file" data-testid="mobile-restore-file">
                                 <span class="mob-row-text">
-                                    <span class="mob-row-label">{name}</span>
-                                    <span class="mob-row-detail">{path}</span>
+                                    <span class="mob-row-label mob-wrap">{name}</span>
+                                    <span class="mob-row-detail mob-wrap">{path}</span>
                                 </span>
-                                <button
-                                    type="button"
-                                    class="mob-btn mob-btn-secondary"
-                                    on:click=move |_| open_file(file.clone())
-                                >
-                                    {RESTORE_OPEN_FILE}
-                                </button>
-                                {share}
+                                <span class="mob-restore-file-actions">
+                                    <button
+                                        type="button"
+                                        class="mob-btn mob-btn-secondary"
+                                        on:click=move |_| open_file(file.clone())
+                                    >
+                                        {RESTORE_OPEN_FILE}
+                                    </button>
+                                    {share}
+                                </span>
                             </div>
                         }
                     })

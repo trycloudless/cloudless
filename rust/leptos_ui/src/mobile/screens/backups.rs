@@ -27,7 +27,7 @@ use crate::mobile::copy::{
     PHONE_REPLACED_FOLDERS_NOTE, PHONE_REPLACED_REASON, TAB_LABELS, folder_row_status,
     unreadable_banner_text,
 };
-use crate::mobile::files_model::short_source_path;
+use crate::mobile::copy::{folder_location_text, session_platform};
 use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::{FlowError, online_signal};
 use crate::mobile::nav::Route;
@@ -254,7 +254,7 @@ fn FolderRow(
     };
     let id = config.config_id;
     let is_active = config.is_active;
-    let path = short_source_path(&config.source_directory);
+    let path = folder_location_text(&config.source_directory, session_platform());
     let status = move || {
         let count = backups.protected.with(|m| m.get(&id).copied());
         folder_row_status(is_active, protected_files_label(count).as_deref())

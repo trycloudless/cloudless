@@ -13,6 +13,7 @@ use api_types::file_filter::FileTypeGroup;
 use api_types::local_device::{DeviceSummary, RETIRED_DEVICE_MESSAGE};
 
 use crate::components::main_layout::main_layout::RESTORE_ONLY_HINT;
+use crate::mobile::restore_model::PhonePlatform;
 
 // ── Tabs ─────────────────────────────────────────────────────────────
 
@@ -1311,6 +1312,256 @@ fn group_thousands(n: i64) -> String {
         out.push(c);
     }
     out
+}
+
+/// Where the iOS restore folder (the app's own `Documents/CloudLess`) is in
+/// the Files app. Shared by the restore destination row and
+/// [`friendly_location`], so both say the same thing.
+pub const IOS_CLOUDLESS_FOLDER_LABEL: &str = "On this iPhone \u{203a} CloudLess";
+
+/// Separator between the parts of a friendly location ("On My iPhone › Scans").
+const LOCATION_SEPARATOR: &str = " \u{203a} ";
+
+/// A folder or file path as the user knows it from the Files app, for
+/// display only (the stored path never changes):
+///
+/// - iOS `…/File Provider Storage/<rel>` (folders "On My iPhone", in an app
+///   group container) becomes `On My iPhone › <rel>`;
+/// - iOS `…/Mobile Documents/com~apple~CloudDocs/<rel>` becomes
+///   `iCloud Drive › <rel>`;
+/// - iOS `…/Data/Application/<uuid>/Documents/CloudLess/<rel>` (the restore
+///   folder) becomes `On this iPhone › CloudLess › <rel>`;
+/// - Android `/storage/emulated/0/<rel>` becomes `Internal storage › <rel>`;
+/// - anything else is returned unchanged.
+///
+/// The iOS sandbox paths hold a container UUID that changes per install, so
+/// showing them raw was both unreadable and long enough to overflow rows.
+pub fn friendly_location(path: &str, platform: PhonePlatform) -> String {
+    let trimmed = path.trim_end_matches('/');
+    let mapped = match platform {
+        PhonePlatform::Ios => ios_location(trimmed),
+        PhonePlatform::Android => android_location(trimmed),
+        PhonePlatform::Other => None,
+    };
+    mapped.unwrap_or_else(|| path.to_string())
+}
+
+/// `root` followed by the parts of `rel` ("a/b" -> "root › a › b").
+fn join_location(root: &str, rel: &str) -> String {
+    std::iter::once(root)
+        .chain(rel.split('/').filter(|p| !p.is_empty()))
+        .collect::<Vec<_>>()
+        .join(LOCATION_SEPARATOR)
+}
+
+/// What follows `prefix` in `rest` when `prefix` is a whole run of path
+/// parts: `Some("")` when `rest` is exactly `prefix`, `Some("a/b")` for
+/// `prefix/a/b`, `None` otherwise (so "Storage2" does not match "Storage").
+fn strip_dir_prefix<'a>(rest: &'a str, prefix: &str) -> Option<&'a str> {
+    let after = rest.strip_prefix(prefix)?;
+    if after.is_empty() {
+        Some("")
+    } else {
+        after.strip_prefix('/')
+    }
+}
+
+/// The part of `path` after the folder `marker` (for example
+/// "/File Provider Storage"), wherever it sits in the path.
+fn after_marker<'a>(path: &'a str, marker: &str) -> Option<&'a str> {
+    let at = path.find(marker)?;
+    strip_dir_prefix(&path[at..], marker)
+}
+
+/// iOS rules of [`friendly_location`].
+fn ios_location(path: &str) -> Option<String> {
+    if let Some(rel) = after_marker(path, "/File Provider Storage") {
+        return Some(join_location("On My iPhone", rel));
+    }
+    if let Some(rel) = after_marker(path, "/Mobile Documents/com~apple~CloudDocs") {
+        return Some(join_location("iCloud Drive", rel));
+    }
+    // The app's own Documents/CloudLess, inside its data container.
+    let (_, in_app) = path.split_once("/Data/Application/")?;
+    let (_uuid, in_container) = in_app.split_once('/')?;
+    let rel = strip_dir_prefix(in_container, "Documents/CloudLess")?;
+    Some(join_location(IOS_CLOUDLESS_FOLDER_LABEL, rel))
+}
+
+/// Android rules of [`friendly_location`].
+fn android_location(path: &str) -> Option<String> {
+    let rel = strip_dir_prefix(path, "/storage/emulated/0")?;
+    Some(join_location("Internal storage", rel))
+}
+
+/// Second line of a folder row: the friendly location when the path maps
+/// to one, else the short form of the path (`short_source_path`).
+pub fn folder_location_text(source_directory: &str, platform: PhonePlatform) -> String {
+    let friendly = friendly_location(source_directory, platform);
+    if friendly == source_directory {
+        crate::mobile::files_model::short_source_path(source_directory)
+    } else {
+        friendly
+    }
+}
+
+/// The run screen's "current file" line: the file's path inside the folder
+/// being backed up ("sub/f2.bin"), never the full sandbox path. Falls back
+/// to the file name when the folder is unknown or does not contain it.
+pub fn current_file_text(current_file: &str, source_directory: Option<&str>) -> String {
+    let inside = source_directory
+        .map(|d| d.trim_end_matches('/'))
+        .filter(|d| !d.is_empty())
+        .and_then(|d| strip_dir_prefix(current_file, d))
+        .filter(|rest| !rest.is_empty());
+    match inside {
+        Some(rel) => rel.to_string(),
+        None => crate::mobile::files_model::file_name(current_file).to_string(),
+    }
+}
+
+/// The platform of this phone from the session in context, for screens
+/// that format locations. `Other` without a session.
+pub fn session_platform() -> PhonePlatform {
+    use leptos::prelude::*;
+    use_context::<crate::state::SessionSignal>()
+        .map(|(s, _)| PhonePlatform::from_name(&s.with_untracked(|s| s.device_platform.clone())))
+        .unwrap_or(PhonePlatform::Other)
+}
+
+#[cfg(test)]
+mod location_tests {
+    use super::*;
+
+    /// The simulator path from the iOS walk (F-2): a folder in "On My iPhone".
+    #[test]
+    fn simulator_file_provider_folder_is_on_my_iphone() {
+        let p = "/Users/rohit/Library/Developer/CoreSimulator/Devices/5A1F/data/Containers/Shared/AppGroup/9C2E-11/File Provider Storage/CloudlessIOS";
+        assert_eq!(
+            friendly_location(p, PhonePlatform::Ios),
+            "On My iPhone \u{203a} CloudlessIOS"
+        );
+    }
+
+    /// The same on a device, with a nested folder and a trailing slash.
+    #[test]
+    fn device_file_provider_subfolder_joins_parts() {
+        let p = "/private/var/mobile/Containers/Shared/AppGroup/0F6B2C1E-7A4D-4E0B-9C8A-1D2E3F4A5B6C/File Provider Storage/Scans/2026/";
+        assert_eq!(
+            friendly_location(p, PhonePlatform::Ios),
+            "On My iPhone \u{203a} Scans \u{203a} 2026"
+        );
+    }
+
+    /// iCloud Drive folders.
+    #[test]
+    fn icloud_drive_folder() {
+        let p = "/private/var/mobile/Library/Mobile Documents/com~apple~CloudDocs/Photos";
+        assert_eq!(
+            friendly_location(p, PhonePlatform::Ios),
+            "iCloud Drive \u{203a} Photos"
+        );
+    }
+
+    /// The restore result of the walk (F-3): a file in the app's own
+    /// Documents/CloudLess, worded like the Restore destination row.
+    #[test]
+    fn restored_file_in_the_app_folder_matches_the_destination_wording() {
+        let p = "/Users/rohit/Library/Developer/CoreSimulator/Devices/5A1F/data/Containers/Data/Application/77AA-BB/Documents/CloudLess/one.txt";
+        assert_eq!(
+            friendly_location(p, PhonePlatform::Ios),
+            format!("{IOS_CLOUDLESS_FOLDER_LABEL} \u{203a} one.txt")
+        );
+        let dev = "/private/var/mobile/Containers/Data/Application/77AA-BB/Documents/CloudLess";
+        assert_eq!(
+            friendly_location(dev, PhonePlatform::Ios),
+            IOS_CLOUDLESS_FOLDER_LABEL
+        );
+    }
+
+    /// Another folder in the app's Documents is not the CloudLess folder and
+    /// stays as is.
+    #[test]
+    fn other_app_documents_are_unchanged() {
+        let p =
+            "/private/var/mobile/Containers/Data/Application/77AA-BB/Documents/CloudLessOld/a.txt";
+        assert_eq!(friendly_location(p, PhonePlatform::Ios), p);
+    }
+
+    /// Android internal storage; another user or an SD card is not it.
+    #[test]
+    fn android_internal_storage() {
+        assert_eq!(
+            friendly_location("/storage/emulated/0/DCIM/Camera", PhonePlatform::Android),
+            "Internal storage \u{203a} DCIM \u{203a} Camera"
+        );
+        assert_eq!(
+            friendly_location("/storage/emulated/0", PhonePlatform::Android),
+            "Internal storage"
+        );
+        assert_eq!(
+            friendly_location("/storage/emulated/10/DCIM", PhonePlatform::Android),
+            "/storage/emulated/10/DCIM"
+        );
+        assert_eq!(
+            friendly_location("/storage/1A2B-3C4D/DCIM", PhonePlatform::Android),
+            "/storage/1A2B-3C4D/DCIM"
+        );
+    }
+
+    /// Rules only apply on their own platform; anything else is unchanged.
+    #[test]
+    fn other_paths_and_platforms_are_unchanged() {
+        let ios = "/private/var/mobile/Containers/Shared/AppGroup/X/File Provider Storage/A";
+        assert_eq!(friendly_location(ios, PhonePlatform::Android), ios);
+        assert_eq!(
+            friendly_location("/storage/emulated/0/A", PhonePlatform::Ios),
+            "/storage/emulated/0/A"
+        );
+        assert_eq!(
+            friendly_location("/home/u/Docs", PhonePlatform::Other),
+            "/home/u/Docs"
+        );
+        // "File Provider Storage2" is a different folder, not the marker.
+        let near = "/x/File Provider Storage2/A";
+        assert_eq!(friendly_location(near, PhonePlatform::Ios), near);
+    }
+
+    /// Folder rows: friendly when mapped, the short path otherwise.
+    #[test]
+    fn folder_rows_use_the_friendly_location_or_the_short_path() {
+        assert_eq!(
+            folder_location_text("/storage/emulated/0/DCIM/Camera", PhonePlatform::Android),
+            "Internal storage \u{203a} DCIM \u{203a} Camera"
+        );
+        assert_eq!(
+            folder_location_text("/data/a/b/c", PhonePlatform::Android),
+            crate::mobile::files_model::short_source_path("/data/a/b/c")
+        );
+    }
+
+    /// F-5: the run screen shows the file inside the folder.
+    #[test]
+    fn current_file_is_relative_to_the_folder() {
+        let dir =
+            "/private/var/mobile/Containers/Shared/AppGroup/X/File Provider Storage/CloudlessIOS";
+        assert_eq!(
+            current_file_text(&format!("{dir}/f1.bin"), Some(dir)),
+            "f1.bin"
+        );
+        assert_eq!(
+            current_file_text(&format!("{dir}/sub/f2.bin"), Some(&format!("{dir}/"))),
+            "sub/f2.bin"
+        );
+        // Unknown folder, or a file elsewhere: just the name.
+        assert_eq!(current_file_text(&format!("{dir}/f1.bin"), None), "f1.bin");
+        assert_eq!(current_file_text("/other/f3.bin", Some(dir)), "f3.bin");
+        // A sibling folder that shares the prefix is not "inside".
+        assert_eq!(
+            current_file_text(&format!("{dir}2/f4.bin"), Some(dir)),
+            "f4.bin"
+        );
+    }
 }
 
 #[cfg(test)]
