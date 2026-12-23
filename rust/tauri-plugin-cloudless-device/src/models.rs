@@ -80,6 +80,17 @@ pub fn interpret_action(reply: ActionReply) -> Outcome {
     }
 }
 
+/// Turns a raw action reply, as decoded from the native side, into an
+/// [`Outcome`]. A `null` reply (`None`) counts as done, the same as `{}`.
+///
+/// Older iOS builds answered with a bare `invoke.resolve()`, which arrives
+/// as `null`. Decoding that straight into [`ActionReply`] failed, so an open
+/// or share that worked was shown to the user as an error. Only an explicit
+/// `problem` code is a failure.
+pub fn interpret_action_reply(reply: Option<ActionReply>) -> Outcome {
+    interpret_action(reply.unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,6 +105,58 @@ mod tests {
     fn empty_reply_is_done() {
         assert_eq!(interpret_action(reply("{}")), Ok(()));
         assert_eq!(interpret_action(reply(r#"{"problem":null}"#)), Ok(()));
+    }
+
+    /// Decodes a raw reply the way `CloudlessDevice::action` does: as an
+    /// optional reply, so `null` is accepted.
+    fn raw_reply(json: &str) -> Option<ActionReply> {
+        serde_json::from_str(json).expect("raw reply decodes")
+    }
+
+    /// A bare `invoke.resolve()` on iOS sends `null`. It must mean "done":
+    /// it used to fail to decode and showed an error for an action that
+    /// worked (Open / Share on the restore result).
+    #[test]
+    fn null_reply_is_done() {
+        assert_eq!(raw_reply("null"), None);
+        assert_eq!(interpret_action_reply(raw_reply("null")), Ok(()));
+    }
+
+    /// `{}` (what every native command now sends on success) is done.
+    #[test]
+    fn empty_object_reply_is_done() {
+        assert_eq!(interpret_action_reply(raw_reply("{}")), Ok(()));
+    }
+
+    /// A problem code in the raw reply is still reported, so accepting
+    /// `null` does not hide real failures.
+    #[test]
+    fn problem_reply_is_still_a_failure() {
+        assert_eq!(
+            interpret_action_reply(raw_reply(r#"{"problem":"no_app"}"#)),
+            Err(ActionProblem::NoApp)
+        );
+        assert_eq!(
+            interpret_action_reply(raw_reply(r#"{"problem":"..."}"#)),
+            Err(ActionProblem::Failed)
+        );
+    }
+
+    /// Every success path in the Swift plugin replies an object: no bare
+    /// `invoke.resolve()` may come back, since a `null` reply to a command
+    /// with a typed reply is how the false errors started.
+    #[test]
+    fn swift_plugin_never_resolves_bare() {
+        let swift = include_str!("../ios/Sources/CloudlessDevicePlugin.swift");
+        let code: String = swift
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !code.contains("invoke.resolve()"),
+            "bare invoke.resolve() in the Swift plugin"
+        );
     }
 
     /// Each known code maps to its problem; unknown codes are a failure.

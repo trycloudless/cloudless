@@ -11,7 +11,7 @@ use tauri::{
 use crate::device_info::{
     interpret_device_info, DeviceInfo, DeviceInfoReply, NetworkReply, NetworkType,
 };
-use crate::models::{interpret_action, ActionReply, Outcome, PathArgs, TextArgs};
+use crate::models::{interpret_action_reply, ActionReply, Outcome, PathArgs, TextArgs};
 use crate::sensitive::{ClearArgs, ClearReply, ClipArgs, ToggleArgs, CLIPBOARD_LABEL};
 
 #[cfg(target_os = "android")]
@@ -43,10 +43,14 @@ impl<R: Runtime> Clone for CloudlessDevice<R> {
 }
 
 impl<R: Runtime> CloudlessDevice<R> {
-    /// Runs an action command and decodes its `{problem}` reply.
+    /// Runs an action command and decodes its `{problem}` reply. The reply
+    /// is decoded as optional so a `null` (bare resolve) counts as done
+    /// instead of a decode error (see [`interpret_action_reply`]).
     fn action<A: serde::Serialize>(&self, command: &str, args: A) -> crate::Result<Outcome> {
-        let reply = self.0.run_mobile_plugin::<ActionReply>(command, args)?;
-        Ok(interpret_action(reply))
+        let reply = self
+            .0
+            .run_mobile_plugin::<Option<ActionReply>>(command, args)?;
+        Ok(interpret_action_reply(reply))
     }
 
     /// Opens a file in the app the OS picks: Android `ACTION_VIEW` with a

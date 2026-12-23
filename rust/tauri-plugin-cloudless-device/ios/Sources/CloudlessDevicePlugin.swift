@@ -65,6 +65,15 @@ class CloudlessDevicePlugin: Plugin {
         invoke.resolve(["problem": code])
     }
 
+    /// Replies `{}`: the command went ahead. A bare `invoke.resolve()` sends
+    /// `null`, which the Rust side used to reject as "invalid type: null,
+    /// expected struct ActionReply" and so reported an error for an action
+    /// that worked. Every command replies through this or `problem`.
+    private func done(_ invoke: Invoke) {
+        let empty: JsonObject = [:]
+        invoke.resolve(empty)
+    }
+
     /// Opens the file in Quick Look.
     @objc public func openFile(_ invoke: Invoke) {
         guard let args = try? invoke.parseArgs(PathArgs.self) else {
@@ -81,7 +90,7 @@ class CloudlessDevicePlugin: Plugin {
             objc_setAssociatedObject(preview, "source", source, .OBJC_ASSOCIATION_RETAIN)
             preview.dataSource = source
             vc.present(preview, animated: true, completion: nil)
-            invoke.resolve()
+            self.done(invoke)
         }
     }
 
@@ -116,7 +125,7 @@ class CloudlessDevicePlugin: Plugin {
         DispatchQueue.main.async {
             UIApplication.shared.open(url, options: [:]) { opened in
                 if opened {
-                    invoke.resolve()
+                    self.done(invoke)
                 } else {
                     self.problem(invoke, "no_app")
                 }
@@ -191,7 +200,7 @@ class CloudlessDevicePlugin: Plugin {
                 self.observers = []
                 self.hideBlur()
             }
-            invoke.resolve()
+            self.done(invoke)
         }
     }
 
@@ -220,7 +229,7 @@ class CloudlessDevicePlugin: Plugin {
         }
         DispatchQueue.main.async {
             UIApplication.shared.isIdleTimerDisabled = args.enabled
-            invoke.resolve()
+            self.done(invoke)
         }
     }
 
@@ -239,7 +248,7 @@ class CloudlessDevicePlugin: Plugin {
                     .expirationDate: Date().addingTimeInterval(args.expirySecs),
                 ])
             self.copiedChangeCount = board.changeCount
-            invoke.resolve()
+            self.done(invoke)
         }
     }
 
@@ -272,7 +281,7 @@ class CloudlessDevicePlugin: Plugin {
                 popover.permittedArrowDirections = []
             }
             vc.present(sheet, animated: true, completion: nil)
-            invoke.resolve()
+            self.done(invoke)
         }
     }
 }

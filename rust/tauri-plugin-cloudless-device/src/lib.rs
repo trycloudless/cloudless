@@ -29,7 +29,10 @@ pub use device_info::{
 };
 pub use error::{Error, Result};
 pub use file_path::{validate_file, validate_share_text, FileProblem, MAX_SHARE_TEXT_BYTES};
-pub use models::{interpret_action, ActionProblem, ActionReply, Outcome, PathArgs, TextArgs};
+pub use models::{
+    interpret_action, interpret_action_reply, ActionProblem, ActionReply, Outcome, PathArgs,
+    TextArgs,
+};
 pub use sensitive::{
     clear_delay_secs, ClearArgs, ClearReply, ClipArgs, ToggleArgs, CLIPBOARD_LABEL,
     DEFAULT_CLEAR_SECS, MAX_CLEAR_SECS, MIN_CLEAR_SECS,
