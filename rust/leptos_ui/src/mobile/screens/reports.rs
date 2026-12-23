@@ -43,9 +43,10 @@ use crate::components::main_layout::report_history::{
 };
 use crate::mobile::copy::{
     BACKUP_REPORT_TITLE, BACKUP_REPORTS_EMPTY, BACKUP_REPORTS_NO_MATCH, REPORT_FAILED_FILES,
-    REPORT_OPEN, REPORT_RESTORED_FILES, REPORT_UNKNOWN_FOLDER, REPORTS_FILTER_LABEL,
-    REPORTS_FILTERS, REPORTS_NEXT, REPORTS_PREV, RESTORE_REPORT_TITLE, RESTORE_REPORTS_EMPTY,
-    RESTORE_REPORTS_NO_MATCH, for_phone, report_load_error, reports_load_error, reports_page_text,
+    REPORT_HIDE_FILES, REPORT_OPEN, REPORT_RESTORED_FILES, REPORT_SHOW_FILES,
+    REPORT_UNKNOWN_FOLDER, REPORTS_FILTER_LABEL, REPORTS_FILTERS, REPORTS_NEXT, REPORTS_PREV,
+    RESTORE_REPORT_TITLE, RESTORE_REPORTS_EMPTY, RESTORE_REPORTS_NO_MATCH, for_phone,
+    report_load_error, reports_load_error, reports_page_text,
 };
 use crate::mobile::copy::{folder_location_text, session_platform};
 use crate::mobile::files_model::{FILE_ROW_HEIGHT_PX, file_name, visible_range};
@@ -53,6 +54,10 @@ use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::FlowError;
 use crate::mobile::nav::Route;
 use crate::mobile::restore_model::{containing_folder, open_failed_message};
+use crate::mobile::run_outcome::{
+    FailureGroup, GROUP_NAMES_SHOWN, MAX_FAILURE_GROUPS, classify_failure, group_failures,
+    group_files_text, plain_reason,
+};
 use crate::mobile::shell::MobileNav;
 use crate::state::{BackupProgress, BackupProgressSignal, LoadState};
 
@@ -255,19 +260,46 @@ pub(crate) struct ReportFileRow {
 
 /// The failed files of a backup, with their reason (wireframe 27). Files the
 /// user's cancel only interrupted are left out ([`interrupted_by_cancel`]).
+///
+/// A reason the phone has plain words for ([`classify_failure`]) shows those
+/// words; any other reason shows as core wrote it. This list is the fallback
+/// of [`BackupFailedFiles`] for runs with many different reasons.
 pub(crate) fn backup_file_rows(job: &DecryptedBackupJobDetail) -> Vec<ReportFileRow> {
-    job.files
-        .iter()
-        .filter(|f| f.status == "failed" && !interrupted_by_cancel(f))
+    really_failed_files(job)
         .map(|f| ReportFileRow {
             name: file_name(&f.file_path).to_string(),
-            detail: f
-                .error_message
-                .as_deref()
-                .map_or_else(|| display_file_status(&f.status).to_string(), for_phone),
+            detail: match f.error_message.as_deref() {
+                Some(raw) => classify_failure(raw)
+                    .map_or_else(|| for_phone(raw), |class| plain_reason(class).to_string()),
+                None => display_file_status(&f.status).to_string(),
+            },
             open: None,
         })
         .collect()
+}
+
+/// The files of a backup that really failed: status "failed" and not just
+/// interrupted by the user's cancel ([`interrupted_by_cancel`]).
+fn really_failed_files(
+    job: &DecryptedBackupJobDetail,
+) -> impl Iterator<Item = &DecryptedBackupJobFileSummary> {
+    job.files
+        .iter()
+        .filter(|f| f.status == "failed" && !interrupted_by_cancel(f))
+}
+
+/// The failed files of a backup grouped by identical reason (F-17), so the
+/// report says the reason once with "4 files" instead of four equal rows.
+/// A file without a stored reason is grouped under its status label.
+pub(crate) fn backup_failure_groups(job: &DecryptedBackupJobDetail) -> Vec<FailureGroup> {
+    group_failures(really_failed_files(job).map(|f| {
+        (
+            file_name(&f.file_path).to_string(),
+            f.error_message
+                .clone()
+                .unwrap_or_else(|| display_file_status(&f.status).to_string()),
+        )
+    }))
 }
 
 /// Every file of a restore; completed ones get Open with the path the job
@@ -571,7 +603,10 @@ fn ReportSummary(rows: Vec<(&'static str, String)>) -> impl IntoView {
 /// height; long names are cut with an ellipsis.
 #[component]
 fn ReportFiles(
-    heading: &'static str,
+    /// Heading above the list, with the count; left out inside an expanded
+    /// failure group, whose card already says what the files are.
+    #[prop(optional)]
+    heading: Option<&'static str>,
     rows: Vec<ReportFileRow>,
     /// Open of a restored file.
     #[prop(optional)]
@@ -598,7 +633,7 @@ fn ReportFiles(
     });
     let window = Memo::new(move |_| visible_range(scroll_top.get(), viewport_height.get(), count));
     view! {
-        <h2 class="mob-list-head">{format!("{heading} \u{b7} {count}")}</h2>
+        {heading.map(|h| view! { <h2 class="mob-list-head">{format!("{h} \u{b7} {count}")}</h2> })}
         <div
             class="mob-vlist mob-vlist-panel"
             node_ref=list_ref
@@ -643,6 +678,94 @@ fn ReportFiles(
         </div>
     }
     .into_any()
+}
+
+/// The failed files of a backup report (wireframe 27, F-17): one card per
+/// distinct reason, with the plain words first, the raw text in a small
+/// secondary line, the file count with the first names, and an expander with
+/// every name. A run with more than [`MAX_FAILURE_GROUPS`] distinct reasons
+/// keeps the one-row-per-file list instead.
+#[component]
+fn BackupFailedFiles(job: DecryptedBackupJobDetail) -> impl IntoView {
+    let groups = backup_failure_groups(&job);
+    if groups.is_empty() {
+        return ().into_any();
+    }
+    if groups.len() > MAX_FAILURE_GROUPS {
+        return view! { <ReportFiles heading=REPORT_FAILED_FILES rows=backup_file_rows(&job) /> }
+            .into_any();
+    }
+    let count: usize = groups.iter().map(|g| g.names.len()).sum();
+    // Full paths of the failed files, per group, for the expanded list.
+    let failed: Vec<(String, String)> = really_failed_files(&job)
+        .map(|f| {
+            (
+                f.error_message
+                    .clone()
+                    .unwrap_or_else(|| display_file_status(&f.status).to_string()),
+                f.file_path.clone(),
+            )
+        })
+        .collect();
+    let cards = groups
+        .into_iter()
+        .map(|group| {
+            let rows: Vec<ReportFileRow> = failed
+                .iter()
+                .filter(|(raw, _)| *raw == group.raw)
+                .map(|(_, path)| ReportFileRow {
+                    name: file_name(path).to_string(),
+                    detail: path.clone(),
+                    open: None,
+                })
+                .collect();
+            view! { <FailureGroupCard group=group rows=rows /> }
+        })
+        .collect_view();
+    view! {
+        <h2 class="mob-list-head">{format!("{REPORT_FAILED_FILES} \u{b7} {count}")}</h2>
+        <div class="mob-list" data-testid="mobile-report-failure-groups">{cards}</div>
+    }
+    .into_any()
+}
+
+/// One distinct failure reason of a backup report, see [`BackupFailedFiles`].
+#[component]
+fn FailureGroupCard(
+    group: FailureGroup,
+    /// Every file of the group, shown by the expander.
+    rows: Vec<ReportFileRow>,
+) -> impl IntoView {
+    let expanded = RwSignal::new(false);
+    let has_more = group.names.len() > GROUP_NAMES_SHOWN;
+    let headline = group
+        .plain
+        .map_or_else(|| for_phone(&group.raw), str::to_string);
+    let raw_line = group.plain.map(|_| {
+        view! { <p class="mob-footnote" data-testid="mobile-report-failure-raw">{for_phone(&group.raw)}</p> }
+    });
+    let rows = StoredValue::new(rows);
+    view! {
+        <div class="mob-card" data-testid="mobile-report-failure-group">
+            <p class="mob-row-label" data-testid="mobile-report-failure-reason">{headline}</p>
+            {raw_line}
+            <p class="mob-row-detail" data-testid="mobile-report-failure-files">
+                {group_files_text(&group.names)}
+            </p>
+            {has_more.then(|| view! {
+                <button
+                    type="button"
+                    class="mob-btn mob-btn-link"
+                    aria-expanded=move || expanded.get().to_string()
+                    data-testid="mobile-report-failure-expand"
+                    on:click=move |_| expanded.update(|e| *e = !*e)
+                >
+                    {move || if expanded.get() { REPORT_HIDE_FILES } else { REPORT_SHOW_FILES }}
+                </button>
+            })}
+            {move || expanded.get().then(|| view! { <ReportFiles rows=rows.get_value() /> })}
+        </div>
+    }
 }
 
 /// One backup job's report (wireframe 27).
@@ -726,7 +849,7 @@ pub fn BackupReportScreen(id: Uuid) -> impl IntoView {
                 </div>
                 {sentence.map(|s| view! { <p data-testid="mobile-report-sentence">{s}</p> })}
                 <ReportSummary rows=backup_summary(&job) />
-                <ReportFiles heading=REPORT_FAILED_FILES rows=backup_file_rows(&job) />
+                <BackupFailedFiles job=job.clone() />
             }
             .into_any()
         }
@@ -1005,6 +1128,55 @@ mod tests {
                 .iter()
                 .any(|(l, v)| *l == "Files failed" && v == "1")
         );
+    }
+
+    /// F-17: the SFTP server was down, so four files failed with the very same
+    /// raw reason. The report groups them into one card with the plain words
+    /// and keeps the raw text; a file with another reason gets its own card,
+    /// and a cancel-interrupted file is left out as before.
+    #[test]
+    fn failed_files_with_the_same_reason_are_grouped() {
+        let raw = "Network error: SFTP server not reachable: Connection refused (os error 61)";
+        let job = detail(
+            "completed_with_errors",
+            None,
+            vec![
+                backup_file("/DCIM/IMG_1.HEIC", "failed", Some(raw)),
+                backup_file("/DCIM/IMG_2.HEIC", "failed", Some(raw)),
+                backup_file("/DCIM/IMG_3.HEIC", "completed", None),
+                backup_file("/DCIM/IMG_4.HEIC", "failed", Some(raw)),
+                backup_file(
+                    "/Notes/a.txt",
+                    "failed",
+                    Some("Internal error: unexpected s3 error"),
+                ),
+                backup_file("/DCIM/IMG_5.HEIC", "failed", Some(raw)),
+                backup_file("/DCIM/IMG_6.HEIC", "failed", Some(BACKUP_CANCELLED_MESSAGE)),
+            ],
+        );
+        let groups = backup_failure_groups(&job);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].raw, raw, "the raw text is kept as core wrote it");
+        assert_eq!(
+            groups[0].plain,
+            Some(crate::mobile::copy::FAILURE_UNREACHABLE_PLAIN)
+        );
+        assert_eq!(
+            group_files_text(&groups[0].names),
+            "4 files: IMG_1.HEIC, IMG_2.HEIC, IMG_4.HEIC and 1 more"
+        );
+        assert_eq!(groups[1].plain, None);
+        assert_eq!(groups[1].names, ["a.txt"]);
+
+        // The one-row-per-file fallback shows the plain words for a known
+        // class and the raw text otherwise.
+        let rows = backup_file_rows(&job);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(
+            rows[0].detail,
+            crate::mobile::copy::FAILURE_UNREACHABLE_PLAIN
+        );
+        assert_eq!(rows[3].detail, "Internal error: unexpected s3 error");
     }
 
     /// Walkthrough bug: the cancelled report listed "<file> Cancelled by user"

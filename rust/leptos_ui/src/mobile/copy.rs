@@ -588,6 +588,20 @@ pub const BACKUP_REPORTS_NO_MATCH: &str = "No backup reports match the current f
 pub const RESTORE_REPORTS_NO_MATCH: &str = "No restore reports match the current filters.";
 /// Heading of a backup report's failed files (wireframe 27).
 pub const REPORT_FAILED_FILES: &str = "Failed files";
+/// Plain reason of failed files whose storage server couldn't be reached
+/// (connection refused, not reachable, timeout, DNS). The raw text stays in a
+/// secondary line (F-17). proposed copy
+pub const FAILURE_UNREACHABLE_PLAIN: &str = "CloudLess couldn't reach your storage server. Check that it is online and that this phone is connected.";
+/// Plain reason of failed files the storage refused (sign-in or folder
+/// permissions). proposed copy
+pub const FAILURE_REFUSED_PLAIN: &str =
+    "The storage server refused the sign-in or the folder permissions.";
+/// Plain reason of failed files when the storage has no room left. proposed copy
+pub const FAILURE_FULL_PLAIN: &str = "Your storage is full.";
+/// Expander of a failure group that lists every file name. proposed copy
+pub const REPORT_SHOW_FILES: &str = "Show all files";
+/// Collapses an expanded failure group. proposed copy
+pub const REPORT_HIDE_FILES: &str = "Hide files";
 /// Heading of a restore report's files (wireframe 27). proposed copy
 pub const REPORT_RESTORED_FILES: &str = "Files";
 /// Open on a restored file (wireframe 27).

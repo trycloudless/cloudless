@@ -24,6 +24,7 @@ pub mod keep_awake;
 pub mod nav;
 pub mod restore_model;
 pub mod reveal;
+pub mod run_outcome;
 pub mod run_seams;
 pub mod screens;
 pub mod shell;
