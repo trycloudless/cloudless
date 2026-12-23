@@ -565,6 +565,14 @@ router, handler and middleware signature. The public binary picks one from
 display data from the provider (label, upgrade URL, manage URL); the public providers
 never send it, so the app shows no plan row and no upgrade button.
 
+The desktop app reads it through two Tauri commands. `get_capabilities` returns the
+whole answer and, when `scheduled_backups` is off, also stops the scheduler and turns
+the saved auto-backup setting off. `get_plan_limits` returns only `Capabilities` and
+has no side effect, so screens that just show limits use it (for example the
+versions list's "Your plan shows the last 7 days of versions. Older versions are
+kept." note, `shared_ui::history_note`, shown only when `history_days` is set and
+loaded once per account and app session).
+
 Enforcement:
 - Device and folder limits are checked and inserted in one transaction behind a
   per-user advisory lock (`replace_device:{user}`, `backup_config:{user}`), so racing

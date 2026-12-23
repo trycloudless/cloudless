@@ -1,6 +1,6 @@
 # Functional Test Cases
 
-> Last updated: 2026-12-23 (MOB-H: read-only `get_plan_limits` Tauri command tests in `commands.rs` (limits from one port call, no scheduler or auto-backup side effect, errors mapped for the UI); no new e2e test)
+> Last updated: 2026-12-23 (MOB-H: read-only `get_plan_limits` Tauri command tests in `commands.rs` (limits from one port call, no scheduler or auto-backup side effect, errors mapped for the UI); version history note in `shared_ui/src/history_note.rs` (text, singular day, zero days, no note when unlimited, no sales wording) and the per-session limits cache in `leptos_ui/src/components/plan_limits.rs`; no new e2e test)
 > Last updated: 2026-12-21 (COMPAT-1: unknown storage types: `api_types` `remote_storage.rs` (known types round-trip byte for byte, `FutureCloud` loads as `Unknown` in a storage list and entity, `FromStr` stays strict, create requests refuse to serialize or accept `Unknown`); the real HTTP adapters against a fixed-JSON local server (`test_json_server.rs`): `list_with_unknown_storage_type_loads`, `device_folder_list_with_unknown_storage_type_loads`, `all_folders_list_with_unknown_storage_type_loads`; `storage_factory.rs` guard and `open_backup_storage` refusing an unknown type before decrypting; `partition_sets_aside_folders_on_unknown_storage_types` in `backup_config.rs`; UI label, icon and note helpers in `common.rs` and the unreadable-folder text in `unreadable_folders.rs`; no new e2e test)
 > Last updated: 2026-12-19 (Admin routes: `require_super_admin` in `core/user/application.rs` (four tests) and route access tests in `web/routes/mod.rs` (401 without token, 403 for a regular user, allowed for a super admin on every admin-only route, including `GET /api/policy/version/{id}`; public and per-user routes unchanged))
 > Last updated: 2026-12-17 (DBX: Dropbox storage (preview): `dropbox_storage_adaptor_tests.rs` runs the adaptor against an in-process fake Dropbox (`fake_dropbox.rs`) with a zero-delay retry policy: roundtrip and paging, 401 refresh once, revoked refresh token as `AuthTokenExpired`, 429 `Retry-After`, 503, dropped connections, case-insensitive paths, odd and long names; Tauri `dropbox_auth.rs` and shared `oauth_flow.rs` helpers; UI provider and reconnect mapping; `api_types` Dropbox variant)
@@ -83,6 +83,7 @@ This section maps supported product features to the tests that currently protect
 | Retention settings | Covered | `settings.e2e.ts`, GC application functions |
 | Garbage collection | Covered | `settings.e2e.ts`, Rust integration GC phase, `e2e_gc_with_nothing_to_collect_marks_run_completed`, GC application unit tests (including storage fetch, decrypt and setup failures; unit tests only, because orphans can't be made to expire inside an integration run), cleanup unit tests |
 | Capabilities display (no plan row unless the server sends one; generic limit notes) | Covered | `settings.e2e.ts` (also checks no plan row is shown), capabilities api_types tests, leptos_ui `plan_gate_tests` and limit-reached error tests, Tauri `plan_page_url` tests |
+| Version history limit note (versions list says when `history_days` limits it; nothing when unlimited or not loaded; read-only `get_plan_limits`) | Partial (unit only) | shared_ui `history_note` tests, leptos_ui `plan_limits` tests, Tauri `plan_limits_*` tests; no e2e (the e2e server runs without `LIMIT_HISTORY_DAYS`) |
 | Schedule picker honours the minimum schedule interval | Covered (unit) | api_types `schedule_interval_*` tests, leptos_ui `schedule_options_follow_min_interval`, Tauri `schedule_interval_refusal_*` and `settings_within_capabilities_raises_short_interval` |
 | Capability limits (devices, folders, replace cooldown, history cutoff) | Covered | `e2e_capability_limits_enforcement`, `e2e_capability_limits_hold_under_concurrency`, `e2e_replace_device_with_limits_restore`, API local device, backup config and remote file version unit tests, config and capability provider unit tests |
 | Theme preferences | Partial | Settings E2E validates UI presence |
@@ -1591,6 +1592,10 @@ Pure estimator fed with replayed samples (time in ms, bytes processed, files don
 - **restore_label_running_shows_phase_and_counts / restore_label_succeeded_reports_total / restore_label_cancelled_says_resumable / restore_label_interrupted_and_failed_show_reason / restore_label_idle_is_none**: the Files restore status line for each outcome
 - **restore_card_follows_outcome / phase_text_is_ignored** (`dashboard.rs`): the dashboard restore card follows the typed outcome
 
+#### Plan Limits Cache (`components/plan_limits.rs`)
+- **limits_are_loaded_once_per_account**: limits are loaded once per account and app session (not again when cached or in flight; another account loads its own)
+- **limits_are_read_without_the_scheduler_side_effect**: the UI reads limits only through `get_plan_limits`, never `get_capabilities`, and the files view shows the history note through this hook
+
 #### Files Bulk Bin (`main_layout/files_view.rs`)
 - **bulk_bin_confirm_message_names_count_and_recovery**: the Move to Bin confirmation names the count and says files can be restored from the Bin
 - **bulk_result_all_moved_reports_count / bulk_result_partial_reports_moved_of_total_and_failed / bulk_result_none_moved_reports_all_failed / bulk_result_clamps_moved_to_total**: the result names how many moved and how many failed
@@ -1784,6 +1789,12 @@ Pure estimator fed with replayed samples (time in ms, bytes processed, files don
 - **reset_scope_note_wording**: the password reset form says what a reset does and doesn't recover
 - **input_focus_ring_is_visible** (`styles.rs`): `INPUT_CLASS` uses the visible focus ring
 - **toast_action_equality_and_run**: a toast's Undo action runs its callback
+
+#### Version History Note (`rust/shared_ui/src/history_note.rs`)
+- **no_note_when_history_is_unlimited**: no `history_days` limit means no note
+- **note_names_the_days_and_says_older_versions_are_kept / one_day_is_singular**: "Your plan shows the last 7 days of versions. Older versions are kept." and "the last 1 day"
+- **zero_days_says_only_the_newest_version_is_shown**: a 0-day limit says only each file's newest version is shown
+- **note_has_no_upgrade_or_purchase_wording**: for any limit the note contains none of upgrade, plan page, buy, purchase, price, subscribe
 
 #### Dialog (`rust/shared_ui/src/dialog.rs`)
 - **tab_on_last_wraps_to_first / shift_tab_on_first_wraps_to_last**: Tab stays inside an open dialog
