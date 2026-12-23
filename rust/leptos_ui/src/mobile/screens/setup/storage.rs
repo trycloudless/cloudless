@@ -432,6 +432,10 @@ pub(crate) fn S3Form(#[prop(optional)] on_saved: Option<Callback<()>>) -> impl I
         });
     };
 
+    // The probe result opens below the Test button; bring it into view so it
+    // is not left under the tab bar (errors reveal themselves in FlowError).
+    let probe_panel = NodeRef::<leptos::html::Div>::new();
+    crate::mobile::reveal::reveal_when_shown(probe_panel);
     view! {
         <form id=S3_FORM_ID class="mob-form" on:submit=on_submit>
             <FlowField id="mobile-s3-name" label=S3_NAME_LABEL value=storage_name placeholder="My Backup Storage" />
@@ -461,7 +465,9 @@ pub(crate) fn S3Form(#[prop(optional)] on_saved: Option<Callback<()>>) -> impl I
                 {move || if testing.get() { S3_TEST_BUSY } else { S3_TEST_ACTION }}
             </button>
             {move || probe.get().map(|result| match result {
-                Ok(report) => view! { <ConnectionProbeResult report=report /> }.into_any(),
+                Ok(report) => view! {
+                    <div node_ref=probe_panel><ConnectionProbeResult report=report /></div>
+                }.into_any(),
                 Err(message) => view! { <FlowError message=message /> }.into_any(),
             })}
             {move || saving.get().then(|| view! { <p class="mob-status" role="status">{S3_SAVE_BUSY}</p> })}

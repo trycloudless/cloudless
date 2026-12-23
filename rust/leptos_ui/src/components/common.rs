@@ -675,6 +675,21 @@ pub fn file_type_icon(filename: &str) -> &'static str {
     }
 }
 
+/// On the phone, scroll the panel behind `node_ref` into the visible band each
+/// time it appears (see `crate::mobile::reveal`). Shared desktop forms that the
+/// phone reuses (SFTP storage, recovery key confirm) call this for inline
+/// confirmations and errors that open below the form, where the phone's tab
+/// bar or keyboard can cover them.
+///
+/// The desktop build has no tab bar and its own window scrolling, so there it
+/// does nothing.
+pub fn reveal_on_phone(node_ref: leptos::prelude::NodeRef<leptos::html::Div>) {
+    #[cfg(feature = "mobile")]
+    crate::mobile::reveal::reveal_when_shown(node_ref);
+    #[cfg(not(feature = "mobile"))]
+    let _ = node_ref;
+}
+
 #[cfg(test)]
 mod storage_type_tests {
     use super::*;

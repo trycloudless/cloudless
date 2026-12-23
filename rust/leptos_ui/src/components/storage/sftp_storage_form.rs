@@ -1,4 +1,4 @@
-use crate::components::common::tauri_invoke;
+use crate::components::common::{reveal_on_phone, tauri_invoke};
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use shared_ui::display::ErrorAlert;
@@ -376,6 +376,15 @@ pub fn SftpStorageForm(
         });
     }
 
+    // The fingerprint confirm, the verified message and the error open below
+    // the form; on the phone they scroll into view above the tab bar.
+    let fingerprint_panel = NodeRef::<leptos::html::Div>::new();
+    let verified_panel = NodeRef::<leptos::html::Div>::new();
+    let error_panel = NodeRef::<leptos::html::Div>::new();
+    for panel in [fingerprint_panel, verified_panel, error_panel] {
+        reveal_on_phone(panel);
+    }
+
     view! {
         <form id=pinned.map(|p| p.form_id) on:submit=on_submit class="space-y-4">
             <div>
@@ -556,7 +565,7 @@ pub fn SftpStorageForm(
             </div>
 
             {move || pending_fingerprint.get().map(|fingerprint| view! {
-                <div class="rounded-xl border border-border bg-bg/60 px-4 py-3 space-y-3">
+                <div class="rounded-xl border border-border bg-bg/60 px-4 py-3 space-y-3" node_ref=fingerprint_panel>
                     <div>
                         <p class="text-sm font-semibold text-text-primary">"Confirm server identity"</p>
                         <p class="text-xs text-text-secondary mt-1">
@@ -581,14 +590,16 @@ pub fn SftpStorageForm(
             })}
 
             {move || verified_message.get().map(|message| view! {
-                <div role="status" class="space-y-1">
+                <div role="status" class="space-y-1" node_ref=verified_panel>
                     {message.lines().map(|line| view! {
                         <p class="text-xs text-accent">{line.to_string()}</p>
                     }).collect_view()}
                 </div>
             })}
 
-            {move || error.get().map(|e| view! { <ErrorAlert message=e class="" /> })}
+            // A plain wrapper so the error can be measured; it adds no spacing
+            // (the alert itself has no margin), so the desktop layout is as before.
+            {move || error.get().map(|e| view! { <div node_ref=error_panel><ErrorAlert message=e class="" /></div> })}
 
             {own_submit_shown(pinned.is_some()).then(|| view! {
                 <button

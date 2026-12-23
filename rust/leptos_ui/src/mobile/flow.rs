@@ -267,6 +267,10 @@ pub fn SecretField(
 
 /// An error line with an optional Retry button. Uses `role="alert"` so a
 /// screen reader announces it.
+///
+/// Errors usually appear below the form that caused them, so the line scrolls
+/// itself into the visible band when it appears ([`super::reveal`]); otherwise
+/// it can open under the tab bar or the keyboard.
 #[component]
 pub fn FlowError(
     /// The message, shown as is.
@@ -276,8 +280,10 @@ pub fn FlowError(
     #[prop(optional)]
     on_retry: Option<Callback<()>>,
 ) -> impl IntoView {
+    let panel = NodeRef::<leptos::html::Div>::new();
+    super::reveal::reveal_when_shown(panel);
     view! {
-        <div class="mob-status mob-status-error" role="alert" data-testid="mobile-flow-error">
+        <div class="mob-status mob-status-error" role="alert" data-testid="mobile-flow-error" node_ref=panel>
             <p>{message}</p>
             {on_retry.map(|cb| view! {
                 <button

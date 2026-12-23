@@ -315,6 +315,11 @@ pub fn RecoveryKeyFlow(
         })
     };
 
+    // The confirm error opens below the typed key; on the phone it scrolls
+    // into view so the tab bar or keyboard does not hide it.
+    let confirm_error_panel = NodeRef::<leptos::html::Div>::new();
+    crate::components::common::reveal_on_phone(confirm_error_panel);
+
     view! {
         <div class="space-y-4">
             {move || error.get().map(|e| view! {
@@ -532,8 +537,12 @@ pub fn RecoveryKeyFlow(
                             set_confirm_error.set(None);
                         }
                     ></textarea>
+                    // Wrapped so the phone can scroll the error into view above
+                    // its tab bar and keyboard; the wrapper adds no spacing.
                     {move || confirm_error.get().map(|e| view! {
-                        <ErrorAlert message=e id=CONFIRM_ERROR_ID class="" />
+                        <div node_ref=confirm_error_panel>
+                            <ErrorAlert message=e id=CONFIRM_ERROR_ID class="" />
+                        </div>
                     })}
                     <div class="flex gap-3">
                         <button
