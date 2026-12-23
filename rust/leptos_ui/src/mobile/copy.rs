@@ -992,7 +992,7 @@ pub const DEVICE_NEW_TITLE: &str = "Name this phone";
 pub const DEVICE_NEW_LEAD: &str = "Give this phone a name so you can tell your devices apart.";
 /// Device step: the name field. proposed copy
 pub const DEVICE_NAME_LABEL: &str = "Name for this phone";
-/// Device step: shown under the name field. proposed copy
+/// Device step: shown under the name field once the user has left it blank. proposed copy
 pub const DEVICE_NAME_HINT: &str = "The name can't be empty.";
 /// Device step: register a new phone, as on the desktop.
 pub const DEVICE_REGISTER_ACTION: &str = "Register Device";

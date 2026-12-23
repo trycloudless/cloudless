@@ -46,6 +46,41 @@ pub fn name_ready(name: &str) -> bool {
     !name.trim().is_empty()
 }
 
+/// Whether "The name can't be empty." shows under the name field: only once
+/// the user has edited the field or tried to submit (`touched`) and the
+/// current value is blank. The field is prefilled asynchronously with the
+/// device model, so the message must never be decided before that or shown
+/// next to a valid prefilled name.
+pub fn name_empty_message_visible(value: &str, touched: bool) -> bool {
+    touched && !name_ready(value)
+}
+
+/// The phone's name field with its empty-name message. `touched` turns true on
+/// the first edit (input events bubble up from the field) and screens set it
+/// when the user submits; the message then follows the current value.
+#[component]
+fn PhoneNameField(
+    id: &'static str,
+    name: RwSignal<String>,
+    touched: RwSignal<bool>,
+) -> impl IntoView {
+    view! {
+        <div on:input=move |_| touched.set(true)>
+            <FlowField
+                id=id
+                label=DEVICE_NAME_LABEL
+                value=name
+                testid="mobile-device-name-input"
+            />
+            {move || name_empty_message_visible(&name.get(), touched.get()).then(|| view! {
+                <p class="mob-hint" role="alert" data-testid="mobile-device-name-empty">
+                    {DEVICE_NAME_HINT}
+                </p>
+            })}
+        </div>
+    }
+}
+
 /// The name a new phone's field starts with: the device model the device
 /// plugin reports ("iPhone", "Pixel 8"), or the per-platform fallback
 /// ([`default_phone_name`]) when the model is unknown, blank or the OS host
@@ -233,11 +268,13 @@ fn NewPhone(in_wizard: bool) -> impl IntoView {
     let platform = session.get_untracked().device_platform;
     let name = RwSignal::new(default_phone_name(&platform).to_string());
     prefill_model_name(name, platform.clone());
+    let touched = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let loading = RwSignal::new(false);
 
     let on_register = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
+        touched.set(true);
         let display_name = name.get_untracked().trim().to_string();
         if loading.get_untracked() || !name_ready(&display_name) {
             return;
@@ -268,13 +305,7 @@ fn NewPhone(in_wizard: bool) -> impl IntoView {
             trailing=sign_out_action()
         >
             <form id="mobile-device-new-form" class="mob-form" on:submit=on_register>
-                <FlowField
-                    id="mobile-device-name"
-                    label=DEVICE_NAME_LABEL
-                    value=name
-                    hint=DEVICE_NAME_HINT
-                    testid="mobile-device-name-input"
-                />
+                <PhoneNameField id="mobile-device-name" name=name touched=touched />
             </form>
             {move || error.get().map(|m| view! { <FlowError message=m /> })}
             <FlowActions slot>
@@ -314,6 +345,7 @@ fn ChooseDevice(
     let platform = session.get_untracked().device_platform;
     let name = RwSignal::new(default_phone_name(&platform).to_string());
     prefill_model_name(name, platform.clone());
+    let touched = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let loading = RwSignal::new(false);
     let confirming = RwSignal::new(None::<Confirming>);
@@ -323,6 +355,7 @@ fn ChooseDevice(
     // "Set up as a new phone": the server still enforces the plan's device
     // limit and says so if it is reached.
     let on_new = move |_| {
+        touched.set(true);
         let display_name = name.get_untracked().trim().to_string();
         if loading.get_untracked() || !name_ready(&display_name) {
             return;
@@ -422,13 +455,7 @@ fn ChooseDevice(
             testid=if allow_new { "mobile-device-choose" } else { "mobile-device-limit" }
             trailing=sign_out_action()
         >
-            <FlowField
-                id="mobile-device-step-name"
-                label=DEVICE_NAME_LABEL
-                value=name
-                hint=DEVICE_NAME_HINT
-                testid="mobile-device-name-input"
-            />
+            <PhoneNameField id="mobile-device-step-name" name=name touched=touched />
             {move || error.get().map(|m| view! { <FlowError message=m /> })}
             <p class="mob-label">{list_heading}</p>
             <div class="mob-list">{cards}</div>
@@ -713,6 +740,24 @@ mod tests {
         assert!(!name_ready("   "));
         assert!(name_ready("My iPhone"));
         assert!(name_ready(" Pixel "));
+    }
+
+    /// The empty-name message never shows before the user touched the field,
+    /// even while the value is blank (the model prefill may still be on its
+    /// way), and never next to a valid name such as the prefilled "Pixel 8".
+    /// After an edit or a submit it follows the current value.
+    #[test]
+    fn empty_name_message_only_after_touch_and_only_when_blank() {
+        // Untouched: hidden whatever the value (fallback, prefill, or blank).
+        assert!(!name_empty_message_visible("", false));
+        assert!(!name_empty_message_visible("My Android phone", false));
+        assert!(!name_empty_message_visible("Pixel 8", false));
+        // Touched: shown only while the value is blank or whitespace.
+        assert!(name_empty_message_visible("", true));
+        assert!(name_empty_message_visible("   ", true));
+        assert!(!name_empty_message_visible("Pixel 8", true));
+        // The user cleared the field and typed a name again: hidden again.
+        assert!(!name_empty_message_visible("Rohit's phone", true));
     }
 
     /// Screen 08's name starts as the device model; an unknown, blank or
