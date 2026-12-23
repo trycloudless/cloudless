@@ -472,6 +472,8 @@ pub const RUN_MOBILE_DATA_TITLE: &str = "You're on mobile data. Continue?";
 pub const RUN_MOBILE_DATA_BODY: &str = "The backup uploads over your mobile data plan.";
 /// Buttons of the mobile-data question (wireframe 25).
 pub const RUN_CONTINUE_LABEL: &str = "Continue";
+/// Detail of the outcome card on Back up now after the user cancelled the run.
+pub const RUN_CANCELLED_DETAIL: &str = "Backup cancelled. Run it again to finish the rest.";
 /// Title of the sheet that confirms "Cancel backup".
 pub const RUN_STOP_TITLE: &str = "Stop this backup?";
 /// Body of the "Cancel backup" confirmation.
@@ -1228,6 +1230,25 @@ pub fn home_interrupted_detail(name: &str, done: usize, total: i64) -> String {
     }
 }
 
+/// Files line of the outcome card on Back up now: "4 of 10 files backed up",
+/// plus ", 1 failed" when files really failed. A cancel never adds the failed
+/// part: the file that was uploading when the user stopped is not a failure
+/// (see the phone backup report). proposed copy
+pub fn run_finished_files(
+    completed: usize,
+    total: usize,
+    failed: usize,
+    cancelled: bool,
+) -> String {
+    let noun = if total == 1 { "file" } else { "files" };
+    let done = format!("{completed} of {total} {noun} backed up");
+    if failed > 0 && !cancelled {
+        format!("{done}, {failed} failed")
+    } else {
+        done
+    }
+}
+
 /// "1,204 files protected" stat (wireframe 13).
 pub fn home_files_protected(count: i64) -> String {
     let n = count.max(0);
@@ -1731,6 +1752,7 @@ mod tests {
             RUN_NOTHING_RUNNING,
             RUN_UP_TO_DATE_TITLE,
             RUN_UP_TO_DATE_DETAIL,
+            RUN_CANCELLED_DETAIL,
             RUN_STOP_TITLE,
             RUN_STOP_BODY,
             RUN_STOP_CONFIRM,
@@ -1837,6 +1859,26 @@ mod tests {
             "The backup stopped before it finished. 1 of 2 files were done."
         );
         assert!(!home_interrupted_detail("x", 1, 2).contains("lock"));
+    }
+
+    /// The files line of the finished-run card on Back up now: done of found,
+    /// plus the failures. A cancel never lists the file it interrupted as
+    /// failed (the walkthrough showed "1 failed" after a plain cancel).
+    #[test]
+    fn finished_run_files_line() {
+        assert_eq!(
+            run_finished_files(10, 10, 0, false),
+            "10 of 10 files backed up"
+        );
+        assert_eq!(run_finished_files(1, 1, 0, false), "1 of 1 file backed up");
+        assert_eq!(
+            run_finished_files(8, 10, 2, false),
+            "8 of 10 files backed up, 2 failed"
+        );
+        assert_eq!(
+            run_finished_files(4, 10, 1, true),
+            "4 of 10 files backed up"
+        );
     }
 
     /// The two stats read like wireframe 13, with thousands grouped and the

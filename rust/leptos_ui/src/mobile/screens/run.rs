@@ -7,6 +7,10 @@
 //! [`PhoneCancelBackupButton`], which asks first and then uses the desktop's
 //! [`cancel_running_backup`].
 //!
+//! When a run started on Back up now ends, the screen goes back to its form
+//! with an outcome card for that run on top ([`finished_run_card`]); the card
+//! goes away when the next run starts.
+//!
 //! Device seams ([`crate::mobile::run_seams`]): the informational mobile-data
 //! question (only when the device plugin answers "cellular") and the
 //! keep-screen-on switch (phone app only). The switch hands the run to the
@@ -37,12 +41,12 @@ use crate::components::main_layout::backup_report_model::BACKUP_CANCELLED_SUMMAR
 use crate::components::main_layout::dashboard_status::VIEW_REPORT_LABEL;
 use crate::mobile::copy::{
     ACTIVE_JOB_TITLE, BACK_UP_NOW_LABEL, HOME_KEEP_OPEN, OFFLINE_NOTICE,
-    PHONE_REPLACED_FOLDERS_NOTE, REPORT_NOT_FOUND, RUN_CHOOSE_FOLDER, RUN_CONTINUE,
-    RUN_CONTINUE_LABEL, RUN_KEEP_OPEN_IOS, RUN_KEEP_SCREEN_ON, RUN_KEEP_SCREEN_ON_HINT,
-    RUN_MOBILE_DATA_BODY, RUN_MOBILE_DATA_TITLE, RUN_NO_FOLDER, RUN_NOTHING_RUNNING,
-    RUN_RECONNECT_STORAGE, RUN_STOP_BODY, RUN_STOP_CONFIRM, RUN_STOP_KEEP, RUN_STOP_TITLE,
-    RUN_UP_TO_DATE_DETAIL, RUN_UP_TO_DATE_TITLE, reports_load_error, run_resumable_error,
-    run_resumable_note,
+    PHONE_REPLACED_FOLDERS_NOTE, REPORT_NOT_FOUND, RUN_CANCELLED_DETAIL, RUN_CHOOSE_FOLDER,
+    RUN_CONTINUE, RUN_CONTINUE_LABEL, RUN_KEEP_OPEN_IOS, RUN_KEEP_SCREEN_ON,
+    RUN_KEEP_SCREEN_ON_HINT, RUN_MOBILE_DATA_BODY, RUN_MOBILE_DATA_TITLE, RUN_NO_FOLDER,
+    RUN_NOTHING_RUNNING, RUN_RECONNECT_STORAGE, RUN_STOP_BODY, RUN_STOP_CONFIRM, RUN_STOP_KEEP,
+    RUN_STOP_TITLE, RUN_UP_TO_DATE_DETAIL, RUN_UP_TO_DATE_TITLE, reports_load_error,
+    run_finished_files, run_resumable_error, run_resumable_note,
 };
 use crate::mobile::files_model::short_source_path;
 use crate::mobile::files_store::FilesStore;
@@ -86,22 +90,30 @@ pub(crate) fn default_choice(
 pub(crate) enum RunView {
     /// Nothing runs: the start button.
     Idle,
-    /// This folder's backup runs, or it ended after being started here: the
-    /// live panel (progress, then the outcome).
+    /// This folder's backup runs: the live progress panel.
     Live,
+    /// A run started on this screen for this folder has ended: the start
+    /// button, with that run's outcome card on top.
+    Finished,
     /// Another folder's backup runs: the button greyed out, with the reason.
     Blocked(&'static str),
 }
 
-/// Picks [`RunView`]. `started_here` is set once this screen started a
-/// backup, so its outcome stays on screen after it ends.
-pub(crate) fn run_view(bp: &BackupProgress, chosen: Uuid, started_here: bool) -> RunView {
+/// Picks [`RunView`]. `ran_here` is the folder this screen last started a
+/// backup for (cleared when the next start is tapped).
+///
+/// The run's own folder can't be read from `bp` once it ends: every end event
+/// clears `active_config_id` (`apply_backup_event`). So the screen keeps the
+/// folder itself, and an outcome shows only for the run started here, never
+/// for an earlier or scheduled one.
+pub(crate) fn run_view(bp: &BackupProgress, chosen: Uuid, ran_here: Option<Uuid>) -> RunView {
     if let Some(reason) = run_now_blocked_reason(bp, chosen) {
         return RunView::Blocked(reason);
     }
-    let this_folder = bp.active_config_id == Some(chosen);
-    if bp.is_running || (started_here && this_folder && bp.outcome.is_some()) {
+    if bp.is_running {
         RunView::Live
+    } else if ran_here == Some(chosen) && bp.outcome.is_some() {
+        RunView::Finished
     } else {
         RunView::Idle
     }
@@ -171,6 +183,54 @@ pub(crate) fn report_job_for(
     jobs.iter()
         .find(|j| config_id.is_none_or(|id| id == j.backup_config_id))
         .map(|j| j.id)
+}
+
+/// The outcome card on top of Back up now once a run started there ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FinishedRunCard {
+    /// `mob-status` plus its tone.
+    pub(crate) class: &'static str,
+    /// The state: "Completed", "Completed with errors", "Backup failed",
+    /// "Cancelled" or "All files are up to date".
+    pub(crate) title: String,
+    /// What happened, in the desktop panel's words; a cancel says
+    /// [`RUN_CANCELLED_DETAIL`].
+    pub(crate) detail: String,
+    /// "4 of 10 files backed up"; `None` when the run found no files.
+    pub(crate) files: Option<String>,
+    /// "12 MB stored" by this run.
+    pub(crate) size: String,
+}
+
+/// Maps the ended run in `bp` to its outcome card; `None` while running or
+/// when no run ended. The state, wording and tone are those of
+/// [`outcome_card`] (the desktop panel), except the cancel detail.
+pub(crate) fn finished_run_card(bp: &BackupProgress) -> Option<FinishedRunCard> {
+    if bp.is_running {
+        return None;
+    }
+    let (class, title, detail) = outcome_card(bp)?;
+    let cancelled = bp.outcome == Some(BackupOutcome::Cancelled);
+    let detail = if cancelled {
+        RUN_CANCELLED_DETAIL.to_string()
+    } else {
+        detail
+    };
+    let files = (bp.total_files > 0).then(|| {
+        run_finished_files(
+            bp.completed_files,
+            bp.total_files,
+            bp.failed_files,
+            cancelled,
+        )
+    });
+    Some(FinishedRunCard {
+        class,
+        title,
+        detail,
+        files,
+        size: bp.stored_text(),
+    })
 }
 
 /// Where the phone's "Cancel backup" control is: the button alone, its
@@ -264,6 +324,87 @@ pub(crate) fn PhoneCancelBackupButton(
     }
 }
 
+/// Opens the report of the run that just ended: the newest job of
+/// `config_id` (or the newest job when `None`). Shows a retryable error in
+/// `report_error` when the list can't be loaded or has no such job.
+fn open_finished_report(
+    nav: MobileNav,
+    config_id: Option<Uuid>,
+    opening: RwSignal<bool>,
+    report_error: RwSignal<Option<String>>,
+) {
+    report_error.set(None);
+    opening.set(true);
+    spawn_local(async move {
+        let result = tauri_invoke::<_, ListBackupJobsResponse>(
+            "list_backup_jobs",
+            "request",
+            ListBackupJobsRequest {
+                page: 1,
+                page_size: 10,
+            },
+        )
+        .await;
+        let _ = opening.try_set(false);
+        match result {
+            Ok(resp) => match report_job_for(&resp.jobs, config_id) {
+                Some(id) => nav.push(Route::BackupReport(id)),
+                None => {
+                    let _ = report_error.try_set(Some(REPORT_NOT_FOUND.to_string()));
+                }
+            },
+            Err(e) => {
+                let _ = report_error.try_set(Some(reports_load_error(false, e.user_message())));
+            }
+        }
+    });
+}
+
+/// The outcome card on top of Back up now for the run of `config_id` that
+/// ended: state, detail, files, size, View report and (for an expired storage
+/// login) Reconnect storage.
+#[component]
+fn FinishedRunCardView(card: FinishedRunCard, config_id: Uuid, reconnect: bool) -> impl IntoView {
+    let Some(nav) = use_context::<MobileNav>() else {
+        leptos::logging::error!("FinishedRunCardView: MobileNav context missing");
+        return ().into_any();
+    };
+    let report_error = RwSignal::new(None::<String>);
+    let opening = RwSignal::new(false);
+    let open_report = move || open_finished_report(nav, Some(config_id), opening, report_error);
+    view! {
+        <div class=card.class role="status" data-testid="mobile-run-outcome">
+            <p class="mob-card-title">{card.title}</p>
+            <p>{card.detail}</p>
+            {card.files.map(|f| view! { <p data-testid="mobile-run-outcome-files">{f}</p> })}
+            <p class="mob-hint" data-testid="mobile-run-outcome-size">{card.size}</p>
+        </div>
+        {move || report_error.get().map(|m| view! {
+            <FlowError message=m on_retry=Callback::new(move |_| open_report()) />
+        })}
+        <button
+            type="button"
+            class="mob-btn mob-btn-secondary"
+            data-testid="mobile-run-outcome-view-report"
+            disabled=move || opening.get()
+            on:click=move |_| open_report()
+        >
+            {VIEW_REPORT_LABEL}
+        </button>
+        {reconnect.then(|| view! {
+            <button
+                type="button"
+                class="mob-btn mob-btn-secondary"
+                data-testid="mobile-run-outcome-reconnect"
+                on:click=move |_| nav.push(Route::Settings(SettingsPage::Storage))
+            >
+                {RUN_RECONNECT_STORAGE}
+            </button>
+        })}
+    }
+    .into_any()
+}
+
 /// Live progress of the running backup and, once it stops, its outcome with
 /// View report (wireframe 14). Shared by screens 14 and 25.
 #[component]
@@ -287,32 +428,8 @@ pub(crate) fn ActiveJobPanel(
 
     // View report: find the job of the run that just ended.
     let open_report = move || {
-        report_error.set(None);
-        opening.set(true);
         let config_id = bp.with_untracked(|p| p.active_config_id);
-        spawn_local(async move {
-            let result = tauri_invoke::<_, ListBackupJobsResponse>(
-                "list_backup_jobs",
-                "request",
-                ListBackupJobsRequest {
-                    page: 1,
-                    page_size: 10,
-                },
-            )
-            .await;
-            let _ = opening.try_set(false);
-            match result {
-                Ok(resp) => match report_job_for(&resp.jobs, config_id) {
-                    Some(id) => nav.push(Route::BackupReport(id)),
-                    None => {
-                        let _ = report_error.try_set(Some(REPORT_NOT_FOUND.to_string()));
-                    }
-                },
-                Err(e) => {
-                    let _ = report_error.try_set(Some(reports_load_error(false, e.user_message())));
-                }
-            }
-        });
+        open_finished_report(nav, config_id, opening, report_error);
     };
 
     (move || {
@@ -479,7 +596,9 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
         }
     });
 
-    let started_here = RwSignal::new(false);
+    // The folder this screen last started a backup for: its outcome card is
+    // shown after the run ends, until the next start.
+    let ran_here = RwSignal::new(None::<Uuid>);
     let busy = RwSignal::new(false);
     let start_error = RwSignal::new(None::<String>);
     let ask_mobile_data = RwSignal::new(false);
@@ -494,10 +613,12 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
         };
         busy.set(true);
         start_error.set(None);
+        // The next start hides the last run's outcome card.
+        ran_here.set(None);
         spawn_local(async move {
             match start_backup(id, set_bp).await {
                 Ok(()) => {
-                    let _ = started_here.try_set(true);
+                    let _ = ran_here.try_set(Some(id));
                     if can_keep_awake
                         && keep_awake.try_get_untracked().unwrap_or(false)
                         && let Some(holder) = awake_holder
@@ -600,7 +721,7 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
             return ().into_any();
         };
         let id = folder.config_id;
-        let view_now = bp.with(|p| run_view(p, id, started_here.get()));
+        let view_now = bp.with(|p| run_view(p, id, ran_here.get()));
         let header = view! {
             <div class="mob-card" data-testid="mobile-run-folder-card">
                 <p class="mob-card-title">{folder.display_name.clone()}</p>
@@ -618,6 +739,13 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
             RunView::Blocked(reason) => Some(reason),
             _ => None,
         };
+        // The ended run's outcome, on top of the form (Finished only).
+        let finished = (view_now == RunView::Finished)
+            .then(|| bp.with(|p| finished_run_card(p).map(|card| (card, offers_reconnect(p)))))
+            .flatten()
+            .map(|(card, reconnect)| {
+                view! { <FinishedRunCardView card=card config_id=id reconnect=reconnect /> }
+            });
         let resume_note = move || {
             match resumable.get() {
             LoadState::Ready(Some(done)) => Some(
@@ -639,6 +767,7 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
             }
         };
         view! {
+            {finished}
             {header}
             {resume_note}
             <p class="mob-footnote">{keep_open}</p>
@@ -758,13 +887,12 @@ mod tests {
     }
 
     /// Another folder's run blocks the button with the desktop reason; this
-    /// folder's run shows the live panel, and its outcome stays only when the
-    /// run was started from this screen.
+    /// folder's run shows the live panel.
     #[test]
     fn run_view_follows_the_running_backup() {
         let me = Uuid::now_v7();
         let idle = BackupProgress::default();
-        assert_eq!(run_view(&idle, me, false), RunView::Idle);
+        assert_eq!(run_view(&idle, me, None), RunView::Idle);
 
         let other = BackupProgress {
             is_running: true,
@@ -772,7 +900,7 @@ mod tests {
             ..BackupProgress::default()
         };
         assert_eq!(
-            run_view(&other, me, false),
+            run_view(&other, me, Some(me)),
             RunView::Blocked("Another backup is running")
         );
 
@@ -781,17 +909,145 @@ mod tests {
             active_config_id: Some(me),
             ..BackupProgress::default()
         };
-        assert_eq!(run_view(&mine, me, false), RunView::Live);
+        assert_eq!(run_view(&mine, me, Some(me)), RunView::Live);
+    }
 
-        let ended = BackupProgress {
-            is_running: false,
+    /// Walkthrough bug: when a run ended, Back up now fell back to the plain
+    /// form. Every end event clears `active_config_id`, so the old check
+    /// (which needed it to still name this folder) never matched. The screen
+    /// now remembers the folder it started, and shows the outcome for it.
+    #[test]
+    fn ended_run_started_here_shows_its_outcome() {
+        let me = Uuid::now_v7();
+        let mut bp = BackupProgress {
+            is_running: true,
             active_config_id: Some(me),
-            outcome: Some(BackupOutcome::Succeeded),
             ..BackupProgress::default()
         };
-        assert_eq!(run_view(&ended, me, true), RunView::Live);
-        // An outcome of an earlier run (not started here) shows the button.
-        assert_eq!(run_view(&ended, me, false), RunView::Idle);
+        crate::state::apply_backup_event(
+            &mut bp,
+            api_types::backup::BackupResult::Cancelled { files_completed: 4 },
+        );
+        assert_eq!(bp.active_config_id, None);
+        assert_eq!(run_view(&bp, me, Some(me)), RunView::Finished);
+        // Not started here (or the next start was tapped): just the form.
+        assert_eq!(run_view(&bp, me, None), RunView::Idle);
+        // Started here for another folder, then the user picked this one.
+        assert_eq!(run_view(&bp, me, Some(Uuid::now_v7())), RunView::Idle);
+        // The next run is under way: live progress again, no card.
+        let next = BackupProgress {
+            is_running: true,
+            active_config_id: Some(me),
+            ..BackupProgress::default()
+        };
+        assert_eq!(run_view(&next, me, Some(me)), RunView::Live);
+        assert_eq!(finished_run_card(&next), None);
+    }
+
+    /// The outcome card of each ending: state, detail, files and size. A
+    /// cancel says "Backup cancelled. Run it again to finish the rest." and
+    /// never counts the interrupted file as failed.
+    #[test]
+    fn finished_run_card_per_outcome() {
+        let base = BackupProgress {
+            total_files: 10,
+            completed_files: 10,
+            uploaded_bytes: 2048,
+            ..BackupProgress::default()
+        };
+
+        let done = finished_run_card(&BackupProgress {
+            outcome: Some(BackupOutcome::Succeeded),
+            ..base.clone()
+        })
+        .expect("success card");
+        assert_eq!(done.title, "Completed");
+        assert_eq!(done.class, "mob-status");
+        assert_eq!(done.files.as_deref(), Some("10 of 10 files backed up"));
+        assert_eq!(done.size, "2.0 KB stored");
+
+        let partial = finished_run_card(&BackupProgress {
+            outcome: Some(BackupOutcome::CompletedWithErrors {
+                failed: 2,
+                total: 10,
+            }),
+            completed_files: 8,
+            failed_files: 2,
+            ..base.clone()
+        })
+        .expect("partial card");
+        assert_eq!(partial.title, "Completed with errors");
+        assert!(partial.class.contains("mob-status-warning"));
+        assert_eq!(
+            partial.files.as_deref(),
+            Some("8 of 10 files backed up, 2 failed")
+        );
+
+        let failed = finished_run_card(&BackupProgress {
+            outcome: Some(BackupOutcome::Failed("disk full".into())),
+            completed_files: 3,
+            ..base.clone()
+        })
+        .expect("failed card");
+        assert_eq!(failed.title, "Backup failed");
+        assert_eq!(failed.detail, "disk full");
+        assert!(failed.class.contains("mob-status-error"));
+
+        let cancelled = finished_run_card(&BackupProgress {
+            outcome: Some(BackupOutcome::Cancelled),
+            completed_files: 4,
+            failed_files: 1,
+            ..base.clone()
+        })
+        .expect("cancel card");
+        assert_eq!(cancelled.title, "Cancelled");
+        assert_eq!(cancelled.detail, RUN_CANCELLED_DETAIL);
+        assert_eq!(
+            cancelled.detail,
+            "Backup cancelled. Run it again to finish the rest."
+        );
+        assert_eq!(cancelled.files.as_deref(), Some("4 of 10 files backed up"));
+
+        // Nothing new found: the up-to-date card, with no files line.
+        let up_to_date = finished_run_card(&BackupProgress {
+            outcome: Some(BackupOutcome::Succeeded),
+            ..BackupProgress::default()
+        })
+        .expect("up to date card");
+        assert_eq!(up_to_date.title, RUN_UP_TO_DATE_TITLE);
+        assert_eq!(up_to_date.files, None);
+
+        // No run ended: no card.
+        assert_eq!(finished_run_card(&BackupProgress::default()), None);
+    }
+
+    /// "Cancel backup" asks first: a tap opens the sheet, "Keep going" closes
+    /// it with the backup still running, and only "Stop backup" sends the
+    /// cancel. Taps while it is on its way are ignored.
+    #[test]
+    fn cancel_asks_before_stopping() {
+        use CancelAction::*;
+        let asking = CancelStep::Idle.next(Tap);
+        assert_eq!(asking, CancelStep::Asking);
+        assert_eq!(asking.next(Keep), CancelStep::Idle);
+        let cancelling = asking.next(Confirm);
+        assert_eq!(cancelling, CancelStep::Cancelling);
+        assert_eq!(cancelling.next(Tap), CancelStep::Cancelling);
+        assert_eq!(cancelling.next(Done), CancelStep::Idle);
+        // A stray confirm without the sheet does nothing.
+        assert_eq!(CancelStep::Idle.next(Confirm), CancelStep::Idle);
+        assert_eq!(CancelStep::Idle.button_label(), "Cancel backup");
+        assert_eq!(CancelStep::Asking.button_label(), "Cancel backup");
+        assert_eq!(cancelling.button_label(), "Cancelling...");
+    }
+
+    /// The confirm sheet's words.
+    #[test]
+    fn cancel_sheet_wording() {
+        assert_eq!(RUN_STOP_TITLE, "Stop this backup?");
+        assert_eq!(RUN_STOP_BODY, "Files already uploaded are kept.");
+        assert_eq!(RUN_STOP_CONFIRM, "Stop backup");
+        assert_eq!(RUN_STOP_KEEP, "Keep going");
     }
 
     /// iOS gets the pause warning; Android the short note.
@@ -877,34 +1133,5 @@ mod tests {
         assert_eq!(report_job_for(&jobs, Some(a)), Some(jobs[1].id));
         assert_eq!(report_job_for(&jobs, None), Some(jobs[0].id));
         assert_eq!(report_job_for(&jobs, Some(Uuid::now_v7())), None);
-    }
-
-    /// "Cancel backup" asks first: a tap opens the sheet, "Keep going" closes
-    /// it with the backup still running, and only "Stop backup" sends the
-    /// cancel. Taps while it is on its way are ignored.
-    #[test]
-    fn cancel_asks_before_stopping() {
-        use CancelAction::*;
-        let asking = CancelStep::Idle.next(Tap);
-        assert_eq!(asking, CancelStep::Asking);
-        assert_eq!(asking.next(Keep), CancelStep::Idle);
-        let cancelling = asking.next(Confirm);
-        assert_eq!(cancelling, CancelStep::Cancelling);
-        assert_eq!(cancelling.next(Tap), CancelStep::Cancelling);
-        assert_eq!(cancelling.next(Done), CancelStep::Idle);
-        // A stray confirm without the sheet does nothing.
-        assert_eq!(CancelStep::Idle.next(Confirm), CancelStep::Idle);
-        assert_eq!(CancelStep::Idle.button_label(), "Cancel backup");
-        assert_eq!(CancelStep::Asking.button_label(), "Cancel backup");
-        assert_eq!(cancelling.button_label(), "Cancelling...");
-    }
-
-    /// The confirm sheet's words.
-    #[test]
-    fn cancel_sheet_wording() {
-        assert_eq!(RUN_STOP_TITLE, "Stop this backup?");
-        assert_eq!(RUN_STOP_BODY, "Files already uploaded are kept.");
-        assert_eq!(RUN_STOP_CONFIRM, "Stop backup");
-        assert_eq!(RUN_STOP_KEEP, "Keep going");
     }
 }
