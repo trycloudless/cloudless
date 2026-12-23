@@ -14,7 +14,8 @@ use std::ops::Range;
 use api_types::backup_config::DecryptedBackupConfigWithRemoteStorage;
 use api_types::remote_file_version::BackedUpFile;
 
-use crate::components::main_layout::file_browser_model::{FileTreeNode, files_word, format_size};
+use crate::components::main_layout::file_browser_model::{FileTreeNode, format_size};
+use crate::mobile::copy::count_text_usize;
 
 /// Height of one row of the virtual file list, in CSS pixels. Must match
 /// `--mob-row-tall-h` in `shared_ui/mobile.css` (a test checks it): the list
@@ -139,16 +140,12 @@ pub fn folder_title(root_name: &str, path: &[String]) -> String {
 
 /// Second line of a folder row (wireframe 16): "Folder · 31 files".
 pub fn folder_row_detail(file_count: usize) -> String {
-    format!("Folder · {}", files_word(file_count))
+    format!("Folder · {}", count_text_usize(file_count, "file", "files"))
 }
 
 /// "1 version" / "3 versions".
 fn versions_word(n: usize) -> String {
-    if n == 1 {
-        "1 version".to_string()
-    } else {
-        format!("{n} versions")
-    }
+    count_text_usize(n, "version", "versions")
 }
 
 /// Second line of a file row (wireframe 16): size, number of versions and the

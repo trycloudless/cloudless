@@ -52,11 +52,7 @@ fn versions_header(file: &BackedUpFile, root_name: &str, source_directory: &str)
     let parent = parent_folder(&file.path, source_directory);
     let place = if parent.is_empty() { root_name } else { parent };
     let n = file.versions.len();
-    let count = if n == 1 {
-        "1 version".to_string()
-    } else {
-        format!("{n} versions")
-    };
+    let count = crate::mobile::copy::count_text_usize(n, "version", "versions");
     if place.is_empty() {
         count
     } else {

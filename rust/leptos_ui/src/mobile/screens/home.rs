@@ -55,7 +55,7 @@ use crate::mobile::copy::{
     BACK_UP_NOW_LABEL, BROWSE_FILES_LABEL, HOME_ACTIVITY_HEAD, HOME_INTERRUPTED_TITLE,
     HOME_KEEP_OPEN, HOME_NO_ACTIVITY, HOME_OFFLINE_LAST_OK, HOME_RESTORE_OPEN, HOME_STALE_DETAIL,
     HOME_STALE_TITLE, HOME_STATS_LABEL, OFFLINE_NOTICE, PHONE_RETIRED_MESSAGE, RESUME_LABEL,
-    TAB_LABELS, files_backed_up, home_files_protected, home_folder_needs_attention,
+    TAB_LABELS, count_text, files_backed_up, home_files_protected, home_folder_needs_attention,
     home_interrupted_detail, home_stored,
 };
 use crate::mobile::diagnostics::{DiagnosticsOffer, OfferReason, asked_key, offer_job};
@@ -318,8 +318,8 @@ pub(crate) fn restore_activity_text(job: &RestoreJobSummary) -> (String, String)
     (
         format!("Restore: {}", display_job_status(&job.status)),
         format!(
-            "{} files, {} \u{b7} {}",
-            job.total_files.max(0),
+            "{}, {} \u{b7} {}",
+            count_text(i64::from(job.total_files), "file", "files"),
             shared_ui::utils::format_bytes(job.restored_bytes.max(0) as u64),
             format_relative_time(&job.started_at)
         ),
@@ -1145,6 +1145,29 @@ fn HomeStats(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F-6: one restored file is "1 file", not "1 files".
+    #[test]
+    fn restore_activity_counts_one_file_in_the_singular() {
+        let job = |total_files| RestoreJobSummary {
+            id: uuid::Uuid::now_v7(),
+            backup_config_id: uuid::Uuid::now_v7(),
+            overwrite_behavior: "skip".into(),
+            destination_type: "local".into(),
+            destination_storage_id: None,
+            destination_prefix: None,
+            status: "completed".into(),
+            total_files,
+            original_bytes: 3_000_000,
+            restored_bytes: 3_000_000,
+            started_at: chrono::Utc::now(),
+            completed_at: None,
+        };
+        let (_, one) = restore_activity_text(&job(1));
+        assert!(one.starts_with("1 file, "), "{one}");
+        let (_, many) = restore_activity_text(&job(3));
+        assert!(many.starts_with("3 files, "), "{many}");
+    }
     use crate::components::main_layout::dashboard_status::{
         DASHBOARD_CANCELLED_HEADLINE, STALE_AFTER_DAYS,
     };

@@ -206,11 +206,7 @@ pub fn selection_bytes(selections: &[RestoreSelection]) -> i64 {
 
 /// "1 file" / "2 files".
 pub fn file_count(n: usize) -> String {
-    if n == 1 {
-        "1 file".to_string()
-    } else {
-        format!("{n} files")
-    }
+    crate::mobile::copy::count_text_usize(n, "file", "files")
 }
 
 /// Shown when the system couldn't open a restored file: where it is, so the

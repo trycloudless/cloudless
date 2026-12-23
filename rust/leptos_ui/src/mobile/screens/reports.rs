@@ -105,12 +105,8 @@ pub(crate) fn folder_name(configs: &[DecryptedBackupConfigWithRemoteStorage], id
 }
 
 /// "n file(s)".
-fn files_text(n: impl std::fmt::Display + PartialEq<i32>) -> String {
-    if n == 1 {
-        "1 file".to_string()
-    } else {
-        format!("{n} files")
-    }
+fn files_text(n: i32) -> String {
+    crate::mobile::copy::count_text(i64::from(n), "file", "files")
 }
 
 /// Card of a backup job. A running row of this phone's backup shows the

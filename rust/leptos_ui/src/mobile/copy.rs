@@ -429,9 +429,9 @@ pub const CLEANUP_CONFIRM_LABEL: &str = "Confirm cleanup";
 
 /// Cleanup confirmation body: the desktop sentence with "this phone".
 pub fn phone_cleanup_confirm_body(folder: &str, days: u16) -> String {
-    let unit = if days == 1 { "day" } else { "days" };
+    let days = count_text(i64::from(days), "day", "days");
     format!(
-        "Files in {folder} will be deleted from this phone {days} {unit} after they're backed up. They stay in your backup."
+        "Files in {folder} will be deleted from this phone {days} after they're backed up. They stay in your backup."
     )
 }
 
@@ -448,7 +448,9 @@ pub const EXCLUSIONS_SAMPLE_HEAD: &str = "Sample excluded:";
 
 /// Preview counts: "1,204 files included · 37 excluded" (desktop wording).
 pub fn exclusions_preview_counts(included: u64, excluded: u64) -> String {
-    format!("{included} files included \u{b7} {excluded} excluded")
+    let included = count_text(i64::try_from(included).unwrap_or(i64::MAX), "file", "files");
+    let excluded = group_thousands(i64::try_from(excluded).unwrap_or(i64::MAX));
+    format!("{included} included \u{b7} {excluded} excluded")
 }
 
 // ── Unreadable folders (28) ──────────────────────────────────────────
@@ -513,8 +515,8 @@ pub const RUN_UP_TO_DATE_DETAIL: &str = "No new or modified files found since th
 /// "The last backup stopped after 58 files. The next run continues with the
 /// rest." (wireframe 25, the desktop report wording).
 pub fn run_resumable_note(done: usize) -> String {
-    let files = if done == 1 { "file" } else { "files" };
-    format!("The last backup stopped after {done} {files}. The next run continues with the rest.")
+    let files = count_text_usize(done, "file", "files");
+    format!("The last backup stopped after {files}. The next run continues with the rest.")
 }
 
 /// Error of the stopped-backup check (wireframe 25). proposed copy
@@ -742,11 +744,7 @@ pub const ABOUT_DIAGNOSTICS_NOTE: &str = "Diagnostics are a recent log with path
 
 /// "30 days" for a retention period. proposed copy
 pub fn days_text(days: i64) -> String {
-    if days == 1 {
-        "1 day".to_string()
-    } else {
-        format!("{days} days")
-    }
+    count_text(days, "day", "days")
 }
 
 /// The plan limits line from the account's capabilities: devices and how far
@@ -1245,7 +1243,8 @@ pub fn home_interrupted_detail(name: &str, done: usize, total: i64) -> String {
         format!("The backup of \u{201c}{}\u{201d}", name.trim())
     };
     if total > 0 {
-        format!("{what} stopped before it finished. {done} of {total} files were done.")
+        let files = plural(total, "file", "files");
+        format!("{what} stopped before it finished. {done} of {total} {files} were done.")
     } else {
         format!("{what} stopped before it finished.")
     }
@@ -1261,7 +1260,7 @@ pub fn run_finished_files(
     failed: usize,
     cancelled: bool,
 ) -> String {
-    let noun = if total == 1 { "file" } else { "files" };
+    let noun = plural(i64::try_from(total).unwrap_or(i64::MAX), "file", "files");
     let done = format!("{completed} of {total} {noun} backed up");
     if failed > 0 && !cancelled {
         format!("{done}, {failed} failed")
@@ -1274,22 +1273,12 @@ pub fn run_finished_files(
 /// one backup, on Home's activity row. The Back up now outcome card counts the
 /// same files ([`run_finished_files`]). proposed copy
 pub fn files_backed_up(count: i64) -> String {
-    let n = count.max(0);
-    if n == 1 {
-        "1 file backed up".to_string()
-    } else {
-        format!("{} files backed up", group_thousands(n))
-    }
+    format!("{} backed up", count_text(count, "file", "files"))
 }
 
 /// "1,204 files protected" stat (wireframe 13).
 pub fn home_files_protected(count: i64) -> String {
-    let n = count.max(0);
-    if n == 1 {
-        "1 file protected".to_string()
-    } else {
-        format!("{} files protected", group_thousands(n))
-    }
+    format!("{} protected", count_text(count, "file", "files"))
 }
 
 /// "3.1 GB stored" stat (wireframe 13).
@@ -1302,6 +1291,25 @@ pub fn home_stored(bytes: i64) -> String {
 
 /// `1204` -> "1,204", for counts in sentences. Counts are never negative;
 /// a negative value reads as 0 rather than a misplaced separator.
+/// The noun for `n` things: `one` for exactly 1, `many` for anything else
+/// ("0 files", "1 file", "2 files"). The one place phone copy decides
+/// singular or plural, so no screen says "1 files" again (walk finding F-6).
+pub fn plural<'a>(n: i64, one: &'a str, many: &'a str) -> &'a str {
+    if n == 1 { one } else { many }
+}
+
+/// A count with its noun, thousands grouped: "1 file", "1,204 files".
+/// Negative counts (never expected from the server) show as 0.
+pub fn count_text(n: i64, one: &str, many: &str) -> String {
+    let n = n.max(0);
+    format!("{} {}", group_thousands(n), plural(n, one, many))
+}
+
+/// [`count_text`] for a `usize` count (list lengths).
+pub fn count_text_usize(n: usize, one: &str, many: &str) -> String {
+    count_text(i64::try_from(n).unwrap_or(i64::MAX), one, many)
+}
+
 fn group_thousands(n: i64) -> String {
     let digits = n.max(0).to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
@@ -1427,6 +1435,68 @@ pub fn session_platform() -> PhonePlatform {
     use_context::<crate::state::SessionSignal>()
         .map(|(s, _)| PhonePlatform::from_name(&s.with_untracked(|s| s.device_platform.clone())))
         .unwrap_or(PhonePlatform::Other)
+}
+
+#[cfg(test)]
+mod plural_tests {
+    use super::*;
+
+    /// One helper decides singular or plural: only exactly 1 is singular.
+    #[test]
+    fn only_one_is_singular() {
+        assert_eq!(plural(1, "file", "files"), "file");
+        assert_eq!(plural(0, "file", "files"), "files");
+        assert_eq!(plural(2, "file", "files"), "files");
+        assert_eq!(count_text(1, "version", "versions"), "1 version");
+        assert_eq!(count_text(1204, "file", "files"), "1,204 files");
+        assert_eq!(count_text(-2, "file", "files"), "0 files");
+        assert_eq!(count_text_usize(1, "error", "errors"), "1 error");
+        assert_eq!(count_text_usize(3, "error", "errors"), "3 errors");
+    }
+
+    /// Every phone count string goes through the helper, so 1 reads right.
+    #[test]
+    fn phone_counts_of_one_are_singular() {
+        assert_eq!(files_backed_up(1), "1 file backed up");
+        assert_eq!(home_files_protected(1), "1 file protected");
+        assert_eq!(days_text(1), "1 day");
+        assert_eq!(
+            exclusions_preview_counts(1, 0),
+            "1 file included \u{b7} 0 excluded"
+        );
+        assert_eq!(
+            exclusions_preview_counts(1204, 37),
+            "1,204 files included \u{b7} 37 excluded"
+        );
+        assert!(run_resumable_note(1).contains("after 1 file."));
+        assert!(run_resumable_note(58).contains("after 58 files."));
+        assert!(phone_cleanup_confirm_body("Docs", 1).contains("1 day after"));
+        assert_eq!(run_finished_files(0, 1, 0, false), "0 of 1 file backed up");
+        assert!(home_interrupted_detail("A", 0, 1).ends_with("0 of 1 file were done."));
+        assert!(home_interrupted_detail("A", 1, 6).ends_with("1 of 6 files were done."));
+        assert_eq!(crate::mobile::restore_model::file_count(1), "1 file");
+    }
+
+    /// No phone source file builds its own "file"/"files" choice any more:
+    /// the old helpers were the cause of "1 files" (F-6).
+    #[test]
+    fn no_hand_made_file_plurals_in_phone_screens() {
+        for (name, src) in [
+            ("home.rs", include_str!("screens/home.rs")),
+            ("reports.rs", include_str!("screens/reports.rs")),
+            ("versions.rs", include_str!("screens/versions.rs")),
+            ("restore_model.rs", include_str!("restore_model.rs")),
+            ("files_model.rs", include_str!("files_model.rs")),
+        ] {
+            for bad in [
+                "} files,",
+                "\"1 file\".to_string()",
+                "\"1 version\".to_string()",
+            ] {
+                assert!(!src.contains(bad), "{name} still has {bad}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
