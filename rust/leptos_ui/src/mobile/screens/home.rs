@@ -54,9 +54,9 @@ use crate::components::main_layout::interrupted_restore_banner::interrupted_rest
 use crate::mobile::copy::{
     BACK_UP_NOW_LABEL, BROWSE_FILES_LABEL, HOME_ACTIVITY_HEAD, HOME_INTERRUPTED_TITLE,
     HOME_KEEP_OPEN, HOME_NO_ACTIVITY, HOME_OFFLINE_LAST_OK, HOME_RESTORE_OPEN, HOME_STALE_DETAIL,
-    HOME_STALE_TITLE, HOME_STATS_LABEL, OFFLINE_NOTICE, PHONE_RETIRED_MESSAGE, RESUME_LABEL,
-    TAB_LABELS, count_text, files_backed_up, home_files_protected, home_folder_needs_attention,
-    home_interrupted_detail, home_stored,
+    HOME_STALE_TITLE, HOME_STATS_LABEL, NOTHING_SAVED_SEE_REPORT, OFFLINE_NOTICE,
+    PHONE_RETIRED_MESSAGE, RESUME_LABEL, TAB_LABELS, count_text, files_backed_up,
+    home_files_protected, home_folder_needs_attention, home_interrupted_detail, home_stored,
 };
 use crate::mobile::diagnostics::{DiagnosticsOffer, OfferReason, asked_key, offer_job};
 use crate::mobile::flow::{FlowError, online_signal};
@@ -64,7 +64,10 @@ use crate::mobile::folder_readable::{
     FolderReadable, FolderUnreadableNote, StartRefused, check_folder_readable, start_phone_backup,
 };
 use crate::mobile::nav::{Route, Tab};
-use crate::mobile::screens::reports::backup_files_failed;
+use crate::mobile::run_outcome::{NothingSaved, nothing_saved};
+use crate::mobile::screens::reports::{
+    backup_files_failed, job_failure_reason, phone_job_status, remember_nothing_saved,
+};
 use crate::mobile::screens::run::PhoneCancelBackupButton;
 use crate::mobile::screens::run::runnable_folders;
 use crate::mobile::shell::MobileNav;
@@ -255,6 +258,27 @@ pub(crate) struct JobOutcome {
     pub cancelled: bool,
     pub real_failures: i32,
     pub files_backed_up: i32,
+    /// Plain sentence every really failed file shares (F-16/F-17), if any.
+    pub reason: Option<&'static str>,
+}
+
+impl JobOutcome {
+    /// F-16: "Backup failed / Nothing was backed up ..." when a job in
+    /// `status` is stored as completed with errors but saved no file (and was
+    /// not a cancel). The same rule as the report's
+    /// [`report_nothing_saved`](crate::mobile::screens::reports::report_nothing_saved).
+    pub(crate) fn nothing_saved(&self, status: &str) -> Option<NothingSaved> {
+        if status != "completed_with_errors" {
+            return None;
+        }
+        nothing_saved(
+            i64::from(self.files_backed_up),
+            i64::from(self.real_failures),
+            self.cancelled,
+            self.reason,
+            NOTHING_SAVED_SEE_REPORT,
+        )
+    }
 }
 
 /// [`JobOutcome`] of a job's report. "Files backed up" is the files fully
@@ -265,6 +289,7 @@ pub(crate) fn job_outcome(job: &DecryptedBackupJobDetail) -> JobOutcome {
         cancelled: is_cancelled_backup(&job.status, job.error_message.as_deref()),
         real_failures: backup_files_failed(job),
         files_backed_up: job.total_files_succeeded.max(0),
+        reason: job_failure_reason(job),
     }
 }
 
@@ -273,12 +298,23 @@ pub(crate) fn job_outcome(job: &DecryptedBackupJobDetail) -> JobOutcome {
 /// "Your last backup was cancelled..." with Resume. A real failure, a cancel
 /// whose run also had real failures, or a job whose report is not in yet is
 /// "Your latest backup failed" with View report only.
+///
+/// F-16: when no folder's latest job failed outright and the job "View
+/// report" opens finished with errors without saving a file
+/// (`report_nothing_saved`), the card says "Backup failed" with the
+/// "Nothing was backed up ..." text instead of "finished with errors".
+/// Returns the headline, whether it is neutral, and the text under it.
 pub(crate) fn home_attention(
     latest_failed: bool,
     outcome: Option<JobOutcome>,
-) -> (&'static str, bool) {
+    report_nothing_saved: Option<NothingSaved>,
+) -> (&'static str, bool, Option<String>) {
+    if !latest_failed && let Some(copy) = report_nothing_saved {
+        return (copy.headline, false, Some(copy.text));
+    }
     let clean_cancel = outcome.map(|o| o.cancelled && o.real_failures == 0);
-    attention_headline(latest_failed, clean_cancel)
+    let (headline, neutral) = attention_headline(latest_failed, clean_cancel);
+    (headline, neutral, None)
 }
 
 /// "Backup: Completed" / "142 files backed up · 12 MB uploaded · 2 h ago" of
@@ -294,6 +330,9 @@ pub(crate) fn backup_activity_text(
     outcome: Option<JobOutcome>,
 ) -> (String, String) {
     let cancelled = outcome.is_some_and(|o| o.cancelled);
+    // F-16: a run that saved nothing is "Failed" here too.
+    let saved_nothing = outcome.is_some_and(|o| o.nothing_saved(&job.status).is_some());
+    let status = phone_job_status(&job.status, saved_nothing);
     let size_and_age = format!(
         "{} uploaded \u{b7} {}",
         shared_ui::utils::format_bytes(job.uploaded_bytes.max(0) as u64),
@@ -307,7 +346,7 @@ pub(crate) fn backup_activity_text(
         None => size_and_age,
     };
     (
-        format!("Backup: {}", backup_status_label(&job.status, cancelled)),
+        format!("Backup: {}", backup_status_label(status, cancelled)),
         detail,
     )
 }
@@ -417,8 +456,15 @@ impl OutcomeResolver {
             let outcome = match result {
                 Ok(resp) => {
                     let outcome = job_outcome(&resp.job);
-                    // The reports list reuses the cancel answer.
+                    // The reports list reuses the cancel answer, and the
+                    // "saved nothing" one (F-16).
                     remember_cancelled(id, outcome.cancelled);
+                    if resp.job.status == "completed_with_errors" {
+                        remember_nothing_saved(
+                            id,
+                            outcome.nothing_saved(&resp.job.status).is_some(),
+                        );
+                    }
                     Some(outcome)
                 }
                 Err(e) => {
@@ -569,6 +615,19 @@ pub fn HomeScreen() -> impl IntoView {
         let device_id = session.get_untracked().physical_device_id;
         if let Some(id) = sole_failed_latest_job(&configs, &device_id, &jobs) {
             outcomes.request(id, "failed");
+        }
+    });
+    // F-16: the report "View report" opens, when it finished with errors:
+    // did it save nothing? Then the card says "Backup failed".
+    Effect::new(move || {
+        let LoadState::Ready((configs, jobs, _)) = status.get() else {
+            return;
+        };
+        let device_id = session.get_untracked().physical_device_id;
+        let report = attention_report_job(&configs, &device_id, &jobs)
+            .and_then(|id| jobs.iter().find(|j| j.id == id));
+        if let Some(job) = report.filter(|j| j.status == "completed_with_errors") {
+            outcomes.request(job.id, &job.status);
         }
     });
     // The latest backup's report, for its activity row.
@@ -741,6 +800,13 @@ pub fn HomeScreen() -> impl IntoView {
             .and_then(|id| jobs.iter().find(|j| j.id == id))
             .map(|j| j.backup_config_id);
         let report = attention_report_job(&configs, &device_id, &jobs);
+        let report_saved_nothing = report
+            .and_then(|id| jobs.iter().find(|j| j.id == id))
+            .and_then(|j| {
+                outcomes
+                    .get(j.id, &j.status)
+                    .and_then(|o| o.nothing_saved(&j.status))
+            });
         let can_back_up = !s.restore_only;
 
         let card_view = match card {
@@ -809,13 +875,15 @@ pub fn HomeScreen() -> impl IntoView {
                 </div>
             }.into_any(),
             HomeCard::Attention { latest_failed } => {
-                let (headline, neutral) = home_attention(latest_failed, sole_outcome);
+                let (headline, neutral, text) =
+                    home_attention(latest_failed, sole_outcome, report_saved_nothing.clone());
                 // A cancelled backup (Lock cancels one) can be continued here.
                 let resume_config = sole_config.filter(|_| neutral && can_back_up);
                 let tone = if neutral { "mob-card mob-home-card" } else { "mob-card mob-home-card mob-home-warning" };
                 view! {
                     <div class=tone role=if neutral { "status" } else { "alert" } data-testid="mobile-home-attention">
                         <h2 class="mob-card-title">{headline}</h2>
+                        {text.map(|t| view! { <p data-testid="mobile-home-attention-text">{t}</p> })}
                         <div class="mob-card-actions">
                             {resume_config.map(|config_id| view! {
                                 <button
@@ -1474,6 +1542,7 @@ mod tests {
             cancelled: false,
             real_failures: 0,
             files_backed_up: 142,
+            reason: None,
         };
         let (label, detail) = backup_activity_text(&j, Some(outcome));
         assert_eq!(label, "Backup: Completed");
@@ -1494,6 +1563,7 @@ mod tests {
             cancelled: true,
             real_failures: 0,
             files_backed_up: 0,
+            reason: None,
         };
         let failure = JobOutcome {
             cancelled: false,
@@ -1537,6 +1607,7 @@ mod tests {
             cancelled: false,
             real_failures: 0,
             files_backed_up: 1,
+            reason: None,
         };
         let (_, text) = backup_activity_text(&j, Some(one));
         assert!(text.starts_with("1 file backed up \u{b7} "), "{text}");
@@ -1562,7 +1633,8 @@ mod tests {
             JobOutcome {
                 cancelled: true,
                 real_failures: 0,
-                files_backed_up: 3
+                files_backed_up: 3,
+                reason: None,
             }
         );
         let cancel_with_failure = detail(
@@ -1632,33 +1704,99 @@ mod tests {
             cancelled: true,
             real_failures: 0,
             files_backed_up: 0,
+            reason: None,
         };
         assert_eq!(
-            home_attention(true, Some(cancel)),
-            (DASHBOARD_CANCELLED_HEADLINE, true)
+            home_attention(true, Some(cancel), None),
+            (DASHBOARD_CANCELLED_HEADLINE, true, None)
         );
         let failure = JobOutcome {
             cancelled: false,
             ..cancel
         };
         assert_eq!(
-            home_attention(true, Some(failure)),
-            ("Your latest backup failed", false)
+            home_attention(true, Some(failure), None),
+            ("Your latest backup failed", false, None)
         );
         let cancel_with_failures = JobOutcome {
             real_failures: 2,
             ..cancel
         };
         assert_eq!(
-            home_attention(true, Some(cancel_with_failures)),
-            ("Your latest backup failed", false)
+            home_attention(true, Some(cancel_with_failures), None),
+            ("Your latest backup failed", false, None)
         );
         // Report not in yet: the warning, no Resume.
         assert_eq!(
-            home_attention(true, None),
-            ("Your latest backup failed", false)
+            home_attention(true, None, None),
+            ("Your latest backup failed", false, None)
         );
         // Finished with errors is never a cancel.
-        assert!(!home_attention(false, Some(cancel)).1);
+        assert!(!home_attention(false, Some(cancel), None).1);
+    }
+
+    /// F-16 on Home: SFTP down, the 4-file run saved nothing and core stored
+    /// "completed_with_errors". The Attention card says "Backup failed" with
+    /// the plain text (not "finished with errors"), and the activity row says
+    /// "Backup: Failed". One saved file keeps the "with errors" wording.
+    #[test]
+    fn home_says_failed_when_nothing_was_saved() {
+        let raw = "Network error: SFTP server not reachable: Connection refused (os error 61)";
+        let report = detail(
+            "completed_with_errors",
+            None,
+            0,
+            4,
+            vec![
+                failed_file(raw),
+                failed_file(raw),
+                failed_file(raw),
+                failed_file(raw),
+            ],
+        );
+        let outcome = job_outcome(&report);
+        assert_eq!(
+            outcome.reason,
+            Some(crate::mobile::copy::FAILURE_UNREACHABLE_PLAIN)
+        );
+        let copy = outcome
+            .nothing_saved("completed_with_errors")
+            .expect("nothing saved");
+        let (headline, neutral, text) = home_attention(false, None, Some(copy.clone()));
+        assert_eq!(headline, "Backup failed");
+        assert!(!neutral);
+        assert_eq!(
+            text.as_deref(),
+            Some(
+                "Nothing was backed up. CloudLess couldn't reach your storage server. Check that it is online and that this phone is connected. Your files are unchanged."
+            )
+        );
+        // A folder whose latest job failed outright keeps today's headline.
+        assert_eq!(
+            home_attention(true, None, Some(copy)).0,
+            "Your latest backup failed"
+        );
+
+        let job = job(Uuid::now_v7(), "completed_with_errors", Duration::hours(1));
+        assert_eq!(
+            backup_activity_text(&job, Some(outcome)).0,
+            "Backup: Failed"
+        );
+        // Same job read as "failed" status: not a with-errors run, no change.
+        assert_eq!(outcome.nothing_saved("failed"), None);
+
+        let partial = JobOutcome {
+            files_backed_up: 1,
+            ..outcome
+        };
+        assert_eq!(partial.nothing_saved("completed_with_errors"), None);
+        assert_eq!(
+            backup_activity_text(&job, Some(partial)).0,
+            "Backup: Completed with errors"
+        );
+        assert_eq!(
+            home_attention(false, None, None).0,
+            "Your latest backup finished with errors"
+        );
     }
 }

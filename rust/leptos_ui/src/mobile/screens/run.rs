@@ -40,7 +40,7 @@ use crate::components::main_layout::backup_progress_card::{
 use crate::components::main_layout::backup_report_model::BACKUP_CANCELLED_SUMMARY;
 use crate::components::main_layout::dashboard_status::VIEW_REPORT_LABEL;
 use crate::mobile::copy::{
-    ACTIVE_JOB_TITLE, BACK_UP_NOW_LABEL, HOME_KEEP_OPEN, OFFLINE_NOTICE,
+    ACTIVE_JOB_TITLE, BACK_UP_NOW_LABEL, HOME_KEEP_OPEN, NOTHING_SAVED_SEE_REPORT, OFFLINE_NOTICE,
     PHONE_REPLACED_FOLDERS_NOTE, REPORT_NOT_FOUND, RUN_CANCELLED_DETAIL, RUN_CHECKING_FOLDER,
     RUN_CHOOSE_FOLDER, RUN_CONTINUE, RUN_CONTINUE_LABEL, RUN_KEEP_OPEN_IOS, RUN_KEEP_SCREEN_ON,
     RUN_KEEP_SCREEN_ON_HINT, RUN_MOBILE_DATA_BODY, RUN_MOBILE_DATA_TITLE, RUN_NO_FOLDER,
@@ -57,6 +57,7 @@ use crate::mobile::folder_readable::{
 };
 use crate::mobile::keep_awake::KeepAwake;
 use crate::mobile::nav::{Route, SettingsPage};
+use crate::mobile::run_outcome::{RunFailures, nothing_saved};
 use crate::mobile::run_seams::{StartGate, keep_awake_available, network_type, start_gate_for};
 use crate::mobile::shell::{MobileNav, PhoneConfirmSheet};
 use crate::state::{
@@ -135,8 +136,30 @@ pub(crate) fn keep_open_note(platform: &str) -> &'static str {
 
 /// The outcome card after a backup stops: status class, title and detail.
 /// Desktop outcome-panel wording, except a cancel, which uses the report's
-/// sentence (spec 14). `None` while running or when nothing ended.
-pub(crate) fn outcome_card(bp: &BackupProgress) -> Option<(&'static str, String, String)> {
+/// sentence (spec 14), and a run that finished "with errors" without saving
+/// any file, which is "Backup failed" in plain words (F-16, [`nothing_saved`]).
+/// `reason` is the plain sentence the run's failed files share
+/// ([`RunFailures`]). `None` while running or when nothing ended.
+pub(crate) fn outcome_card(
+    bp: &BackupProgress,
+    reason: Option<&'static str>,
+) -> Option<(&'static str, String, String)> {
+    if let Some(BackupOutcome::CompletedWithErrors { .. }) = bp.outcome
+        && !bp.is_running
+        && let Some(copy) = nothing_saved(
+            i64::try_from(bp.completed_files).unwrap_or(i64::MAX),
+            i64::try_from(bp.failed_files).unwrap_or(i64::MAX),
+            false,
+            reason,
+            NOTHING_SAVED_SEE_REPORT,
+        )
+    {
+        return Some((
+            "mob-status mob-status-error",
+            copy.headline.to_string(),
+            copy.text,
+        ));
+    }
     match panel_state(bp) {
         PanelState::Hidden | PanelState::Running => None,
         PanelState::UpToDate => Some((
@@ -208,12 +231,16 @@ pub(crate) struct FinishedRunCard {
 
 /// Maps the ended run in `bp` to its outcome card; `None` while running or
 /// when no run ended. The state, wording and tone are those of
-/// [`outcome_card`] (the desktop panel), except the cancel detail.
-pub(crate) fn finished_run_card(bp: &BackupProgress) -> Option<FinishedRunCard> {
+/// [`outcome_card`] (the desktop panel, or "Backup failed" when nothing was
+/// saved), except the cancel detail. `reason` as for [`outcome_card`].
+pub(crate) fn finished_run_card(
+    bp: &BackupProgress,
+    reason: Option<&'static str>,
+) -> Option<FinishedRunCard> {
     if bp.is_running {
         return None;
     }
-    let (class, title, detail) = outcome_card(bp)?;
+    let (class, title, detail) = outcome_card(bp, reason)?;
     let cancelled = bp.outcome == Some(BackupOutcome::Cancelled);
     let detail = if cancelled {
         RUN_CANCELLED_DETAIL.to_string()
@@ -548,7 +575,8 @@ pub(crate) fn ActiveJobPanel(
             }
             .into_any();
         }
-        match bp.with(outcome_card) {
+        let reason = RunFailures::from_context().and_then(|f| f.shared());
+        match bp.with(|p| outcome_card(p, reason)) {
             None => view! { <p class="mob-hint" data-testid="mobile-active-job-none">{RUN_NOTHING_RUNNING}</p> }
                 .into_any(),
             Some((class, title, detail)) => view! {
@@ -904,7 +932,10 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
                 }
                 .into_any(),
                 AfterRun::Outcome => bp
-                    .with(|p| finished_run_card(p).map(|card| (card, offers_reconnect(p))))
+                    .with(|p| {
+                        let reason = RunFailures::from_context().and_then(|f| f.shared());
+                        finished_run_card(p, reason).map(|card| (card, offers_reconnect(p)))
+                    })
                     .map(|(card, reconnect)| {
                         view! { <FinishedRunCardView card=card config_id=id reconnect=reconnect /> }
                     })
@@ -1113,7 +1144,7 @@ mod tests {
             ..BackupProgress::default()
         };
         assert_eq!(run_view(&next, me, Some(me)), RunView::Live);
-        assert_eq!(finished_run_card(&next), None);
+        assert_eq!(finished_run_card(&next, None), None);
     }
 
     /// The outcome card of each ending: state, detail, files and size. A
@@ -1128,25 +1159,31 @@ mod tests {
             ..BackupProgress::default()
         };
 
-        let done = finished_run_card(&BackupProgress {
-            outcome: Some(BackupOutcome::Succeeded),
-            ..base.clone()
-        })
+        let done = finished_run_card(
+            &BackupProgress {
+                outcome: Some(BackupOutcome::Succeeded),
+                ..base.clone()
+            },
+            None,
+        )
         .expect("success card");
         assert_eq!(done.title, "Completed");
         assert_eq!(done.class, "mob-status");
         assert_eq!(done.files.as_deref(), Some("10 of 10 files backed up"));
         assert_eq!(done.size, "2.0 KB stored");
 
-        let partial = finished_run_card(&BackupProgress {
-            outcome: Some(BackupOutcome::CompletedWithErrors {
-                failed: 2,
-                total: 10,
-            }),
-            completed_files: 8,
-            failed_files: 2,
-            ..base.clone()
-        })
+        let partial = finished_run_card(
+            &BackupProgress {
+                outcome: Some(BackupOutcome::CompletedWithErrors {
+                    failed: 2,
+                    total: 10,
+                }),
+                completed_files: 8,
+                failed_files: 2,
+                ..base.clone()
+            },
+            None,
+        )
         .expect("partial card");
         assert_eq!(partial.title, "Completed with errors");
         assert!(partial.class.contains("mob-status-warning"));
@@ -1155,22 +1192,28 @@ mod tests {
             Some("8 of 10 files backed up, 2 failed")
         );
 
-        let failed = finished_run_card(&BackupProgress {
-            outcome: Some(BackupOutcome::Failed("disk full".into())),
-            completed_files: 3,
-            ..base.clone()
-        })
+        let failed = finished_run_card(
+            &BackupProgress {
+                outcome: Some(BackupOutcome::Failed("disk full".into())),
+                completed_files: 3,
+                ..base.clone()
+            },
+            None,
+        )
         .expect("failed card");
         assert_eq!(failed.title, "Backup failed");
         assert_eq!(failed.detail, "disk full");
         assert!(failed.class.contains("mob-status-error"));
 
-        let cancelled = finished_run_card(&BackupProgress {
-            outcome: Some(BackupOutcome::Cancelled),
-            completed_files: 4,
-            failed_files: 1,
-            ..base.clone()
-        })
+        let cancelled = finished_run_card(
+            &BackupProgress {
+                outcome: Some(BackupOutcome::Cancelled),
+                completed_files: 4,
+                failed_files: 1,
+                ..base.clone()
+            },
+            None,
+        )
         .expect("cancel card");
         assert_eq!(cancelled.title, "Cancelled");
         assert_eq!(cancelled.detail, RUN_CANCELLED_DETAIL);
@@ -1181,16 +1224,68 @@ mod tests {
         assert_eq!(cancelled.files.as_deref(), Some("4 of 10 files backed up"));
 
         // Nothing new found: the up-to-date card, with no files line.
-        let up_to_date = finished_run_card(&BackupProgress {
-            outcome: Some(BackupOutcome::Succeeded),
-            ..BackupProgress::default()
-        })
+        let up_to_date = finished_run_card(
+            &BackupProgress {
+                outcome: Some(BackupOutcome::Succeeded),
+                ..BackupProgress::default()
+            },
+            None,
+        )
         .expect("up to date card");
         assert_eq!(up_to_date.title, RUN_UP_TO_DATE_TITLE);
         assert_eq!(up_to_date.files, None);
 
         // No run ended: no card.
-        assert_eq!(finished_run_card(&BackupProgress::default()), None);
+        assert_eq!(finished_run_card(&BackupProgress::default(), None), None);
+    }
+
+    /// F-16: SFTP down, all 4 files failed. Core says "completed with
+    /// errors", the phone card says "Backup failed / Nothing was backed up"
+    /// with the shared reason (or the report pointer without one). One saved
+    /// file keeps "Completed with errors".
+    #[test]
+    fn run_that_saved_nothing_is_a_failure() {
+        let all_failed = BackupProgress {
+            outcome: Some(BackupOutcome::CompletedWithErrors {
+                failed: 4,
+                total: 4,
+            }),
+            total_files: 4,
+            completed_files: 0,
+            failed_files: 4,
+            ..BackupProgress::default()
+        };
+        let reason = Some(crate::mobile::copy::FAILURE_UNREACHABLE_PLAIN);
+        let card = finished_run_card(&all_failed, reason).expect("card");
+        assert_eq!(card.title, "Backup failed");
+        assert!(card.class.contains("mob-status-error"));
+        assert_eq!(
+            card.detail,
+            "Nothing was backed up. CloudLess couldn't reach your storage server. Check that it is online and that this phone is connected. Your files are unchanged."
+        );
+        assert_eq!(
+            card.files.as_deref(),
+            Some("0 of 4 files backed up, 4 failed")
+        );
+        let (_, title, detail) = outcome_card(&all_failed, None).expect("card");
+        assert_eq!(title, "Backup failed");
+        assert_eq!(
+            detail,
+            "Nothing was backed up. Open the report to see why. Your files are unchanged."
+        );
+
+        let one_saved = BackupProgress {
+            outcome: Some(BackupOutcome::CompletedWithErrors {
+                failed: 3,
+                total: 4,
+            }),
+            completed_files: 1,
+            failed_files: 3,
+            ..all_failed
+        };
+        let card = finished_run_card(&one_saved, reason).expect("card");
+        assert_eq!(card.title, "Completed with errors");
+        assert!(card.detail.contains("The others are safe."));
     }
 
     /// "Cancel backup" asks first: a tap opens the sheet, "Keep going" closes
@@ -1256,8 +1351,8 @@ mod tests {
             is_running: true,
             ..BackupProgress::default()
         };
-        assert_eq!(outcome_card(&running), None);
-        assert_eq!(outcome_card(&BackupProgress::default()), None);
+        assert_eq!(outcome_card(&running, None), None);
+        assert_eq!(outcome_card(&BackupProgress::default(), None), None);
 
         let cancelled = BackupProgress {
             outcome: Some(BackupOutcome::Cancelled),
@@ -1265,7 +1360,7 @@ mod tests {
             completed_files: 4,
             ..BackupProgress::default()
         };
-        let (class, title, detail) = outcome_card(&cancelled).expect("cancel card");
+        let (class, title, detail) = outcome_card(&cancelled, None).expect("cancel card");
         assert_eq!(title, "Cancelled");
         assert_eq!(detail, BACKUP_CANCELLED_SUMMARY);
         assert!(class.contains("mob-status-warning"));
@@ -1275,7 +1370,7 @@ mod tests {
             total_files: 0,
             ..BackupProgress::default()
         };
-        let (_, title, detail) = outcome_card(&up_to_date).expect("up to date card");
+        let (_, title, detail) = outcome_card(&up_to_date, None).expect("up to date card");
         assert_eq!(title, RUN_UP_TO_DATE_TITLE);
         assert_eq!(detail, RUN_UP_TO_DATE_DETAIL);
 
@@ -1283,7 +1378,7 @@ mod tests {
             outcome: Some(BackupOutcome::Failed("disk full".into())),
             ..BackupProgress::default()
         };
-        let (class, title, detail) = outcome_card(&failed).expect("failed card");
+        let (class, title, detail) = outcome_card(&failed, None).expect("failed card");
         assert_eq!(title, "Backup failed");
         assert_eq!(detail, "disk full");
         assert!(class.contains("mob-status-error"));

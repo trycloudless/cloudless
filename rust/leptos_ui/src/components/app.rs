@@ -151,10 +151,18 @@ pub fn App() -> impl IntoView {
         });
     }
 
+    // Phone only: what the run's failed files have in common, for the plain
+    // "Backup failed" outcome of a run that saved nothing (F-16). Fed here
+    // because this listener is registered once for the whole app.
+    #[cfg(feature = "mobile")]
+    let run_failures = crate::mobile::run_outcome::RunFailures::provide();
+
     // ── Global event listeners (always active) ─────────────────────
     tauri_listen_event::<BackupResult, _>("backup-progress", move |event| {
         // Check before the move into .update() so we can spawn the tray update afterwards.
         let is_completed = matches!(event, BackupResult::Completed { .. });
+        #[cfg(feature = "mobile")]
+        run_failures.apply(&event);
         set_backup_progress.update(|bp| apply_backup_event(bp, event));
         // Update the tray "Last backup" status line after a successful backup.
         // Phones have no tray, so the phone shell skips it.

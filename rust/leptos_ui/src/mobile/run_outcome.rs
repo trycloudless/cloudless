@@ -7,11 +7,20 @@
 //! be reached, it refused the sign-in, or it is full. Files that failed with
 //! the very same reason are shown once, with their count ([`group_failures`]).
 //!
-//! Everything here is pure, so the rules are unit tested without a WebView.
-//! Core error strings are not changed; desktop shows them as before.
+//! A run that finished "with errors" but saved no file at all is a failure
+//! in plain words on the phone ([`nothing_saved`], F-16): core still stores
+//! it as `completed_with_errors` (desktop shows that), but "The others are
+//! safe" would be untrue when there are no others.
+//!
+//! The rules are pure, so they are unit tested without a WebView. Core error
+//! strings and job statuses are not changed; desktop shows them as before.
+
+use api_types::backup::BackupResult;
+use leptos::prelude::*;
 
 use crate::mobile::copy::{
-    FAILURE_FULL_PLAIN, FAILURE_REFUSED_PLAIN, FAILURE_UNREACHABLE_PLAIN, count_text_usize,
+    FAILURE_FULL_PLAIN, FAILURE_REFUSED_PLAIN, FAILURE_UNREACHABLE_PLAIN, NOTHING_SAVED_LEAD,
+    NOTHING_SAVED_TAIL, NOTHING_SAVED_TITLE, count_text_usize,
 };
 
 /// What kind of problem a failed file's reason describes, when the phone has
@@ -196,9 +205,121 @@ pub fn group_files_text(names: &[String]) -> String {
 /// smooth) instead of the grouped cards.
 pub const MAX_FAILURE_GROUPS: usize = 20;
 
+// ── Nothing saved (F-16) ─────────────────────────────────────────────
+
+/// The phone's words for a run that saved no file: a failure, not a
+/// "Completed with errors".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NothingSaved {
+    /// "Backup failed".
+    pub headline: &'static str,
+    /// "Nothing was backed up. <reason> Your files are unchanged."
+    pub text: String,
+}
+
+/// The one mapping of "nothing was saved" for every phone screen that shows
+/// a backup's outcome (run card, report, reports list, Home).
+///
+/// `Some` only when files failed, none was backed up, and the user did not
+/// cancel (a cancel is the user's choice, shown as such). `reason` is the
+/// plain sentence every failed file shares ([`shared_reason`]); without one
+/// the text sends the user to the report (`see_why`, normally
+/// [`NOTHING_SAVED_SEE_REPORT`](crate::mobile::copy::NOTHING_SAVED_SEE_REPORT)). Any saved file keeps the "Completed with
+/// errors" wording, so this returns `None` then.
+pub fn nothing_saved(
+    files_completed: i64,
+    files_failed: i64,
+    cancelled: bool,
+    reason: Option<&'static str>,
+    see_why: &'static str,
+) -> Option<NothingSaved> {
+    if cancelled || files_completed > 0 || files_failed <= 0 {
+        return None;
+    }
+    Some(NothingSaved {
+        headline: NOTHING_SAVED_TITLE,
+        text: format!(
+            "{NOTHING_SAVED_LEAD} {} {NOTHING_SAVED_TAIL}",
+            reason.unwrap_or(see_why)
+        ),
+    })
+}
+
+/// What the failed files of the running (or last) backup have in common,
+/// kept from the `FileFailed` events: no failure yet, all of one class, or
+/// mixed (two classes, or one the phone has no words for).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RunFailureClasses {
+    /// No file failed in this run (yet).
+    #[default]
+    NoneYet,
+    /// Every failed file so far has this class.
+    One(FailureClass),
+    /// The failures don't share one plain reason.
+    Mixed,
+}
+
+impl RunFailureClasses {
+    /// Folds one backup event in: a new run starts over, a failed file adds
+    /// its class. Only the class is kept (not the text), so a run with
+    /// thousands of failures costs nothing.
+    pub fn apply(&mut self, event: &BackupResult) {
+        match event {
+            BackupResult::ConfigLoaded { .. } => *self = Self::NoneYet,
+            BackupResult::FileFailed { reason, .. } => {
+                *self = match (*self, classify_failure(reason)) {
+                    (_, None) | (Self::Mixed, _) => Self::Mixed,
+                    (Self::NoneYet, Some(class)) => Self::One(class),
+                    (Self::One(seen), Some(class)) if seen == class => Self::One(seen),
+                    (Self::One(_), Some(_)) => Self::Mixed,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    /// The plain sentence every failed file of the run shares, if any.
+    pub fn shared(self) -> Option<&'static str> {
+        match self {
+            Self::One(class) => Some(plain_reason(class)),
+            Self::NoneYet | Self::Mixed => None,
+        }
+    }
+}
+
+/// Phone-only context with [`RunFailureClasses`] of the current run, fed by
+/// the app-wide `backup-progress` listener (it is registered once, in `App`).
+#[derive(Clone, Copy)]
+pub struct RunFailures(pub RwSignal<RunFailureClasses>);
+
+impl RunFailures {
+    /// Creates the context; called once by `App` in the phone build.
+    pub fn provide() -> Self {
+        let this = Self(RwSignal::new(RunFailureClasses::default()));
+        provide_context(this);
+        this
+    }
+
+    /// The context, if `App` provided it.
+    pub fn from_context() -> Option<Self> {
+        use_context::<Self>()
+    }
+
+    /// Folds one backup event in (see [`RunFailureClasses::apply`]).
+    pub fn apply(&self, event: &BackupResult) {
+        self.0.update(|classes| classes.apply(event));
+    }
+
+    /// The plain reason the run's failed files share (tracked).
+    pub fn shared(&self) -> Option<&'static str> {
+        self.0.with(|classes| classes.shared())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mobile::copy::NOTHING_SAVED_SEE_REPORT;
 
     /// The exact reason from the iOS walk (F-17): SFTP server down.
     const SFTP_REFUSED: &str =
@@ -352,5 +473,100 @@ mod tests {
             "4 files: f1.jpg, f2.jpg, f3.jpg and 1 more"
         );
         assert_eq!(group_files_text(&[]), "0 files");
+    }
+
+    /// F-16, the iOS walk: SFTP down, all 4 files failed. The run is a
+    /// failure in plain words, with the shared reason.
+    #[test]
+    fn nothing_saved_when_every_file_failed() {
+        let copy = nothing_saved(
+            0,
+            4,
+            false,
+            Some(FAILURE_UNREACHABLE_PLAIN),
+            NOTHING_SAVED_SEE_REPORT,
+        )
+        .expect("all failed is a failure");
+        assert_eq!(copy.headline, "Backup failed");
+        assert_eq!(
+            copy.text,
+            "Nothing was backed up. CloudLess couldn't reach your storage server. Check that it is online and that this phone is connected. Your files are unchanged."
+        );
+        // Without a shared reason the text sends the user to the report.
+        let copy = nothing_saved(0, 4, false, None, NOTHING_SAVED_SEE_REPORT).expect("failure");
+        assert_eq!(
+            copy.text,
+            "Nothing was backed up. Open the report to see why. Your files are unchanged."
+        );
+    }
+
+    /// Some files saved: the existing "Completed with errors" stays.
+    #[test]
+    fn some_failed_keeps_completed_with_errors() {
+        assert_eq!(
+            nothing_saved(3, 1, false, None, NOTHING_SAVED_SEE_REPORT),
+            None
+        );
+    }
+
+    /// No failure at all: nothing to say here.
+    #[test]
+    fn none_failed_is_not_a_failure() {
+        assert_eq!(
+            nothing_saved(4, 0, false, None, NOTHING_SAVED_SEE_REPORT),
+            None
+        );
+    }
+
+    /// A cancel is the user's choice, even when no file was saved yet.
+    #[test]
+    fn cancelled_is_never_nothing_saved() {
+        assert_eq!(
+            nothing_saved(0, 2, true, None, NOTHING_SAVED_SEE_REPORT),
+            None
+        );
+    }
+
+    /// A run with no files (everything up to date) is not a failure.
+    #[test]
+    fn zero_files_is_not_a_failure() {
+        assert_eq!(
+            nothing_saved(0, 0, false, None, NOTHING_SAVED_SEE_REPORT),
+            None
+        );
+    }
+
+    /// The run tracker keeps only the shared class: one class stays shared,
+    /// a second class or an unknown reason makes it mixed, and a new run
+    /// (ConfigLoaded) starts over.
+    #[test]
+    fn run_failure_classes_follow_the_events() {
+        let failed = |reason: &str| BackupResult::FileFailed {
+            file_path: "/a.jpg".into(),
+            reason: reason.into(),
+        };
+        let mut classes = RunFailureClasses::default();
+        assert_eq!(classes.shared(), None);
+        classes.apply(&failed(SFTP_REFUSED));
+        classes.apply(&failed("Network error: SFTP connection timed out"));
+        assert_eq!(classes.shared(), Some(FAILURE_UNREACHABLE_PLAIN));
+        classes.apply(&failed(
+            "Internal error: No space left on device (os error 28)",
+        ));
+        assert_eq!(classes, RunFailureClasses::Mixed);
+        assert_eq!(classes.shared(), None);
+        classes.apply(&failed(SFTP_REFUSED));
+        assert_eq!(classes, RunFailureClasses::Mixed, "mixed stays mixed");
+        classes.apply(&BackupResult::ConfigLoaded {
+            config_id: uuid::Uuid::now_v7(),
+            storage_id: uuid::Uuid::now_v7(),
+        });
+        assert_eq!(classes, RunFailureClasses::NoneYet, "a new run starts over");
+        classes.apply(&failed("Internal error: unexpected s3 error"));
+        assert_eq!(
+            classes,
+            RunFailureClasses::Mixed,
+            "no words for it: no shared reason"
+        );
     }
 }

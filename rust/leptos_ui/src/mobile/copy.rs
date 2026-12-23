@@ -598,6 +598,18 @@ pub const FAILURE_REFUSED_PLAIN: &str =
     "The storage server refused the sign-in or the folder permissions.";
 /// Plain reason of failed files when the storage has no room left. proposed copy
 pub const FAILURE_FULL_PLAIN: &str = "Your storage is full.";
+/// Headline of a run that saved no file (F-16): a failure on the phone, even
+/// though core stores it as "completed with errors". proposed copy
+pub const NOTHING_SAVED_TITLE: &str = "Backup failed";
+/// First sentence of a run that saved no file. proposed copy
+pub const NOTHING_SAVED_LEAD: &str = "Nothing was backed up.";
+/// Middle sentence when the failed files share no plain reason. proposed copy
+pub const NOTHING_SAVED_SEE_REPORT: &str = "Open the report to see why.";
+/// The same, on the report itself, which lists the failed files below.
+/// proposed copy
+pub const NOTHING_SAVED_SEE_BELOW: &str = "The failed files below say why.";
+/// Last sentence of a run that saved no file. proposed copy
+pub const NOTHING_SAVED_TAIL: &str = "Your files are unchanged.";
 /// Expander of a failure group that lists every file name. proposed copy
 pub const REPORT_SHOW_FILES: &str = "Show all files";
 /// Collapses an expanded failure group. proposed copy

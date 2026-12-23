@@ -42,8 +42,8 @@ use crate::components::main_layout::report_history::{
     RunHistoryInput, is_newest_job_of_config, run_history_sentence,
 };
 use crate::mobile::copy::{
-    BACKUP_REPORT_TITLE, BACKUP_REPORTS_EMPTY, BACKUP_REPORTS_NO_MATCH, REPORT_FAILED_FILES,
-    REPORT_HIDE_FILES, REPORT_OPEN, REPORT_RESTORED_FILES, REPORT_SHOW_FILES,
+    BACKUP_REPORT_TITLE, BACKUP_REPORTS_EMPTY, BACKUP_REPORTS_NO_MATCH, NOTHING_SAVED_SEE_BELOW,
+    REPORT_FAILED_FILES, REPORT_HIDE_FILES, REPORT_OPEN, REPORT_RESTORED_FILES, REPORT_SHOW_FILES,
     REPORT_UNKNOWN_FOLDER, REPORTS_FILTER_LABEL, REPORTS_FILTERS, REPORTS_NEXT, REPORTS_PREV,
     RESTORE_REPORT_TITLE, RESTORE_REPORTS_EMPTY, RESTORE_REPORTS_NO_MATCH, for_phone,
     report_load_error, reports_load_error, reports_page_text,
@@ -55,8 +55,8 @@ use crate::mobile::flow::FlowError;
 use crate::mobile::nav::Route;
 use crate::mobile::restore_model::{containing_folder, open_failed_message};
 use crate::mobile::run_outcome::{
-    FailureGroup, GROUP_NAMES_SHOWN, MAX_FAILURE_GROUPS, classify_failure, group_failures,
-    group_files_text, plain_reason,
+    FailureGroup, GROUP_NAMES_SHOWN, MAX_FAILURE_GROUPS, NothingSaved, classify_failure,
+    group_failures, group_files_text, nothing_saved, plain_reason, shared_reason,
 };
 use crate::mobile::shell::MobileNav;
 use crate::state::{BackupProgress, BackupProgressSignal, LoadState};
@@ -122,7 +122,9 @@ pub(crate) fn backup_card(
     bp: &BackupProgress,
     folder: &str,
     cancelled: bool,
+    nothing_saved: bool,
 ) -> ReportCard {
+    let status = phone_job_status(&job.status, nothing_saved);
     let (files, stored, saved) = report_row_cells(job, bp);
     let files = match files.parse::<i32>() {
         Ok(n) => files_text(n),
@@ -138,9 +140,125 @@ pub(crate) fn backup_card(
     }
     ReportCard {
         id: job.id,
-        status: backup_status_label(&job.status, cancelled),
-        pill_class: pill_class(&job.status, cancelled),
+        status: backup_status_label(status, cancelled),
+        pill_class: pill_class(status, cancelled),
         detail,
+    }
+}
+
+/// The status the phone shows for a backup job: a job core stored as
+/// "completed with errors" that saved no file reads as "failed" (F-16, see
+/// [`report_nothing_saved`]); every other status is shown as stored. Used for
+/// the pill text, its tone and the status filter, so they agree.
+pub(crate) fn phone_job_status(status: &str, nothing_saved: bool) -> &str {
+    if nothing_saved && status == "completed_with_errors" {
+        "failed"
+    } else {
+        status
+    }
+}
+
+/// The plain sentence every really failed file of `job` shares, if any
+/// ([`shared_reason`]). A file without a stored reason has none, so it
+/// breaks the sharing.
+pub(crate) fn job_failure_reason(job: &DecryptedBackupJobDetail) -> Option<&'static str> {
+    shared_reason(really_failed_files(job).map(|f| f.error_message.as_deref().unwrap_or("")))
+}
+
+/// F-16 for a stored job: the "Backup failed / Nothing was backed up" words
+/// when core stored it as completed with errors but no file was saved and it
+/// was not a cancel. `see_why` is the sentence used when the failed files
+/// share no plain reason. `None` keeps the job's usual wording.
+pub(crate) fn report_nothing_saved(
+    job: &DecryptedBackupJobDetail,
+    see_why: &'static str,
+) -> Option<NothingSaved> {
+    if job.status != "completed_with_errors" {
+        return None;
+    }
+    nothing_saved(
+        i64::from(job.total_files_succeeded.max(0)),
+        i64::from(backup_files_failed(job)),
+        is_cancelled_backup(&job.status, job.error_message.as_deref()),
+        job_failure_reason(job),
+        see_why,
+    )
+}
+
+thread_local! {
+    /// "Did this finished completed-with-errors job save nothing?" answers of
+    /// this app session, keyed by job id (a finished job never changes), so
+    /// the reports list asks the server once per row.
+    static NOTHING_SAVED_LOOKUP: std::cell::RefCell<HashMap<Uuid, bool>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// Lookups on their way, so two views never ask for the same job twice.
+    static NOTHING_SAVED_IN_FLIGHT: std::cell::RefCell<std::collections::HashSet<Uuid>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// Records the answer for job `id` (from any view that loaded its report).
+pub(crate) fn remember_nothing_saved(id: Uuid, nothing_saved: bool) {
+    NOTHING_SAVED_LOOKUP.with(|cache| {
+        cache.borrow_mut().insert(id, nothing_saved);
+    });
+}
+
+/// The answers known so far this session.
+fn nothing_saved_snapshot() -> HashMap<Uuid, bool> {
+    NOTHING_SAVED_LOOKUP.with(|cache| cache.borrow().clone())
+}
+
+/// Completed-with-errors rows among `jobs` whose answer is neither known nor
+/// on its way: only those can be a run that saved nothing. Pure, so the "one
+/// request per row" rule is unit tested.
+pub(crate) fn jobs_needing_nothing_saved_lookup(
+    jobs: &[BackupJobSummary],
+    known: &HashMap<Uuid, bool>,
+    in_flight: &std::collections::HashSet<Uuid>,
+) -> Vec<Uuid> {
+    let mut ids: Vec<Uuid> = jobs
+        .iter()
+        .filter(|job| job.status == "completed_with_errors")
+        .map(|job| job.id)
+        .filter(|id| !known.contains_key(id) && !in_flight.contains(id))
+        .collect();
+    ids.dedup();
+    ids
+}
+
+/// Whether completed-with-errors job `id` saved nothing, from the session
+/// cache or one detail request. `None` when the request failed (logged, asked
+/// again on the next load) or another view's request is on its way.
+async fn lookup_nothing_saved(id: Uuid) -> Option<bool> {
+    if let Some(known) = NOTHING_SAVED_LOOKUP.with(|cache| cache.borrow().get(&id).copied()) {
+        return Some(known);
+    }
+    let started = NOTHING_SAVED_IN_FLIGHT.with(|set| set.borrow_mut().insert(id));
+    if !started {
+        return None;
+    }
+    let result = tauri_invoke::<_, DecryptedBackupJobDetailResponse>(
+        "get_backup_job_detail",
+        "request",
+        GetBackupJobDetailRequest { id },
+    )
+    .await;
+    NOTHING_SAVED_IN_FLIGHT.with(|set| {
+        set.borrow_mut().remove(&id);
+    });
+    match result {
+        Ok(resp) => {
+            let answer = report_nothing_saved(&resp.job, NOTHING_SAVED_SEE_BELOW).is_some();
+            remember_nothing_saved(id, answer);
+            Some(answer)
+        }
+        Err(e) => {
+            leptos::logging::warn!(
+                "Couldn't check whether backup {id} saved any file: {}",
+                e.user_message()
+            );
+            None
+        }
     }
 }
 
@@ -173,6 +291,10 @@ pub(crate) fn backup_report_sentence(
 ) -> Option<String> {
     if is_cancelled_backup(&job.status, job.error_message.as_deref()) {
         return Some(BACKUP_CANCELLED_SUMMARY.to_string());
+    }
+    // F-16: "The rest were saved." would be untrue when nothing was.
+    if let Some(copy) = report_nothing_saved(job, NOTHING_SAVED_SEE_BELOW) {
+        return Some(copy.text);
     }
     if job.error_message.is_some() || matches!(job.status.as_str(), "failed" | "interrupted") {
         return Some(report_error_summary(ReportKind::Backup, &job.status).to_string());
@@ -366,6 +488,22 @@ pub fn ReportsList(restore: bool) -> impl IntoView {
     let filter = RwSignal::new(0_usize);
     let jobs: RwSignal<LoadState<(JobsPage, i64)>> = RwSignal::new(LoadState::Loading);
     let cancelled: RwSignal<HashMap<Uuid, bool>> = RwSignal::new(cancelled_lookup_snapshot());
+    // F-16: which completed-with-errors rows saved nothing (pill "Failed").
+    let saved_nothing: RwSignal<HashMap<Uuid, bool>> = RwSignal::new(nothing_saved_snapshot());
+    let check_saved_nothing = move |list: &[BackupJobSummary]| {
+        let in_flight = NOTHING_SAVED_IN_FLIGHT.with(|set| set.borrow().clone());
+        let ids =
+            jobs_needing_nothing_saved_lookup(list, &saved_nothing.get_untracked(), &in_flight);
+        for id in ids {
+            spawn_local(async move {
+                if let Some(answer) = lookup_nothing_saved(id).await {
+                    let _ = saved_nothing.try_update(|map| {
+                        map.insert(id, answer);
+                    });
+                }
+            });
+        }
+    };
 
     // Which failed backups were cancels: one detail request per row, once
     // per session (the desktop rule), so a cancel never shows as Failed.
@@ -417,6 +555,7 @@ pub fn ReportsList(restore: bool) -> impl IntoView {
             };
             let _ = jobs.try_set(LoadState::from_result(result));
             if let Some(list) = backups {
+                check_saved_nothing(&list);
                 check_cancelled(list);
             }
         });
@@ -446,9 +585,16 @@ pub fn ReportsList(restore: bool) -> impl IntoView {
         jobs.with(|state| match state.ready() {
             Some((JobsPage::Backup(list), _)) => {
                 let known = cancelled.get();
+                let nothing = saved_nothing.get();
+                let saved_nothing_of = |id: &Uuid| nothing.get(id).copied().unwrap_or(false);
                 bp.with(|p| {
                     list.iter()
-                        .filter(|j| report_status_matches(&j.status, chosen))
+                        .filter(|j| {
+                            report_status_matches(
+                                phone_job_status(&j.status, saved_nothing_of(&j.id)),
+                                chosen,
+                            )
+                        })
                         .map(|j| {
                             let was_cancel = known.get(&j.id).copied().unwrap_or(false);
                             backup_card(
@@ -456,6 +602,7 @@ pub fn ReportsList(restore: bool) -> impl IntoView {
                                 p,
                                 &folder_name(&configs, j.backup_config_id),
                                 was_cancel,
+                                saved_nothing_of(&j.id),
                             )
                         })
                         .collect()
@@ -814,6 +961,18 @@ pub fn BackupReportScreen(id: Uuid) -> impl IntoView {
             .await
             .map(|r| r.job)
             .map_err(|e| report_load_error(e.user_message()));
+            // The reports list reuses the answer (F-16); the error itself is
+            // shown by the screen below.
+            let finished_with_errors = result
+                .as_ref()
+                .ok()
+                .filter(|job| job.status == "completed_with_errors");
+            if let Some(job) = finished_with_errors {
+                remember_nothing_saved(
+                    job.id,
+                    report_nothing_saved(job, NOTHING_SAVED_SEE_BELOW).is_some(),
+                );
+            }
             let config_id = result.as_ref().ok().map(|job| job.backup_config_id);
             let _ = report.try_set(LoadState::from_result(result));
             if let Some(config_id) = config_id {
@@ -836,6 +995,8 @@ pub fn BackupReportScreen(id: Uuid) -> impl IntoView {
         }
         LoadState::Ready(job) => {
             let cancelled = is_cancelled_backup(&job.status, job.error_message.as_deref());
+            let saved_nothing = report_nothing_saved(&job, NOTHING_SAVED_SEE_BELOW).is_some();
+            let status = phone_job_status(&job.status, saved_nothing).to_string();
             let configs = store
                 .configs
                 .with(|c| c.ready().cloned().unwrap_or_default());
@@ -843,7 +1004,7 @@ pub fn BackupReportScreen(id: Uuid) -> impl IntoView {
             let sentence = backup_report_sentence(&job, newest, protected);
             view! {
                 <div class="mob-card" data-testid="mobile-report-head">
-                    <span class=pill_class(&job.status, cancelled)>{backup_status_label(&job.status, cancelled)}</span>
+                    <span class=pill_class(&status, cancelled)>{backup_status_label(&status, cancelled)}</span>
                     <p class="mob-card-title">{folder_name(&configs, job.backup_config_id)}</p>
                     <p class="mob-hint">{when_line(job.started_at, job.completed_at)}</p>
                 </div>
@@ -1026,7 +1187,7 @@ mod tests {
     fn backup_cards_follow_the_wireframe() {
         let bp = BackupProgress::default();
         let job = summary(Uuid::now_v7(), "completed");
-        let card = backup_card(&job, &bp, "Documents", false);
+        let card = backup_card(&job, &bp, "Documents", false, false);
         assert_eq!(card.status, "Completed");
         assert_eq!(card.pill_class, "mob-pill mob-pill-ok");
         assert!(
@@ -1038,7 +1199,7 @@ mod tests {
         assert!(card.detail.ends_with("61.0% saved"), "{}", card.detail);
 
         let failed = summary(Uuid::now_v7(), "failed");
-        let card = backup_card(&failed, &bp, "Documents", true);
+        let card = backup_card(&failed, &bp, "Documents", true, false);
         assert_eq!(card.status, "Cancelled");
         assert_eq!(card.pill_class, "mob-pill mob-pill-neutral");
         assert!(!card.detail.contains("saved"), "{}", card.detail);
@@ -1127,6 +1288,96 @@ mod tests {
             summary
                 .iter()
                 .any(|(l, v)| *l == "Files failed" && v == "1")
+        );
+    }
+
+    /// F-16 on the report: all 4 files failed (SFTP down), core stored
+    /// "completed_with_errors". The phone pill says "Failed" in the error tone
+    /// and the sentence is "Nothing was backed up. <reason> Your files are
+    /// unchanged." instead of "The rest were saved.".
+    #[test]
+    fn report_of_a_run_that_saved_nothing_reads_as_failed() {
+        let raw = "Network error: SFTP server not reachable: Connection refused (os error 61)";
+        let files = (1..=4)
+            .map(|i| backup_file(&format!("/DCIM/IMG_{i}.HEIC"), "failed", Some(raw)))
+            .collect();
+        let job = detail("completed_with_errors", None, files);
+        let copy = report_nothing_saved(&job, NOTHING_SAVED_SEE_BELOW).expect("nothing saved");
+        assert_eq!(copy.headline, "Backup failed");
+        assert_eq!(
+            backup_report_sentence(&job, true, Some(0)).as_deref(),
+            Some(
+                "Nothing was backed up. CloudLess couldn't reach your storage server. Check that it is online and that this phone is connected. Your files are unchanged."
+            )
+        );
+        let status = phone_job_status(&job.status, true);
+        assert_eq!(backup_status_label(status, false), "Failed");
+        assert_eq!(pill_class(status, false), "mob-pill mob-pill-error");
+
+        // Mixed reasons: the sentence points at the list below.
+        let mut mixed = job.clone();
+        mixed.files[0].error_message = Some("Internal error: unexpected s3 error".into());
+        assert_eq!(
+            backup_report_sentence(&mixed, true, Some(0)).as_deref(),
+            Some(
+                "Nothing was backed up. The failed files below say why. Your files are unchanged."
+            )
+        );
+
+        // One file saved: the usual "with errors" wording and warn pill.
+        let mut partial = job.clone();
+        partial.files[0] = backup_file("/DCIM/IMG_1.HEIC", "completed", None);
+        partial.total_files_succeeded = 1;
+        partial.total_files_failed = 3;
+        assert_eq!(
+            report_nothing_saved(&partial, NOTHING_SAVED_SEE_BELOW),
+            None
+        );
+        assert_ne!(
+            backup_report_sentence(&partial, true, Some(0)).as_deref(),
+            backup_report_sentence(&job, true, Some(0)).as_deref()
+        );
+        assert_eq!(
+            pill_class(phone_job_status(&partial.status, false), false),
+            "mob-pill mob-pill-warn"
+        );
+
+        // A job that already failed (engine reason) keeps its own wording.
+        let failed = detail("failed", Some("SFTP server not reachable"), vec![]);
+        assert_eq!(report_nothing_saved(&failed, NOTHING_SAVED_SEE_BELOW), None);
+    }
+
+    /// The reports list: a row that saved nothing has the "Failed" pill and
+    /// shows under the Failed filter; only completed-with-errors rows not
+    /// known yet nor on their way are looked up.
+    #[test]
+    fn list_row_that_saved_nothing_is_failed() {
+        let bp = BackupProgress::default();
+        let job = summary(Uuid::now_v7(), "completed_with_errors");
+        let card = backup_card(&job, &bp, "Documents", false, true);
+        assert_eq!(card.status, "Failed");
+        assert_eq!(card.pill_class, "mob-pill mob-pill-error");
+        assert!(report_status_matches(
+            phone_job_status(&job.status, true),
+            ReportStatusFilter::Failed
+        ));
+        let card = backup_card(&job, &bp, "Documents", false, false);
+        assert_eq!(card.status, "Completed with errors");
+        // "completed" is never turned into "failed".
+        assert_eq!(phone_job_status("completed", true), "completed");
+
+        let known_job = summary(Uuid::now_v7(), "completed_with_errors");
+        let flying_job = summary(Uuid::now_v7(), "completed_with_errors");
+        let done = summary(Uuid::now_v7(), "completed");
+        let known = HashMap::from([(known_job.id, true)]);
+        let in_flight = std::collections::HashSet::from([flying_job.id]);
+        assert_eq!(
+            jobs_needing_nothing_saved_lookup(
+                &[job.clone(), known_job, flying_job, done],
+                &known,
+                &in_flight
+            ),
+            vec![job.id]
         );
     }
 
