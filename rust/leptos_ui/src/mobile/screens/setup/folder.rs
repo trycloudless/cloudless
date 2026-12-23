@@ -14,7 +14,6 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use super::{setup_back_step, setup_step_text, sign_out_action};
-use crate::components::main_layout::backup_outcome_panel::start_backup;
 use crate::components::setup::backup_config::{
     create_first_config, first_config_ids, missing_step_prompt,
 };
@@ -24,6 +23,7 @@ use crate::mobile::folder_access::{
     FolderAccess, PickGate, PickOutcome, folder_access_status, open_folder_access_settings,
     pick_phone_folder, should_recheck_access,
 };
+use crate::mobile::folder_readable::{FolderUnreadableNote, StartRefused, start_phone_backup};
 use crate::state::*;
 
 /// The text in the folder field: the chosen path, or "No folder selected".
@@ -200,6 +200,7 @@ pub fn FolderScreen() -> impl IntoView {
         });
     };
 
+    let start_unreadable = RwSignal::new(false);
     let on_start = move |_| {
         let Some(config_id) = created_config.get_untracked() else {
             return;
@@ -209,10 +210,18 @@ pub fn FolderScreen() -> impl IntoView {
         }
         starting.set(true);
         start_error.set(None);
+        start_unreadable.set(false);
+        let dir = source_dir.get_untracked();
         spawn_local(async move {
-            match start_backup(config_id, set_backup_progress).await {
+            match start_phone_backup(config_id, &dir, set_backup_progress).await {
                 Ok(()) => finish(),
-                Err(e) => {
+                // Fix H: never start (and report "up to date") on a folder
+                // the phone can't read.
+                Err(StartRefused::Unreadable) => {
+                    let _ = start_unreadable.try_set(true);
+                    let _ = starting.try_set(false);
+                }
+                Err(StartRefused::Failed(e)) => {
                     let _ = start_error.try_set(Some(format!(
                         "Couldn't start the backup. {}",
                         e.user_message()
@@ -280,6 +289,9 @@ pub fn FolderScreen() -> impl IntoView {
             {move || if saved() {
                 view! {
                     <div data-testid="first-backup-choice">
+                        {move || start_unreadable.get().then(|| view! {
+                            <FolderUnreadableNote testid="mobile-first-backup-unreadable" />
+                        })}
                         {move || start_error.get().map(|m| view! { <FlowError message=m /> })}
                     </div>
                 }

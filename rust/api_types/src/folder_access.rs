@@ -44,9 +44,42 @@ pub struct PickPhoneFolderResponse {
     pub problem: Option<PickFolderProblem>,
 }
 
+/// Request of the `check_folder_readable` command: a saved folder's path,
+/// checked before a phone backup starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckFolderReadableRequest {
+    /// The folder's `source_directory`.
+    pub path: String,
+}
+
+/// Answer of the `check_folder_readable` command: `true` when the path is an
+/// existing folder the app can list. It says nothing about the permission;
+/// the UI asks `folder_access_status` for that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckFolderReadableResponse {
+    pub readable: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The readable check's wire forms are `{"path": ..}` and
+    /// `{"readable": bool}`, shared by the Tauri side and the UI.
+    #[test]
+    fn readable_check_wire_form() {
+        let req = CheckFolderReadableRequest {
+            path: "/storage/emulated/0/Download".to_string(),
+        };
+        let json = serde_json::to_value(&req).expect("serialises");
+        assert_eq!(
+            json,
+            serde_json::json!({"path": "/storage/emulated/0/Download"})
+        );
+        let resp: CheckFolderReadableResponse =
+            serde_json::from_value(serde_json::json!({"readable": false})).expect("decodes");
+        assert!(!resp.readable);
+    }
 
     /// The wire form is `{"granted": bool}` and round-trips unchanged, so the
     /// Tauri side and the UI agree on it.

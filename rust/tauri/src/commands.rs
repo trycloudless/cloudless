@@ -3038,6 +3038,27 @@ fn pick_phone_folder_response(
     }
 }
 
+/// Whether a saved folder can be listed right now: it exists, is a folder,
+/// and `read_dir` works (the folder picker's own check). The phone asks this
+/// before a backup starts, because the backup scan treats a missing or
+/// unreadable source folder as "nothing to back up" (walkfix 3, fix H).
+/// Read-only; used by the phone UI only.
+#[tauri::command]
+pub async fn check_folder_readable(
+    request: api_types::folder_access::CheckFolderReadableRequest,
+) -> TauriResult<api_types::folder_access::CheckFolderReadableResponse> {
+    let path = request.path;
+    let readable = tokio::task::spawn_blocking(move || folder_path_readable(&path))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(api_types::folder_access::CheckFolderReadableResponse { readable })
+}
+
+/// The check behind [`check_folder_readable`]; blocking (file system calls).
+fn folder_path_readable(path: &str) -> bool {
+    tauri_plugin_folder_picker::validate_folder_path(path).is_ok()
+}
+
 /// Whether the phone lets the app read the folders the user picks (Android
 /// "All files access"). The Add folder screen asks this before it opens the
 /// picker, so the picker is never shown while access is denied. Desktop and
@@ -4855,6 +4876,25 @@ mod tests {
     #[test]
     fn desktop_folder_access_is_granted() {
         assert!(desktop_folder_access_status().granted);
+    }
+
+    /// Fix H: an existing folder is readable; a missing one, a file, a
+    /// relative path and a URI are not, so the phone refuses to start.
+    #[test]
+    fn folder_path_readable_checks_existence_and_listing() {
+        let dir = std::env::temp_dir().join(format!("cl-readable-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"x").expect("temp file");
+        let dir_s = dir.to_string_lossy().to_string();
+        assert!(folder_path_readable(&dir_s));
+        assert!(!folder_path_readable(&file.to_string_lossy()));
+        assert!(!folder_path_readable(
+            &dir.join("missing").to_string_lossy()
+        ));
+        assert!(!folder_path_readable("relative/dir"));
+        assert!(!folder_path_readable("content://x/tree/y"));
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     /// Every plugin pick outcome maps to the matching shared response:

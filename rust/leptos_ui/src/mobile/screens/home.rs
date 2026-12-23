@@ -38,7 +38,6 @@ use super::ScreenHeader;
 use crate::components::common::{
     TauriClientError, format_relative_time, read_local_storage, tauri_invoke, tauri_invoke_no_args,
 };
-use crate::components::main_layout::backup_outcome_panel::start_backup;
 use crate::components::main_layout::backup_progress_card::{
     eta_line, running_backup_identity, use_backup_eta,
 };
@@ -56,13 +55,18 @@ use crate::mobile::copy::{
     BACK_UP_NOW_LABEL, BROWSE_FILES_LABEL, HOME_ACTIVITY_HEAD, HOME_INTERRUPTED_TITLE,
     HOME_KEEP_OPEN, HOME_NO_ACTIVITY, HOME_OFFLINE_LAST_OK, HOME_RESTORE_OPEN, HOME_STALE_DETAIL,
     HOME_STALE_TITLE, HOME_STATS_LABEL, OFFLINE_NOTICE, PHONE_RETIRED_MESSAGE, RESUME_LABEL,
-    TAB_LABELS, files_backed_up, home_files_protected, home_interrupted_detail, home_stored,
+    TAB_LABELS, files_backed_up, home_files_protected, home_folder_needs_attention,
+    home_interrupted_detail, home_stored,
 };
 use crate::mobile::diagnostics::{DiagnosticsOffer, OfferReason, asked_key, offer_job};
 use crate::mobile::flow::{FlowError, online_signal};
+use crate::mobile::folder_readable::{
+    FolderReadable, FolderUnreadableNote, StartRefused, check_folder_readable, start_phone_backup,
+};
 use crate::mobile::nav::{Route, Tab};
 use crate::mobile::screens::reports::backup_files_failed;
 use crate::mobile::screens::run::PhoneCancelBackupButton;
+use crate::mobile::screens::run::runnable_folders;
 use crate::mobile::shell::MobileNav;
 use crate::state::{
     BackupProgressSignal, IsUnlockedSignal, LoadState, RestoreOutcome, RestoreProgressSignal,
@@ -114,6 +118,31 @@ pub(crate) enum HomeCard {
     Attention { latest_failed: bool },
     /// The history loaded doesn't reach some folders' latest backup.
     Unknown { unresolved: usize },
+    /// A folder of this phone can't be read now (permission off, folder
+    /// gone): its backups find nothing, so the phone is not protected
+    /// (walkfix 3, fix H). `name` is the folder's display name.
+    FolderUnreadable { name: String },
+}
+
+/// [`home_card`] with the folder check: a folder this phone can't read
+/// outranks every status that would claim (or promise) protection, among
+/// them "This device is protected" and Resume, whose start would be refused.
+/// A live run, a replaced phone, no folder, and a run the server still shows
+/// are kept: they are facts the check doesn't change.
+pub(crate) fn home_card_with_folders(card: HomeCard, unreadable: Option<&str>) -> HomeCard {
+    match (card, unreadable) {
+        (
+            card @ (HomeCard::Running
+            | HomeCard::RestoreOnly
+            | HomeCard::NotSetUp
+            | HomeCard::InProgress),
+            _,
+        ) => card,
+        (_, Some(name)) => HomeCard::FolderUnreadable {
+            name: name.to_string(),
+        },
+        (card, None) => card,
+    }
 }
 
 /// Pick the status card from the desktop protection status and the facts
@@ -582,17 +611,73 @@ pub fn HomeScreen() -> impl IntoView {
         }
     });
 
+    // Fix H: this phone's folders that can't be read now. Checked on every
+    // load of the status (unlock, backup end, Retry) and when the user is
+    // back from Settings; a failed check is not counted (see folder_readable).
+    let unreadable: RwSignal<Vec<(Uuid, String)>> = RwSignal::new(Vec::new());
+    let check_generation = StoredValue::new(0u64);
+    let check_folders = move || {
+        let LoadState::Ready((configs, _, _)) = status.get_untracked() else {
+            return;
+        };
+        let device_id = session.get_untracked().physical_device_id;
+        let folders = runnable_folders(&configs, &device_id);
+        check_generation.update_value(|g| *g += 1);
+        let generation = check_generation.get_value();
+        spawn_local(async move {
+            let mut found = Vec::new();
+            for folder in folders {
+                if check_folder_readable(&folder.source_directory).await
+                    == FolderReadable::Unreadable
+                {
+                    found.push((folder.config_id, folder.display_name));
+                }
+            }
+            // Only the newest check's answer is kept.
+            if check_generation.try_get_value() == Some(generation) {
+                let _ = unreadable.try_set(found);
+            }
+        });
+    };
+    Effect::new(move || {
+        if matches!(status.get(), LoadState::Ready(_)) {
+            check_folders();
+        }
+    });
+
     // Resume: start the folder's backup again; the run continues the stopped
     // job's work (files already backed up are skipped).
     let resume_busy = RwSignal::new(false);
     let resume_error = RwSignal::new(None::<String>);
     let resume = Callback::new(move |config_id: Uuid| {
+        let source = status.with_untracked(|s| match s {
+            LoadState::Ready((configs, _, _)) => configs
+                .iter()
+                .find(|c| c.config_id == config_id)
+                .map(|c| (c.source_directory.clone(), c.display_name.clone())),
+            _ => None,
+        });
+        let Some((source_dir, name)) = source else {
+            leptos::logging::error!("Resume: folder {config_id} is not loaded");
+            return;
+        };
         resume_busy.set(true);
         resume_error.set(None);
         spawn_local(async move {
-            if let Err(e) = start_backup(config_id, set_backup_progress).await {
-                leptos::logging::error!("Resume backup failed: {}", e);
-                let _ = resume_error.try_set(Some(start_error_message(&e)));
+            match start_phone_backup(config_id, &source_dir, set_backup_progress).await {
+                Ok(()) => {}
+                // Fix H: the card turns into the folder's "needs attention".
+                Err(StartRefused::Unreadable) => {
+                    let _ = unreadable.try_update(|list| {
+                        if !list.iter().any(|(id, _)| *id == config_id) {
+                            list.push((config_id, name));
+                        }
+                    });
+                }
+                Err(StartRefused::Failed(e)) => {
+                    leptos::logging::error!("Resume backup failed: {}", e);
+                    let _ = resume_error.try_set(Some(start_error_message(&e)));
+                }
             }
             let _ = resume_busy.try_set(false);
         });
@@ -634,6 +719,8 @@ pub fn HomeScreen() -> impl IntoView {
             // Home renders again on every load (unlock, backup end, Retry).
             Utc::now(),
         );
+        let card = unreadable
+            .with(|list| home_card_with_folders(card, list.first().map(|(_, name)| name.as_str())));
         let last_ok = home_last_ok_line(&prot);
 
         // The sole failed job and whether it was a cancel, for the Attention card.
@@ -744,6 +831,13 @@ pub fn HomeScreen() -> impl IntoView {
                     </div>
                 }.into_any()
             }
+            HomeCard::FolderUnreadable { name } => view! {
+                <FolderUnreadableNote
+                    testid="mobile-home-folder-unreadable"
+                    title=home_folder_needs_attention(&name)
+                    on_recheck=Callback::new(move |_| check_folders())
+                />
+            }.into_any(),
             HomeCard::Unknown { unresolved } => view! {
                 <div class="mob-card mob-home-card mob-home-warning" role="status" data-testid="mobile-home-unknown">
                     <h2 class="mob-card-title">{unknown_headline(unresolved)}</h2>
@@ -1449,6 +1543,48 @@ mod tests {
         assert_eq!(job_outcome(&cancel_with_failure).real_failures, 1);
         let failure = detail("failed", Some("disk full"), 0, 0, vec![]);
         assert!(!job_outcome(&failure).cancelled);
+    }
+
+    /// Walkfix 3, fix H: with "All files access" off (or the folder gone) a
+    /// run found nothing and Home said "This device is protected". A folder
+    /// the phone can't read replaces every protection claim, and Resume
+    /// (whose start would be refused); a live run, a replaced phone, no
+    /// folder and a server-side run stay as they are.
+    #[test]
+    fn unreadable_folder_replaces_protected() {
+        let flagged = |card: HomeCard| home_card_with_folders(card, Some("Downloads"));
+        let attention = HomeCard::FolderUnreadable {
+            name: "Downloads".to_string(),
+        };
+        for card in [
+            HomeCard::Protected,
+            HomeCard::Stale,
+            HomeCard::FirstBackup,
+            HomeCard::Attention {
+                latest_failed: true,
+            },
+            HomeCard::Unknown { unresolved: 1 },
+            HomeCard::Interrupted(stopped()),
+        ] {
+            assert_eq!(flagged(card), attention);
+        }
+        for card in [
+            HomeCard::Running,
+            HomeCard::RestoreOnly,
+            HomeCard::NotSetUp,
+            HomeCard::InProgress,
+        ] {
+            assert_eq!(flagged(card.clone()), card);
+        }
+        // Every folder readable: the card is unchanged.
+        assert_eq!(
+            home_card_with_folders(HomeCard::Protected, None),
+            HomeCard::Protected
+        );
+        assert_eq!(
+            home_folder_needs_attention("Downloads"),
+            "Downloads needs attention"
+        );
     }
 
     /// Walkfix 3, fix J: after Stop the card said "Your latest backup failed"

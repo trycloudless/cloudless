@@ -32,7 +32,7 @@ use super::home::{MobileProgressBar, start_error_message};
 use crate::components::common::tauri_invoke;
 use crate::components::main_layout::backup_folder_model::run_now_blocked_reason;
 use crate::components::main_layout::backup_outcome_panel::{
-    PanelState, PanelTone, cancel_running_backup, panel_state, start_backup,
+    PanelState, PanelTone, cancel_running_backup, panel_state,
 };
 use crate::components::main_layout::backup_progress_card::{
     eta_line, running_backup_identity, use_backup_eta,
@@ -41,8 +41,8 @@ use crate::components::main_layout::backup_report_model::BACKUP_CANCELLED_SUMMAR
 use crate::components::main_layout::dashboard_status::VIEW_REPORT_LABEL;
 use crate::mobile::copy::{
     ACTIVE_JOB_TITLE, BACK_UP_NOW_LABEL, HOME_KEEP_OPEN, OFFLINE_NOTICE,
-    PHONE_REPLACED_FOLDERS_NOTE, REPORT_NOT_FOUND, RUN_CANCELLED_DETAIL, RUN_CHOOSE_FOLDER,
-    RUN_CONTINUE, RUN_CONTINUE_LABEL, RUN_KEEP_OPEN_IOS, RUN_KEEP_SCREEN_ON,
+    PHONE_REPLACED_FOLDERS_NOTE, REPORT_NOT_FOUND, RUN_CANCELLED_DETAIL, RUN_CHECKING_FOLDER,
+    RUN_CHOOSE_FOLDER, RUN_CONTINUE, RUN_CONTINUE_LABEL, RUN_KEEP_OPEN_IOS, RUN_KEEP_SCREEN_ON,
     RUN_KEEP_SCREEN_ON_HINT, RUN_MOBILE_DATA_BODY, RUN_MOBILE_DATA_TITLE, RUN_NO_FOLDER,
     RUN_NOTHING_RUNNING, RUN_RECONNECT_STORAGE, RUN_STOP_BODY, RUN_STOP_CONFIRM, RUN_STOP_KEEP,
     RUN_STOP_TITLE, RUN_UP_TO_DATE_DETAIL, RUN_UP_TO_DATE_TITLE, reports_load_error,
@@ -51,6 +51,10 @@ use crate::mobile::copy::{
 use crate::mobile::files_model::short_source_path;
 use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::{FlowError, online_signal};
+use crate::mobile::folder_readable::{
+    AfterRun, FolderReadable, FolderUnreadableNote, StartRefused, after_run, check_folder_readable,
+    ended_up_to_date, start_phone_backup,
+};
 use crate::mobile::keep_awake::KeepAwake;
 use crate::mobile::nav::{Route, SettingsPage};
 use crate::mobile::run_seams::{StartGate, keep_awake_available, network_type, start_gate_for};
@@ -676,6 +680,11 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
     // The folder this screen last started a backup for: its outcome card is
     // shown after the run ends, until the next start.
     let ran_here = RwSignal::new(None::<Uuid>);
+    // Fix H: the start was refused because the folder can't be read, and the
+    // folder check after a run that found nothing (per folder).
+    let start_unreadable = RwSignal::new(false);
+    let after_check = RwSignal::new(None::<(Uuid, FolderReadable)>);
+    let checking = StoredValue::new(false);
     let busy = RwSignal::new(false);
     let start_error = RwSignal::new(None::<String>);
     let ask_mobile_data = RwSignal::new(false);
@@ -688,12 +697,23 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
         let Some(id) = chosen.get_untracked() else {
             return;
         };
+        let Some(source_dir) = folders.with_untracked(|f| {
+            f.ready().and_then(|list| {
+                list.iter()
+                    .find(|c| c.config_id == id)
+                    .map(|c| c.source_directory.clone())
+            })
+        }) else {
+            return;
+        };
         busy.set(true);
         start_error.set(None);
-        // The next start hides the last run's outcome card.
+        start_unreadable.set(false);
+        // The next start hides the last run's outcome card and its check.
         ran_here.set(None);
+        after_check.set(None);
         spawn_local(async move {
-            match start_backup(id, set_bp).await {
+            match start_phone_backup(id, &source_dir, set_bp).await {
                 Ok(()) => {
                     let _ = ran_here.try_set(Some(id));
                     if can_keep_awake
@@ -705,13 +725,46 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
                         holder.take(bp.try_with_untracked(|p| p.is_running).unwrap_or(false));
                     }
                 }
-                Err(e) => {
+                // Fix H: a folder the phone can't read never starts.
+                Err(StartRefused::Unreadable) => {
+                    let _ = start_unreadable.try_set(true);
+                }
+                Err(StartRefused::Failed(e)) => {
                     let _ = start_error.try_set(Some(start_error_message(&e)));
                 }
             }
             let _ = busy.try_set(false);
         });
     };
+
+    // Fix H: a run started here that found nothing to back up: check the
+    // folder before "All files are up to date" shows. Once per run.
+    Effect::new(move || {
+        let Some(id) = ran_here.get() else {
+            return;
+        };
+        if !bp.with(ended_up_to_date) || after_check.get().is_some() || checking.get_value() {
+            return;
+        }
+        let Some(source_dir) = folders.with_untracked(|f| {
+            f.ready().and_then(|list| {
+                list.iter()
+                    .find(|c| c.config_id == id)
+                    .map(|c| c.source_directory.clone())
+            })
+        }) else {
+            return;
+        };
+        checking.set_value(true);
+        spawn_local(async move {
+            let readable = check_folder_readable(&source_dir).await;
+            checking.try_set_value(false);
+            // A newer start cleared the run meanwhile: drop the answer.
+            if ran_here.try_get_untracked().flatten() == Some(id) {
+                let _ = after_check.try_set(Some((id, readable)));
+            }
+        });
+    });
     // Tap: ask first on mobile data (informational), otherwise start.
     let on_start = move |_| {
         busy.set(true);
@@ -816,13 +869,32 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
             RunView::Blocked(reason) => Some(reason),
             _ => None,
         };
-        // The ended run's outcome, on top of the form (Finished only).
-        let finished = (view_now == RunView::Finished)
-            .then(|| bp.with(|p| finished_run_card(p).map(|card| (card, offers_reconnect(p)))))
-            .flatten()
-            .map(|(card, reconnect)| {
-                view! { <FinishedRunCardView card=card config_id=id reconnect=reconnect /> }
-            });
+        // The ended run's outcome, on top of the form (Finished only). A run
+        // that found nothing waits for the folder check (fix H).
+        let check = after_check
+            .get()
+            .filter(|(checked, _)| *checked == id)
+            .map(|(_, readable)| readable);
+        let finished = (view_now == RunView::Finished).then(|| {
+            match after_run(bp.with(ended_up_to_date), check) {
+                AfterRun::Checking => view! {
+                    <p class="mob-status" role="status" data-testid="mobile-run-checking-folder">
+                        {RUN_CHECKING_FOLDER}
+                    </p>
+                }
+                .into_any(),
+                AfterRun::Unreadable => view! {
+                    <FolderUnreadableNote testid="mobile-run-folder-unreadable" />
+                }
+                .into_any(),
+                AfterRun::Outcome => bp
+                    .with(|p| finished_run_card(p).map(|card| (card, offers_reconnect(p))))
+                    .map(|(card, reconnect)| {
+                        view! { <FinishedRunCardView card=card config_id=id reconnect=reconnect /> }
+                    })
+                    .into_any(),
+            }
+        });
         let resume_note = move || {
             match resumable.get() {
             LoadState::Ready(Some(done)) => Some(
@@ -864,6 +936,12 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
                 </button>
             })}
             {blocked.map(|reason| view! { <p class="mob-hint" role="status" data-testid="mobile-run-blocked">{reason}</p> })}
+            {move || start_unreadable.get().then(|| view! {
+                <FolderUnreadableNote
+                    testid="mobile-run-start-unreadable"
+                    on_recheck=Callback::new(move |_| start_unreadable.set(false))
+                />
+            })}
             {move || start_error.get().map(|m| view! { <FlowError message=m /> })}
             <div class="mob-screen-actions">
                 <button

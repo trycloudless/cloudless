@@ -353,6 +353,15 @@ pub const FOLDER_ACCESS_SETTINGS_UNAVAILABLE: &str = "Open Android Settings \u{2
 /// A picked folder that isn't on the phone's storage (wireframe 23).
 pub const FOLDER_UNUSABLE: &str = "This folder can\u{2019}t be backed up. It belongs to a cloud app, not to this phone\u{2019}s storage. Choose a folder on the phone.";
 /// A picked folder the app can't read by its path. proposed copy
+/// A saved folder the phone can't read now (permission off, folder gone):
+/// shown instead of starting a backup, after a run that found nothing, and
+/// on Home (walkfix 3, fix H).
+pub const FOLDER_CANT_READ: &str =
+    "CloudLess can\u{2019}t read this folder. Allow All files access, or choose the folder again.";
+/// Home card title for a folder the phone can't read. proposed copy
+pub fn home_folder_needs_attention(name: &str) -> String {
+    format!("{name} needs attention")
+}
 pub const FOLDER_UNREADABLE: &str =
     "CloudLess can\u{2019}t read this folder. Choose another folder on this phone.";
 /// iOS would not let the app keep access to the folder. proposed copy
@@ -493,6 +502,9 @@ pub const RUN_NOTHING_RUNNING: &str = "No backup is running on this phone.";
 /// Opens Storage settings from a backup that failed on an expired storage
 /// login (matches the desktop button).
 pub const RUN_RECONNECT_STORAGE: &str = "Reconnect storage";
+/// Back up now, after a run that found nothing: the folder is being checked
+/// before "All files are up to date" is shown (walkfix 3, fix H). proposed copy
+pub const RUN_CHECKING_FOLDER: &str = "Checking the folder\u{2026}";
 pub const RUN_UP_TO_DATE_TITLE: &str = "All files are up to date";
 /// Detail of the up-to-date outcome (desktop wording).
 pub const RUN_UP_TO_DATE_DETAIL: &str = "No new or modified files found since the last backup.";

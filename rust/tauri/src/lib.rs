@@ -192,6 +192,7 @@ pub fn run() {
             pick_directory,
             pick_phone_folder,
             folder_access_status,
+            check_folder_readable,
             open_folder_access_settings,
             resolve_standard_dir,
             default_restore_dir,
