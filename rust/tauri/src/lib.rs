@@ -153,6 +153,7 @@ pub fn run() {
             get_resumable_job_for_config,
             get_dashboard_stats,
             get_capabilities,
+            get_plan_limits,
             open_plan_page,
             start_restore_command,
             check_interrupted_restore,

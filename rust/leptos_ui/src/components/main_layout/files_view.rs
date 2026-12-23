@@ -23,9 +23,11 @@ use crate::components::common::{
     tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args, use_ticking_now,
 };
 use crate::components::device_card::{folder_device, folder_device_label, show_folder_in_files};
+use crate::components::plan_limits::use_history_days;
 use crate::state::*;
 use shared_ui::dialog::ConfirmDialog;
 use shared_ui::display::LoadError;
+use shared_ui::history_note::HistoryLimitNote;
 
 /// Arguments for the paginated `list_backed_up_files` Tauri command.
 #[derive(Serialize)]
@@ -1255,6 +1257,9 @@ fn FileListView(
     let config_id = config.config_id;
     // Bin retention for the Bin view's note (UX-SAFE-11), provided by FileBrowser.
     let bin_retention = use_context::<BinRetentionDays>();
+    // The account's version history limit, for the note above the list and
+    // folder views (`None`: unlimited, unknown or failed, so no note).
+    let history_days = use_history_days();
     let source_dir = config.source_directory.clone();
     let source_dir_for_content = source_dir.clone();
     let source_dir_for_tree = source_dir.clone();
@@ -1315,6 +1320,13 @@ fn FileListView(
                     total_files=total_files
                 />
             }.into_any()
+        }}
+
+        // Version history limit note (list and folder views only: the Bin
+        // lists everything moved there, with no history cutoff).
+        {move || {
+            (view_mode.get() != ViewMode::Bin)
+                .then(|| view! { <HistoryLimitNote history_days=history_days /> })
         }}
 
         <div class="min-h-[200px]">

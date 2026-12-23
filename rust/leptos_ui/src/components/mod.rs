@@ -3,6 +3,7 @@ pub mod auth;
 pub mod common;
 pub mod device_card;
 pub mod main_layout;
+pub mod plan_limits;
 pub mod policy_content;
 pub mod recovery_export_copy;
 pub mod recovery_export_notice;

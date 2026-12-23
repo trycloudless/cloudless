@@ -2452,6 +2452,30 @@ pub async fn get_capabilities(
     Ok(resp)
 }
 
+/// The signed-in account's limits (devices, backup folders, scheduled backups,
+/// schedule interval, version history days, replacement cooldown), read only.
+///
+/// Unlike [`get_capabilities`], this never stops the scheduler or changes the
+/// saved auto-backup setting, so any screen (desktop or phone) can call it just
+/// to show limits. It returns no plan display data (labels, upgrade URLs): a
+/// screen that only reads limits has no reason to show plan wording.
+#[tauri::command]
+pub async fn get_plan_limits(state: State<'_, AppState>) -> TauriResult<Capabilities> {
+    read_plan_limits(state.env.capabilities_api()).await
+}
+
+/// Fetches the account's limits through the capabilities port, with no other
+/// effect. Takes only the port (not `AppState`), so it cannot reach the
+/// scheduler or the auto-backup store; errors go through the usual
+/// `ApiClientError` → [`TauriError`] mapping (network errors are flagged so the
+/// UI says "check your connection").
+pub(crate) async fn read_plan_limits<P>(api: &P) -> TauriResult<Capabilities>
+where
+    P: cloudless_core::ports::api::capabilities_api_port::CapabilitiesApiPort + ?Sized,
+{
+    Ok(api.get_capabilities().await?.capabilities)
+}
+
 /// Which server-provided plan page the UI wants to open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -4909,6 +4933,160 @@ mod tests {
             }
             other => panic!("expected a user-facing refusal, got {other:?}"),
         }
+    }
+
+    // ── get_plan_limits (read-only limits for desktop and phones) ──────────
+
+    /// A capabilities port that answers with a fixed result and counts calls.
+    /// The crate has no `async_trait` dependency, so the trait method is
+    /// written out the way the macro expands it (a boxed `Send` future).
+    struct FixedCapabilities {
+        answer: fn() -> cloudless_core::ports::api::ApiResult<CapabilitiesResponse>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl cloudless_core::ports::api::capabilities_api_port::CapabilitiesApiPort for FixedCapabilities {
+        fn get_capabilities<'a, 'b>(
+            &'a self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = cloudless_core::ports::api::ApiResult<CapabilitiesResponse>,
+                    > + Send
+                    + 'b,
+            >,
+        >
+        where
+            'a: 'b,
+            Self: 'b,
+        {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let answer = (self.answer)();
+            Box::pin(async move { answer })
+        }
+    }
+
+    /// Account with every limit set and scheduled backups NOT allowed: the
+    /// case where `get_capabilities` would stop the scheduler.
+    fn limited_response() -> cloudless_core::ports::api::ApiResult<CapabilitiesResponse> {
+        Ok(CapabilitiesResponse {
+            capabilities: Capabilities {
+                max_devices: Some(1),
+                max_backup_configs: Some(2),
+                scheduled_backups: false,
+                min_schedule_interval_secs: Some(86_400),
+                history_days: Some(7),
+                replace_cooldown_days: Some(30),
+            },
+            plan: Some(api_types::capabilities::PlanDisplay {
+                label: Some("Basic".into()),
+                upgrade_url: Some("https://example.com/upgrade".into()),
+                manage_url: None,
+            }),
+        })
+    }
+
+    /// The limits come back unchanged from one call to the capabilities port,
+    /// even when scheduled backups are not allowed. Plan display data is not
+    /// part of the answer.
+    #[tokio::test]
+    async fn plan_limits_returns_the_capabilities_from_one_port_call() {
+        let api = FixedCapabilities {
+            answer: limited_response,
+            calls: Default::default(),
+        };
+        let limits = read_plan_limits(&api).await.expect("limits");
+        let expected = limited_response().expect("fixture").capabilities;
+        assert_eq!(limits, expected);
+        assert_eq!(api.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Reading limits never touches the scheduler: with scheduled backups not
+    /// allowed, a running scheduler's handle stays in place and neither of its
+    /// tokens fires (whereas `get_capabilities` would stop it gently).
+    #[tokio::test]
+    async fn plan_limits_leaves_a_running_scheduler_alone() {
+        let slot = RwLock::new(None);
+        let (handle, cancel, stop) = test_scheduler_handle(uuid::Uuid::now_v7());
+        *slot.write().await = Some(handle);
+
+        let api = FixedCapabilities {
+            answer: limited_response,
+            calls: Default::default(),
+        };
+        let limits = read_plan_limits(&api).await.expect("limits");
+        assert!(!limits.scheduled_backups);
+
+        assert!(slot.read().await.is_some(), "scheduler handle still there");
+        assert!(!stop.is_cancelled(), "scheduler not asked to stop");
+        assert!(!cancel.is_cancelled(), "scheduler not cancelled");
+        // Let the test scheduler task end.
+        let taken = slot.write().await.take();
+        if let Some(h) = taken {
+            h.stop.cancel();
+        }
+    }
+
+    /// The command body only calls `read_plan_limits`: it takes no
+    /// `AppHandle` (needed to change the auto-backup store or emit scheduler
+    /// events) and never names the scheduler. Guards against someone later
+    /// copying the side effect of `get_capabilities` into it.
+    #[test]
+    fn plan_limits_command_has_no_scheduler_side_effect() {
+        let src = include_str!("commands.rs");
+        let start = src
+            .find("pub async fn get_plan_limits(")
+            .expect("get_plan_limits exists");
+        let body = &src[start..];
+        let end = body.find("\n}\n").expect("end of get_plan_limits");
+        let body = &body[..end];
+        for forbidden in [
+            "AppHandle",
+            "scheduler",
+            "auto_backup",
+            "on_scheduled_backups",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "get_plan_limits must stay read-only, found `{forbidden}`"
+            );
+        }
+        assert!(body.contains("read_plan_limits("));
+    }
+
+    /// Errors keep the usual user-facing mapping: an expired session is
+    /// "unauthorized" and an unreachable server is flagged as a network
+    /// error, so the UI shows its standard texts instead of raw details.
+    #[tokio::test]
+    async fn plan_limits_errors_are_mapped_for_the_ui() {
+        let unauthorized = FixedCapabilities {
+            answer: || {
+                Err(cloudless_core::ports::api::ApiClientError::Api(
+                    api_types::error::ApiError::Unauthorized,
+                ))
+            },
+            calls: Default::default(),
+        };
+        match read_plan_limits(&unauthorized).await {
+            Err(TauriError::Unauthorized { .. }) => {}
+            other => panic!("expected unauthorized, got {other:?}"),
+        }
+
+        let offline = FixedCapabilities {
+            answer: || {
+                // A request that fails before any I/O still yields a
+                // `reqwest::Error`, which is how transport failures arrive.
+                let err = match reqwest::Client::new().get("not a url").build() {
+                    Err(e) => e,
+                    Ok(_) => unreachable!("an invalid URL never builds"),
+                };
+                Err(cloudless_core::ports::api::ApiClientError::Transport(err))
+            },
+            calls: Default::default(),
+        };
+        let err = read_plan_limits(&offline).await.expect_err("offline");
+        let wire = serde_json::to_value(&err).expect("serialise");
+        assert_eq!(wire["network"], serde_json::json!(true), "{wire}");
     }
 
     // ── Phone device resolution (MOB-DEV-1) ───────────────────
