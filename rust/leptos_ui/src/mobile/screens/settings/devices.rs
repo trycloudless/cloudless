@@ -16,7 +16,9 @@ use crate::components::main_layout::settings_view::{
 };
 use crate::mobile::copy::*;
 use crate::mobile::flow::FlowError;
-use crate::mobile::screens::setup::device::{PhoneDeviceCard, ReplaceSheet};
+use crate::mobile::screens::setup::device::{
+    PhoneDeviceCard, ReplaceFrom, ReplaceSheet, replace_sheet_note,
+};
 use crate::state::{LoadState, SessionSignal, show_toast};
 
 /// The tag shown on a device row: this phone, a replaced device, or none.
@@ -125,7 +127,7 @@ pub(super) fn DevicesSettings() -> impl IntoView {
             <ReplaceSheet
                 replaced=device
                 display_name=this_name
-                note=DEVICE_TAKE_BACK_NOTE
+                note=replace_sheet_note(ReplaceFrom::TakeBack)
                 on_replaced=on_replaced
                 on_cancel=Callback::new(move |()| replacing.set(None))
             />

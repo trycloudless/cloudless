@@ -468,6 +468,7 @@ fn ChooseDevice(
                     <ReplaceSheet
                         replaced=device
                         display_name=display_name
+                        note=replace_sheet_note(ReplaceFrom::NewPhone)
                         on_replaced=on_replaced
                         on_cancel=on_cancel
                     />
@@ -554,6 +555,27 @@ fn ExistingPhoneSheet(
                 </button>
             </div>
         </Sheet>
+    }
+}
+
+/// Where a replace sheet is opened from, which decides its extra line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplaceFrom {
+    /// Choose-device flow: this phone has no device record yet, so the server
+    /// creates one and the phone starts with no folders.
+    NewPhone,
+    /// "Make this my phone again" (retired screen or Settings > Devices): the
+    /// server reactivates this phone's own record, folders included (paused).
+    TakeBack,
+}
+
+/// The extra line under the replace consequences for `from`. Kept in one
+/// place so the two take-back entry points can't drift apart and the
+/// "starts with no folders" line can't appear on a take-back.
+pub(crate) fn replace_sheet_note(from: ReplaceFrom) -> &'static str {
+    match from {
+        ReplaceFrom::NewPhone => DEVICE_REPLACE_NEW_PHONE_NOTE,
+        ReplaceFrom::TakeBack => DEVICE_TAKE_BACK_NOTE,
     }
 }
 
@@ -698,7 +720,7 @@ fn RetiredPhone(
                 <ReplaceSheet
                     replaced=successor.clone()
                     display_name=own_name
-                    note=DEVICE_TAKE_BACK_NOTE
+                    note=replace_sheet_note(ReplaceFrom::TakeBack)
                     on_replaced=on_replaced
                     on_cancel=Callback::new(move |()| confirming.set(false))
                 />
@@ -793,6 +815,21 @@ mod tests {
     fn step_line_only_in_the_wizard() {
         assert_eq!(step_line(true), "Step 3 of 5 \u{2014} Device");
         assert_eq!(step_line(false), "");
+    }
+
+    /// A new phone replacing a device is told it starts with no folders; a
+    /// phone taken back is told its own folders stay paused instead, because
+    /// the server reactivates its own record rather than creating a new one.
+    #[test]
+    fn replace_note_depends_on_where_the_sheet_opens() {
+        assert_eq!(
+            replace_sheet_note(ReplaceFrom::NewPhone),
+            DEVICE_REPLACE_NEW_PHONE_NOTE
+        );
+        assert_eq!(
+            replace_sheet_note(ReplaceFrom::TakeBack),
+            DEVICE_TAKE_BACK_NOTE
+        );
     }
 
     /// At the device limit the texts only talk about replacing; with room

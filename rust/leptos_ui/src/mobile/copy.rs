@@ -1184,6 +1184,14 @@ pub fn replace_phone_consequences(old_name: &str) -> String {
     )
 }
 
+/// Extra line on the replace sheet when a phone that has never been a device
+/// takes another device's place (choose-device flow). The server gives it a
+/// new device record, so it has no folders yet. Not shown when a retired phone
+/// is made the active one again: the server reactivates that phone's own
+/// record with its own folders. proposed copy
+pub const DEVICE_REPLACE_NEW_PHONE_NOTE: &str =
+    "This phone starts with no folders. Add them again after setup.";
+
 /// The "this phone was replaced" headline. `replaced_on` is the formatted
 /// date. proposed copy
 pub fn phone_retired_headline(replaced_by: Option<&str>, replaced_on: Option<&str>) -> String {
@@ -1639,6 +1647,7 @@ mod tests {
             DEVICE_RESTORE_ONLY_ACTION,
             DEVICE_TAKE_BACK_ACTION,
             DEVICE_TAKE_BACK_NOTE,
+            DEVICE_REPLACE_NEW_PHONE_NOTE,
             DEVICE_REGISTER_FAILED,
             DEVICE_NEW_FAILED,
             DEVICE_REPLACE_FAILED,
@@ -1831,6 +1840,21 @@ mod tests {
             assert!(!lower.contains(word), "{word}");
         }
         assert!(!text.chars().any(|c| c.is_ascii_digit()));
+    }
+
+    /// The new-phone line tells the user the replacing phone starts empty.
+    /// It must not claim anything about the old device's folders (the shared
+    /// consequences text covers those), and the take-back note stays a
+    /// different text, because a phone taken back keeps its own folders.
+    #[test]
+    fn new_phone_replace_note_says_the_phone_starts_empty() {
+        assert_eq!(
+            DEVICE_REPLACE_NEW_PHONE_NOTE,
+            "This phone starts with no folders. Add them again after setup."
+        );
+        assert_ne!(DEVICE_REPLACE_NEW_PHONE_NOTE, DEVICE_TAKE_BACK_NOTE);
+        assert!(!DEVICE_TAKE_BACK_NOTE.contains("no folders"));
+        assert!(!replace_phone_consequences("Old Pixel").contains("no folders"));
     }
 
     /// Every combination of successor name and date gives a full sentence.
