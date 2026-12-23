@@ -1240,6 +1240,12 @@ mod tests {
         ) -> ApiResult<ResendVerificationResponse> {
             unimplemented!()
         }
+        async fn request_password_reset(
+            &self,
+            _: api_types::password_reset::PasswordResetRequest,
+        ) -> ApiResult<api_types::password_reset::PasswordResetResponse> {
+            unimplemented!()
+        }
         async fn refresh(&self, _: &str) -> ApiResult<Tokens> {
             unimplemented!()
         }

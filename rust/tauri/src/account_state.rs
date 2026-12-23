@@ -197,6 +197,136 @@ fn parse_settings(value: Value) -> Option<AutoBackupSettings> {
     }
 }
 
+// ── Phone device id, per account ───────────────────────────────────
+//
+// Phones have no stable machine id, so the app keeps the id it registered the
+// phone under in `device.json`. It is kept per account: an id stored for one
+// account is never reused, silently, for another. These functions are pure over
+// [`KeyValueStore`] so they are tested on the host; only phone builds call them.
+
+/// File name of the store that holds the phone's device id.
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+pub const PHONE_DEVICE_STORE: &str = "device.json";
+
+/// Key of the single device id saved by older builds, before it was per account.
+const LEGACY_PHONE_DEVICE_KEY: &str = "physical_device_id";
+
+/// Key of `user`'s device id for this phone.
+fn phone_device_key(user: Uuid) -> String {
+    format!("{LEGACY_PHONE_DEVICE_KEY}.{user}")
+}
+
+/// Reads a non-empty string value.
+fn non_empty_string(value: Option<Value>) -> Option<String> {
+    value
+        .and_then(|v| v.as_str().map(str::to_string))
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// Which stored device id, if any, to look up for `user` on this phone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhoneDeviceCandidate {
+    /// The id saved for this account.
+    Account(String),
+    /// The single id an older build saved, owner unknown. It is only a
+    /// candidate: it becomes this account's id only if the server knows it for
+    /// this account (see [`settle_phone_device_candidate`]).
+    Legacy(String),
+    /// Nothing saved: the user must choose what this phone is.
+    None,
+}
+
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+impl PhoneDeviceCandidate {
+    /// The id to look up on the server, if any.
+    pub fn physical_device_id(&self) -> Option<String> {
+        match self {
+            Self::Account(id) | Self::Legacy(id) => Some(id.clone()),
+            Self::None => None,
+        }
+    }
+}
+
+/// `user`'s saved device id for this phone. Never the legacy id: that one is
+/// adopted only after the server confirms it belongs to this account.
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+pub fn stored_phone_device_id(store: &impl KeyValueStore, user: Uuid) -> Option<String> {
+    non_empty_string(store.get(&phone_device_key(user)))
+}
+
+/// The id to look up when resolving this phone for `user`: the account's id,
+/// else the legacy id, else none.
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+pub fn phone_device_candidate(store: &impl KeyValueStore, user: Uuid) -> PhoneDeviceCandidate {
+    if let Some(id) = stored_phone_device_id(store, user) {
+        return PhoneDeviceCandidate::Account(id);
+    }
+    match non_empty_string(store.get(LEGACY_PHONE_DEVICE_KEY)) {
+        Some(id) => PhoneDeviceCandidate::Legacy(id),
+        None => PhoneDeviceCandidate::None,
+    }
+}
+
+/// Saves `physical_device_id` as `user`'s id for this phone. Called only after
+/// the server accepted the id (registered, replaced or picked), so a failed
+/// server call never leaves an id behind. On a failed save the previous value
+/// is put back in memory, so memory and disk agree.
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+pub fn save_phone_device_id(
+    store: &impl KeyValueStore,
+    user: Uuid,
+    physical_device_id: &str,
+) -> TauriResult<()> {
+    let key = phone_device_key(user);
+    let previous = store.get(&key);
+    store.set(&key, Value::String(physical_device_id.to_string()));
+    if let Err(e) = store.save() {
+        match previous {
+            Some(v) => store.set(&key, v),
+            None => store.delete(&key),
+        }
+        return Err(TauriError::from(format!(
+            "Failed to save this phone's device id: {e}"
+        )));
+    }
+    Ok(())
+}
+
+/// After the server answered for `candidate`: a legacy id the server knows for
+/// this account (it resolved to a device, active or retired) moves to the
+/// account's key and the legacy key is removed. A legacy id the server does not
+/// know for this account is left alone (it may be another account's). An
+/// account id needs nothing.
+///
+/// Returns whether the store changed. A failed save puts everything back and is
+/// only logged: this session already knows its device, the next unlock tries
+/// again.
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+pub fn settle_phone_device_candidate(
+    store: &impl KeyValueStore,
+    user: Uuid,
+    candidate: &PhoneDeviceCandidate,
+    resolved_to_a_device: bool,
+) -> bool {
+    let PhoneDeviceCandidate::Legacy(id) = candidate else {
+        return false;
+    };
+    if !resolved_to_a_device {
+        return false;
+    }
+    let key = phone_device_key(user);
+    store.set(&key, Value::String(id.clone()));
+    store.delete(LEGACY_PHONE_DEVICE_KEY);
+    if let Err(e) = store.save() {
+        tracing::warn!("Couldn't move this phone's device id to the account: {e}");
+        store.delete(&key);
+        store.set(LEGACY_PHONE_DEVICE_KEY, Value::String(id.clone()));
+        return false;
+    }
+    tracing::info!("This account took over the phone's device id saved by an earlier version");
+    true
+}
+
 /// [`KeyValueStore`] on `tauri-plugin-store`.
 pub struct PluginKeyValueStore<R: tauri::Runtime>(pub std::sync::Arc<tauri_plugin_store::Store<R>>);
 
@@ -258,22 +388,22 @@ pub fn data_dir_env_value() -> Option<std::ffi::OsString> {
     std::env::var_os("CLOUDLESS_DATA_DIR")
 }
 
+/// Test helpers shared with other modules' tests (e.g. the phone device
+/// resolution in `commands`).
 #[cfg(test)]
-mod tests {
-    //! Per-account auto-backup schedules and the data directory override. The
-    //! index itself is tested in `cloudless_core::adapters::account_local_index`.
-    use super::*;
+pub(crate) mod test_support {
+    use super::KeyValueStore;
+    use serde_json::Value;
     use std::{
         cell::{Cell, RefCell},
         collections::HashMap,
-        path::PathBuf,
     };
 
     /// In-memory store; `fail_save` makes `save` fail.
     #[derive(Default)]
-    struct FakeStore {
-        map: RefCell<HashMap<String, Value>>,
-        fail_save: Cell<bool>,
+    pub(crate) struct FakeStore {
+        pub(crate) map: RefCell<HashMap<String, Value>>,
+        pub(crate) fail_save: Cell<bool>,
     }
 
     impl KeyValueStore for FakeStore {
@@ -294,6 +424,15 @@ mod tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Per-account auto-backup schedules and the data directory override. The
+    //! index itself is tested in `cloudless_core::adapters::account_local_index`.
+    use super::test_support::FakeStore;
+    use super::*;
+    use std::path::PathBuf;
 
     fn settings(enabled: bool, interval_minutes: u64) -> AutoBackupSettings {
         AutoBackupSettings {
@@ -448,5 +587,177 @@ mod tests {
             data_dir_override(Some(OsStr::new("/tmp/with space"))),
             Some(PathBuf::from("/tmp/with space"))
         );
+    }
+
+    // ── Phone device id, per account ──────────────────────────────
+
+    /// Two accounts on one phone keep separate ids: what one account saved is
+    /// never offered to the other.
+    #[test]
+    fn phone_device_ids_are_per_account() {
+        let store = FakeStore::default();
+        let (alice, bob) = (Uuid::now_v7(), Uuid::now_v7());
+        save_phone_device_id(&store, alice, "phone-a").expect("save");
+
+        assert_eq!(
+            stored_phone_device_id(&store, alice).as_deref(),
+            Some("phone-a")
+        );
+        assert_eq!(stored_phone_device_id(&store, bob), None);
+        assert_eq!(
+            phone_device_candidate(&store, alice),
+            PhoneDeviceCandidate::Account("phone-a".into())
+        );
+        // Bob has nothing saved and there is no legacy id: he must choose.
+        assert_eq!(
+            phone_device_candidate(&store, bob),
+            PhoneDeviceCandidate::None
+        );
+    }
+
+    /// The id an older build saved is only a candidate: it is looked up, never
+    /// returned as the account's own id.
+    #[test]
+    fn legacy_phone_id_is_only_a_candidate() {
+        let store = FakeStore::default();
+        let user = Uuid::now_v7();
+        store.set(LEGACY_PHONE_DEVICE_KEY, serde_json::json!("old-phone"));
+
+        assert_eq!(stored_phone_device_id(&store, user), None);
+        assert_eq!(
+            phone_device_candidate(&store, user),
+            PhoneDeviceCandidate::Legacy("old-phone".into())
+        );
+        assert_eq!(
+            phone_device_candidate(&store, user)
+                .physical_device_id()
+                .as_deref(),
+            Some("old-phone")
+        );
+    }
+
+    /// An account's own id wins over the legacy id.
+    #[test]
+    fn account_phone_id_wins_over_legacy() {
+        let store = FakeStore::default();
+        let user = Uuid::now_v7();
+        store.set(LEGACY_PHONE_DEVICE_KEY, serde_json::json!("old-phone"));
+        save_phone_device_id(&store, user, "mine").expect("save");
+        assert_eq!(
+            phone_device_candidate(&store, user),
+            PhoneDeviceCandidate::Account("mine".into())
+        );
+    }
+
+    /// Empty strings and non-strings count as "nothing saved".
+    #[test]
+    fn empty_or_unreadable_phone_ids_are_ignored() {
+        let store = FakeStore::default();
+        let user = Uuid::now_v7();
+        store.set(&phone_device_key(user), serde_json::json!(""));
+        store.set(LEGACY_PHONE_DEVICE_KEY, serde_json::json!(42));
+        assert_eq!(
+            phone_device_candidate(&store, user),
+            PhoneDeviceCandidate::None
+        );
+        assert_eq!(PhoneDeviceCandidate::None.physical_device_id(), None);
+    }
+
+    /// A legacy id the server knows for this account moves to the account's
+    /// key and the legacy key goes away, so a second account never sees it.
+    #[test]
+    fn legacy_phone_id_found_on_server_moves_to_the_account() {
+        let store = FakeStore::default();
+        let (user, other) = (Uuid::now_v7(), Uuid::now_v7());
+        store.set(LEGACY_PHONE_DEVICE_KEY, serde_json::json!("old-phone"));
+        let candidate = phone_device_candidate(&store, user);
+
+        assert!(settle_phone_device_candidate(
+            &store, user, &candidate, true
+        ));
+        assert_eq!(
+            stored_phone_device_id(&store, user).as_deref(),
+            Some("old-phone")
+        );
+        assert_eq!(store.get(LEGACY_PHONE_DEVICE_KEY), None);
+        assert_eq!(
+            phone_device_candidate(&store, other),
+            PhoneDeviceCandidate::None
+        );
+    }
+
+    /// A legacy id the server doesn't know for this account (it may be another
+    /// account's phone) is left exactly where it was.
+    #[test]
+    fn legacy_phone_id_not_on_this_account_is_left_alone() {
+        let store = FakeStore::default();
+        let user = Uuid::now_v7();
+        store.set(LEGACY_PHONE_DEVICE_KEY, serde_json::json!("old-phone"));
+        let candidate = phone_device_candidate(&store, user);
+
+        assert!(!settle_phone_device_candidate(
+            &store, user, &candidate, false
+        ));
+        assert_eq!(stored_phone_device_id(&store, user), None);
+        assert_eq!(
+            store.get(LEGACY_PHONE_DEVICE_KEY),
+            Some(serde_json::json!("old-phone"))
+        );
+    }
+
+    /// If moving the legacy id can't be saved, everything is put back.
+    #[test]
+    fn legacy_phone_id_move_is_undone_when_save_fails() {
+        let store = FakeStore::default();
+        let user = Uuid::now_v7();
+        store.set(LEGACY_PHONE_DEVICE_KEY, serde_json::json!("old-phone"));
+        store.fail_save.set(true);
+        let candidate = phone_device_candidate(&store, user);
+
+        assert!(!settle_phone_device_candidate(
+            &store, user, &candidate, true
+        ));
+        assert_eq!(stored_phone_device_id(&store, user), None);
+        assert_eq!(
+            store.get(LEGACY_PHONE_DEVICE_KEY),
+            Some(serde_json::json!("old-phone"))
+        );
+    }
+
+    /// An account id needs no settling, whatever the server said.
+    #[test]
+    fn account_phone_id_is_never_rewritten_by_settling() {
+        let store = FakeStore::default();
+        let user = Uuid::now_v7();
+        let candidate = PhoneDeviceCandidate::Account("mine".into());
+        assert!(!settle_phone_device_candidate(
+            &store, user, &candidate, true
+        ));
+        assert!(!settle_phone_device_candidate(
+            &store,
+            user,
+            &PhoneDeviceCandidate::None,
+            true
+        ));
+        assert_eq!(stored_phone_device_id(&store, user), None);
+    }
+
+    /// A failed save reports an error and leaves the previous id in place.
+    #[test]
+    fn failed_phone_id_save_keeps_the_previous_id() {
+        let store = FakeStore::default();
+        let user = Uuid::now_v7();
+        save_phone_device_id(&store, user, "first").expect("save");
+        store.fail_save.set(true);
+        assert!(save_phone_device_id(&store, user, "second").is_err());
+        assert_eq!(
+            stored_phone_device_id(&store, user).as_deref(),
+            Some("first")
+        );
+
+        // With nothing saved before, a failed save leaves nothing behind.
+        let fresh = Uuid::now_v7();
+        assert!(save_phone_device_id(&store, fresh, "new").is_err());
+        assert_eq!(stored_phone_device_id(&store, fresh), None);
     }
 }

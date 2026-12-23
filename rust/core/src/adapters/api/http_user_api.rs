@@ -6,6 +6,7 @@ use api_types::{
         ResendVerificationRequest, ResendVerificationResponse, VerifyEmailRequest,
         VerifyEmailResponse,
     },
+    password_reset::{PasswordResetRequest, PasswordResetResponse},
     user::{AdminUserListResponse, UserCreateRequest, UserCreateResponse, UserInfo},
 };
 use async_trait::async_trait;
@@ -131,6 +132,17 @@ impl UserApiPort for HttpUserApi {
         request: ResendVerificationRequest,
     ) -> ApiResult<ResendVerificationResponse> {
         let url = self.api.get_url("auth/resend-verification")?;
+        let request = self.api.client.post(url).json(&request);
+        self.api.send(request).await
+    }
+
+    /// `POST /password-reset/request`, unauthenticated like sign-up: the user can't
+    /// sign in, which is why they are resetting.
+    async fn request_password_reset(
+        &self,
+        request: PasswordResetRequest,
+    ) -> ApiResult<PasswordResetResponse> {
+        let url = self.api.get_url("password-reset/request")?;
         let request = self.api.client.post(url).json(&request);
         self.api.send(request).await
     }

@@ -93,6 +93,7 @@ pub fn run() {
             create_user,
             signup_and_login,
             login,
+            request_password_reset,
             verify_email,
             resend_verification,
             setup_encryption,
