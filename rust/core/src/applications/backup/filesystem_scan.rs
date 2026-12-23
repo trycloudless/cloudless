@@ -14,6 +14,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
+use api_types::backup::SOURCE_FOLDER_UNREADABLE_MESSAGE;
 use api_types::backup_config::{
     BackupExclusionConfig, BackupExclusionEntry, BackupExclusionPreset, BackupExclusionRuleKind,
 };
@@ -206,6 +207,61 @@ pub fn normalize_relative_path(source: &Path, entry: &Path) -> String {
         .replace('\\', "/")
 }
 
+// ── Source folder checks ──────────────────────────────────────────────────────
+
+/// Error for a source folder that can't be read: the reason shown to the user is
+/// `"<SOURCE_FOLDER_UNREADABLE_MESSAGE>: <path>. <hint>"`.
+///
+/// `permission` picks `PermissionDenied` (the folder is there but can't be
+/// listed) over `NotFound` (missing, drive unplugged, or not a folder). The
+/// message is written for the user, so `backup_job` shows it without the
+/// variant's "Not found:" / "Permission denied:" prefix.
+pub(crate) fn source_folder_unreadable_error(
+    source_directory: &str,
+    hint: &str,
+    permission: bool,
+    source: Option<Box<dyn std::error::Error + Send + Sync>>,
+) -> AppError {
+    let message = format!("{SOURCE_FOLDER_UNREADABLE_MESSAGE}: {source_directory}. {hint}");
+    if permission {
+        AppError::PermissionDenied { message, source }
+    } else {
+        AppError::NotFound { message, source }
+    }
+}
+
+/// Fails unless `source_directory` exists and is a directory.
+///
+/// Runs before the walk touches the index: without it a missing root (deleted
+/// folder, unplugged drive) yields no files, `remove_missing` then deletes every
+/// index row of the folder and the run reports "up to date". Symlinks are
+/// followed, as WalkDir follows a symlinked root.
+async fn ensure_source_root_is_directory(source_directory: &str) -> AppResult<()> {
+    match tokio::fs::metadata(source_directory).await {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(source_folder_unreadable_error(
+            source_directory,
+            "It isn't a folder.",
+            false,
+            None,
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(source_folder_unreadable_error(
+                source_directory,
+                "CloudLess doesn't have permission to open it.",
+                true,
+                Some(Box::new(e)),
+            ))
+        }
+        Err(e) => Err(source_folder_unreadable_error(
+            source_directory,
+            "It doesn't exist or its drive isn't connected.",
+            false,
+            Some(Box::new(e)),
+        )),
+    }
+}
+
 // ── Main scan function ────────────────────────────────────────────────────────
 
 /// Walks the filesystem and updates the local SQLite index.
@@ -221,6 +277,11 @@ pub fn normalize_relative_path(source: &Path, entry: &Path) -> String {
 /// After scanning, removes entries from the index for files that no longer exist
 /// on disk (including files that became excluded — they are removed from future
 /// backup candidates).
+///
+/// Fails, leaving the index untouched, when the root is missing, is not a
+/// directory, or can't be listed (its depth-0 entry errors): an unreadable root
+/// must never look like an empty folder. Errors below the root are recorded in
+/// `errors` and the scan carries on.
 #[tracing::instrument(skip(env, derived_keys, options), fields(source = %source_directory))]
 pub async fn sync_filesystem_to_index<E: BackupEnv>(
     env: &E,
@@ -232,6 +293,7 @@ pub async fn sync_filesystem_to_index<E: BackupEnv>(
     let local_index = env.local_index();
     let compiled = compile_exclusions(&options.exclusions)?;
     let source_path = Path::new(source_directory).to_path_buf();
+    ensure_source_root_is_directory(source_directory).await?;
 
     let mut errors: Vec<ScanError> = Vec::new();
     let mut existing_paths: Vec<String> = Vec::new();
@@ -270,6 +332,18 @@ pub async fn sync_filesystem_to_index<E: BackupEnv>(
     for result in iter {
         let entry = match result {
             Ok(e) => e,
+            // The root itself can't be read (e.g. no permission to list it).
+            // Stop before `remove_missing`, which would otherwise drop every
+            // index row of the folder. Nothing has been written to the index
+            // yet: the root entry is the first one WalkDir yields.
+            Err(e) if e.depth() == 0 => {
+                return Err(source_folder_unreadable_error(
+                    source_directory,
+                    "CloudLess doesn't have permission to open it.",
+                    true,
+                    Some(Box::new(e)),
+                ));
+            }
             Err(e) => {
                 let path = e
                     .path()
@@ -909,6 +983,8 @@ mod tests {
         assert!(env.local_index().list_all(cid).await.unwrap().is_empty());
     }
 
+    /// A root that never existed is an error, not an empty scan with recorded
+    /// errors (the old behaviour, which let the run report "up to date").
     #[tokio::test]
     async fn test_scan_nonexistent_directory() {
         let env = make_env();
@@ -922,11 +998,12 @@ mod tests {
             &ScanOptions::default(),
             cid,
         )
-        .await
-        .unwrap();
+        .await;
 
-        assert_eq!(result.new_files, 0);
-        assert!(!result.errors.is_empty());
+        assert!(
+            matches!(result, Err(AppError::NotFound { .. })),
+            "{result:?}"
+        );
     }
 
     // ── Exclusion tests ───────────────────────────────────────────────────────
@@ -1175,5 +1252,158 @@ mod tests {
             result.new_files, 1,
             "disabled rule should not exclude file.dmg"
         );
+    }
+
+    // ── Unreadable source folder (SCAN-1) ─────────────────────────────────────
+    //
+    // Before this fix a missing or unreadable root produced an empty walk, so
+    // `remove_missing` wiped every index row of the folder and the run said
+    // "All files are up to date". These tests pin the new rule: the scan fails
+    // and the index is left exactly as it was.
+
+    /// Scans `dir` once so the index holds rows for its files; returns how many.
+    async fn seed_index(env: &TestEnv, dir: &str, cid: Uuid) -> usize {
+        sync_filesystem_to_index(env, dir, &test_keys(), &ScanOptions::default(), cid)
+            .await
+            .unwrap();
+        env.local_index().list_all(cid).await.unwrap().len()
+    }
+
+    /// A root that no longer exists (deleted folder, unplugged drive) fails with
+    /// a plain-words NotFound error, and the rows from the earlier scan survive.
+    #[tokio::test]
+    async fn test_scan_missing_root_fails_and_keeps_index() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().join("photos");
+        fs::create_dir(&root).unwrap();
+        File::create(root.join("a.txt"))
+            .unwrap()
+            .write_all(b"hello")
+            .unwrap();
+        let root_str = root.to_str().unwrap().to_string();
+        let env = make_env();
+        let cid = test_config_id();
+        assert_eq!(seed_index(&env, &root_str, cid).await, 1);
+
+        // The folder disappears, as when its drive is unplugged.
+        fs::remove_dir_all(&root).unwrap();
+
+        let err =
+            sync_filesystem_to_index(&env, &root_str, &test_keys(), &ScanOptions::default(), cid)
+                .await
+                .expect_err("a missing root must fail the scan");
+        match &err {
+            AppError::NotFound { message, .. } => {
+                assert!(
+                    message.starts_with(SOURCE_FOLDER_UNREADABLE_MESSAGE),
+                    "{message}"
+                );
+                assert!(message.contains(&root_str), "{message}");
+            }
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+        // The index row from the first scan is still there.
+        assert_eq!(env.local_index().list_all(cid).await.unwrap().len(), 1);
+    }
+
+    /// A root that is a file, not a folder, fails with NotFound and leaves the
+    /// index alone (WalkDir would otherwise back up that single file).
+    #[tokio::test]
+    async fn test_scan_root_that_is_a_file_fails() {
+        let temp_dir = TempDir::new().unwrap();
+        let file = temp_dir.path().join("not-a-folder.txt");
+        File::create(&file).unwrap().write_all(b"x").unwrap();
+        let env = make_env();
+        let cid = test_config_id();
+
+        let err = sync_filesystem_to_index(
+            &env,
+            file.to_str().unwrap(),
+            &test_keys(),
+            &ScanOptions::default(),
+            cid,
+        )
+        .await
+        .expect_err("a file root must fail the scan");
+        assert!(matches!(err, AppError::NotFound { .. }), "{err:?}");
+        assert!(env.local_index().list_all(cid).await.unwrap().is_empty());
+    }
+
+    /// A root the app can't list (`chmod 000`) fails with PermissionDenied and
+    /// keeps the existing rows. Permissions are restored before any assert so
+    /// the temp dir can always be deleted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_scan_unreadable_root_fails_and_keeps_index() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().join("locked");
+        fs::create_dir(&root).unwrap();
+        File::create(root.join("a.txt"))
+            .unwrap()
+            .write_all(b"hello")
+            .unwrap();
+        let root_str = root.to_str().unwrap().to_string();
+        let env = make_env();
+        let cid = test_config_id();
+        assert_eq!(seed_index(&env, &root_str, cid).await, 1);
+
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+        // Running as root ignores the mode bits; the case can't be produced then.
+        if fs::read_dir(&root).is_ok() {
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let result =
+            sync_filesystem_to_index(&env, &root_str, &test_keys(), &ScanOptions::default(), cid)
+                .await;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+
+        match result {
+            Err(AppError::PermissionDenied { message, .. }) => {
+                assert!(
+                    message.starts_with(SOURCE_FOLDER_UNREADABLE_MESSAGE),
+                    "{message}"
+                );
+            }
+            other => panic!("expected PermissionDenied, got {other:?}"),
+        }
+        assert_eq!(env.local_index().list_all(cid).await.unwrap().len(), 1);
+    }
+
+    /// An unreadable sub-folder inside a readable root keeps today's
+    /// behaviour: the scan succeeds and records the error.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_scan_unreadable_subfolder_is_recorded_not_fatal() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = TempDir::new().unwrap();
+        File::create(temp_dir.path().join("ok.txt"))
+            .unwrap()
+            .write_all(b"ok")
+            .unwrap();
+        let sub = temp_dir.path().join("locked");
+        fs::create_dir(&sub).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&sub).is_ok() {
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let env = make_env();
+        let result = sync_filesystem_to_index(
+            &env,
+            temp_dir.path().to_str().unwrap(),
+            &test_keys(),
+            &ScanOptions::default(),
+            test_config_id(),
+        )
+        .await;
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let result = result.expect("a readable root must still scan");
+        assert_eq!(result.new_files, 1);
+        assert_eq!(result.errors.len(), 1);
     }
 }

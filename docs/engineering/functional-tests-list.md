@@ -1,5 +1,6 @@
 # Functional Test Cases
 
+> Last updated: 2026-12-23 (SCAN-1: a missing or unreadable source folder fails the scan without touching the index (`filesystem_scan.rs`, four new tests, `test_scan_nonexistent_directory` now expects an error) and a backup run of it ends `Failed` with a plain-words reason, not "up to date" (`backup_job.rs`, five `start_backup` tests on mocks and a local-filesystem storage); no new e2e test)
 > Last updated: 2026-12-23 (MOB-H: read-only `get_plan_limits` Tauri command tests in `commands.rs` (limits from one port call, no scheduler or auto-backup side effect, errors mapped for the UI); version history note in `shared_ui/src/history_note.rs` (text, singular day, zero days, no note when unlimited, no sales wording) and the per-session limits cache in `leptos_ui/src/components/plan_limits.rs`; no new e2e test)
 > Last updated: 2026-12-21 (COMPAT-1: unknown storage types: `api_types` `remote_storage.rs` (known types round-trip byte for byte, `FutureCloud` loads as `Unknown` in a storage list and entity, `FromStr` stays strict, create requests refuse to serialize or accept `Unknown`); the real HTTP adapters against a fixed-JSON local server (`test_json_server.rs`): `list_with_unknown_storage_type_loads`, `device_folder_list_with_unknown_storage_type_loads`, `all_folders_list_with_unknown_storage_type_loads`; `storage_factory.rs` guard and `open_backup_storage` refusing an unknown type before decrypting; `partition_sets_aside_folders_on_unknown_storage_types` in `backup_config.rs`; UI label, icon and note helpers in `common.rs` and the unreadable-folder text in `unreadable_folders.rs`; no new e2e test)
 > Last updated: 2026-12-19 (Admin routes: `require_super_admin` in `core/user/application.rs` (four tests) and route access tests in `web/routes/mod.rs` (401 without token, 403 for a regular user, allowed for a super admin on every admin-only route, including `GET /api/policy/version/{id}`; public and per-user routes unchanged))
@@ -943,7 +944,18 @@ All fake-backed tests use a zero-delay retry policy, so they never sleep.
 - **test_scan_new_files**: new files appear in scan result
 - **test_scan_unchanged_files**: unchanged files (same mtime/size) not in new_files
 - **test_scan_removes_deleted_files**: files deleted from disk are removed from index
-- **test_scan_nonexistent_directory**: error returned for missing source dir
+- **test_scan_nonexistent_directory**: a missing source dir is a `NotFound` error, not an empty scan
+- **test_scan_missing_root_fails_and_keeps_index**: a root that disappeared (deleted folder, unplugged drive) fails with a plain-words "Source folder can't be read" error and the index rows from the earlier scan are kept
+- **test_scan_root_that_is_a_file_fails**: a root that is a file, not a folder, fails and writes nothing to the index
+- **test_scan_unreadable_root_fails_and_keeps_index** (unix): a `chmod 000` root fails with `PermissionDenied` and the index is untouched
+- **test_scan_unreadable_subfolder_is_recorded_not_fatal** (unix): a locked sub-folder in a readable root is recorded in `errors` and the scan still succeeds
+
+#### Unreadable Source Folder in a Backup Run (`rust/core/src/applications/backup/backup_job.rs`)
+- **backup_of_missing_folder_fails_and_keeps_index**: `start_backup` of a missing folder ends `Failed` with the plain-words reason (no "Not found:" prefix), never `Completed`, creates no job, and keeps the folder's index rows
+- **backup_of_folder_with_nothing_readable_fails** (unix): a folder whose only content is a locked sub-folder ends `Failed`, not "up to date"
+- **backup_of_empty_folder_still_completes_up_to_date**: a readable empty folder still ends `Completed` with zero files
+- **backup_of_readable_folder_with_files_is_unchanged**: a readable folder with a file is backed up and ends `Completed`
+- **failure_reason_is_plain_only_for_source_folder_errors**: only source-folder errors drop the error-kind prefix; other failures keep their full text
 
 #### Active Jobs (`rust/core/src/applications/active_jobs.rs`)
 - **cancel_all_signals_registered_tokens_once / cancel_all_on_empty_registry_returns_false**: cancel reaches every running job once
