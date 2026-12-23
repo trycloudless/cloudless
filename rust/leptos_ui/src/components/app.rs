@@ -129,6 +129,8 @@ pub fn App() -> impl IntoView {
     provide_context(OpenConfigWizardSignal(RwSignal::new(false)));
     // Per-account "show the recovery notice?" answers for this app session.
     provide_context(crate::components::recovery_export_notice::RecoveryNoticeCache::new());
+    // Per-account plan limits (read-only `get_plan_limits`) for this app session.
+    provide_context(crate::components::plan_limits::PlanLimitsCache::new());
     register_toasts(toasts);
 
     // ── Startup update check ────────────────────────────────────────
