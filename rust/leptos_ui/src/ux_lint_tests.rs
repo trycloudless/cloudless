@@ -60,6 +60,8 @@
 //!     full path) is at least the touch size high, underlined (so it reads as
 //!     tappable without relying on colour) and uses the contrast-tested
 //!     primary text colour; its text is clamped to two lines (Fix S).
+//! 19. The path sheet's Copy path button is in the sheet's pinned footer,
+//!     not in its scrolling body, so it shows at the default height (Fix T).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1597,4 +1599,67 @@ fn phone_path_label_text_is_clamped_to_two_lines() {
     );
     assert_eq!(value_of("-webkit-line-clamp"), Some("2"), "{decls:?}");
     assert_eq!(value_of("overflow"), Some("hidden"), "{decls:?}");
+}
+
+/// Rule 19 (MOB-UI Fix T): the path sheet's Copy path button is rendered in
+/// the `footer` of its `PhoneSheet`, which `Sheet` draws after (outside) the
+/// scrolling `mob-sheet-body`; the footer doesn't scroll or shrink. A long
+/// saved path can then never push the button below the screen edge.
+#[test]
+fn path_sheet_copy_button_is_outside_the_scrolling_body() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |rel: &str| {
+        let path = root.join(rel);
+        fs::read_to_string(&path).unwrap_or_else(|e| panic!("can't read {}: {e}", path.display()))
+    };
+
+    // The component: Copy path sits between `footer=` and the body's stack.
+    let label = read("src/mobile/path_label.rs");
+    let at = |needle: &str| {
+        label
+            .find(needle)
+            .unwrap_or_else(|| panic!("path_label.rs has no {needle}"))
+    };
+    let footer = at("footer=move ||");
+    let copy = at("\"mobile-path-copy\"");
+    let body = at("class=\"mob-sheet-stack mob-path-sheet\"");
+    assert!(
+        footer < copy && copy < body,
+        "Copy path must be in the PhoneSheet footer, before the scrolling body"
+    );
+    assert_eq!(
+        label.matches("\"mobile-path-copy\"").count(),
+        1,
+        "only one Copy path button"
+    );
+
+    // The shared sheet: the footer comes after the body element has closed.
+    let dialog = read("../shared_ui/src/dialog.rs");
+    let body_el = "<div class=\"mob-sheet-body\">{body.map(|render| render())}</div>";
+    let body_at = dialog
+        .find(body_el)
+        .unwrap_or_else(|| panic!("dialog.rs has no {body_el}"));
+    let foot_at = dialog
+        .find("<div class=\"mob-sheet-foot\">")
+        .unwrap_or_else(|| panic!("dialog.rs has no mob-sheet-foot"));
+    assert!(body_at < foot_at, "the footer is drawn after the body");
+
+    // The styles: the body scrolls; the footer never shrinks or scrolls.
+    let decls: Vec<CssDecl> = phone_stylesheets()
+        .iter()
+        .flat_map(|(_, css)| css_declarations(css))
+        .collect();
+    let has = |selector: &str, property: &str, value: &str| {
+        decls
+            .iter()
+            .any(|d| d.selector == selector && d.property == property && d.value == value)
+    };
+    assert!(has(".mob-sheet-body", "overflow-y", "auto"));
+    assert!(has(".mob-sheet-foot", "flex", "none"));
+    assert!(
+        !decls
+            .iter()
+            .any(|d| d.selector == ".mob-sheet-foot" && d.property.starts_with("overflow")),
+        "the footer must not scroll"
+    );
 }

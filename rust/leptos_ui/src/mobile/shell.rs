@@ -11,7 +11,7 @@
 use std::rc::Rc;
 
 use leptos::prelude::*;
-use shared_ui::dialog::Sheet;
+use shared_ui::dialog::{Sheet, SheetSnap};
 use shared_ui::mobile::{TabBar, TabItem};
 
 use super::backups_store::BackupsStore;
@@ -129,6 +129,12 @@ pub fn PhoneSheet(
     title: String,
     /// Unmounts the sheet.
     on_close: Callback<()>,
+    /// Where the sheet opens (half height unless set).
+    #[prop(default = SheetSnap::Half)]
+    initial_snap: SheetSnap,
+    /// Actions pinned under the scrolling body (see [`Sheet`]).
+    #[prop(optional, into)]
+    footer: Option<ViewFn>,
     /// Sheet body.
     children: Children,
 ) -> impl IntoView {
@@ -140,7 +146,7 @@ pub fn PhoneSheet(
         leptos::logging::error!("PhoneSheet: MobileNav context missing");
     }
     view! {
-        <Sheet title=title on_close=on_close>
+        <Sheet title=title on_close=on_close initial_snap=initial_snap footer=footer>
             {children()}
         </Sheet>
     }

@@ -318,3 +318,12 @@
     overflow-y: auto;
     padding-top: 8px;
 }
+
+/* A sheet's pinned actions: below the scrolling body, never scrolled away. */
+.mob-sheet-foot {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 12px;
+}

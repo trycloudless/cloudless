@@ -335,6 +335,11 @@ pub fn Sheet(
     /// Where the sheet opens. Half height unless set.
     #[prop(default = SheetSnap::Half)]
     initial_snap: SheetSnap,
+    /// Actions pinned under the body (`mob-sheet-foot`), outside the part
+    /// that scrolls: they show at any height, however long the body is.
+    /// Takes the `Option` as is, so a wrapper can pass its own through.
+    #[prop(optional_no_strip)]
+    footer: Option<ViewFn>,
     children: Children,
 ) -> impl IntoView {
     let title_id = dialog_title_id(NEXT_DIALOG_ID.fetch_add(1, Ordering::Relaxed));
@@ -429,6 +434,9 @@ pub fn Sheet(
                                 ></button>
                             </div>
                             <div class="mob-sheet-body">{body.map(|render| render())}</div>
+                            {footer.clone().map(|footer| view! {
+                                <div class="mob-sheet-foot">{footer.run()}</div>
+                            })}
                         </div>
                     </div>
                 }

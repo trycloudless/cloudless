@@ -9,6 +9,7 @@
 //! the rows look and behave the same everywhere.
 
 use leptos::prelude::*;
+use shared_ui::dialog::SheetSnap;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::components::recovery_key_flow::copy_text_to_clipboard;
@@ -91,6 +92,31 @@ fn leaf_name(stored: &str, friendly: &str) -> String {
         trimmed.rsplit('\\').next().unwrap_or(trimmed)
     };
     if last.is_empty() { stored } else { last }.to_string()
+}
+
+/// Characters of sheet text that fit on one line at the narrowest phone
+/// width the app supports (360 CSS px less the sheet's 16 px sides), kept
+/// low so a long path rounds up to more lines, not fewer.
+const SHEET_LINE_CHARS: usize = 38;
+
+/// Lines of name, location and saved path that fit at half height on a
+/// 360x640 screen, under their three labels and above the pinned Copy path
+/// button (Fix T).
+const HALF_SHEET_TEXT_LINES: usize = 4;
+
+/// Where the path sheet opens (Fix T): at half height when its texts fit
+/// there, else expanded. Copy path is pinned under the scrolling body
+/// either way, so this only saves a scroll; a wrong guess never hides it.
+pub fn path_sheet_snap(details: &PathDetails) -> SheetSnap {
+    let lines: usize = [&details.name, &details.friendly, &details.stored]
+        .iter()
+        .map(|text| text.chars().count().div_ceil(SHEET_LINE_CHARS).max(1))
+        .sum();
+    if lines > HALF_SHEET_TEXT_LINES {
+        SheetSnap::Full
+    } else {
+        SheetSnap::Half
+    }
 }
 
 /// What the last Copy path tap did, while the sheet is open.
@@ -216,7 +242,27 @@ pub fn PathLabel(
             <span class="mob-path-label-text">{details.with_value(|d| d.short.clone())}</span>
         </button>
         {move || sheet.get().is_open().then(|| view! {
-            <PhoneSheet title=PATH_SHEET_TITLE on_close=close>
+            // The details scroll in the sheet's body; Copy path and its note
+            // sit in the pinned footer, so they show at the default height
+            // however long the path is (Fix T).
+            <PhoneSheet
+                title=PATH_SHEET_TITLE
+                on_close=close
+                initial_snap=details.with_value(path_sheet_snap)
+                footer=move || view! {
+                    <button
+                        type="button"
+                        class="mob-btn mob-btn-secondary"
+                        data-testid="mobile-path-copy"
+                        on:click=copy
+                    >
+                        {PATH_COPY}
+                    </button>
+                    {move || sheet.get().copy_note().map(|note| view! {
+                        <p class="mob-hint" role="status">{note}</p>
+                    })}
+                }
+            >
                 <div class="mob-sheet-stack mob-path-sheet" data-testid="mobile-path-sheet">
                     <div>
                         <p class="mob-label">{name_label(kind)}</p>
@@ -232,17 +278,6 @@ pub fn PathLabel(
                             {details.with_value(|d| d.stored.clone())}
                         </p>
                     </div>
-                    <button
-                        type="button"
-                        class="mob-btn mob-btn-secondary"
-                        data-testid="mobile-path-copy"
-                        on:click=copy
-                    >
-                        {PATH_COPY}
-                    </button>
-                    {move || sheet.get().copy_note().map(|note| view! {
-                        <p class="mob-hint" role="status">{note}</p>
-                    })}
                 </div>
             </PhoneSheet>
         })}
@@ -397,6 +432,40 @@ mod tests {
         assert_eq!(short(Some("Holiday"), LeafMode::Omit), with_leaf);
         assert_eq!(short(Some("Goa Trip"), LeafMode::Keep), with_leaf);
         assert_eq!(LeafMode::default(), LeafMode::Keep);
+    }
+
+    /// Fix T: a short Android folder opens the sheet at half height; the
+    /// long iOS sandbox path (about 190 characters, five lines at 360 px)
+    /// opens it expanded. Copy path is pinned either way.
+    #[test]
+    fn long_paths_open_the_sheet_expanded() {
+        let android = path_details(
+            "/storage/emulated/0/DCIM/Camera",
+            Some("Camera"),
+            PhonePlatform::Android,
+            LeafMode::Omit,
+        );
+        assert_eq!(path_sheet_snap(&android), SheetSnap::Half);
+
+        let ios = "/private/var/mobile/Containers/Shared/AppGroup/0F6B6A54-7D2E-4C1B-9E44-3A5F0C2B8D71/File Provider Storage/Pictures/Family Photos/2024/Goa Trip Holiday Pictures Extra Long Folder Name";
+        assert!(ios.len() >= 180, "the case is the long sandbox path");
+        let long = path_details(ios, None, PhonePlatform::Ios, LeafMode::Omit);
+        assert_eq!(path_sheet_snap(&long), SheetSnap::Full);
+
+        // At the limit stays half: 1 + 1 + 2 lines = 4 fit; one more
+        // line of path (1 + 1 + 3 = 5) opens it expanded.
+        let at_limit = PathDetails {
+            name: "a".into(),
+            friendly: "b".into(),
+            stored: "c".repeat(SHEET_LINE_CHARS + 1),
+            short: String::new(),
+        };
+        assert_eq!(path_sheet_snap(&at_limit), SheetSnap::Half);
+        let over = PathDetails {
+            stored: "c".repeat(2 * SHEET_LINE_CHARS + 1),
+            ..at_limit
+        };
+        assert_eq!(path_sheet_snap(&over), SheetSnap::Full);
     }
 
     /// The name label follows the kind; folders are the default.
