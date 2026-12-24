@@ -3124,6 +3124,52 @@ pub async fn open_folder_access_settings(app: tauri::AppHandle) -> TauriResult<(
     }
 }
 
+/// The phone's photo and video folders for the "Photos & videos" preset:
+/// `DCIM`, `Pictures` and `Movies` on shared storage and `DCIM` on each SD
+/// card, only those that exist, each with a capped file count and size.
+/// Android only; iOS and desktop answer an empty list (the UI hides the
+/// preset there). Read-only. Needs "All files access": without it the
+/// folders cannot be listed and the answer is empty, so the UI checks
+/// [`folder_access_status`] first.
+#[tauri::command]
+pub async fn list_photo_folders(
+    app: tauri::AppHandle,
+) -> TauriResult<Vec<tauri_plugin_folder_picker::MediaFolder>> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(no_photo_folders())
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        use tauri::Manager;
+        let picker = app.state::<tauri_plugin_folder_picker::FolderPicker<tauri::Wry>>();
+        let picker = picker.inner().clone();
+        let folders = tokio::task::spawn_blocking(move || {
+            let roots = picker.media_roots()?;
+            Ok::<_, tauri_plugin_folder_picker::Error>(
+                tauri_plugin_folder_picker::discover_media_folders(
+                    &roots,
+                    tauri_plugin_folder_picker::MEASURE_ENTRY_CAP,
+                ),
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        tracing::info!(count = folders.len(), "listed photo folders");
+        Ok(folders)
+    }
+}
+
+/// The answer of [`list_photo_folders`] off Android: no preset folders.
+/// Separate so the answer is unit tested.
+#[cfg(not(target_os = "android"))]
+fn no_photo_folders() -> Vec<tauri_plugin_folder_picker::MediaFolder> {
+    Vec::new()
+}
+
 /// Resolve a well-known directory label ("Home", "Desktop", "Documents", "Pictures",
 /// "Downloads") to its absolute path without opening any OS file picker dialog.
 #[tauri::command(rename_all = "snake_case")]
@@ -4878,6 +4924,14 @@ mod tests {
     #[test]
     fn desktop_folder_access_is_granted() {
         assert!(desktop_folder_access_status().granted);
+    }
+
+    /// Off Android the Photos & videos preset has no folders to offer, so
+    /// the command answers an empty list instead of failing.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn photo_folders_are_empty_off_android() {
+        assert!(no_photo_folders().is_empty());
     }
 
     /// Fix H: an existing folder is readable; a missing one, a file, a
