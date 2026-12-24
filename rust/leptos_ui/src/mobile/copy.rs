@@ -310,6 +310,115 @@ pub fn folder_row_status(is_active: bool, protected: Option<&str>) -> String {
     }
 }
 
+// ── Photos & videos (Backups, Android) ─────────────────────────────
+
+/// The preset card's title on the Backups tab, and its sheet's title.
+/// proposed copy
+pub const PHOTOS_TITLE: &str = "Photos & videos";
+/// The card's line under the title. proposed copy
+pub const PHOTOS_CARD_BODY: &str = "Back up this phone's camera, pictures and movies folders.";
+/// The card's action. proposed copy
+pub const PHOTOS_CARD_ACTION: &str = "Set up";
+/// Where the card would be, on iOS (A1 decision).
+pub const PHOTOS_IOS_NOTE: &str =
+    "Photos library backup is coming later. Folders in the Files app can be backed up now.";
+/// The sheet's lead. proposed copy
+pub const PHOTOS_SHEET_LEAD: &str = "Each folder is backed up on its own, like any other folder. Files are encrypted on the device before upload.";
+/// Accessible name of the sheet's folder list. proposed copy
+pub const PHOTOS_FOLDERS_LABEL: &str = "Folders found";
+/// What the preset leaves out, under the list. proposed copy
+pub const PHOTOS_EXCLUSIONS_NOTE: &str =
+    "Thumbnails, deleted and unfinished items, caches and temporary files are skipped.";
+/// No preset folder exists on this phone. proposed copy
+pub const PHOTOS_NONE_FOUND: &str = "No photo or video folders were found on this phone.";
+/// Looking for the folders failed (the reason follows). proposed copy
+pub const PHOTOS_LIST_ERROR: &str = "Couldn't look for photo folders.";
+/// A folder this phone already backs up. proposed copy
+pub const PHOTOS_ALREADY_ADDED: &str = "Already backed up";
+/// Nothing ticked. proposed copy
+pub const PHOTOS_NONE_SELECTED: &str = "Choose at least one folder.";
+/// Creates the chosen folders (A1 brief).
+pub const PHOTOS_SUBMIT: &str = "Back up these folders";
+/// While the folders are being created. proposed copy
+pub const PHOTOS_SUBMIT_BUSY: &str = "Adding folders\u{2026}";
+/// Closes the sheet after a partial result. proposed copy
+pub const PHOTOS_DONE: &str = "Done";
+/// Short label of `<primary>/DCIM`.
+pub const PHOTOS_KIND_CAMERA: &str = "Camera";
+/// Short label of `<primary>/Pictures`.
+pub const PHOTOS_KIND_PICTURES: &str = "Pictures";
+/// Short label of `<primary>/Movies`.
+pub const PHOTOS_KIND_MOVIES: &str = "Movies";
+/// Short label of an SD card's DCIM. proposed copy
+pub const PHOTOS_KIND_SD_CARD_CAMERA: &str = "SD card camera";
+
+/// A found folder's size line: "1,204 items \u{b7} 3.2 GB", "1 item
+/// \u{b7} 512 B", "Empty". A capped count is a lower bound, so it says
+/// "More than 20,000 items" rather than an exact or "about" figure.
+pub fn photo_folder_size_text(files: u64, bytes: u64, capped: bool) -> String {
+    let n = i64::try_from(files).unwrap_or(i64::MAX);
+    if capped {
+        format!("More than {}", count_text(n, "item", "items"))
+    } else if files == 0 {
+        "Empty".to_string()
+    } else {
+        format!(
+            "{} \u{b7} {}",
+            count_text(n, "item", "items"),
+            shared_ui::utils::format_bytes(bytes)
+        )
+    }
+}
+
+/// Names joined for a sentence: "A", "A and B", "A, B and C".
+pub fn and_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// Said before saving when the plan has no room for every ticked folder:
+/// which ones will not be added. No upgrade wording on the phone.
+/// proposed copy
+pub fn photos_room_note(room: usize, left_out: &[String]) -> String {
+    let left = and_list(left_out);
+    if room == 0 {
+        format!(
+            "Your plan has no room for more folders, so {left} can't be added. Remove a folder you no longer need to make room."
+        )
+    } else {
+        format!(
+            "Your plan has room for {}, so {left} won't be added.",
+            count_text_usize(room, "more folder", "more folders")
+        )
+    }
+}
+
+/// What happened after saving, one sentence per kind of result, for the
+/// sheet to show when not every folder was added. proposed copy
+pub fn photos_outcome_lines(
+    added: &[String],
+    over_limit: &[String],
+    failed: &[(String, String)],
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !added.is_empty() {
+        lines.push(format!("Added {}.", and_list(added)));
+    }
+    if !over_limit.is_empty() {
+        lines.push(format!(
+            "Not added, because your plan's folder limit was reached: {}.",
+            and_list(over_limit)
+        ));
+    }
+    for (name, reason) in failed {
+        lines.push(format!("Couldn't add {name}. {reason}"));
+    }
+    lines
+}
+
 // ── Add folder (23) ──────────────────────────────────────────────────
 
 /// Add folder title (wireframe 23).
@@ -2587,6 +2696,16 @@ mod tests {
             PHONE_REPLACED_REASON,
             PHONE_REPLACED_FOLDERS_NOTE,
             BACKUPS_UNREADABLE_BANNER,
+            PHOTOS_TITLE,
+            PHOTOS_CARD_BODY,
+            PHOTOS_IOS_NOTE,
+            PHOTOS_SHEET_LEAD,
+            PHOTOS_EXCLUSIONS_NOTE,
+            PHOTOS_NONE_FOUND,
+            PHOTOS_LIST_ERROR,
+            PHOTOS_ALREADY_ADDED,
+            PHOTOS_NONE_SELECTED,
+            PHOTOS_SUBMIT,
             ADD_FOLDER_LEAD,
             ADD_FOLDER_IOS_HINT,
             ADD_FOLDER_DOWNLOADS_NOTE,
@@ -2632,6 +2751,95 @@ mod tests {
         for text in all.iter().chain(&BACKUPS_SEGMENTS).chain(&TAB_LABELS) {
             assert!(!text.to_lowercase().contains("computer"), "{text}");
         }
+    }
+
+    /// The iOS note is the exact sentence agreed for this iteration.
+    #[test]
+    fn photos_ios_note_is_the_agreed_sentence() {
+        assert_eq!(
+            PHOTOS_IOS_NOTE,
+            "Photos library backup is coming later. Folders in the Files app can be backed up now."
+        );
+    }
+
+    /// Sizes go through the count helper: singular for one item, grouped
+    /// thousands, "Empty" for nothing, and a capped walk reads as a lower
+    /// bound ("More than"), never an exact number.
+    #[test]
+    fn photo_folder_sizes_read_naturally() {
+        assert_eq!(photo_folder_size_text(1, 512, false), "1 item \u{b7} 512 B");
+        assert_eq!(
+            photo_folder_size_text(1204, 3 * 1024 * 1024, false),
+            format!(
+                "1,204 items \u{b7} {}",
+                shared_ui::utils::format_bytes(3 * 1024 * 1024)
+            )
+        );
+        assert_eq!(photo_folder_size_text(0, 0, false), "Empty");
+        assert_eq!(
+            photo_folder_size_text(20_000, 99, true),
+            "More than 20,000 items"
+        );
+    }
+
+    /// Names join with commas and a final "and".
+    #[test]
+    fn names_join_for_sentences() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(and_list(&[]), "");
+        assert_eq!(and_list(&names(&["DCIM"])), "DCIM");
+        assert_eq!(and_list(&names(&["DCIM", "Movies"])), "DCIM and Movies");
+        assert_eq!(
+            and_list(&names(&["DCIM", "Pictures", "Movies"])),
+            "DCIM, Pictures and Movies"
+        );
+    }
+
+    /// The room note names what will be left out, uses the plural helper
+    /// for the room ("1 more folder", "2 more folders"), and never offers an
+    /// upgrade or a purchase on the phone.
+    #[test]
+    fn photos_room_note_lists_left_out_folders() {
+        let movies = vec!["Movies".to_string()];
+        assert_eq!(
+            photos_room_note(1, &movies),
+            "Your plan has room for 1 more folder, so Movies won't be added."
+        );
+        assert_eq!(
+            photos_room_note(2, &["A".to_string(), "B".to_string()]),
+            "Your plan has room for 2 more folders, so A and B won't be added."
+        );
+        let none = photos_room_note(0, &movies);
+        assert!(
+            none.starts_with("Your plan has no room for more folders, so Movies can't be added.")
+        );
+        for text in [none, photos_room_note(1, &movies)] {
+            let lower = text.to_lowercase();
+            for word in ["upgrade", "purchase", "buy", "pricing", "subscribe"] {
+                assert!(!lower.contains(word), "{text}");
+            }
+        }
+    }
+
+    /// The outcome lists added, over-limit and failed folders separately;
+    /// nothing is said about an empty group.
+    #[test]
+    fn photos_outcome_says_which_folders_were_not_added() {
+        let lines = photos_outcome_lines(
+            &["DCIM".to_string()],
+            &["Pictures".to_string(), "Movies".to_string()],
+            &[("DCIM (SD card)".to_string(), "Offline.".to_string())],
+        );
+        assert_eq!(
+            lines,
+            [
+                "Added DCIM.",
+                "Not added, because your plan's folder limit was reached: Pictures and Movies.",
+                "Couldn't add DCIM (SD card). Offline.",
+            ]
+        );
+        assert!(photos_outcome_lines(&[], &[], &[]).is_empty());
+        assert!(!lines.join(" ").to_lowercase().contains("upgrade"));
     }
 
     /// A blank or missing device name falls back to "Unnamed <platform>
