@@ -157,6 +157,7 @@ fails if UI code starts calling `plugin:` commands or a permission is added.
 | `pick_folder` | System folder picker; Android returns a real filesystem path (or a readable refusal for `content://` and cloud-app folders); iOS saves a security-scoped bookmark |
 | `folder_access_status` / `open_folder_access_settings` | Android "All files access" state and its settings page (always granted on iOS) |
 | `restore_access` | iOS: reopen the saved bookmarks at launch |
+| `media_roots` | Android: the primary storage root and the mounted removable volumes (SD cards), for the Photos & videos preset |
 
 `tauri-plugin-cloudless-device` (Kotlin `CloudlessDevicePlugin.kt`, Swift
 `CloudlessDevicePlugin.swift`):
@@ -172,7 +173,8 @@ fails if UI code starts calling `plugin:` commands or a permission is added.
 
 App commands the phone UI uses on top of the shared ones: `get_platform`,
 `get_app_info`, `get_network_type`, `pick_phone_folder`,
-`folder_access_status`, `open_folder_access_settings`, `default_restore_dir`,
+`folder_access_status`, `open_folder_access_settings`, `list_photo_folders`,
+`default_restore_dir`,
 `share_file`, `share_text`, `show_restore_folder`, `open_restored_file`,
 `copy_sensitive_text`, `set_privacy_screen`, `set_keep_awake`,
 `resolve_mobile_device`, `confirm_mobile_device`, `build_diagnostics_report`,
@@ -180,6 +182,21 @@ App commands the phone UI uses on top of the shared ones: `get_platform`,
 feature is not available.
 
 Behaviour worth knowing:
+
+- Photos & videos (Android only, `mobile/screens/photos_card.rs`): a card on
+  the Backups tab above Add folder. `list_photo_folders` returns the existing
+  `DCIM`, `Pictures` and `Movies` folders of the primary storage and the DCIM
+  folder of each SD card, each with a file count and size from a walk capped
+  at 20,000 files (hidden entries skipped; a capped walk reads "More than
+  20,000 items"). The folder rules are pure and host-tested in
+  `tauri-plugin-folder-picker/src/media_folders.rs`; the preset rules
+  (exclusion globs, labels, plan room, outcome) in `mobile/photos_preset.rs`.
+  Each ticked folder becomes one normal backup config with the preset
+  exclusions; the plan limit is checked first and the sheet names the
+  folders that were not added. The all-files-access sheet is the shared
+  `mobile/folder_access_sheet.rs`, also used by Add folder. iOS shows a
+  one-line note instead of the card; desktop shows neither. Off Android
+  `list_photo_folders` returns an empty list.
 
 - Keep-awake is held by the shell (`mobile/keep_awake.rs`), not by the Back up
   now screen: it is turned on when a run starts with the switch on, and turned
@@ -357,6 +374,16 @@ Dynamic Island, unless an item names a platform.
       then back up (access restored); move, rename or delete the folder and
       relaunch (stale bookmark refreshed or removed, the backup fails loudly).
 - [ ] Quick folder chips (Documents, Pictures, Downloads) add the right paths.
+- [ ] Photos & videos (Android): the card opens the access sheet when access
+      is off and the folder sheet once it is on (also straight after
+      allowing it in Settings); DCIM, Pictures and Movies are listed only
+      when they exist; an SD card's DCIM shows as "DCIM (SD card)" on
+      Android 9-10 and 11+; counts and sizes match the Files app and the
+      list appears quickly on a phone with a large camera roll; a folder
+      already backed up shows "Already backed up"; with a plan at its folder
+      limit the sheet names the folders not added; created rows show
+      Camera / Pictures / Movies next to the path; thumbnails, trashed and
+      pending files are not backed up. iOS shows the one-line note.
 
 ### Home, Backups and running a backup
 
