@@ -18,6 +18,7 @@ pub mod files_store;
 pub mod flow;
 pub mod flow_back;
 pub mod folder_access;
+pub mod folder_access_sheet;
 pub mod folder_readable;
 pub mod history;
 pub mod keep_awake;
