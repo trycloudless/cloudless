@@ -27,10 +27,10 @@ use crate::mobile::copy::{
     PHONE_REPLACED_FOLDERS_NOTE, PHONE_REPLACED_REASON, TAB_LABELS, folder_row_status,
     unreadable_banner_text,
 };
-use crate::mobile::copy::{folder_location_text, session_platform};
 use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::{FlowError, online_signal};
 use crate::mobile::nav::Route;
+use crate::mobile::path_label::PathLabel;
 use crate::mobile::shell::MobileNav;
 use crate::state::{BackupProgress, BackupProgressSignal, LoadState, SessionSignal};
 
@@ -254,7 +254,6 @@ fn FolderRow(
     };
     let id = config.config_id;
     let is_active = config.is_active;
-    let path = folder_location_text(&config.source_directory, session_platform());
     let status = move || {
         let count = backups.protected.with(|m| m.get(&id).copied());
         folder_row_status(is_active, protected_files_label(count).as_deref())
@@ -265,17 +264,21 @@ fn FolderRow(
 
     view! {
         <div class="mob-row mob-row-tall" data-testid="mobile-backup-folder-row">
-            <button
-                type="button"
-                class="mob-row-main"
-                on:click=move |_| nav.push(Route::FolderSettings(id))
-            >
-                <span class="mob-row-text">
-                    <span class="mob-row-label">{config.display_name}</span>
-                    <span class="mob-row-detail">{status}</span>
-                    <span class="mob-row-detail">{path}</span>
-                </span>
-            </button>
+            // The name opens settings; the path under it opens the full
+            // path (Fix Q), so the two are sibling buttons.
+            <div class="mob-row-stack">
+                <button
+                    type="button"
+                    class="mob-row-main"
+                    on:click=move |_| nav.push(Route::FolderSettings(id))
+                >
+                    <span class="mob-row-text">
+                        <span class="mob-row-label mob-truncate">{config.display_name.clone()}</span>
+                        <span class="mob-row-detail">{status}</span>
+                    </span>
+                </button>
+                <PathLabel path=config.source_directory.clone() name=config.display_name.clone() />
+            </div>
             {move || match action.get() {
                 FolderRowAction::RunNow => view! {
                     <button

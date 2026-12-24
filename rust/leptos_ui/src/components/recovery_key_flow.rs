@@ -238,7 +238,10 @@ pub(crate) fn typed_key_present(typed: &str) -> bool {
 ///
 /// Returns `false` if the Clipboard API is missing or the write is rejected, so the
 /// UI can tell the user to copy by hand instead of claiming success.
-async fn copy_text_to_clipboard(text: &str) -> bool {
+///
+/// Also used by the phone's path sheet (`mobile::path_label`) for text that
+/// is not a secret, so nothing clears it later.
+pub(crate) async fn copy_text_to_clipboard(text: &str) -> bool {
     let Some(window) = leptos::web_sys::window() else {
         return false;
     };

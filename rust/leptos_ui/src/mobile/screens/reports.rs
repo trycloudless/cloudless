@@ -48,7 +48,7 @@ use crate::mobile::copy::{
     RESTORE_REPORT_TITLE, RESTORE_REPORTS_EMPTY, RESTORE_REPORTS_NO_MATCH, for_phone,
     report_load_error, reports_load_error, reports_page_text,
 };
-use crate::mobile::copy::{folder_location_text, session_platform};
+use crate::mobile::copy::{session_platform, short_location_text};
 use crate::mobile::diagnostics::{
     DiagnosticsOffer, already_asked, failure_offer, report_shows_failure,
 };
@@ -56,6 +56,7 @@ use crate::mobile::files_model::{FILE_ROW_HEIGHT_PX, file_name, visible_range};
 use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::FlowError;
 use crate::mobile::nav::Route;
+use crate::mobile::path_label::PathLabel;
 use crate::mobile::restore_model::{containing_folder, open_failed_message};
 use crate::mobile::run_outcome::{
     FailureGroup, GROUP_NAMES_SHOWN, MAX_FAILURE_GROUPS, NothingSaved, classify_failure,
@@ -851,6 +852,7 @@ fn BackupFailedFiles(job: DecryptedBackupJobDetail) -> impl IntoView {
             .into_any();
     }
     let count: usize = groups.iter().map(|g| g.names.len()).sum();
+    let platform = session_platform();
     // Full paths of the failed files, per group, for the expanded list.
     let failed: Vec<(String, String)> = really_failed_files(&job)
         .map(|f| {
@@ -870,7 +872,10 @@ fn BackupFailedFiles(job: DecryptedBackupJobDetail) -> impl IntoView {
                 .filter(|(raw, _)| *raw == group.raw)
                 .map(|(_, path)| ReportFileRow {
                     name: file_name(path).to_string(),
-                    detail: path.clone(),
+                    // The virtual list's rows are one fixed-height line
+                    // each, so the short location goes in as text (no
+                    // PathLabel button); never the raw sandbox path.
+                    detail: short_location_text(path, platform),
                     open: None,
                 })
                 .collect();
@@ -1115,8 +1120,8 @@ pub fn RestoreReportScreen(id: Uuid) -> impl IntoView {
             view! {
                 <div class="mob-card" data-testid="mobile-report-head">
                     <span class=pill_class(&job.status, false)>{display_job_status(&job.status)}</span>
-                    <p class="mob-card-title">{name}</p>
-                    {(!source.is_empty()).then(|| view! { <p class="mob-hint mob-wrap">{folder_location_text(&source, session_platform())}</p> })}
+                    <p class="mob-card-title">{name.clone()}</p>
+                    {(!source.is_empty()).then(|| view! { <PathLabel path=source.clone() name=name /> })}
                     <p class="mob-hint">{when_line(job.started_at, job.completed_at)}</p>
                 </div>
                 {sentence.map(|s| view! { <p data-testid="mobile-report-sentence">{s}</p> })}

@@ -56,6 +56,10 @@
 //!     give text sizes in rem, never px, so larger system text scales them.
 //! 17. The phone stylesheets set no fixed `height` on a text container; only
 //!     the shapes and the virtual-list row in `FIXED_HEIGHT_ALLOWED` may.
+//! 18. The phone path label (`.mob-path-label`, a tap target that opens the
+//!     full path) is at least the touch size high, underlined (so it reads as
+//!     tappable without relying on colour) and uses the contrast-tested
+//!     primary text colour.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1532,4 +1536,39 @@ fn phone_css_matchers() {
         .map(|d| d.selector.as_str())
         .collect();
     assert_eq!(heights, vec![".row", ".box"]);
+}
+
+/// Rule 18 (MOB-UI Fix Q): the short path line under a folder name is a
+/// button. It must keep the 44 px touch height, carry an underline so it looks
+/// tappable in both themes (not colour alone), and use `--mob-primary-text`,
+/// whose contrast on page, sheet and card is tested in `shared_ui`.
+#[test]
+fn phone_path_label_is_a_visible_tap_target() {
+    let decls: Vec<CssDecl> = phone_stylesheets()
+        .iter()
+        .flat_map(|(_, css)| css_declarations(css))
+        .filter(|d| d.selector == ".mob-path-label")
+        .collect();
+    let value_of = |property: &str| {
+        decls
+            .iter()
+            .rev()
+            .find(|d| d.property == property)
+            .map(|d| d.value.as_str())
+    };
+    assert_eq!(
+        value_of("min-height"),
+        Some("var(--mob-touch)"),
+        "{decls:?}"
+    );
+    assert_eq!(
+        value_of("text-decoration-line"),
+        Some("underline"),
+        "{decls:?}"
+    );
+    assert_eq!(
+        value_of("color"),
+        Some("var(--mob-primary-text)"),
+        "{decls:?}"
+    );
 }

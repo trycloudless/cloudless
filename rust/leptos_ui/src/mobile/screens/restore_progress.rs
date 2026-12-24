@@ -31,6 +31,7 @@ use crate::mobile::copy::{
 use crate::mobile::flow::FlowError;
 use crate::mobile::history;
 use crate::mobile::nav::Route;
+use crate::mobile::path_label::{PathKind, PathLabel};
 use crate::mobile::restore_model::{
     PhonePlatform, can_open_restore_folder, can_share_restored_file, containing_folder,
     is_this_restore, open_failed_message, openable_files, phone_restore_progress_label,
@@ -298,7 +299,7 @@ pub fn RestoreProgressScreen() -> impl IntoView {
                     .map(|file| {
                         let name = file.name.clone();
                         // Display only; Open and Share still use the real path.
-                        let path = friendly_location(&file.path, platform);
+                        let path = file.path.clone();
                         let share = can_share_restored_file(platform, &file.destination_type)
                             .then(|| {
                                 let path = file.path.clone();
@@ -316,8 +317,8 @@ pub fn RestoreProgressScreen() -> impl IntoView {
                         view! {
                             <div class="mob-row mob-row-tall mob-restore-file" data-testid="mobile-restore-file">
                                 <span class="mob-row-text">
-                                    <span class="mob-row-label mob-wrap">{name}</span>
-                                    <span class="mob-row-detail mob-wrap">{path}</span>
+                                    <span class="mob-row-label mob-wrap">{name.clone()}</span>
+                                    <PathLabel path=path name=name kind=PathKind::File platform=platform />
                                 </span>
                                 <span class="mob-restore-file-actions">
                                     <button

@@ -24,18 +24,8 @@ use crate::mobile::folder_access::{
     pick_phone_folder, should_recheck_access,
 };
 use crate::mobile::folder_readable::{FolderUnreadableNote, StartRefused, start_phone_backup};
-use crate::mobile::restore_model::PhonePlatform;
+use crate::mobile::path_label::ChosenFolder;
 use crate::state::*;
-
-/// The text in the folder field: the chosen folder as the Files app names
-/// it ([`friendly_location`]), or "No folder selected".
-pub fn folder_text(path: &str, platform: PhonePlatform) -> String {
-    if path.is_empty() {
-        FOLDER_NONE.to_string()
-    } else {
-        friendly_location(path, platform)
-    }
-}
 
 /// The "All files access" note to show, if any. `note` is the gate the last
 /// pick or permission check stopped at; a chosen folder hides it (access was
@@ -310,9 +300,7 @@ pub fn FolderScreen() -> impl IntoView {
                 view! {
                     <div class="mob-field">
                         <p class="mob-label">{FOLDER_LABEL}</p>
-                        <p class="mob-card mob-card-title mob-wrap" data-testid="mobile-folder-path">
-                            {move || folder_text(&source_dir.get(), session_platform())}
-                        </p>
+                        <ChosenFolder path=source_dir testid="mobile-folder-path" />
                         <button
                             type="button"
                             class="mob-btn mob-btn-secondary"
@@ -385,24 +373,6 @@ pub fn FolderScreen() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// An empty path shows the desktop's "No folder selected"; a chosen path
-    /// is shown the way the phone's Files app names it (F-2).
-    #[test]
-    fn folder_text_shows_the_friendly_location_or_none() {
-        assert_eq!(folder_text("", PhonePlatform::Android), FOLDER_NONE);
-        assert_eq!(
-            folder_text("/storage/emulated/0/DCIM", PhonePlatform::Android),
-            "Internal storage \u{203a} DCIM"
-        );
-        assert_eq!(
-            folder_text(
-                "/private/var/mobile/Containers/Shared/AppGroup/0F6B/File Provider Storage/CloudlessIOS",
-                PhonePlatform::Ios
-            ),
-            "On My iPhone \u{203a} CloudlessIOS"
-        );
-    }
 
     /// The walkthrough bug: the note stayed after access was granted and a
     /// folder picked. A chosen folder always hides it; with no folder it shows

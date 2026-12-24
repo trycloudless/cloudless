@@ -49,8 +49,8 @@ use crate::mobile::copy::{
     run_finished_files, run_resumable_error, run_resumable_note,
 };
 use crate::mobile::copy::{
-    current_file_text, folder_location_text, keep_open_note, live_files_done, run_all_backed_up,
-    run_some_failed, session_platform,
+    current_file_text, keep_open_note, live_files_done, run_all_backed_up, run_some_failed,
+    session_platform,
 };
 use crate::mobile::diagnostics::{
     DiagnosticsOffer, already_asked, failure_offer, is_failure_outcome,
@@ -63,6 +63,7 @@ use crate::mobile::folder_readable::{
 };
 use crate::mobile::keep_awake::KeepAwake;
 use crate::mobile::nav::{Route, SettingsPage};
+use crate::mobile::path_label::PathLabel;
 use crate::mobile::run_outcome::{RunFailures, nothing_saved};
 use crate::mobile::run_seams::{StartGate, keep_awake_available, network_type, start_gate_for};
 use crate::mobile::shell::{MobileNav, PhoneConfirmSheet};
@@ -876,20 +877,26 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
                     {list.into_iter().map(|c| {
                         let id = c.config_id;
                         view! {
-                            <button
-                                type="button"
-                                class="mob-row"
-                                role="radio"
-                                aria-checked=move || (chosen.get() == Some(id)).to_string()
-                                data-testid="mobile-run-folder"
-                                disabled=move || bp.with(|p| p.is_running)
-                                on:click=move |_| chosen.set(Some(id))
-                            >
-                                <span class="mob-row-text">
-                                    <span class="mob-row-label">{c.display_name.clone()}</span>
-                                    <span class="mob-row-detail">{folder_location_text(&c.source_directory, session_platform())}</span>
-                                </span>
-                            </button>
+                            // The radio picks the folder; the path under it
+                            // opens the full path (Fix Q): sibling buttons.
+                            <div class="mob-row">
+                                <div class="mob-row-stack">
+                                    <button
+                                        type="button"
+                                        class="mob-row-main"
+                                        role="radio"
+                                        aria-checked=move || (chosen.get() == Some(id)).to_string()
+                                        data-testid="mobile-run-folder"
+                                        disabled=move || bp.with(|p| p.is_running)
+                                        on:click=move |_| chosen.set(Some(id))
+                                    >
+                                        <span class="mob-row-text">
+                                            <span class="mob-row-label mob-truncate">{c.display_name.clone()}</span>
+                                        </span>
+                                    </button>
+                                    <PathLabel path=c.source_directory.clone() name=c.display_name.clone() />
+                                </div>
+                            </div>
                         }
                     }).collect_view()}
                 </div>
@@ -945,7 +952,7 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
         let header = view! {
             <div class="mob-card" data-testid="mobile-run-folder-card">
                 <p class="mob-card-title">{folder.display_name.clone()}</p>
-                <p class="mob-hint mob-wrap">{folder_location_text(&folder.source_directory, session_platform())}</p>
+                <PathLabel path=folder.source_directory.clone() name=folder.display_name.clone() />
             </div>
         };
         if view_now == RunView::Live {

@@ -181,20 +181,6 @@ pub fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// Short form of a backed-up folder's path for the folder list: its last two
-/// parts ("…/Documents/Scans"), or the whole path when it is that short.
-pub fn short_source_path(source_directory: &str) -> String {
-    let trimmed = source_directory.trim_end_matches(['/', '\\']);
-    let parts: Vec<&str> = trimmed
-        .split(['/', '\\'])
-        .filter(|p| !p.is_empty())
-        .collect();
-    if parts.len() <= 2 {
-        return trimmed.to_string();
-    }
-    format!("…/{}", parts[parts.len() - 2..].join("/"))
-}
-
 /// Folder list order (wireframe 15): this phone's folders first, then the
 /// other devices' folders, each group in the server's order.
 pub fn order_folders(
@@ -391,21 +377,6 @@ mod tests {
         let top = file("/data/Docs/x.pdf", 10, 1);
         assert!(search_row_detail(&top, "Docs", "/data/Docs").starts_with("Docs · "));
         assert_eq!(file_name("/data/Docs/x.pdf"), "x.pdf");
-    }
-
-    /// Long folder paths are cut to their last two parts; short ones and
-    /// Windows paths are handled too.
-    #[test]
-    fn short_source_path_keeps_the_last_two_parts() {
-        assert_eq!(
-            short_source_path("/storage/emulated/0/DCIM/Camera"),
-            "…/DCIM/Camera"
-        );
-        assert_eq!(short_source_path("/Docs"), "/Docs");
-        assert_eq!(
-            short_source_path("C:\\Users\\me\\Pictures\\"),
-            "…/me/Pictures"
-        );
     }
 
     /// This phone's folders come first; the others keep their order.

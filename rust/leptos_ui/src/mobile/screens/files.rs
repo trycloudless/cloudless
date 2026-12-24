@@ -7,20 +7,20 @@
 
 use leptos::prelude::*;
 use shared_ui::display::EmptyState;
-use shared_ui::mobile::ListRow;
 
 use super::ScreenHeader;
 use super::home::HomeRestoreBanner;
 use super::restore_progress::FilesRestoreBanner;
 use crate::components::device_card::{folder_device, show_folder_in_files};
+use crate::mobile::copy::session_platform;
 use crate::mobile::copy::{
     FILES_ALL_DEVICES_NOTE, FILES_EMPTY, FILES_THIS_DEVICE, TAB_LABELS, phone_folder_device_label,
 };
-use crate::mobile::copy::{folder_location_text, session_platform};
 use crate::mobile::files_model::order_folders;
 use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::FlowError;
 use crate::mobile::nav::Route;
+use crate::mobile::path_label::PathLabel;
 use crate::mobile::restore_model::PhonePlatform;
 use crate::mobile::shell::MobileNav;
 use crate::state::{LoadState, SessionSignal};
@@ -30,24 +30,13 @@ use crate::state::{LoadState, SessionSignal};
 struct FolderRow {
     config_id: uuid::Uuid,
     name: String,
-    /// "This device · …/DCIM/Camera" or "Pixel (replaced) · …/Documents".
-    detail: String,
-}
-
-/// Second line of a folder row: whose folder it is and where it was backed up
-/// from, as the owning device's Files app names it ([`folder_location_text`];
-/// `platform` is that device's). The device part is left out when the device
-/// is unknown.
-fn folder_row_detail(
+    /// "This device" or "Pixel (replaced)"; `None` when the device is
+    /// unknown.
     device: Option<String>,
-    source_directory: &str,
+    /// The folder's path as saved, shown short through [`PathLabel`].
+    source_directory: String,
+    /// The owning device's platform: its Files app names the path.
     platform: PhonePlatform,
-) -> String {
-    let path = folder_location_text(source_directory, platform);
-    match device {
-        Some(device) => format!("{device} · {path}"),
-        None => path,
-    }
 }
 
 /// Folder list of every device's backups.
@@ -98,8 +87,10 @@ pub fn FilesScreen() -> impl IntoView {
                         };
                         Some(FolderRow {
                             config_id: cfg.config_id,
-                            detail: folder_row_detail(label, &cfg.source_directory, platform),
+                            device: label,
+                            source_directory: cfg.source_directory,
                             name: cfg.display_name,
+                            platform,
                         })
                     })
                     .collect::<Vec<_>>();
@@ -146,15 +137,31 @@ pub fn FilesScreen() -> impl IntoView {
                                 .into_iter()
                                 .map(|row| {
                                     let id = row.config_id;
+                                    // Name and device open the folder; the
+                                    // path under them opens the full path
+                                    // (Fix Q), so they are sibling buttons.
                                     view! {
-                                        <ListRow
-                                            label=row.name
-                                            detail=row.detail
-                                            chevron=true
-                                            tall=true
-                                            testid="mobile-folder-row"
-                                            on_select=Callback::new(move |()| open(id))
-                                        />
+                                        <div class="mob-row mob-row-tall">
+                                            <div class="mob-row-stack">
+                                                <button
+                                                    type="button"
+                                                    class="mob-row-main"
+                                                    data-testid="mobile-folder-row"
+                                                    on:click=move |_| open(id)
+                                                >
+                                                    <span class="mob-row-text">
+                                                        <span class="mob-row-label mob-truncate">{row.name.clone()}</span>
+                                                        {row.device.map(|d| view! { <span class="mob-row-detail">{d}</span> })}
+                                                    </span>
+                                                    <span class="mob-row-chevron" aria-hidden="true">"›"</span>
+                                                </button>
+                                                <PathLabel
+                                                    path=row.source_directory
+                                                    name=row.name
+                                                    platform=row.platform
+                                                />
+                                            </div>
+                                        </div>
                                     }
                                 })
                                 .collect_view()}
@@ -173,39 +180,29 @@ pub fn FilesScreen() -> impl IntoView {
 mod tests {
     use super::*;
 
-    /// A folder row names its device and a short path; an unknown device
-    /// leaves only the path.
+    /// A folder row's path is named by the owning device's platform: an
+    /// iPhone folder seen from any phone reads "On My iPhone", a
+    /// computer's folder keeps its last two parts (Fix Q).
     #[test]
-    fn folder_row_detail_names_device_and_path() {
+    fn folder_row_paths_follow_the_owning_device() {
+        use crate::mobile::path_label::path_details;
+        let iphone = "/private/var/mobile/Containers/Shared/AppGroup/0F6B/File Provider Storage/CloudlessIOS";
         assert_eq!(
-            folder_row_detail(
-                Some("This device".into()),
+            path_details(iphone, None, PhonePlatform::Ios).short,
+            "On My iPhone \u{203a} CloudlessIOS"
+        );
+        assert_eq!(
+            path_details("/Users/a/Docs/Work", None, PhonePlatform::Other).short,
+            "\u{2026} \u{203a} Docs \u{203a} Work"
+        );
+        assert_eq!(
+            path_details(
                 "/storage/emulated/0/DCIM/Camera",
-                PhonePlatform::Android,
-            ),
-            "This device · Internal storage › DCIM › Camera"
-        );
-        // An iPhone folder seen from the iPhone (F-2).
-        assert_eq!(
-            folder_row_detail(
-                Some("This device".into()),
-                "/private/var/mobile/Containers/Shared/AppGroup/0F6B/File Provider Storage/CloudlessIOS",
-                PhonePlatform::Ios,
-            ),
-            "This device · On My iPhone › CloudlessIOS"
-        );
-        // A computer's folder keeps the short path.
-        assert_eq!(
-            folder_row_detail(
-                Some("MacBook".into()),
-                "/Users/a/Docs/Work",
-                PhonePlatform::Other
-            ),
-            "MacBook · …/Docs/Work"
-        );
-        assert_eq!(
-            folder_row_detail(None, "/Docs", PhonePlatform::Other),
-            "/Docs"
+                None,
+                PhonePlatform::Android
+            )
+            .short,
+            "Internal storage \u{203a} DCIM \u{203a} Camera"
         );
     }
 }

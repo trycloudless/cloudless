@@ -1499,8 +1499,28 @@ fn group_thousands(n: i64) -> String {
 /// [`friendly_location`], so both say the same thing.
 pub const IOS_CLOUDLESS_FOLDER_LABEL: &str = "On this iPhone \u{203a} CloudLess";
 
+// ── Path label and its sheet (Fix Q) ─────────────────────────────
+/// Accessible name of the tappable short location.
+pub const PATH_SHOW_FULL: &str = "Show full path";
+/// Title of the sheet that shows the whole path.
+pub const PATH_SHEET_TITLE: &str = "Full path";
+/// Sheet label over a folder's name.
+pub const PATH_FOLDER_LABEL: &str = "Folder";
+/// Sheet label over a file's name.
+pub const PATH_FILE_LABEL: &str = "File";
+/// Sheet label over the friendly location.
+pub const PATH_LOCATION_LABEL: &str = "Location";
+/// Sheet label over the path exactly as saved.
+pub const PATH_STORED_LABEL: &str = "Saved path";
+/// The sheet's copy button.
+pub const PATH_COPY: &str = "Copy path";
+/// After the path was copied.
+pub const PATH_COPIED: &str = "Path copied.";
+/// The clipboard refused the copy.
+pub const PATH_COPY_FAILED: &str = "Couldn't copy the path. Select it above and copy it by hand.";
+
 /// Separator between the parts of a friendly location ("On My iPhone › Scans").
-const LOCATION_SEPARATOR: &str = " \u{203a} ";
+pub const LOCATION_SEPARATOR: &str = " \u{203a} ";
 
 /// A folder or file path as the user knows it from the Files app, for
 /// display only (the stored path never changes):
@@ -1517,13 +1537,84 @@ const LOCATION_SEPARATOR: &str = " \u{203a} ";
 /// The iOS sandbox paths hold a container UUID that changes per install, so
 /// showing them raw was both unreadable and long enough to overflow rows.
 pub fn friendly_location(path: &str, platform: PhonePlatform) -> String {
-    let trimmed = path.trim_end_matches('/');
-    let mapped = match platform {
+    match mapped_location(path.trim_end_matches('/'), platform) {
+        Some((root, rel)) => join_location(root, rel),
+        None => path.to_string(),
+    }
+}
+
+/// The friendly root and the path inside it, for a path one of the
+/// [`friendly_location`] rules maps; `None` for any other path.
+fn mapped_location(trimmed: &str, platform: PhonePlatform) -> Option<(&'static str, &str)> {
+    match platform {
         PhonePlatform::Ios => ios_location(trimmed),
         PhonePlatform::Android => android_location(trimmed),
         PhonePlatform::Other => None,
+    }
+}
+
+/// Folder parts kept at the end of a shortened location.
+const SHORT_LOCATION_PARTS: usize = 2;
+
+/// The short form of a location for a row's second line (Fix Q): the
+/// friendly root and the last two folder parts, with an ellipsis part for
+/// what was left out ("On My iPhone › … › Scans › 2024"). A location with
+/// two parts or fewer after its root stays whole.
+///
+/// Paths no rule maps (another device's folders, an SD card, Windows) have
+/// no friendly root; a Windows drive ("C:") stands in for one. Such a path
+/// stays exactly as stored when it is short, else it becomes "… › b › c"
+/// with the same separator. Display only: the full form is in the
+/// [`crate::mobile::path_label::PathLabel`] sheet, and the stored path is
+/// never changed.
+pub fn short_location_text(path: &str, platform: PhonePlatform) -> String {
+    if let Some((root, rel)) = mapped_location(path.trim_end_matches('/'), platform) {
+        let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+        return shortened(Some(root), &parts);
+    }
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return path.to_string();
+    }
+    let mut parts: Vec<&str> = trimmed
+        .split(['/', '\\'])
+        .filter(|p| !p.is_empty())
+        .collect();
+    let drive = parts
+        .first()
+        .copied()
+        .filter(|first| is_windows_drive(first) && !trimmed.starts_with(['/', '\\']));
+    if drive.is_some() {
+        parts.remove(0);
+    }
+    if parts.len() <= SHORT_LOCATION_PARTS {
+        trimmed.to_string()
+    } else {
+        shortened(drive, &parts)
+    }
+}
+
+/// `root › … › last two parts`, or `root › every part` when there are no
+/// more than [`SHORT_LOCATION_PARTS`].
+fn shortened(root: Option<&str>, parts: &[&str]) -> String {
+    let kept = if parts.len() > SHORT_LOCATION_PARTS {
+        let tail = &parts[parts.len() - SHORT_LOCATION_PARTS..];
+        std::iter::once("\u{2026}")
+            .chain(tail.iter().copied())
+            .collect::<Vec<_>>()
+    } else {
+        parts.to_vec()
     };
-    mapped.unwrap_or_else(|| path.to_string())
+    root.into_iter()
+        .chain(kept)
+        .collect::<Vec<_>>()
+        .join(LOCATION_SEPARATOR)
+}
+
+/// Whether `part` is a Windows drive ("C:").
+fn is_windows_drive(part: &str) -> bool {
+    let b = part.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
 /// `root` followed by the parts of `rel` ("a/b" -> "root › a › b").
@@ -1553,36 +1644,27 @@ fn after_marker<'a>(path: &'a str, marker: &str) -> Option<&'a str> {
     strip_dir_prefix(&path[at..], marker)
 }
 
-/// iOS rules of [`friendly_location`].
-fn ios_location(path: &str) -> Option<String> {
+/// iOS rules of [`friendly_location`]: the friendly root and the path
+/// inside it.
+fn ios_location(path: &str) -> Option<(&'static str, &str)> {
     if let Some(rel) = after_marker(path, "/File Provider Storage") {
-        return Some(join_location("On My iPhone", rel));
+        return Some(("On My iPhone", rel));
     }
     if let Some(rel) = after_marker(path, "/Mobile Documents/com~apple~CloudDocs") {
-        return Some(join_location("iCloud Drive", rel));
+        return Some(("iCloud Drive", rel));
     }
     // The app's own Documents/CloudLess, inside its data container.
     let (_, in_app) = path.split_once("/Data/Application/")?;
     let (_uuid, in_container) = in_app.split_once('/')?;
     let rel = strip_dir_prefix(in_container, "Documents/CloudLess")?;
-    Some(join_location(IOS_CLOUDLESS_FOLDER_LABEL, rel))
+    Some((IOS_CLOUDLESS_FOLDER_LABEL, rel))
 }
 
-/// Android rules of [`friendly_location`].
-fn android_location(path: &str) -> Option<String> {
+/// Android rules of [`friendly_location`]: the friendly root and the path
+/// inside it.
+fn android_location(path: &str) -> Option<(&'static str, &str)> {
     let rel = strip_dir_prefix(path, "/storage/emulated/0")?;
-    Some(join_location("Internal storage", rel))
-}
-
-/// Second line of a folder row: the friendly location when the path maps
-/// to one, else the short form of the path (`short_source_path`).
-pub fn folder_location_text(source_directory: &str, platform: PhonePlatform) -> String {
-    let friendly = friendly_location(source_directory, platform);
-    if friendly == source_directory {
-        crate::mobile::files_model::short_source_path(source_directory)
-    } else {
-        friendly
-    }
+    Some(("Internal storage", rel))
 }
 
 /// The run screen's "current file" line: the file's path inside the folder
@@ -1815,16 +1897,122 @@ mod location_tests {
         assert_eq!(friendly_location(near, PhonePlatform::Ios), near);
     }
 
-    /// Folder rows: friendly when mapped, the short path otherwise.
+    /// Separator of the short forms below, as in `friendly_location`.
+    const S: &str = " \u{203a} ";
+
+    /// `parts` joined with the location separator.
+    fn joined(parts: &[&str]) -> String {
+        parts.join(S)
+    }
+
+    /// Fix Q: an "On My iPhone" folder keeps its root and its last two
+    /// parts; 0, 1 and 2 parts stay whole, 3 and 6 are shortened, and a
+    /// trailing slash changes nothing.
     #[test]
-    fn folder_rows_use_the_friendly_location_or_the_short_path() {
+    fn short_location_of_an_on_my_iphone_folder() {
+        let base = "/private/var/mobile/Containers/Shared/AppGroup/0F6B/File Provider Storage";
+        let cases: [(&str, &[&str]); 6] = [
+            ("", &["On My iPhone"]),
+            ("/Scans", &["On My iPhone", "Scans"]),
+            ("/Scans/2024", &["On My iPhone", "Scans", "2024"]),
+            (
+                "/Work/Scans/2024",
+                &["On My iPhone", "\u{2026}", "Scans", "2024"],
+            ),
+            (
+                "/a/b/c/d/Scans/2024",
+                &["On My iPhone", "\u{2026}", "Scans", "2024"],
+            ),
+            (
+                "/Work/Scans/2024/",
+                &["On My iPhone", "\u{2026}", "Scans", "2024"],
+            ),
+        ];
+        for (rel, want) in cases {
+            let path = format!("{base}{rel}");
+            assert_eq!(
+                short_location_text(&path, PhonePlatform::Ios),
+                joined(want),
+                "{path}"
+            );
+        }
+    }
+
+    /// Fix Q: iCloud Drive and the app's own Documents/CloudLess keep their
+    /// friendly roots ("On this iPhone › CloudLess" counts as one root).
+    #[test]
+    fn short_location_of_icloud_and_the_app_folder() {
+        let icloud = "/private/var/mobile/Library/Mobile Documents/com~apple~CloudDocs/Photos/2024/Trip/Day 1";
         assert_eq!(
-            folder_location_text("/storage/emulated/0/DCIM/Camera", PhonePlatform::Android),
-            "Internal storage \u{203a} DCIM \u{203a} Camera"
+            short_location_text(icloud, PhonePlatform::Ios),
+            joined(&["iCloud Drive", "\u{2026}", "Trip", "Day 1"])
+        );
+        let app = "/private/var/mobile/Containers/Data/Application/77AA-BB/Documents/CloudLess/a/b/one.txt";
+        assert_eq!(
+            short_location_text(app, PhonePlatform::Ios),
+            format!("{IOS_CLOUDLESS_FOLDER_LABEL}{S}\u{2026}{S}b{S}one.txt")
+        );
+        let app_root =
+            "/private/var/mobile/Containers/Data/Application/77AA-BB/Documents/CloudLess";
+        assert_eq!(
+            short_location_text(app_root, PhonePlatform::Ios),
+            IOS_CLOUDLESS_FOLDER_LABEL
+        );
+    }
+
+    /// Fix Q: Android internal storage keeps "Internal storage"; an SD card
+    /// is not mapped (the friendly rules are unchanged), so it is shortened
+    /// without a root.
+    #[test]
+    fn short_location_on_android() {
+        assert_eq!(
+            short_location_text("/storage/emulated/0/DCIM/Camera", PhonePlatform::Android),
+            joined(&["Internal storage", "DCIM", "Camera"])
         );
         assert_eq!(
-            folder_location_text("/data/a/b/c", PhonePlatform::Android),
-            crate::mobile::files_model::short_source_path("/data/a/b/c")
+            short_location_text(
+                "/storage/emulated/0/Documents/Work/Scans/2024",
+                PhonePlatform::Android
+            ),
+            joined(&["Internal storage", "\u{2026}", "Scans", "2024"])
+        );
+        assert_eq!(
+            short_location_text(
+                "/storage/1A2B-3C4D/DCIM/Camera/2024",
+                PhonePlatform::Android
+            ),
+            joined(&["\u{2026}", "Camera", "2024"])
+        );
+    }
+
+    /// Fix Q: a path no rule maps stays exactly as stored when it has two
+    /// parts or fewer, else keeps its last two parts; a Windows drive is
+    /// kept as the root.
+    #[test]
+    fn short_location_of_unmapped_and_windows_paths() {
+        assert_eq!(short_location_text("", PhonePlatform::Other), "");
+        assert_eq!(short_location_text("/", PhonePlatform::Other), "/");
+        assert_eq!(short_location_text("/Docs", PhonePlatform::Other), "/Docs");
+        assert_eq!(
+            short_location_text("/Docs/Work/", PhonePlatform::Other),
+            "/Docs/Work"
+        );
+        assert_eq!(
+            short_location_text("/Users/a/Docs/Work", PhonePlatform::Other),
+            joined(&["\u{2026}", "Docs", "Work"])
+        );
+        // An Android path read on an iPhone is not mapped.
+        assert_eq!(
+            short_location_text("/storage/emulated/0/A", PhonePlatform::Ios),
+            joined(&["\u{2026}", "0", "A"])
+        );
+        assert_eq!(
+            short_location_text("C:\\Users\\me", PhonePlatform::Other),
+            "C:\\Users\\me"
+        );
+        assert_eq!(
+            short_location_text("C:\\Users\\me\\Pictures\\", PhonePlatform::Other),
+            joined(&["C:", "\u{2026}", "me", "Pictures"])
         );
     }
 
@@ -2631,6 +2819,7 @@ mod count_lint_tests {
         ("keep_awake.rs", include_str!("keep_awake.rs")),
         ("mod.rs", include_str!("mod.rs")),
         ("nav.rs", include_str!("nav.rs")),
+        ("path_label.rs", include_str!("path_label.rs")),
         ("restore_model.rs", include_str!("restore_model.rs")),
         ("reveal.rs", include_str!("reveal.rs")),
         ("run_outcome.rs", include_str!("run_outcome.rs")),
@@ -2840,7 +3029,7 @@ mod count_lint_tests {
     /// The scan sees every phone file: a new file must be added above.
     #[test]
     fn scan_covers_every_phone_file() {
-        assert!(PHONE_SOURCES.len() >= 56);
+        assert!(PHONE_SOURCES.len() >= 57);
         assert!(PHONE_SOURCES.iter().any(|(n, _)| *n == "screens/run.rs"));
     }
 

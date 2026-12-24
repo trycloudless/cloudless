@@ -24,6 +24,7 @@ use crate::mobile::folder_access::{
     pick_gate, pick_phone_folder, should_recheck_access, validate_picked_path,
 };
 use crate::mobile::history;
+use crate::mobile::path_label::ChosenFolder;
 use crate::mobile::restore_model::PhonePlatform;
 use crate::mobile::shell::PhoneSheet;
 use crate::state::{LoadState, SessionSignal};
@@ -354,16 +355,7 @@ pub fn AddFolderScreen() -> impl IntoView {
                 <p class="mob-flow-lead">{ADD_FOLDER_LEAD}</p>
                 <div class="mob-field">
                     <p class="mob-label">{ADD_FOLDER_FOLDER_LABEL}</p>
-                    <p class="mob-card mob-card-title mob-wrap" data-testid="mobile-add-folder-path">
-                        {move || {
-                            let p = path.get();
-                            if p.is_empty() {
-                                FOLDER_NONE.to_string()
-                            } else {
-                                friendly_location(&p, phone_platform)
-                            }
-                        }}
-                    </p>
+                    <ChosenFolder path=path platform=phone_platform testid="mobile-add-folder-path" />
                     {move || is_downloads_subfolder(&path.get()).then(|| view! {
                         <p class="mob-hint">{ADD_FOLDER_DOWNLOADS_NOTE}</p>
                     })}

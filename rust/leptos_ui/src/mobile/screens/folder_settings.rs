@@ -25,6 +25,7 @@ use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::{FlowError, FlowField};
 use crate::mobile::history;
 use crate::mobile::nav::Route;
+use crate::mobile::path_label::PathLabel;
 use crate::mobile::shell::{MobileNav, PhoneConfirmSheet};
 use crate::state::{LoadState, SessionSignal};
 
@@ -235,9 +236,7 @@ pub fn FolderSettingsScreen(config_id: Uuid) -> impl IntoView {
                 <div class="mob-row">
                     <span class="mob-row-text">
                         <span class="mob-row-label">{FOLDER_ROW_SOURCE}</span>
-                        <span class="mob-row-detail mob-wrap">
-                            {friendly_location(&config.source_directory, session_platform())}
-                        </span>
+                        <PathLabel path=config.source_directory.clone() name=config.display_name.clone() />
                     </span>
                 </div>
                 <div class="mob-row">

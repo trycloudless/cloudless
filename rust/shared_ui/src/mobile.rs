@@ -401,8 +401,8 @@ mod tests {
     /// theme, and primary-coloured text (banner action, current tab) was
     /// 4.0:1 on the dark page and 3.45:1 on the warning banner. The phone
     /// primary tokens reach 4.5:1: white on `--mob-primary-bg`, and
-    /// `--mob-primary-text` on the page, a sheet and the warning tint over
-    /// the page (where the folder warning banner sits).
+    /// `--mob-primary-text` on the page, a sheet, a card and the warning
+    /// tint over the page (where the folder warning banner sits).
     #[test]
     fn primary_button_and_text_reach_aa_contrast_in_both_themes() {
         let css = include_str!("../mobile.css");
@@ -421,7 +421,15 @@ mod tests {
                 .unwrap_or_else(|| panic!("{theme} --mob-primary-text is not #rrggbb"));
             let [(_, page), (_, sheet)] = phone_surfaces(css, tokens, theme);
             let banner = mix_over(theme_token(tokens, theme, "--color-warning-tint"), page);
-            for (surface, base) in [("page", page), ("sheet", sheet), ("warning banner", banner)] {
+            // Fix Q: the path label (primary text) also sits on cards
+            // (the card surface token over the page).
+            let card = mix_over(theme_token(tokens, theme, "--color-surface"), page);
+            for (surface, base) in [
+                ("page", page),
+                ("sheet", sheet),
+                ("warning banner", banner),
+                ("card", card),
+            ] {
                 let ratio = contrast(text, base);
                 assert!(
                     ratio >= MIN_TEXT_CONTRAST,
