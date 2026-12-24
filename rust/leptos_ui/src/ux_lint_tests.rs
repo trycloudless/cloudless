@@ -1606,7 +1606,7 @@ fn phone_path_label_text_is_clamped_to_two_lines() {
 
 /// Rule 19 (MOB-UI Fix T): the path sheet's Copy path button is rendered in
 /// the `footer` of its `PhoneSheet`, which `Sheet` draws after (outside) the
-/// scrolling `mob-sheet-body`; the footer doesn't scroll or shrink. A long
+/// scrolling `mob-sheet-body`; the footer keeps its size, unscrolled. A long
 /// saved path can then never push the button below the screen edge.
 #[test]
 fn path_sheet_copy_button_is_outside_the_scrolling_body() {
@@ -1647,7 +1647,7 @@ fn path_sheet_copy_button_is_outside_the_scrolling_body() {
         .unwrap_or_else(|| panic!("dialog.rs has no mob-sheet-foot"));
     assert!(body_at < foot_at, "the footer is drawn after the body");
 
-    // The styles: the body scrolls; the footer never shrinks or scrolls.
+    // The styles: the body scrolls; the footer keeps its size, unscrolled.
     let decls: Vec<CssDecl> = phone_stylesheets()
         .iter()
         .flat_map(|(_, css)| css_declarations(css))
