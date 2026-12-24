@@ -8,6 +8,9 @@
 //! with "Open in Files" (iOS) / "Show in Downloads" (Android) through
 //! `show_restore_folder`, when every file is in that folder
 //! (`restore_model::can_open_restore_folder` and `can_share_restored_file`).
+//! On Android, a restore that wrote into a photo or video folder also says
+//! the files will show up in the gallery apps (the app hands them to the
+//! media scanner after the restore; `restore_model::restored_into_media_folder`).
 
 use api_types::restore_job::{
     DecryptedRestoreJobDetailResponse, GetLatestRestoreJobResponse, GetRestoreJobDetailRequest,
@@ -24,9 +27,9 @@ use crate::components::common::{
 use crate::components::main_layout::backup_report_model::OpenRestoredFileArgs;
 use crate::components::main_layout::file_browser_model::request_cancel_restore;
 use crate::mobile::copy::{
-    RESTORE_CANCEL, RESTORE_DONE, RESTORE_FILES_HEAD, RESTORE_KEEP_OPEN, RESTORE_NONE,
-    RESTORE_OPEN_FILE, RESTORE_OVERALL, RESTORE_PROGRESS_TITLE, RESTORE_RESUME_OR_DISCARD,
-    RESTORE_SHARE_FILE, friendly_location,
+    RESTORE_CANCEL, RESTORE_DONE, RESTORE_FILES_HEAD, RESTORE_KEEP_OPEN,
+    RESTORE_MEDIA_GALLERY_NOTE, RESTORE_NONE, RESTORE_OPEN_FILE, RESTORE_OVERALL,
+    RESTORE_PROGRESS_TITLE, RESTORE_RESUME_OR_DISCARD, RESTORE_SHARE_FILE, friendly_location,
 };
 use crate::mobile::flow::FlowError;
 use crate::mobile::history;
@@ -35,7 +38,7 @@ use crate::mobile::path_label::{PathKind, PathLabel};
 use crate::mobile::restore_model::{
     PhonePlatform, can_open_restore_folder, can_share_restored_file, containing_folder,
     is_this_restore, open_failed_message, openable_files, phone_restore_progress_label,
-    restore_file_counts, restore_folder_label,
+    restore_file_counts, restore_folder_label, restored_into_media_folder, restored_paths,
 };
 use crate::mobile::shell::MobileNav;
 use crate::state::{
@@ -51,6 +54,16 @@ struct OpenableFile {
     destination_type: String,
 }
 
+/// The restore that just finished on this phone, as the result card needs
+/// it: the files offered with Open, and whether any restored file went into
+/// a photo or video folder (the gallery sentence; it looks at every file,
+/// not only the listed ones).
+#[derive(Debug, Clone, Default, PartialEq)]
+struct RestoredFiles {
+    files: Vec<OpenableFile>,
+    into_media_folder: bool,
+}
+
 /// The files of the restore that just finished on this phone, for Open.
 ///
 /// The latest restore job is account-wide, so it is only used when
@@ -58,12 +71,13 @@ struct OpenableFile {
 /// is empty (the report on desktop or screen 27 still has every file).
 async fn load_restored_files(
     finished_at: Option<DateTime<Utc>>,
-) -> Result<Vec<OpenableFile>, String> {
+    platform: PhonePlatform,
+) -> Result<RestoredFiles, String> {
     async {
         let latest =
             tauri_invoke_no_args::<GetLatestRestoreJobResponse>("get_latest_restore_job").await?;
         let Some(job) = latest.job.filter(|job| is_this_restore(job, finished_at)) else {
-            return Ok(Vec::new());
+            return Ok(RestoredFiles::default());
         };
         let detail = tauri_invoke::<_, DecryptedRestoreJobDetailResponse>(
             "get_restore_job_detail",
@@ -72,16 +86,23 @@ async fn load_restored_files(
         )
         .await?;
         let destination_type = detail.job.destination_type.clone();
-        Ok::<_, TauriClientError>(
-            openable_files(&detail.job.files)
-                .into_iter()
-                .map(|(name, path)| OpenableFile {
-                    name,
-                    path,
-                    destination_type: destination_type.clone(),
-                })
-                .collect(),
-        )
+        let into_media_folder = restored_into_media_folder(
+            platform,
+            &destination_type,
+            &restored_paths(&detail.job.files),
+        );
+        let files = openable_files(&detail.job.files)
+            .into_iter()
+            .map(|(name, path)| OpenableFile {
+                name,
+                path,
+                destination_type: destination_type.clone(),
+            })
+            .collect();
+        Ok::<_, TauriClientError>(RestoredFiles {
+            files,
+            into_media_folder,
+        })
     }
     .await
     // proposed copy
@@ -152,12 +173,18 @@ pub fn RestoreProgressScreen() -> impl IntoView {
 
     let restored: RwSignal<LoadState<Vec<OpenableFile>>> = RwSignal::new(LoadState::Loading);
     let restore_dir = RwSignal::new(None::<String>);
+    let into_media_folder = RwSignal::new(false);
     let load_restored = move || {
         restored.set(LoadState::Loading);
+        into_media_folder.set(false);
         let finished_at = restore_progress.with_untracked(|rp| rp.finished_at);
         spawn_local(async move {
-            let result = load_restored_files(finished_at).await;
-            let _ = restored.try_set(LoadState::from_result(result));
+            let result = load_restored_files(finished_at, platform).await;
+            let files = result.map(|r| {
+                let _ = into_media_folder.try_set(r.into_media_folder);
+                r.files
+            });
+            let _ = restored.try_set(LoadState::from_result(files));
         });
         if restore_folder_label(platform).is_some() && restore_dir.get_untracked().is_none() {
             spawn_local(async move {
@@ -354,6 +381,9 @@ pub fn RestoreProgressScreen() -> impl IntoView {
                 {move || restore_progress.with(phone_restore_progress_label).unwrap_or_default()}
             </p>
             {succeeded.then(|| view! {
+                {move || into_media_folder.get().then(|| view! {
+                    <p class="mob-hint" data-testid="mobile-restore-gallery-note">{RESTORE_MEDIA_GALLERY_NOTE}</p>
+                })}
                 {restored_list}
                 {move || open_error.get().map(|e| view! { <FlowError message=e /> })}
                 {move || action_error.get().map(|e| view! { <FlowError message=e /> })}

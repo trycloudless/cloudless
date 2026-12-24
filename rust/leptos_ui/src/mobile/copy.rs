@@ -202,6 +202,15 @@ pub const RESTORE_CANCEL: &str = "Cancel restore";
 pub const RESTORE_OPEN_FILE: &str = "Open";
 /// Shares a restored file through the system share sheet (wireframe 19).
 pub const RESTORE_SHARE_FILE: &str = "Share";
+/// Detail of the Original location row when the backed-up folder is gone or
+/// can't be read now; the row is then off (Android only).
+pub const RESTORE_ORIGINAL_UNREACHABLE: &str =
+    "This folder can't be reached on this phone right now.";
+/// The one sentence under the result of an Android restore that wrote into a
+/// photo or video folder: the files were handed to the media scanner, so the
+/// gallery apps pick them up. Shown nothing otherwise.
+pub const RESTORE_MEDIA_GALLERY_NOTE: &str =
+    "Photos and videos you restored show up in Gallery and Google Photos within a minute.";
 /// Opens the restore folder in the Files app on iOS (wireframe 19).
 pub const RESTORE_OPEN_IN_FILES: &str = "Open in Files";
 /// Opens the Downloads app on Android, where the restore folder lives.
@@ -2723,6 +2732,8 @@ mod tests {
             PHOTOS_LOCATION_WARNING,
             PHOTOS_LOCATION_OPEN_SETTINGS,
             APP_SETTINGS_UNAVAILABLE,
+            RESTORE_ORIGINAL_UNREACHABLE,
+            RESTORE_MEDIA_GALLERY_NOTE,
             ADD_FOLDER_LEAD,
             ADD_FOLDER_IOS_HINT,
             ADD_FOLDER_DOWNLOADS_NOTE,
@@ -2787,6 +2798,20 @@ mod tests {
         assert_eq!(PHOTOS_LOCATION_REASON.matches(". ").count(), 0);
         assert!(PHOTOS_LOCATION_REASON.ends_with('.'));
         assert_eq!(PHOTOS_LOCATION_OPEN_SETTINGS, "Open settings");
+    }
+
+    /// The restore wording for photos: the gallery sentence is the brief's,
+    /// word for word, and a single sentence; the Original location detail
+    /// says the folder can't be reached without blaming the user.
+    #[test]
+    fn restore_photo_copy_is_the_agreed_wording() {
+        assert_eq!(
+            RESTORE_MEDIA_GALLERY_NOTE,
+            "Photos and videos you restored show up in Gallery and Google Photos within a minute."
+        );
+        assert_eq!(RESTORE_MEDIA_GALLERY_NOTE.matches(". ").count(), 0);
+        assert!(RESTORE_ORIGINAL_UNREACHABLE.ends_with('.'));
+        assert!(RESTORE_ORIGINAL_UNREACHABLE.contains("this phone"));
     }
 
     /// The iOS note is the exact sentence agreed for this iteration.
