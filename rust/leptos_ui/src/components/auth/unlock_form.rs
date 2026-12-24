@@ -1,5 +1,6 @@
 use crate::components::common::{
-    TauriClientError, tauri_invoke, tauri_invoke_no_args, tauri_invoke_with_args,
+    TauriClientError, is_mobile_platform, tauri_invoke, tauri_invoke_no_args,
+    tauri_invoke_with_args,
 };
 use crate::state::*;
 use api_types::backup_config::DecryptedBackupConfigWithRemoteStorage;
@@ -13,7 +14,7 @@ use wasm_bindgen_futures::spawn_local;
 
 /// Mirrors the Tauri BiometricStatusResponse for deserialization.
 #[derive(Debug, Clone, Deserialize)]
-struct BiometricStatusResponse {
+pub(crate) struct BiometricStatusResponse {
     pub is_available: bool,
 }
 
@@ -37,8 +38,9 @@ struct ChangePasswordAfterRecoveryRequest {
 /// recovery key, so users must not be led to believe otherwise.
 pub(crate) const NO_RECOVERY_KEY_WARNING: &str = "Without your encryption password or recovery key, your backed-up files can't be decrypted \u{2014} not even by CloudLess.";
 
+/// Which part of the unlock screen is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UnlockMode {
+pub(crate) enum UnlockMode {
     Password,
     RecoveryKey,
     ChangePassword,
@@ -53,10 +55,6 @@ enum UnlockMode {
 /// to unlock proves a stored encryption key exists, so the account is not new.
 fn mark_existing_encryption(session: &mut SessionInfo) {
     session.is_first_time_setup = false;
-}
-
-fn is_mobile_platform(platform: &str) -> bool {
-    platform == "android" || platform == "ios"
 }
 
 #[derive(Serialize)]
@@ -253,6 +251,146 @@ fn configs_load_error_message(e: &TauriClientError) -> String {
     )
 }
 
+/// The signals every unlock path updates. Bundled so the shared unlock
+/// functions below take one argument instead of five; all are `Copy`.
+#[derive(Clone, Copy)]
+pub(crate) struct UnlockSignals {
+    pub session: ReadSignal<SessionInfo>,
+    pub set_session: WriteSignal<SessionInfo>,
+    pub set_phase: WriteSignal<AppPhase>,
+    pub set_error: WriteSignal<Option<String>>,
+    pub set_loading: WriteSignal<bool>,
+}
+
+/// After the key is unlocked (password, biometrics or recovery key): marks the
+/// account as set up, resolves this device and navigates. Errors land in
+/// `set_error` with the unlock screen still showing.
+pub(crate) async fn post_unlock_navigate(signals: UnlockSignals) {
+    let UnlockSignals {
+        session,
+        set_session,
+        set_phase,
+        set_error,
+        set_loading,
+    } = signals;
+    set_session.update(mark_existing_encryption);
+
+    // Backup jobs left 'running' by an earlier app run are closed by the Tauri
+    // device-resolution commands below, once this device is known; closing them
+    // here, before that, used to fail every device's running backups (FIX-1).
+
+    let platform = session.get_untracked().device_platform.clone();
+
+    device_step_after_unlock(
+        is_mobile_platform(&platform),
+        set_session,
+        set_phase,
+        set_error,
+        set_loading,
+    )
+    .await;
+}
+
+/// Whether the biometric button should show: the hardware is available AND
+/// the user turned biometric unlock on. Any lookup error counts as "no", so
+/// the password form is always the fallback.
+pub(crate) async fn biometric_ready_now() -> bool {
+    let available = tauri_invoke_no_args::<BiometricStatusResponse>("is_biometric_available")
+        .await
+        .map(|s| s.is_available)
+        .unwrap_or(false);
+    if !available {
+        return false;
+    }
+    tauri_invoke_no_args::<bool>("is_biometric_enabled")
+        .await
+        .unwrap_or(false)
+}
+
+/// Unlocks with the encryption password, then continues as
+/// [`post_unlock_navigate`]. An account with no encryption key yet goes to
+/// encryption setup instead. Shared by the desktop and phone unlock screens.
+pub(crate) async fn unlock_with_password(password: String, signals: UnlockSignals) {
+    let req = UnlockEncryptionRequest { password };
+
+    if let Err(e) = tauri_invoke::<_, ()>("unlock_encryption", "request", req).await {
+        if matches!(e, TauriClientError::NotFound { .. }) {
+            signals
+                .set_phase
+                .set(AppPhase::Setup(SetupStep::EncryptionPassword));
+            return;
+        }
+        let _ = signals
+            .set_error
+            .try_set(Some(e.user_message().to_string()));
+        let _ = signals.set_loading.try_set(false);
+        return;
+    }
+
+    // The recovery key reminder (D2b) runs after the policy gate.
+    post_unlock_navigate(signals).await;
+}
+
+/// Unlocks with the platform biometric prompt, then continues as
+/// [`post_unlock_navigate`]. On failure the error is shown and biometric
+/// enrolment is checked again: returns `Some(still_enabled)` so the caller can
+/// hide the button when biometrics are no longer set up (the password form
+/// remains). `None` means the unlock went through.
+pub(crate) async fn unlock_with_biometrics(signals: UnlockSignals) -> Option<bool> {
+    if let Err(e) = tauri_invoke_no_args::<()>("biometric_unlock").await {
+        let _ = signals
+            .set_error
+            .try_set(Some(e.user_message().to_string()));
+        let still_enabled = tauri_invoke_no_args::<bool>("is_biometric_enabled")
+            .await
+            .unwrap_or(false);
+        return Some(still_enabled);
+    }
+
+    // The recovery key reminder (D2b) runs after the policy gate.
+    post_unlock_navigate(signals).await;
+    None
+}
+
+/// Unlocks with the recovery key. On success the caller asks for a new
+/// encryption password next; `Err` carries the message to show.
+pub(crate) async fn recover_with_key(recovery_key: String) -> Result<(), String> {
+    let req = UnlockWithRecoveryKeyRequest { recovery_key };
+    tauri_invoke::<_, ()>("unlock_with_recovery_key", "request", req)
+        .await
+        .map_err(|e| e.user_message().to_string())
+}
+
+/// Shown when the two new-password fields differ.
+pub(crate) const PASSWORDS_DO_NOT_MATCH: &str = "Passwords do not match.";
+
+/// Checks the new password typed after a recovery-key unlock: both fields must
+/// match and it must pass the same rule as first-time setup, because it
+/// replaces the old password.
+pub(crate) fn check_new_password(new_password: &str, confirm: &str) -> Result<(), String> {
+    if new_password != confirm {
+        return Err(PASSWORDS_DO_NOT_MATCH.to_string());
+    }
+    validate_new_encryption_password(new_password).map_err(|rule| rule.to_string())
+}
+
+/// Sets the new encryption password after a recovery-key unlock, then
+/// continues as [`post_unlock_navigate`]. Call [`check_new_password`] first.
+pub(crate) async fn set_password_after_recovery(new_password: String, signals: UnlockSignals) {
+    let req = ChangePasswordAfterRecoveryRequest { new_password };
+
+    if let Err(e) = tauri_invoke::<_, ()>("change_password_after_recovery", "request", req).await {
+        let _ = signals
+            .set_error
+            .try_set(Some(e.user_message().to_string()));
+        let _ = signals.set_loading.try_set(false);
+        return;
+    }
+
+    // The recovery key reminder (D2b) runs after the policy gate.
+    post_unlock_navigate(signals).await;
+}
+
 #[component]
 pub fn UnlockForm() -> impl IntoView {
     let Some((session, set_session)) = use_context::<SessionSignal>() else {
@@ -276,6 +414,13 @@ pub fn UnlockForm() -> impl IntoView {
     let (biometric_ready, set_biometric_ready) = signal(false);
     let (biometric_loading, set_biometric_loading) = signal(false);
     let password_ref = NodeRef::<leptos::html::Input>::new();
+    let signals = UnlockSignals {
+        session,
+        set_session,
+        set_phase,
+        set_error,
+        set_loading,
+    };
 
     // One-shot notice left by another screen (e.g. setup found encryption already
     // set up). Shown once, then cleared from the session.
@@ -285,22 +430,8 @@ pub fn UnlockForm() -> impl IntoView {
     }
 
     // Check biometric availability + enabled state on mount
-    spawn_local({
-        async move {
-            // Both conditions must be true: hardware available AND user opted in
-            let available =
-                tauri_invoke_no_args::<BiometricStatusResponse>("is_biometric_available")
-                    .await
-                    .map(|s| s.is_available)
-                    .unwrap_or(false);
-
-            if available {
-                let enabled = tauri_invoke_no_args::<bool>("is_biometric_enabled")
-                    .await
-                    .unwrap_or(false);
-                let _ = set_biometric_ready.try_set(enabled);
-            }
-        }
+    spawn_local(async move {
+        let _ = set_biometric_ready.try_set(biometric_ready_now().await);
     });
 
     Effect::new(move || {
@@ -309,56 +440,13 @@ pub fn UnlockForm() -> impl IntoView {
         }
     });
 
-    /// After DEK is unlocked (by password or recovery key), resolve device and navigate.
-    async fn post_unlock_navigate(
-        session: ReadSignal<SessionInfo>,
-        set_session: WriteSignal<SessionInfo>,
-        set_phase: WriteSignal<AppPhase>,
-        set_error: WriteSignal<Option<String>>,
-        set_loading: WriteSignal<bool>,
-    ) {
-        set_session.update(mark_existing_encryption);
-
-        // Backup jobs left 'running' by an earlier app run are closed by the Tauri
-        // device-resolution commands below, once this device is known; closing them
-        // here, before that, used to fail every device's running backups (FIX-1).
-
-        let platform = session.get_untracked().device_platform.clone();
-
-        device_step_after_unlock(
-            is_mobile_platform(&platform),
-            set_session,
-            set_phase,
-            set_error,
-            set_loading,
-        )
-        .await;
-    }
-
     // Password unlock handler
     let on_password_submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
         set_loading.set(true);
         set_error.set(None);
 
-        spawn_local(async move {
-            let req = UnlockEncryptionRequest {
-                password: password.get_untracked(),
-            };
-
-            if let Err(e) = tauri_invoke::<_, ()>("unlock_encryption", "request", req).await {
-                if matches!(e, TauriClientError::NotFound { .. }) {
-                    set_phase.set(AppPhase::Setup(SetupStep::EncryptionPassword));
-                    return;
-                }
-                let _ = set_error.try_set(Some(e.user_message().to_string()));
-                let _ = set_loading.try_set(false);
-                return;
-            }
-
-            // The recovery key reminder (D2b) runs after the policy gate.
-            post_unlock_navigate(session, set_session, set_phase, set_error, set_loading).await;
-        });
+        spawn_local(unlock_with_password(password.get_untracked(), signals));
     };
 
     // Biometric unlock handler
@@ -367,20 +455,9 @@ pub fn UnlockForm() -> impl IntoView {
         set_error.set(None);
 
         spawn_local(async move {
-            if let Err(e) = tauri_invoke_no_args::<()>("biometric_unlock").await {
-                let _ = set_error.try_set(Some(e.user_message().to_string()));
-                // Re-check enrolment after an unlock error and hide the button
-                // when biometrics are no longer set up; the password form remains.
-                let still_enabled = tauri_invoke_no_args::<bool>("is_biometric_enabled")
-                    .await
-                    .unwrap_or(false);
+            if let Some(still_enabled) = unlock_with_biometrics(signals).await {
                 let _ = set_biometric_ready.try_set(still_enabled);
-                let _ = set_biometric_loading.try_set(false);
-                return;
             }
-
-            // The recovery key reminder (D2b) runs after the policy gate.
-            post_unlock_navigate(session, set_session, set_phase, set_error, set_loading).await;
             let _ = set_biometric_loading.try_set(false);
         });
     };
@@ -392,19 +469,16 @@ pub fn UnlockForm() -> impl IntoView {
         set_error.set(None);
 
         spawn_local(async move {
-            let req = UnlockWithRecoveryKeyRequest {
-                recovery_key: recovery_key_input.get_untracked(),
-            };
-
-            if let Err(e) = tauri_invoke::<_, ()>("unlock_with_recovery_key", "request", req).await
-            {
-                let _ = set_error.try_set(Some(e.user_message().to_string()));
-                let _ = set_loading.try_set(false);
-                return;
+            match recover_with_key(recovery_key_input.get_untracked()).await {
+                Ok(()) => {
+                    let _ = set_loading.try_set(false);
+                    set_mode.set(UnlockMode::ChangePassword);
+                }
+                Err(message) => {
+                    let _ = set_error.try_set(Some(message));
+                    let _ = set_loading.try_set(false);
+                }
             }
-
-            let _ = set_loading.try_set(false);
-            set_mode.set(UnlockMode::ChangePassword);
         });
     };
 
@@ -415,36 +489,15 @@ pub fn UnlockForm() -> impl IntoView {
         let new_pw = new_password.get_untracked();
         let confirm_pw = confirm_password.get_untracked();
 
-        if new_pw != confirm_pw {
-            set_error.set(Some("Passwords do not match.".to_string()));
-            return;
-        }
-
-        // Same rule as initial setup: the new password replaces the old one.
-        if let Err(rule) = validate_new_encryption_password(&new_pw) {
-            set_error.set(Some(rule.to_string()));
+        if let Err(message) = check_new_password(&new_pw, &confirm_pw) {
+            set_error.set(Some(message));
             return;
         }
 
         set_loading.set(true);
         set_error.set(None);
 
-        spawn_local(async move {
-            let req = ChangePasswordAfterRecoveryRequest {
-                new_password: new_pw,
-            };
-
-            if let Err(e) =
-                tauri_invoke::<_, ()>("change_password_after_recovery", "request", req).await
-            {
-                let _ = set_error.try_set(Some(e.user_message().to_string()));
-                let _ = set_loading.try_set(false);
-                return;
-            }
-
-            // The recovery key reminder (D2b) runs after the policy gate.
-            post_unlock_navigate(session, set_session, set_phase, set_error, set_loading).await;
-        });
+        spawn_local(set_password_after_recovery(new_pw, signals));
     };
 
     let error_view = move || {
@@ -745,5 +798,18 @@ mod tests {
     fn change_password_after_recovery_uses_shared_rule() {
         assert!(validate_new_encryption_password("eightchr").is_err());
         assert!(validate_new_encryption_password("twelve-chars").is_ok());
+    }
+
+    /// The new password after recovery: a mismatch is reported before the
+    /// strength rule, a short password fails the shared rule, and a long
+    /// matching one passes. The phone and desktop screens both call this.
+    #[test]
+    fn check_new_password_checks_match_then_rule() {
+        assert_eq!(
+            check_new_password("twelve-chars", "twelve-charz"),
+            Err(PASSWORDS_DO_NOT_MATCH.to_string())
+        );
+        assert!(check_new_password("eightchr", "eightchr").is_err());
+        assert_eq!(check_new_password("twelve-chars", "twelve-chars"), Ok(()));
     }
 }

@@ -15,6 +15,79 @@ struct SetupEncryptionRequest {
     pub password: String,
 }
 
+/// Checks the two fields of a new encryption password before it is sent: they
+/// must match and pass the shared length rule. `Err` is the message to show.
+pub(crate) fn check_setup_password(password: &str, confirm: &str) -> Result<(), String> {
+    if password != confirm {
+        return Err(SETUP_PASSWORDS_DIFFER.to_string());
+    }
+    validate_new_encryption_password(password).map_err(|rule| rule.to_string())
+}
+
+/// Shown on submit when the two password fields differ.
+pub(crate) const SETUP_PASSWORDS_DIFFER: &str = "Passwords do not match";
+
+/// The advisory character-class rows under the password field, each with
+/// whether `password` meets it. None of them is required (only the length is,
+/// D4), so the UI shows an unmet one as a neutral dot.
+pub(crate) fn recommended_checks(password: &str) -> [(&'static str, bool); 4] {
+    [
+        (
+            "One upper-case letter",
+            password.chars().any(|c| c.is_uppercase()),
+        ),
+        (
+            "One lower-case letter",
+            password.chars().any(|c| c.is_lowercase()),
+        ),
+        ("One number", password.chars().any(|c| c.is_ascii_digit())),
+        (
+            "One symbol",
+            password
+                .chars()
+                .any(|c| !c.is_alphanumeric() && !c.is_whitespace()),
+        ),
+    ]
+}
+
+/// Creates the encryption key from `password` and moves on to the recovery key
+/// step, which cannot be skipped. When the account already has a key, never
+/// creates a second one: sends the user to unlock with the server's message.
+///
+/// Returns the message to show when setup failed and the form stays; `None`
+/// means the app navigated. Shared by the desktop and phone setup screens.
+pub(crate) async fn submit_encryption_setup(
+    password: String,
+    set_session: WriteSignal<SessionInfo>,
+    set_phase: WriteSignal<AppPhase>,
+    set_auth_mode: Option<WriteSignal<AuthMode>>,
+) -> Option<String> {
+    let req = SetupEncryptionRequest { password };
+
+    match tauri_invoke::<_, ()>("setup_encryption", "request", req).await {
+        Ok(()) => {
+            let _ = set_session.try_update(|s| {
+                s.encryption_ready_banner = true;
+            });
+            // The recovery key step is next and cannot be skipped.
+            let _ = set_phase.try_set(AppPhase::Setup(SetupStep::RecoveryKey));
+            None
+        }
+        Err(e) if setup_conflict_routes_to_unlock(&e) => {
+            // Encryption already exists for this account: never create a second
+            // key. Send the user to unlock and show the message there.
+            let message = e.user_message().to_string();
+            let _ = set_session.try_update(|s| s.unlock_notice = Some(message));
+            if let Some(set_auth_mode) = set_auth_mode {
+                let _ = set_auth_mode.try_set(AuthMode::UnlockEncryption);
+            }
+            let _ = set_phase.try_set(AppPhase::Auth);
+            None
+        }
+        Err(e) => Some(e.ui_message("Couldn't set up encryption")),
+    }
+}
+
 #[component]
 pub fn EncryptionSetup() -> impl IntoView {
     let (_, set_phase) = use_context::<PhaseSignal>().unwrap();
@@ -35,13 +108,8 @@ pub fn EncryptionSetup() -> impl IntoView {
         let pw = password.get_untracked();
         let cf = confirm.get_untracked();
 
-        if pw != cf {
-            set_error.set(Some("Passwords do not match".to_string()));
-            return;
-        }
-
-        if let Err(rule) = validate_new_encryption_password(&pw) {
-            set_error.set(Some(rule.to_string()));
+        if let Err(message) = check_setup_password(&pw, &cf) {
+            set_error.set(Some(message));
             return;
         }
 
@@ -49,47 +117,18 @@ pub fn EncryptionSetup() -> impl IntoView {
         set_error.set(None);
 
         spawn_local(async move {
-            let req = SetupEncryptionRequest { password: pw };
-
-            match tauri_invoke::<_, ()>("setup_encryption", "request", req).await {
-                Ok(_) => {
-                    let _ = set_session.try_update(|s| {
-                        s.encryption_ready_banner = true;
-                    });
-                    // The recovery key step is next and cannot be skipped.
-                    let _ = set_phase.try_set(AppPhase::Setup(SetupStep::RecoveryKey));
-                    return;
-                }
-                Err(e) => {
-                    // Encryption already exists for this account: never create a second
-                    // key. Send the user to unlock and show the message there.
-                    if setup_conflict_routes_to_unlock(&e) {
-                        let message = e.user_message().to_string();
-                        let _ = set_session.try_update(|s| s.unlock_notice = Some(message));
-                        if let Some((_, set_auth_mode)) = auth_mode {
-                            let _ = set_auth_mode.try_set(AuthMode::UnlockEncryption);
-                        }
-                        let _ = set_phase.try_set(AppPhase::Auth);
-                        return;
-                    }
-                    let _ = set_error.try_set(Some(e.ui_message("Couldn't set up encryption")));
-                }
+            let set_auth_mode = auth_mode.map(|(_, set)| set);
+            if let Some(message) =
+                submit_encryption_setup(pw, set_session, set_phase, set_auth_mode).await
+            {
+                let _ = set_error.try_set(Some(message));
+                let _ = set_loading.try_set(false);
             }
-            let _ = set_loading.try_set(false);
         });
     };
 
     // Real-time requirement checks
     let pw_long_enough = move || validate_new_encryption_password(&password.get()).is_ok();
-    let pw_has_upper = move || password.get().chars().any(|c| c.is_uppercase());
-    let pw_has_lower = move || password.get().chars().any(|c| c.is_lowercase());
-    let pw_has_digit = move || password.get().chars().any(|c| c.is_ascii_digit());
-    let pw_has_symbol = move || {
-        password
-            .get()
-            .chars()
-            .any(|c| !c.is_alphanumeric() && !c.is_whitespace())
-    };
 
     let pw_nonempty = move || !password.get().is_empty();
     let pw_mismatch = move || {
@@ -202,10 +241,10 @@ pub fn EncryptionSetup() -> impl IntoView {
                                     // character classes are advice, so label them so.
                                     <p class="text-xs font-medium text-text-secondary pt-1">{RECOMMENDED_LABEL}</p>
                                     // Unmet advice shows a neutral dot, never a red X.
-                                    {req_row("One upper-case letter",  pw_has_upper(),   false)}
-                                    {req_row("One lower-case letter",  pw_has_lower(),   false)}
-                                    {req_row("One number",             pw_has_digit(),   false)}
-                                    {req_row("One symbol",             pw_has_symbol(),  false)}
+                                    {recommended_checks(&password.get())
+                                        .into_iter()
+                                        .map(|(label, met)| req_row(label, met, false))
+                                        .collect::<Vec<_>>()}
                                 </div>
                             }
                         })}
@@ -265,16 +304,16 @@ pub fn EncryptionSetup() -> impl IntoView {
 }
 
 /// Label for the length requirement row, kept in step with the shared minimum.
-const MIN_LEN_LABEL: &str = "At least 12 characters";
+pub(crate) const MIN_LEN_LABEL: &str = "At least 12 characters";
 
 /// Heading over the character-class rows: they make a password stronger but are
 /// not required (only the length is, D4), so they must not read as rules.
-const RECOMMENDED_LABEL: &str = "Recommended";
+pub(crate) const RECOMMENDED_LABEL: &str = "Recommended";
 
 /// Whether a `setup_encryption` error means "already set up": the desktop app returns
 /// Conflict when the account already has a password key, and the UI must then route
 /// to unlock instead of offering to create another key.
-fn setup_conflict_routes_to_unlock(err: &TauriClientError) -> bool {
+pub(crate) fn setup_conflict_routes_to_unlock(err: &TauriClientError) -> bool {
     matches!(err, TauriClientError::Conflict { .. })
 }
 
@@ -314,5 +353,31 @@ mod tests {
             MIN_LEN_LABEL,
             format!("At least {MIN_ENCRYPTION_PASSWORD_CHARS} characters")
         );
+    }
+
+    /// Submit-time checks: mismatch first (with the desktop's exact wording),
+    /// then the shared length rule; a long matching password passes.
+    #[test]
+    fn check_setup_password_order() {
+        assert_eq!(
+            check_setup_password("twelve-chars", "other"),
+            Err(SETUP_PASSWORDS_DIFFER.to_string())
+        );
+        assert!(check_setup_password("short", "short").is_err());
+        assert_eq!(check_setup_password("twelve-chars", "twelve-chars"), Ok(()));
+    }
+
+    /// Each advisory row tracks its own character class.
+    #[test]
+    fn recommended_checks_track_each_class() {
+        let met = |pw: &str| recommended_checks(pw).map(|(_, m)| m);
+        assert_eq!(met("abc"), [false, true, false, false]);
+        assert_eq!(met("ABC1"), [true, false, true, false]);
+        assert_eq!(
+            met("a b"),
+            [false, true, false, false],
+            "a space is not a symbol"
+        );
+        assert_eq!(met("!"), [false, false, false, true]);
     }
 }

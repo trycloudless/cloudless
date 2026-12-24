@@ -1,0 +1,5 @@
+# Copied in by the Tauri build on every phone build.
+/.tauri
+/android/.tauri
+/ios/Package.resolved
+/ios/.build

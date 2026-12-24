@@ -16,6 +16,8 @@ rust/leptos_ui/dist/
 rust/leptos_ui/dist
 rust/leptos_ui/node_modules/
 rust/leptos_ui/output.css
+rust/leptos_ui/dist-mobile/
+rust/leptos_ui/output-mobile.css
 rust/website/node_modules/
 
 # E2E tests
@@ -37,6 +39,9 @@ infra/
 # Tauri generated schemas (regenerated automatically on cargo build)
 rust/tauri/gen/schemas/
 
+# Gradle/Kotlin build output of the folder picker plugin
+rust/tauri-plugin-folder-picker/android/build/
+
 # Private / credentials
 docs/private/
 docs/business/
@@ -47,3 +52,5 @@ docs/sales-and-mark/
 
 # Claude runtime
 .claude/scheduled_tasks.lock
+# Gradle/Kotlin build output of the device plugin
+rust/tauri-plugin-cloudless-device/android/build/

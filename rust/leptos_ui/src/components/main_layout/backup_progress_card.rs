@@ -23,7 +23,7 @@ use crate::state::{
 /// folder") and its full source folder for the hover title, looked up by
 /// `active_config_id` in `configs`. Falls back to a generic line while the
 /// config is not in the list.
-fn running_backup_identity(
+pub(crate) fn running_backup_identity(
     bp: &BackupProgress,
     configs: &[DecryptedBackupConfigWithRemoteStorage],
 ) -> (String, Option<String>) {
@@ -58,7 +58,7 @@ fn eta_sample(bp: &BackupProgress, now_ms: f64) -> EtaSample {
 }
 
 /// "about 3 min left · 12.4 MB/s", the line under the stored figures.
-fn eta_line(d: &EtaDisplay) -> String {
+pub(crate) fn eta_line(d: &EtaDisplay) -> String {
     format!("{} \u{b7} {}", capitalize_first(&d.time_left), d.rate)
 }
 
@@ -69,6 +69,38 @@ fn capitalize_first(text: &str) -> String {
         Some(c) => c.to_uppercase().chain(chars).collect(),
         None => String::new(),
     }
+}
+
+/// Time left and rate of the running backup (POLISH-1), for any view that
+/// shows its progress. Fed on every progress event and every second (so a
+/// stall is noticed); the shown text is throttled by the shared estimator,
+/// which is reset whenever no backup runs.
+pub(crate) fn use_backup_eta(
+    backup_progress: ReadSignal<BackupProgress>,
+) -> RwSignal<Option<EtaDisplay>> {
+    let eta: RwSignal<Option<EtaDisplay>> = RwSignal::new(None);
+    let tick = use_ticking_now(std::time::Duration::from_secs(1));
+    Effect::new(move || {
+        // Subscribe to the clock; read the real time (an event may arrive
+        // between two ticks).
+        tick.track();
+        let now_ms = chrono::Utc::now().timestamp_millis() as f64;
+        let shown = backup_progress.with(|bp| {
+            ETA.with(|cell| {
+                let mut est = cell.borrow_mut();
+                if bp.is_running {
+                    est.observe(eta_sample(bp, now_ms))
+                } else {
+                    *est = EtaEstimator::new();
+                    None
+                }
+            })
+        });
+        if eta.get_untracked() != shown {
+            eta.set(shown);
+        }
+    });
+    eta
 }
 
 /// Live progress card, or the result panel when no backup is running.
@@ -124,30 +156,7 @@ pub(crate) fn LiveBackupProgressCard(
         });
     });
 
-    // Time left and rate (POLISH-1): fed on every progress event and every
-    // second (so a stall is noticed), shown text throttled by the estimator.
-    let eta: RwSignal<Option<EtaDisplay>> = RwSignal::new(None);
-    let tick = use_ticking_now(std::time::Duration::from_secs(1));
-    Effect::new(move || {
-        // Subscribe to the clock; read the real time (an event may arrive
-        // between two ticks).
-        tick.track();
-        let now_ms = chrono::Utc::now().timestamp_millis() as f64;
-        let shown = backup_progress.with(|bp| {
-            ETA.with(|cell| {
-                let mut est = cell.borrow_mut();
-                if bp.is_running {
-                    est.observe(eta_sample(bp, now_ms))
-                } else {
-                    *est = EtaEstimator::new();
-                    None
-                }
-            })
-        });
-        if eta.get_untracked() != shown {
-            eta.set(shown);
-        }
-    });
+    let eta = use_backup_eta(backup_progress);
 
     (move || {
         let bp = backup_progress.get();

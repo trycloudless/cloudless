@@ -295,6 +295,30 @@
       "type": "string",
       "oneOf": [
         {
+          "description": "Enables the folder_access_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-folder-access-status",
+          "markdownDescription": "Enables the folder_access_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the folder_access_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-folder-access-status",
+          "markdownDescription": "Denies the folder_access_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the open_folder_access_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-folder-access-settings",
+          "markdownDescription": "Enables the open_folder_access_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_folder_access_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-folder-access-settings",
+          "markdownDescription": "Denies the open_folder_access_settings command without any pre-configured scope."
+        },
+        {
           "description": "Enables the pick_folder command without any pre-configured scope.",
           "type": "string",
           "const": "allow-pick-folder",

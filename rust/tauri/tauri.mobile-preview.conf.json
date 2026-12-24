@@ -1,0 +1,17 @@
+{
+  "build": {
+    "beforeBuildCommand": "sh leptos_ui/build-mobile.sh",
+    "frontendDist": "../leptos_ui/dist-mobile"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "CloudLess (phone preview)",
+        "width": 390,
+        "height": 844,
+        "minWidth": 320,
+        "minHeight": 568
+      }
+    ]
+  }
+}

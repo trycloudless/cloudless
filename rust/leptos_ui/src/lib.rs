@@ -3,6 +3,8 @@
 pub mod backup_eta;
 pub mod components;
 pub mod markdown;
+#[cfg(feature = "mobile")]
+pub mod mobile;
 pub mod state;
 
 #[cfg(test)]

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-folder-access-status"
+description = "Enables the folder_access_status command without any pre-configured scope."
+commands.allow = ["folder_access_status"]
+
+[[permission]]
+identifier = "deny-folder-access-status"
+description = "Denies the folder_access_status command without any pre-configured scope."
+commands.deny = ["folder_access_status"]

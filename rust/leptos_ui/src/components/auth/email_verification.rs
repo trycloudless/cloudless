@@ -24,7 +24,6 @@ struct ResendVerificationRequest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)]
 struct ResendVerificationResponse {
     pub message: String,
 }
@@ -54,6 +53,79 @@ pub fn after_verify<T, E>(login: Result<T, E>) -> AfterVerify<T> {
             notice: VERIFIED_PLEASE_SIGN_IN,
         },
     }
+}
+
+/// Shown when the server answers the code check with `verified: false`.
+pub(crate) const VERIFICATION_FAILED_MESSAGE: &str = "Verification failed. Try again.";
+
+/// Shown when the code field can't be read from the submitted form.
+pub(crate) const CODE_READ_ERROR: &str = "Couldn't read the code. Please try again.";
+
+/// Checks `code` for `email`, then signs in with the password kept from sign-up
+/// and moves on to the policies. When the code is right but that sign-in fails,
+/// sends the user to the sign-in screen with a notice instead of an error (see
+/// [`after_verify`]). The kept password is cleared either way.
+///
+/// Returns the message to show when the code was not accepted; `None` means the
+/// app navigated. Shared by the desktop screen and the phone screen.
+pub(crate) async fn verify_code_and_sign_in(
+    email: String,
+    code: String,
+    session: ReadSignal<SessionInfo>,
+    set_session: WriteSignal<SessionInfo>,
+    set_phase: WriteSignal<AppPhase>,
+    set_auth_mode: Option<WriteSignal<AuthMode>>,
+) -> Option<String> {
+    let req = VerifyEmailRequest {
+        email: email.clone(),
+        code,
+    };
+
+    match tauri_invoke::<_, VerifyEmailResponse>("verify_email", "request", req).await {
+        Ok(resp) if resp.verified => {
+            let pending_password = session.get_untracked().pending_password.clone();
+            let login_req = LoginRequest {
+                email,
+                password: pending_password,
+            };
+            let login = tauri_invoke::<_, LoginResponse>("login", "request", login_req).await;
+            if let Err(e) = &login {
+                leptos::logging::warn!("Login after email verification failed: {e:?}");
+            }
+            match after_verify(login) {
+                AfterVerify::Continue(login_resp) => {
+                    set_session.update(|s| {
+                        s.user_id = Some(login_resp.user_id);
+                        s.user_name = login_resp.name.clone();
+                        s.is_first_time_setup = true;
+                        s.pending_password = String::new();
+                    });
+                    set_phase.set(AppPhase::PolicyAcceptance);
+                }
+                AfterVerify::SignIn { notice } => {
+                    set_session.update(|s| s.pending_password = String::new());
+                    if let Some(set_mode) = set_auth_mode {
+                        set_mode.set(AuthMode::Login);
+                    }
+                    set_phase.set(AppPhase::Auth);
+                    show_toast(ToastTone::Success, notice);
+                }
+            }
+            None
+        }
+        Ok(_) => Some(VERIFICATION_FAILED_MESSAGE.to_string()),
+        Err(e) => Some(e.user_message().to_string()),
+    }
+}
+
+/// Asks the server to send a new code to `email`. `Ok` carries the server's
+/// confirmation sentence, `Err` the message to show.
+pub(crate) async fn resend_code(email: String) -> Result<String, String> {
+    let req = ResendVerificationRequest { email };
+    tauri_invoke::<_, ResendVerificationResponse>("resend_verification", "request", req)
+        .await
+        .map(|resp| resp.message)
+        .map_err(|e| e.user_message().to_string())
 }
 
 /// Email verification screen shown after signup.
@@ -92,9 +164,7 @@ pub fn EmailVerification() -> impl IntoView {
             .and_then(|data| data.get("code").as_string())
             .map(|c| c.trim().to_string())
         else {
-            set_error.set(Some(
-                "Couldn't read the code. Please try again.".to_string(),
-            ));
+            set_error.set(Some(CODE_READ_ERROR.to_string()));
             set_loading.set(false);
             return;
         };
@@ -102,49 +172,17 @@ pub fn EmailVerification() -> impl IntoView {
         let user_email = session.get_untracked().user_email.clone();
 
         spawn_local(async move {
-            let req = VerifyEmailRequest {
-                email: user_email.clone(),
+            if let Some(message) = verify_code_and_sign_in(
+                user_email,
                 code,
-            };
-
-            match tauri_invoke::<_, VerifyEmailResponse>("verify_email", "request", req).await {
-                Ok(resp) if resp.verified => {
-                    let pending_password = session.get_untracked().pending_password.clone();
-                    let login_req = LoginRequest {
-                        email: user_email,
-                        password: pending_password,
-                    };
-                    let login =
-                        tauri_invoke::<_, LoginResponse>("login", "request", login_req).await;
-                    if let Err(e) = &login {
-                        leptos::logging::warn!("Login after email verification failed: {e:?}");
-                    }
-                    match after_verify(login) {
-                        AfterVerify::Continue(login_resp) => {
-                            set_session.update(|s| {
-                                s.user_id = Some(login_resp.user_id);
-                                s.user_name = login_resp.name.clone();
-                                s.is_first_time_setup = true;
-                                s.pending_password = String::new();
-                            });
-                            set_phase.set(AppPhase::PolicyAcceptance);
-                        }
-                        AfterVerify::SignIn { notice } => {
-                            set_session.update(|s| s.pending_password = String::new());
-                            if let Some(set_mode) = set_auth_mode {
-                                set_mode.set(AuthMode::Login);
-                            }
-                            set_phase.set(AppPhase::Auth);
-                            show_toast(ToastTone::Success, notice);
-                        }
-                    }
-                }
-                Ok(_) => {
-                    let _ = set_error.try_set(Some("Verification failed. Try again.".to_string()));
-                }
-                Err(e) => {
-                    let _ = set_error.try_set(Some(e.user_message().to_string()));
-                }
+                session,
+                set_session,
+                set_phase,
+                set_auth_mode,
+            )
+            .await
+            {
+                let _ = set_error.try_set(Some(message));
             }
             let _ = set_loading.try_set(false);
         });
@@ -158,20 +196,12 @@ pub fn EmailVerification() -> impl IntoView {
         let user_email = session.get_untracked().user_email.clone();
 
         spawn_local(async move {
-            let req = ResendVerificationRequest { email: user_email };
-
-            match tauri_invoke::<_, ResendVerificationResponse>(
-                "resend_verification",
-                "request",
-                req,
-            )
-            .await
-            {
-                Ok(resp) => {
-                    let _ = set_success.try_set(Some(resp.message));
+            match resend_code(user_email).await {
+                Ok(message) => {
+                    let _ = set_success.try_set(Some(message));
                 }
-                Err(e) => {
-                    let _ = set_error.try_set(Some(e.user_message().to_string()));
+                Err(message) => {
+                    let _ = set_error.try_set(Some(message));
                 }
             }
             let _ = set_resending.try_set(false);

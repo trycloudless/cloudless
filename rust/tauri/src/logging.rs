@@ -65,6 +65,14 @@ pub fn log_targets(destination: &LogDestination) -> Vec<Target> {
     vec![Target::new(TargetKind::Stdout), Target::new(file_target)]
 }
 
+/// The start of a log line on phones: `[target][LEVEL] `. Desktop lines
+/// carry the same two fields after the date and time; phones get no date
+/// from the plugin, only the level is added so the diagnostics report can
+/// keep INFO and above (see [`crate::diagnostics::split_record_header`]).
+pub fn phone_record_header(target: &str, level: log::Level) -> String {
+    format!("[{target}][{level}] ")
+}
+
 /// Size at which the active log file is rotated (archived), in bytes.
 ///
 /// The plugin default is 40 KB with `KeepOne`, which deletes the whole file when
@@ -155,6 +163,22 @@ impl Drop for CommandTimer {
 
 #[cfg(test)]
 mod tests {
+
+    /// Phone lines carry the level after the target, in the shape the
+    /// diagnostics report reads; a DEBUG line is recognised as DEBUG.
+    #[test]
+    fn phone_record_header_carries_the_level() {
+        let header = phone_record_header("tauri_lib::commands", log::Level::Info);
+        assert_eq!(header, "[tauri_lib::commands][INFO] ");
+        let line = format!(
+            "{}run_backup;",
+            phone_record_header("tauri_lib", log::Level::Debug)
+        );
+        let (_, level, message) =
+            crate::diagnostics::split_record_header(&line).expect("parses as a record");
+        assert_eq!(level, crate::diagnostics::LogLevel::Debug);
+        assert_eq!(message, "run_backup;");
+    }
     use super::*;
 
     /// The log must fit a fixed disk budget even when every file is full:

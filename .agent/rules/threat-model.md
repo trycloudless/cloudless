@@ -115,6 +115,17 @@ This document defines trust boundaries, threats, and mitigations for the CloudLe
 - SQLite local index is a rebuildable cache: no secrets stored; one file per account,
   only the signed-in account's is open (see architecture.md, "Local state on the computer")
 - Device isolation: compromising one device doesn't affect others
+- Phone app, while the recovery key is on screen: a privacy screen is on (Android
+  `FLAG_SECURE` blocks screenshots, screen recording and the recents preview; iOS cannot
+  block screenshots, so it only blurs the app-switcher snapshot). Copying the key uses a
+  sensitive clip (Android 13+ hides its preview; iOS keeps it local-only, not on Universal
+  Clipboard, with a 60 s expiry), and the app clears it after 60 s if it is still the app's
+  own clip. Android 9–12 ignore the sensitive flag, and a clear that falls while the app is
+  in the background may not run, so the key can stay on the clipboard longer there; the UI
+  says when it clears. "Save to Files / share" hands the key to the share sheet as text:
+  the app writes no file, but the target app (notes, files, mail) then holds a plaintext
+  copy, as with the desktop download. These change only how the key is shown and copied,
+  not how it is created, stored, derived or sent
 
 ### 7. Password compromise
 **Threat**: User's password is leaked or brute-forced.

@@ -42,6 +42,29 @@
 //! 11. The brand is spelled "CloudLess", UX-COPY-04: the word "Cloudless" never
 //!     appears in leptos_ui, shared_ui or the Tauri commands (strings the user
 //!     sees, including OS prompts).
+//!
+//! Phone shell rules (MOB-UI S1), scoped to `leptos_ui/src/mobile/`:
+//! 12. No upgrade or purchase links: no `upgrade_url`, `open_plan_page` or
+//!     `LimitNote`.
+//! 13. No "computer" wording (any case) outside `mobile/copy.rs`; phone
+//!     screens say device or phone.
+//! 14. No desktop-only settings: `AutoBackupSection`, the "Device ID" row,
+//!     `UpdateSection`, `GcHistorySection`, `DisplayDensitySection`.
+//! 15. Every `<Sheet` has a `title=` prop, its accessible name (this one
+//!     also covers the rest of leptos_ui and shared_ui).
+//! 16. The phone stylesheets (`input-mobile.css`, `shared_ui/mobile.css`)
+//!     give text sizes in rem, never px, so larger system text scales them.
+//! 17. The phone stylesheets set no fixed `height` on a text container; only
+//!     the shapes and the virtual-list row in `FIXED_HEIGHT_ALLOWED` may.
+//! 18. The phone path label (`.mob-path-label`, a tap target that opens the
+//!     full path) is at least the touch size high, underlined (so it reads as
+//!     tappable without relying on colour) and uses the contrast-tested
+//!     primary text colour; its text is clamped to two lines (Fix S).
+//! 19. The path sheet's Copy path button is in the sheet's pinned footer,
+//!     not in its scrolling body, so it shows at the default height (Fix T).
+//! 20. Every input, textarea and select on the phone page has 1rem text, so
+//!     iOS doesn't zoom in on focus (F-20); the page is marked
+//!     `data-shell="mobile"`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1096,4 +1119,581 @@ fn wrong_brand_case_finds_only_the_word() {
     assert_eq!(wrong_brand_case(r#""Unlock your Cloudless key""#).len(), 1);
     assert!(wrong_brand_case(r#""Unlock your CloudLess key""#).is_empty());
     assert!(wrong_brand_case("struct CloudlessThing;").is_empty());
+}
+
+// ── Mobile shell rules (MOB-UI S1, rules 12-15) ────────────────────
+
+/// Every file of the phone shell starts with this label prefix.
+const MOBILE_PREFIX: &str = "leptos_ui/src/mobile/";
+/// The one phone file allowed to say "computer": it holds the desktop strings
+/// next to their phone wording (`copy::phone_wording`).
+const MOBILE_COPY_FILE: &str = "leptos_ui/src/mobile/copy.rs";
+/// Rule 12: names that lead to plan or purchase pages. The phone apps never
+/// link to purchases or say "buy on the website".
+const MOBILE_UPGRADE_NAMES: &[&str] = &["upgrade_url", "open_plan_page", "LimitNote"];
+/// Rule 14: desktop-only settings that the phone shell must not render
+/// (scheduled auto backup, Device ID row, app updates, cleanup history,
+/// display density).
+const MOBILE_DESKTOP_ONLY: &[&str] = &[
+    "AutoBackupSection",
+    "\"Device ID\"",
+    "UpdateSection",
+    "GcHistorySection",
+    "DisplayDensitySection",
+];
+
+/// The scanned phone shell files (labels under [`MOBILE_PREFIX`]). They are
+/// read from disk, so the rules hold whether or not the `mobile` feature is on.
+fn mobile_sources() -> Vec<Source> {
+    let sources: Vec<Source> = leptos_sources()
+        .into_iter()
+        .filter(|s| s.label.starts_with(MOBILE_PREFIX))
+        .collect();
+    assert!(!sources.is_empty(), "no files under {MOBILE_PREFIX}");
+    sources
+}
+
+/// Byte offsets of every `needle` in `code`, for each needle, sorted.
+fn find_any(code: &str, needles: &[&str]) -> Vec<usize> {
+    let mut hits: Vec<usize> = needles.iter().flat_map(|n| find_all(code, n)).collect();
+    hits.sort_unstable();
+    hits
+}
+
+/// Rule 13 matcher: offsets of "computer" in any letter case (also catches
+/// "Computers" and "computer's").
+fn computer_wording(code: &str) -> Vec<usize> {
+    find_all(&code.to_ascii_lowercase(), "computer")
+}
+
+/// The attribute text of the view tag opening at `start` (from just after
+/// the tag name to its closing `>` or `/>`), or `None` if the tag never ends.
+/// Brackets and string literals are skipped, and the `>` of `=>` / `->`
+/// doesn't end the tag, so closures in props are read whole.
+fn tag_attrs(code: &str, start: usize, name_len: usize) -> Option<&str> {
+    let b = code.as_bytes();
+    let from = start + name_len;
+    let mut depth = 0usize;
+    let mut i = from;
+    while i < b.len() {
+        let c = b[i];
+        let at_word_start = i == 0 || !is_word_byte(b[i - 1]);
+        if let Some(len) = string_literal_len(b, i).filter(|_| at_word_start) {
+            i += len;
+            continue;
+        }
+        match c {
+            b'(' | b'{' | b'[' => depth += 1,
+            b')' | b'}' | b']' => depth = depth.saturating_sub(1),
+            b'>' if depth == 0 && i > 0 && b[i - 1] != b'=' && b[i - 1] != b'-' => {
+                return Some(&code[from..i]);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Rule 15 matcher: offsets of `<Sheet` view tags without a `title=` prop.
+/// `<SheetSnap` and other longer names are not Sheet tags.
+fn untitled_sheets(code: &str) -> Vec<usize> {
+    const TAG: &str = "<Sheet";
+    let b = code.as_bytes();
+    find_all(code, TAG)
+        .into_iter()
+        .filter(|&p| b.get(p + TAG.len()).is_some_and(|&c| !is_word_byte(c)))
+        .filter(|&p| tag_attrs(code, p, TAG.len()).is_none_or(|a| attr_value(a, "title").is_none()))
+        .collect()
+}
+
+/// Rule 12 (MOB-UI): the phone shell has no upgrade, plan-page or limit-note
+/// links. Plans are not sold in the phone apps.
+#[test]
+fn mobile_shell_has_no_upgrade_links() {
+    let violations: Vec<String> = mobile_sources()
+        .iter()
+        .flat_map(|src| {
+            find_any(&src.code, MOBILE_UPGRADE_NAMES)
+                .into_iter()
+                .map(move |p| report(src, p))
+        })
+        .collect();
+    assert_no_violations("upgrade/plan link in the phone shell", &violations);
+}
+
+/// Rule 13 (MOB-UI): phone screens say "device" or "phone", never
+/// "computer". Only `mobile/copy.rs` (which maps the desktop wording) may
+/// contain the word.
+#[test]
+fn mobile_shell_never_says_computer() {
+    let violations: Vec<String> = mobile_sources()
+        .iter()
+        .filter(|src| src.label != MOBILE_COPY_FILE)
+        .flat_map(|src| {
+            computer_wording(&src.code)
+                .into_iter()
+                .map(move |p| report(src, p))
+        })
+        .collect();
+    assert_no_violations(
+        "\"computer\" in the phone shell (use device/phone wording from mobile/copy.rs)",
+        &violations,
+    );
+}
+
+/// Rule 14 (MOB-UI): desktop-only settings sections are not rendered by the
+/// phone shell.
+#[test]
+fn mobile_shell_has_no_desktop_only_settings() {
+    let violations: Vec<String> = mobile_sources()
+        .iter()
+        .flat_map(|src| {
+            find_any(&src.code, MOBILE_DESKTOP_ONLY)
+                .into_iter()
+                .map(move |p| report(src, p))
+        })
+        .collect();
+    assert_no_violations("desktop-only setting in the phone shell", &violations);
+}
+
+/// Rule 15 (MOB-UI): every bottom sheet has a title, which is its accessible
+/// name (`aria-labelledby` points at it).
+#[test]
+fn every_sheet_has_a_title() {
+    let violations: Vec<String> = leptos_sources()
+        .iter()
+        .chain(shared_ui_sources().iter())
+        .flat_map(|src| {
+            untitled_sheets(&src.code)
+                .into_iter()
+                .map(move |p| report(src, p))
+        })
+        .collect();
+    assert_no_violations("`<Sheet` without a `title=` prop", &violations);
+}
+
+/// The mobile scan really sees the phone shell files, so the rules above
+/// can't pass on an empty list.
+#[test]
+fn mobile_scanner_finds_the_shell() {
+    let labels: Vec<String> = mobile_sources().into_iter().map(|s| s.label).collect();
+    assert!(labels.iter().any(|l| l == "leptos_ui/src/mobile/shell.rs"));
+    assert!(labels.iter().any(|l| l == MOBILE_COPY_FILE));
+}
+
+/// Rule 12 and 14 matcher: every listed name is found, in order.
+#[test]
+fn find_any_reports_each_name() {
+    let code = r#"let a = upgrade_url(); view! { <LimitNote/> <span>"Device ID"</span> }"#;
+    assert_eq!(find_any(code, MOBILE_UPGRADE_NAMES).len(), 2);
+    assert_eq!(find_any(code, MOBILE_DESKTOP_ONLY).len(), 1);
+    assert!(find_any("let device_id = 1;", MOBILE_DESKTOP_ONLY).is_empty());
+}
+
+/// Rule 13 matcher: any letter case and plural forms are caught; "device"
+/// and "phone" are fine.
+#[test]
+fn computer_wording_ignores_case() {
+    assert_eq!(computer_wording(r#""This computer""#).len(), 1);
+    assert_eq!(computer_wording(r#""Computers you own""#).len(), 1);
+    assert!(computer_wording(r#""This phone" "Other devices""#).is_empty());
+}
+
+/// Rule 15 matcher: a titled sheet passes, an untitled one is reported, and a
+/// closure with `=>` / `->` inside a prop doesn't end the tag early.
+#[test]
+fn untitled_sheet_matcher() {
+    let titled = r#"<Sheet on_close=Callback::new(move |_| ()) title="Restore">"#;
+    assert!(untitled_sheets(titled).is_empty());
+    let closure_first =
+        r#"<Sheet on_close=Callback::new(move |x| match x { _ => () }) title=t.clone()>"#;
+    assert!(untitled_sheets(closure_first).is_empty());
+    let untitled = r#"<Sheet on_close=close initial_snap=SheetSnap::Full>"#;
+    assert_eq!(untitled_sheets(untitled), vec![0]);
+    // `subtitle=` is not `title=`.
+    assert_eq!(
+        untitled_sheets(r#"<Sheet subtitle="x" on_close=c>"#),
+        vec![0]
+    );
+    // Longer names and types are not sheet tags.
+    assert!(untitled_sheets("let s: Vec<SheetId> = vec![]; <SheetSnap/>").is_empty());
+}
+
+/// The destructive phone button (`.mob-btn-danger`, e.g. "Stop backup")
+/// takes its colours from the phone tokens in `shared_ui/mobile.css`, whose
+/// contrast is tested there. White on the dark theme's `--color-error` is
+/// under 4.5:1, so it must not go back to that token.
+#[test]
+fn phone_danger_button_uses_the_contrast_tested_tokens() {
+    let sheets = phone_stylesheets();
+    let (_, shell) = sheets
+        .iter()
+        .find(|(label, _)| *label == "leptos_ui/input-mobile.css")
+        .expect("input-mobile.css");
+    let start = shell
+        .find("\n.mob-btn-danger {")
+        .expect(".mob-btn-danger rule");
+    let body = &shell[start..start + shell[start..].find('}').expect("rule end")];
+    assert!(body.contains("background: var(--mob-danger-bg);"), "{body}");
+    assert!(body.contains("color: var(--mob-danger-text);"), "{body}");
+    assert!(!body.contains("--color-error"), "{body}");
+}
+
+/// The two phone stylesheets, as `(label, text)`: the phone shell's own rules
+/// and the shared phone component styles. Only the phone build includes them.
+fn phone_stylesheets() -> Vec<(&'static str, String)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    [
+        ("leptos_ui/input-mobile.css", root.join("input-mobile.css")),
+        ("shared_ui/mobile.css", root.join("../shared_ui/mobile.css")),
+    ]
+    .into_iter()
+    .map(|(label, path)| {
+        let text = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("can't read {}: {e}", path.display()));
+        (label, text)
+    })
+    .collect()
+}
+
+/// One declaration of a CSS rule: the rule's selector, the property and the
+/// value, all trimmed.
+#[derive(Debug, PartialEq, Eq)]
+struct CssDecl {
+    selector: String,
+    property: String,
+    value: String,
+}
+
+/// Every declaration in `css`, with comments removed. Enough for the flat
+/// phone stylesheets: an at-rule's own `{` is skipped, so the rules inside a
+/// `@media` block are still read with their own selectors.
+fn css_declarations(css: &str) -> Vec<CssDecl> {
+    let mut text = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(start) = rest.find("/*") {
+        text.push_str(&rest[..start]);
+        rest = rest[start..]
+            .find("*/")
+            .map_or("", |end| &rest[start + end + 2..]);
+    }
+    text.push_str(rest);
+
+    let mut out = Vec::new();
+    let mut selector_start = 0;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                let selector = text[selector_start..i].trim();
+                let Some(close) = text[i + 1..].find(['{', '}']).map(|p| i + 1 + p) else {
+                    break;
+                };
+                if bytes[close] == b'{' {
+                    // An at-rule (`@media ...`): its body holds rules, read on.
+                    selector_start = i + 1;
+                    i += 1;
+                    continue;
+                }
+                for decl in text[i + 1..close].split(';') {
+                    if let Some((p, v)) = decl.split_once(':') {
+                        out.push(CssDecl {
+                            selector: selector.to_string(),
+                            property: p.trim().to_string(),
+                            value: v.trim().to_string(),
+                        });
+                    }
+                }
+                selector_start = close + 1;
+                i = close + 1;
+            }
+            b'}' => {
+                selector_start = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// Rule 16 matcher: font sizes (and the `--mob-*-size` text tokens) given in
+/// px, which don't follow the root font size.
+fn px_text_sizes(decls: &[CssDecl]) -> Vec<&CssDecl> {
+    decls
+        .iter()
+        .filter(|d| {
+            let is_text_size = d.property == "font-size"
+                || (d.property.starts_with("--mob-") && d.property.ends_with("-size"));
+            is_text_size && d.value.contains("px")
+        })
+        .collect()
+}
+
+/// Rule 17: the only rules allowed a fixed `height`. None of them holds
+/// wrapping text: bars and controls drawn as shapes, a skeleton line, a list
+/// panel that scrolls, and the virtual-list row whose height the scroll maths
+/// depends on (its two texts are one line each and ellipsized).
+const FIXED_HEIGHT_ALLOWED: &[&str] = &[
+    ".mob-progress",
+    ".mob-skeleton-line",
+    ".mob-sheet-handle",
+    ".mob-check-box",
+    ".mob-switch-track",
+    ".mob-switch-track::after",
+    ".mob-tick input",
+    ".mob-vlist-panel",
+    ".mob-vrow",
+];
+
+/// Rule 17 matcher: `height` set to a fixed length (px, a variable or a
+/// `min()` of them) outside [`FIXED_HEIGHT_ALLOWED`]. Percent and `auto`
+/// heights size to a parent and are fine; `min-height` is what text
+/// containers use.
+fn fixed_text_heights(decls: &[CssDecl]) -> Vec<&CssDecl> {
+    decls
+        .iter()
+        .filter(|d| d.property == "height")
+        .filter(|d| d.value.contains("px") || d.value.contains("var("))
+        .filter(|d| !FIXED_HEIGHT_ALLOWED.contains(&d.selector.as_str()))
+        .collect()
+}
+
+/// Rule 16 (MOB-UI): phone text sizes are in rem (or a token in rem), so
+/// larger system text (130 %) scales every label, not only some.
+#[test]
+fn phone_text_sizes_are_not_px() {
+    let violations: Vec<String> = phone_stylesheets()
+        .iter()
+        .flat_map(|(label, css)| {
+            px_text_sizes(&css_declarations(css))
+                .into_iter()
+                .map(|d| format!("{label}: {} {{ {}: {} }}", d.selector, d.property, d.value))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_no_violations(
+        "px font size in the phone stylesheets (use rem)",
+        &violations,
+    );
+}
+
+/// Rule 17 (MOB-UI): no fixed height on a text container in the phone
+/// stylesheets, so text at 130 % grows its row instead of being clipped.
+#[test]
+fn phone_text_containers_have_no_fixed_height() {
+    let violations: Vec<String> = phone_stylesheets()
+        .iter()
+        .flat_map(|(label, css)| {
+            fixed_text_heights(&css_declarations(css))
+                .into_iter()
+                .map(|d| format!("{label}: {} {{ height: {} }}", d.selector, d.value))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_no_violations(
+        "fixed height in the phone stylesheets (use min-height, or add a non-text rule to FIXED_HEIGHT_ALLOWED)",
+        &violations,
+    );
+}
+
+/// The CSS reader keeps selectors with their declarations, skips comments
+/// and reads the rules inside an at-rule.
+#[test]
+fn css_reader_pairs_selectors_and_declarations() {
+    let css = "/* a { height: 1px } */ .a { height: 2px; font-size: 1rem }\n\
+               @media (min-width: 1px) { .b { min-height: 3px } }";
+    let decls = css_declarations(css);
+    let got: Vec<(&str, &str, &str)> = decls
+        .iter()
+        .map(|d| (d.selector.as_str(), d.property.as_str(), d.value.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (".a", "height", "2px"),
+            (".a", "font-size", "1rem"),
+            (".b", "min-height", "3px"),
+        ]
+    );
+}
+
+/// Rule 16 and 17 matchers: px font sizes and px text tokens are caught, rem
+/// is fine; a fixed height is caught unless allowed, percent heights and
+/// `min-height` are fine.
+#[test]
+fn phone_css_matchers() {
+    let decls = css_declarations(
+        ":root { --mob-title-size: 17px; --mob-touch: 44px }\n\
+         .t { font-size: 13px } .u { font-size: 0.8125rem }\n\
+         .row { height: 52px } .box { height: var(--mob-touch) }\n\
+         .full { height: 100% } .grow { min-height: 52px } .mob-progress { height: 8px }",
+    );
+    let sizes: Vec<&str> = px_text_sizes(&decls)
+        .iter()
+        .map(|d| d.selector.as_str())
+        .collect();
+    assert_eq!(sizes, vec![":root", ".t"]);
+    let heights: Vec<&str> = fixed_text_heights(&decls)
+        .iter()
+        .map(|d| d.selector.as_str())
+        .collect();
+    assert_eq!(heights, vec![".row", ".box"]);
+}
+
+/// Rule 18 (MOB-UI Fix Q): the short path line under a folder name is a
+/// button. It must keep the 44 px touch height, carry an underline so it looks
+/// tappable in both themes (not colour alone), and use `--mob-primary-text`,
+/// whose contrast on page, sheet and card is tested in `shared_ui`.
+#[test]
+fn phone_path_label_is_a_visible_tap_target() {
+    let decls: Vec<CssDecl> = phone_stylesheets()
+        .iter()
+        .flat_map(|(_, css)| css_declarations(css))
+        .filter(|d| d.selector == ".mob-path-label")
+        .collect();
+    let value_of = |property: &str| {
+        decls
+            .iter()
+            .rev()
+            .find(|d| d.property == property)
+            .map(|d| d.value.as_str())
+    };
+    assert_eq!(
+        value_of("min-height"),
+        Some("var(--mob-touch)"),
+        "{decls:?}"
+    );
+    assert_eq!(
+        value_of("text-decoration-line"),
+        Some("underline"),
+        "{decls:?}"
+    );
+    assert_eq!(
+        value_of("color"),
+        Some("var(--mob-primary-text)"),
+        "{decls:?}"
+    );
+}
+
+/// Rule 18 (MOB-UI Fix S): the path line's text wraps to two lines at
+/// most (a line clamp with hidden overflow); the whole path is in the sheet.
+#[test]
+fn phone_path_label_text_is_clamped_to_two_lines() {
+    let decls: Vec<CssDecl> = phone_stylesheets()
+        .iter()
+        .flat_map(|(_, css)| css_declarations(css))
+        .filter(|d| d.selector == ".mob-path-label-text")
+        .collect();
+    let value_of = |property: &str| {
+        decls
+            .iter()
+            .rev()
+            .find(|d| d.property == property)
+            .map(|d| d.value.as_str())
+    };
+    assert_eq!(value_of("display"), Some("-webkit-box"), "{decls:?}");
+    assert_eq!(
+        value_of("-webkit-box-orient"),
+        Some("vertical"),
+        "{decls:?}"
+    );
+    assert_eq!(value_of("-webkit-line-clamp"), Some("2"), "{decls:?}");
+    assert_eq!(value_of("overflow"), Some("hidden"), "{decls:?}");
+}
+
+/// Rule 19 (MOB-UI Fix T): the path sheet's Copy path button is rendered in
+/// the `footer` of its `PhoneSheet`, which `Sheet` draws after (outside) the
+/// scrolling `mob-sheet-body`; the footer keeps its size, unscrolled. A long
+/// saved path can then never push the button below the screen edge.
+#[test]
+fn path_sheet_copy_button_is_outside_the_scrolling_body() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |rel: &str| {
+        let path = root.join(rel);
+        fs::read_to_string(&path).unwrap_or_else(|e| panic!("can't read {}: {e}", path.display()))
+    };
+
+    // The component: Copy path sits between `footer=` and the body's stack.
+    let label = read("src/mobile/path_label.rs");
+    let at = |needle: &str| {
+        label
+            .find(needle)
+            .unwrap_or_else(|| panic!("path_label.rs has no {needle}"))
+    };
+    let footer = at("footer=move ||");
+    let copy = at("\"mobile-path-copy\"");
+    let body = at("class=\"mob-sheet-stack mob-path-sheet\"");
+    assert!(
+        footer < copy && copy < body,
+        "Copy path must be in the PhoneSheet footer, before the scrolling body"
+    );
+    assert_eq!(
+        label.matches("\"mobile-path-copy\"").count(),
+        1,
+        "only one Copy path button"
+    );
+
+    // The shared sheet: the footer comes after the body element has closed.
+    let dialog = read("../shared_ui/src/dialog.rs");
+    let body_el = "<div class=\"mob-sheet-body\">{body.map(|render| render())}</div>";
+    let body_at = dialog
+        .find(body_el)
+        .unwrap_or_else(|| panic!("dialog.rs has no {body_el}"));
+    let foot_at = dialog
+        .find("<div class=\"mob-sheet-foot\">")
+        .unwrap_or_else(|| panic!("dialog.rs has no mob-sheet-foot"));
+    assert!(body_at < foot_at, "the footer is drawn after the body");
+
+    // The styles: the body scrolls; the footer keeps its size, unscrolled.
+    let decls: Vec<CssDecl> = phone_stylesheets()
+        .iter()
+        .flat_map(|(_, css)| css_declarations(css))
+        .collect();
+    let has = |selector: &str, property: &str, value: &str| {
+        decls
+            .iter()
+            .any(|d| d.selector == selector && d.property == property && d.value == value)
+    };
+    assert!(has(".mob-sheet-body", "overflow-y", "auto"));
+    assert!(has(".mob-sheet-foot", "flex", "none"));
+    assert!(
+        !decls
+            .iter()
+            .any(|d| d.selector == ".mob-sheet-foot" && d.property.starts_with("overflow")),
+        "the footer must not scroll"
+    );
+}
+
+/// Rule 20 (MOB-UI F-20): iOS zooms into a focused field with text under
+/// 16px and stays zoomed, which left the page panned sideways after typing
+/// in the reused desktop SFTP form (`text-sm`, 14px). The phone stylesheet
+/// must give every field on the phone page 1rem, and the phone page must
+/// carry the `data-shell="mobile"` attribute the rule hangs off.
+#[test]
+fn phone_fields_never_trigger_ios_focus_zoom() {
+    let decls: Vec<CssDecl> = phone_stylesheets()
+        .iter()
+        .flat_map(|(_, css)| css_declarations(css))
+        .collect();
+    for field in ["input", "textarea", "select"] {
+        let selector = format!("html[data-shell=\"mobile\"] {field}");
+        assert!(
+            decls
+                .iter()
+                .any(|d| d.selector.split(',').any(|s| s.trim() == selector)
+                    && d.property == "font-size"
+                    && d.value == "1rem"),
+            "no 1rem font-size for {selector}"
+        );
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let page = fs::read_to_string(root.join("index.mobile.html"))
+        .unwrap_or_else(|e| panic!("can't read index.mobile.html: {e}"));
+    assert!(
+        page.contains("data-shell=\"mobile\""),
+        "the phone page is not marked"
+    );
 }

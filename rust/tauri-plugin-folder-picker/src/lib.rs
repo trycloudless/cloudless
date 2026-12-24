@@ -7,8 +7,17 @@ use tauri::{
 mod mobile;
 
 mod error;
+mod models;
+mod tree_path;
 
 pub use error::{Error, Result};
+pub use models::{
+    interpret_pick, AccessStatus, PickReply, PickedFolder, RestoreReply, TreeDocument,
+};
+pub use tree_path::{
+    resolve_tree_document, validate_folder_path, PickProblem, StorageRoots, DOWNLOADS_AUTHORITY,
+    EXTERNAL_STORAGE_AUTHORITY,
+};
 
 #[cfg(mobile)]
 pub use mobile::FolderPicker;

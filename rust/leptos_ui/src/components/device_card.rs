@@ -16,7 +16,7 @@ use uuid::Uuid;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::components::common::{
-    copy_to_clipboard, format_local_date, masked_uuid, tauri_invoke_with_args,
+    TauriClientError, copy_to_clipboard, format_local_date, masked_uuid, tauri_invoke_with_args,
 };
 
 /// The name to show for a computer: its display name, or "Unnamed <platform>
@@ -142,6 +142,21 @@ struct ReplaceDeviceArgs {
     display_name: String,
 }
 
+/// Replaces the device `replaced_device_id` with this one, which gets (or
+/// keeps) `display_name`. The server checks the replace cooldown and refuses
+/// with its own message, which callers show unchanged. Shared by the desktop
+/// dialog and the phone confirm sheet.
+pub async fn replace_device(
+    replaced_device_id: Uuid,
+    display_name: String,
+) -> Result<ReplaceLocalDeviceResponse, TauriClientError> {
+    let args = ReplaceDeviceArgs {
+        replaced_device_id,
+        display_name,
+    };
+    tauri_invoke_with_args::<_, ReplaceLocalDeviceResponse>("replace_device", &args).await
+}
+
 /// Confirmation dialog for "replace `replaced` with this computer" (DEV-1). On
 /// Confirm it calls the Tauri `replace_device` command and hands the result to
 /// `on_replaced`; a failure (cooldown, a computer that's already active, an older
@@ -169,14 +184,9 @@ pub fn ReplaceComputerDialog(
     let on_confirm = move |_| {
         set_busy.set(true);
         set_error.set(None);
-        let args = ReplaceDeviceArgs {
-            replaced_device_id: replaced_id,
-            display_name: display_name.get_untracked(),
-        };
+        let name = display_name.get_untracked();
         spawn_local(async move {
-            match tauri_invoke_with_args::<_, ReplaceLocalDeviceResponse>("replace_device", &args)
-                .await
-            {
+            match replace_device(replaced_id, name).await {
                 Ok(response) => on_replaced.run(response),
                 Err(e) => {
                     let _ = set_error.try_set(Some(e.ui_message("Couldn't replace the computer")));

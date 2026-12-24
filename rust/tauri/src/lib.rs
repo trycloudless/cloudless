@@ -6,6 +6,9 @@ mod capabilities_lint;
 #[cfg(test)]
 mod command_args_lint;
 pub mod commands;
+pub mod crash_marker;
+mod device_actions;
+pub mod diagnostics;
 pub mod dropbox_auth;
 pub mod error;
 pub mod google_auth;
@@ -15,8 +18,11 @@ pub mod machine_id;
 pub mod models;
 pub mod oauth_flow;
 pub mod onedrive_auth;
+pub mod platform;
 pub mod recovery_export;
 pub mod recovery_notice;
+pub mod restore_dir;
+mod sensitive_clipboard;
 pub mod session_keys;
 
 pub use commands::*;
@@ -60,28 +66,45 @@ pub fn run() {
         });
     }
 
+    // Open/share and other phone features from the OS (Rust-only calls, no
+    // webview permission). Desktop does not register it.
+    #[cfg(mobile)]
+    {
+        builder = builder.plugin(tauri_plugin_cloudless_device::init());
+    }
+
+    // Explicit size and rotation: the plugin defaults (40 KB, KeepOne)
+    // delete the whole log on rotation. With CLOUDLESS_DATA_DIR set
+    // (e2e/dev) the log goes under that directory, never into the
+    // installed app's platform log folder. See `logging`.
+    let log_builder = tauri_plugin_log::Builder::new()
+        .targets(logging::log_targets(&logging::log_destination_for(
+            account_state::data_dir_env_value().as_deref(),
+        )))
+        .max_file_size(logging::LOG_MAX_FILE_SIZE_BYTES)
+        .rotation_strategy(logging::log_rotation_strategy())
+        .level(log::LevelFilter::Debug)
+        .level_for("tauri_lib", log::LevelFilter::Debug)
+        .level_for("cloudless_core", log::LevelFilter::Debug)
+        .level_for("hyper_util", log::LevelFilter::Warn)
+        .level_for("hyper", log::LevelFilter::Warn)
+        .level_for("reqwest", log::LevelFilter::Warn)
+        .level_for("h2", log::LevelFilter::Warn)
+        .level_for("sqlx", log::LevelFilter::Warn);
+    // Phones: the plugin's default line is `[target] message`, without the
+    // level, so the diagnostics report could not keep INFO and above. Add
+    // the level in the same place desktop has it. Desktop keeps its default.
+    #[cfg(mobile)]
+    let log_builder = log_builder.format(|out, message, record| {
+        out.finish(format_args!(
+            "{}{}",
+            logging::phone_record_header(record.target(), record.level()),
+            message
+        ))
+    });
+
     builder
-        .plugin(
-            // Explicit size and rotation: the plugin defaults (40 KB, KeepOne)
-            // delete the whole log on rotation. With CLOUDLESS_DATA_DIR set
-            // (e2e/dev) the log goes under that directory, never into the
-            // installed app's platform log folder. See `logging`.
-            tauri_plugin_log::Builder::new()
-                .targets(logging::log_targets(&logging::log_destination_for(
-                    account_state::data_dir_env_value().as_deref(),
-                )))
-                .max_file_size(logging::LOG_MAX_FILE_SIZE_BYTES)
-                .rotation_strategy(logging::log_rotation_strategy())
-                .level(log::LevelFilter::Debug)
-                .level_for("tauri_lib", log::LevelFilter::Debug)
-                .level_for("cloudless_core", log::LevelFilter::Debug)
-                .level_for("hyper_util", log::LevelFilter::Warn)
-                .level_for("hyper", log::LevelFilter::Warn)
-                .level_for("reqwest", log::LevelFilter::Warn)
-                .level_for("h2", log::LevelFilter::Warn)
-                .level_for("sqlx", log::LevelFilter::Warn)
-                .build(),
-        )
+        .plugin(log_builder.build())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_folder_picker::init())
@@ -119,6 +142,10 @@ pub fn run() {
             get_hostname,
             get_machine_id,
             get_platform,
+            get_app_info,
+            build_diagnostics_report,
+            take_previous_crash,
+            get_network_type,
             list_remote_storages,
             add_remote_storage,
             complete_storage_setup,
@@ -163,9 +190,20 @@ pub fn run() {
             get_restore_job_detail,
             get_latest_restore_job,
             pick_directory,
+            pick_phone_folder,
+            folder_access_status,
+            check_folder_readable,
+            open_folder_access_settings,
             resolve_standard_dir,
+            default_restore_dir,
             open_path_in_explorer,
             open_file,
+            share_file,
+            share_text,
+            set_privacy_screen,
+            set_keep_awake,
+            copy_sensitive_text,
+            show_restore_folder,
             open_restored_file,
             enable_auto_backup,
             disable_auto_backup,
@@ -220,6 +258,11 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .map_err(|e| format!("Failed to resolve app data dir on mobile: {e}"))?;
+
+            // Phones: remember a panic so the next launch can offer to send
+            // diagnostics. Desktop is unchanged.
+            #[cfg(mobile)]
+            crash_marker::install_panic_hook(data_dir.clone());
 
             // Each account's local file index lives under
             // <data_dir>/accounts/<user id>/ and is opened once that account signs
@@ -420,8 +463,15 @@ pub fn run() {
                 if let Some(picker) =
                     app.try_state::<tauri_plugin_folder_picker::FolderPicker<tauri::Wry>>()
                 {
-                    if let Err(e) = picker.restore_access() {
-                        tracing::warn!("Failed to restore folder access: {}", e);
+                    // Only counts are logged: folder paths are personal data.
+                    match picker.restore_access() {
+                        Ok(failed) if !failed.is_empty() => tracing::warn!(
+                            failed = failed.len(),
+                            "Could not restore access to some picked folders; \
+                             their backups will ask for the folder again"
+                        ),
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!("Failed to restore folder access: {}", e),
                     }
                 }
             }

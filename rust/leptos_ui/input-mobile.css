@@ -1,0 +1,982 @@
+/*
+ * Phone stylesheet: the desktop stylesheet plus the phone tokens, the shared
+ * phone components and the phone shell layout. Built to output-mobile.css
+ * with tailwind.mobile.config.js and used only by index.mobile.html (the
+ * dist-mobile build for Android and iOS). The desktop build never reads it.
+ */
+@import "./input.css";
+@import "../shared_ui/mobile.css";
+
+/* ── Shell layout ──────────────────────────────────────────────── */
+
+/* The shell covers the viewport itself and pads for the safe areas, so the
+ * body's own safe-area padding (input.css, still used by the sign-in and
+ * setup screens) does not apply under it. */
+.mob-shell {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--color-bg);
+    color: var(--color-text-primary);
+    font-family: var(--mob-font);
+}
+
+.mob-main {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+    padding-left: var(--mob-safe-left);
+    padding-right: var(--mob-safe-right);
+}
+
+.mob-screen {
+    min-height: 100%;
+    display: flex;
+    flex-direction: column;
+}
+
+/* ── App bar ───────────────────────────────────────────────────── */
+.mob-appbar {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    min-height: calc(var(--mob-bar-h) + var(--mob-safe-top));
+    padding: var(--mob-safe-top) 8px 0;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    background: var(--color-bg);
+    border-bottom: 1px solid var(--color-border);
+}
+
+.mob-appbar-large {
+    padding: var(--mob-safe-top) 16px 4px;
+    border-bottom: 0;
+}
+
+.mob-appbar-title {
+    font-size: var(--mob-title-size);
+    font-weight: 600;
+}
+
+.mob-large-title {
+    font-size: var(--mob-large-title-size);
+    font-weight: 700;
+    line-height: 1.2;
+}
+
+.mob-icon-btn {
+    min-width: var(--mob-touch);
+    min-height: var(--mob-touch);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 1.75rem;
+    color: var(--mob-primary-text);
+    background: none;
+    border: 0;
+}
+
+/* ── Content ───────────────────────────────────────────────────── */
+.mob-content {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 12px 16px calc(16px + var(--mob-kb));
+}
+
+.mob-content-flush {
+    padding-left: 0;
+    padding-right: 0;
+    gap: 0;
+}
+
+.mob-list-head {
+    padding: 16px 14px 6px;
+    font-size: 0.75rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--color-text-secondary);
+}
+
+.mob-list {
+    border-top: 1px solid var(--color-border);
+    background: var(--color-surface);
+}
+
+.mob-search {
+    width: 100%;
+    min-height: var(--mob-touch);
+    padding: 0 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--color-border);
+    background: var(--color-input);
+    color: var(--color-text-primary);
+}
+
+.mob-preview-notice {
+    font-size: 0.8125rem;
+    color: var(--color-text-secondary);
+    text-align: center;
+}
+
+.mob-empty-detail {
+    text-align: center;
+    color: var(--color-text-secondary);
+}
+
+.mob-footnote {
+    font-size: 0.8125rem;
+    color: var(--color-text-secondary);
+}
+
+/* ── Flow screens (sign-in, unlock, setup) ─────────────────────── */
+
+/* Trailing app bar button (e.g. Sign out), pushed to the right. */
+.mob-appbar-trailing {
+    margin-left: auto;
+}
+
+.mob-flow-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 16px 16px 24px;
+}
+
+.mob-step {
+    font-size: 0.8125rem;
+    color: var(--color-text-secondary);
+}
+
+.mob-flow-title {
+    font-size: var(--mob-large-title-size);
+    font-weight: 700;
+    line-height: 1.2;
+}
+
+.mob-flow-lead {
+    color: var(--color-text-secondary);
+    line-height: 1.45;
+}
+
+/* Bottom action bar: the primary action stays in the thumb zone and rides
+ * above the on-screen keyboard (--mob-kb) and the home indicator. */
+.mob-flow-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px calc(16px + var(--mob-safe-right))
+        calc(12px + max(var(--mob-safe-bottom), var(--mob-kb)))
+        calc(16px + var(--mob-safe-left));
+    border-top: 1px solid var(--color-border);
+    background: var(--color-bg);
+}
+
+/* While the keyboard is open (data-kb on <html>, see mobile/viewport.rs)
+ * the form needs the room: the secondary links and hints of the pinned
+ * action bars, and the links marked mob-kb-hide in the body (Forgot
+ * password, Use Recovery Key, Sign in with a different account), go away.
+ * The primary button and secondary buttons (Resend code) stay. */
+html[data-kb="open"] .mob-flow-actions > .mob-btn-link,
+html[data-kb="open"] .mob-flow-actions > .mob-hint,
+html[data-kb="open"] .mob-screen-actions > .mob-btn-link,
+html[data-kb="open"] .mob-screen-actions > .mob-hint,
+html[data-kb="open"] .mob-kb-hide {
+    display: none;
+}
+
+.mob-form {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+}
+
+.mob-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.mob-label {
+    font-size: 0.875rem;
+    font-weight: 500;
+    color: var(--color-text-secondary);
+}
+
+/* F-20: iOS zooms the page into any field under 16px when it gets focus,
+   and does not zoom back out, so the page stayed panned and the tab bar
+   wider than the screen. Desktop forms reused on the phone (the SFTP form)
+   give their inputs `text-sm` (14px). Every field on the phone page,
+   including those in sheets (rendered outside .mob-shell), gets 1rem
+   (16px at default text size). Only index.mobile.html sets
+   data-shell="mobile", and only the phone build includes this file. */
+html[data-shell="mobile"] input,
+html[data-shell="mobile"] textarea,
+html[data-shell="mobile"] select {
+    font-size: 1rem;
+}
+
+/* 16px text stops iOS from zooming into the field on focus. */
+.mob-input {
+    width: 100%;
+    min-height: var(--mob-touch);
+    padding: 10px 12px;
+    font-size: 1rem;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--color-border);
+    background: var(--color-input);
+    color: var(--color-text-primary);
+}
+
+.mob-input:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 1px;
+}
+
+.mob-secret {
+    position: relative;
+    display: flex;
+    align-items: center;
+}
+
+.mob-secret .mob-input {
+    padding-right: 72px;
+}
+
+.mob-secret-toggle {
+    position: absolute;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    min-width: 64px;
+}
+
+.mob-hint {
+    font-size: 0.8125rem;
+    color: var(--color-text-secondary);
+    line-height: 1.4;
+}
+
+/* ── Buttons ───────────────────────────────────────────────────── */
+.mob-btn {
+    min-height: var(--mob-touch);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 16px;
+    border-radius: var(--radius-sm);
+    font-size: 1rem;
+    font-weight: 600;
+    text-align: center;
+    border: 0;
+    background: none;
+}
+
+.mob-btn:disabled {
+    opacity: 0.5;
+}
+
+.mob-btn:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+}
+
+.mob-btn-primary {
+    min-height: 50px;
+    background: var(--mob-primary-bg);
+    color: #fff;
+}
+
+.mob-btn-secondary {
+    border: 1px solid var(--color-border);
+    background: var(--color-surface);
+    color: var(--color-text-primary);
+}
+
+.mob-btn-link {
+    min-height: var(--mob-touch);
+    color: var(--color-primary-light);
+    font-weight: 500;
+    background: none;
+    border: 0;
+}
+
+/* ── Cards and status lines ────────────────────────────────────── */
+.mob-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 16px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--color-border);
+    background: var(--color-surface);
+}
+
+.mob-card-title {
+    font-size: 1.125rem;
+    font-weight: 600;
+}
+
+.mob-status {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px;
+    border-radius: var(--radius-sm);
+    background: var(--color-info-tint);
+    color: var(--color-text-primary);
+}
+
+.mob-status-error {
+    background: var(--color-error-tint);
+    border: 1px solid var(--color-error-border);
+}
+
+.mob-offline {
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--color-warning-tint);
+    border: 1px solid var(--color-warning-border);
+    font-size: 0.875rem;
+}
+
+/* Stacked text and buttons inside a sheet. */
+.mob-sheet-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding-bottom: 8px;
+}
+
+/* ── Setup (08–12b) ────────────────────────────────────────────── */
+/* Buttons under a device card (existing phone / replaces it). */
+.mob-card-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+/* A card that is picked like a radio button (storage choice). */
+.mob-choice {
+    min-height: var(--mob-touch);
+    width: 100%;
+    text-align: left;
+    color: var(--color-text-primary);
+}
+
+.mob-choice[aria-checked="true"] {
+    border: 2px solid var(--color-primary);
+}
+
+/* Encryption password requirements. */
+.mob-checks {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 0.875rem;
+    list-style: none;
+    padding: 0;
+    margin: 0;
+}
+
+.mob-check {
+    color: var(--color-text-secondary);
+}
+
+.mob-check-met {
+    color: var(--color-success);
+}
+
+/* A storage that can't be picked here (reconnect it on the desktop). */
+.mob-choice:disabled {
+    opacity: 0.6;
+}
+
+/* ── Home (13) ─────────────────────────────────────────────────── */
+.mob-home {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+/* Status card; the tone classes only change the tint and border. */
+.mob-home-card {
+    gap: 10px;
+}
+
+.mob-home-ok {
+    background: var(--color-success-tint);
+}
+
+.mob-home-info {
+    background: var(--color-info-tint);
+}
+
+.mob-home-warning {
+    background: var(--color-warning-tint);
+    border-color: var(--color-warning-border);
+}
+
+/* The prominent "Last successful backup" line (decision 6). */
+.mob-home-last-ok {
+    font-size: 1.0625rem;
+    font-weight: 600;
+}
+
+.mob-home-running-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+/* The tappable text of the running card: opens the job's detail. */
+.mob-home-running-body {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    width: 100%;
+    min-height: var(--mob-touch);
+    padding: 0;
+    border: none;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+}
+
+.mob-progress {
+    display: block;
+    height: 8px;
+    border-radius: 4px;
+    background: var(--color-border);
+    overflow: hidden;
+}
+
+.mob-progress-fill {
+    display: block;
+    height: 100%;
+    background: var(--color-primary);
+    transition: width 0.3s ease;
+}
+
+.mob-home-stats {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    color: var(--color-text-secondary);
+    font-size: 0.875rem;
+}
+
+/* Placeholder blocks while Home loads. */
+.mob-skeleton-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 16px;
+    border-radius: var(--radius-sm);
+    background: var(--color-surface);
+}
+
+.mob-skeleton-line {
+    display: block;
+    height: 14px;
+    border-radius: 4px;
+    background: var(--color-border);
+}
+
+.mob-skeleton-short {
+    width: 60%;
+}
+
+/* ── Files (15, 16, 21) ────────────────────────────────────────── */
+
+/* Destructive confirm button (Move to Bin). */
+.mob-btn-danger {
+    min-height: 50px;
+    /* Phone tokens (shared_ui/mobile.css): white on the dark theme's error
+     * red is under 4.5:1. */
+    background: var(--mob-danger-bg);
+    color: var(--mob-danger-text);
+}
+
+/* A screen whose list scrolls inside it (the folder browser), so its tools
+ * stay on top and the footer and bulk bar stay at the bottom. */
+.mob-screen-fixed {
+    height: 100%;
+    min-height: 0;
+}
+
+.mob-folder-tools {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px 16px;
+}
+
+.mob-breadcrumb {
+    font-size: 0.8125rem;
+    color: var(--color-text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.mob-chips {
+    display: flex;
+    gap: 8px;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+}
+
+.mob-chip {
+    flex-shrink: 0;
+    min-height: var(--mob-touch);
+    padding: 0 14px;
+    border-radius: 999px;
+    border: 1px solid var(--color-border);
+    background: var(--color-surface);
+    color: var(--color-text-primary);
+    font-size: 0.875rem;
+}
+
+.mob-chip[aria-pressed="true"] {
+    background: var(--mob-primary-bg);
+    border-color: var(--mob-primary-bg);
+    color: #fff;
+}
+
+/* Virtual list: a scroll box whose inner block is as tall as every row, with
+ * only the rows near the viewport placed in it. Rows have a fixed height
+ * (FILE_ROW_HEIGHT_PX in files_model.rs). */
+.mob-vlist {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+}
+
+.mob-vlist-inner {
+    position: relative;
+}
+
+.mob-vrow {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: var(--mob-row-tall-h);
+    min-height: 0;
+    /* The virtual list needs a fixed row height (FILE_ROW_HEIGHT_PX), so the
+     * two one-line texts get the whole row: no vertical padding and a tight
+     * line height keep them inside it at 130 % text size. */
+    padding-block: 0;
+}
+
+.mob-vrow .mob-row-text {
+    line-height: 1.25;
+}
+
+.mob-vrow .mob-row-label,
+.mob-vrow .mob-row-detail {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.mob-check-box {
+    flex-shrink: 0;
+    width: 24px;
+    height: 24px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 2px solid var(--color-border);
+    border-radius: 6px;
+    color: var(--mob-primary-text);
+    font-weight: 700;
+}
+
+.mob-folder-footer {
+    padding: 0 16px;
+}
+
+.mob-bulk-bar {
+    display: flex;
+    gap: 8px;
+    padding: 8px calc(16px + var(--mob-safe-right)) 8px calc(16px + var(--mob-safe-left));
+    border-top: 1px solid var(--color-border);
+    background: var(--color-bg);
+}
+
+.mob-bulk-bar .mob-btn {
+    flex: 1;
+}
+
+/* ── Versions, restore (wireframes 17-20) ─────────────────────────── */
+
+/* One version in the versions sheet: text, then Restore and Move to Bin. */
+.mob-version-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--color-border);
+}
+
+.mob-version-row .mob-row-text {
+    flex: 1;
+    min-width: 0;
+}
+
+.mob-version-actions {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 4px;
+}
+
+/* A warning note (Overwrite replaces files; a stopped restore). */
+.mob-status-warning {
+    background: var(--color-warning-tint);
+    border: 1px solid var(--color-warning-border);
+}
+
+/* The "Confirm Restore" summary: label left, value right. */
+.mob-summary {
+    display: flex;
+    flex-direction: column;
+    margin: 0;
+    border-radius: var(--radius-sm);
+    background: var(--color-surface);
+}
+
+.mob-summary > div {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--color-border);
+}
+
+.mob-summary > div:last-child {
+    border-bottom: 0;
+}
+
+.mob-summary dt {
+    color: var(--color-text-secondary);
+}
+
+.mob-summary dd {
+    margin: 0;
+    text-align: right;
+    overflow-wrap: anywhere;
+}
+
+/* The "If file exists" radiogroup uses the segmented look with radio
+   semantics (aria-checked instead of the tablist's aria-selected). */
+.mob-seg-item[aria-checked="true"] {
+    background: var(--color-bg);
+    color: var(--color-text-primary);
+    font-weight: 600;
+    box-shadow: var(--elevation-3-shadow);
+}
+
+/* One long line (the file being restored) cut with an ellipsis. */
+.mob-ellipsis {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+/* ── Backups (22–28) ───────────────────────────────────────────── */
+/* The "folders can't be read" banner over the folder list: a whole card
+   that opens screen 28. */
+.mob-banner {
+    width: 100%;
+    min-height: var(--mob-touch);
+    text-align: left;
+    color: var(--color-text-primary);
+    background: var(--color-warning-tint);
+    border-color: var(--color-warning-border);
+}
+
+.mob-banner-action {
+    color: var(--mob-primary-text);
+    font-weight: 600;
+}
+
+/* A folder row: the name opens its settings, Run Now sits at the end. */
+.mob-row-main {
+    flex: 1;
+    min-width: 0;
+    min-height: var(--mob-touch);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    background: none;
+    color: inherit;
+    text-align: left;
+}
+
+.mob-row-trailing {
+    flex: none;
+    min-height: var(--mob-touch);
+}
+
+/* Why a row has no Run Now ("Phone replaced — restore only"). */
+.mob-row-reason {
+    flex: none;
+    max-width: 45%;
+    font-size: 0.8125rem;
+    color: var(--color-text-secondary);
+    text-align: right;
+}
+
+/* A long path that must wrap instead of widening the screen. */
+.mob-wrap {
+    overflow-wrap: anywhere;
+}
+
+/* A restored file (wireframe 19, F-3): name and location take the full
+   width and wrap; Open and Share sit on their own row under them, so a long
+   location never runs under the buttons or off the screen. */
+.mob-restore-file {
+    flex-wrap: wrap;
+    row-gap: 8px;
+}
+
+.mob-restore-file > .mob-row-text {
+    flex: 1 1 100%;
+}
+
+.mob-restore-file-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    min-width: 0;
+}
+
+/* The primary action of a pushed screen (Save, Add folder): pinned to the
+   bottom of the screen and lifted above the on-screen keyboard. */
+.mob-screen-actions {
+    position: sticky;
+    bottom: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px calc(16px + var(--mob-safe-right)) calc(12px + var(--mob-kb))
+        calc(16px + var(--mob-safe-left));
+    border-top: 1px solid var(--color-border);
+    background: var(--color-bg);
+}
+
+/* "Back up this folder" on/off switch (role="switch", aria-checked). */
+.mob-switch {
+    width: 100%;
+    min-height: var(--mob-touch);
+    flex-direction: row;
+    align-items: center;
+    gap: 12px;
+    text-align: left;
+    color: var(--color-text-primary);
+}
+
+.mob-switch-track {
+    flex: none;
+    position: relative;
+    width: 44px;
+    height: 26px;
+    border-radius: 13px;
+    background: var(--color-border);
+    transition: background 0.15s;
+}
+
+.mob-switch-track::after {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: var(--color-bg);
+    transition: transform 0.15s;
+}
+
+.mob-switch[aria-checked="true"] .mob-switch-track {
+    background: var(--color-primary);
+}
+
+.mob-switch[aria-checked="true"] .mob-switch-track::after {
+    transform: translateX(18px);
+}
+
+.mob-switch:disabled {
+    opacity: 0.6;
+}
+
+/* Report status pill (wireframes 26-27): tone follows the desktop pills; a
+   cancel is the user's choice, so neutral. */
+.mob-pill {
+    display: inline-block;
+    padding: 2px 10px;
+    border-radius: 999px;
+    font-size: 0.8125rem;
+    font-weight: 600;
+    line-height: 1.5;
+}
+
+.mob-pill-ok {
+    background: var(--color-success-tint);
+    color: var(--mob-pill-ok-text);
+}
+
+.mob-pill-warn {
+    background: var(--color-warning-tint);
+    color: var(--mob-pill-warn-text);
+}
+
+.mob-pill-error {
+    background: var(--color-error-tint);
+    color: var(--mob-pill-error-text);
+}
+
+.mob-pill-neutral {
+    background: var(--color-surface-elevated);
+    color: var(--color-text-secondary);
+}
+
+/* A whole report card is one 44 pt+ target. */
+.mob-report-card {
+    width: 100%;
+    text-align: left;
+}
+
+/* Prev, "Showing a–b of n", Next. */
+.mob-pager {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 12px 0;
+}
+
+.mob-pager .mob-btn {
+    min-width: 72px;
+}
+
+/* A virtualised list inside a scrolling screen (a report's files) needs its
+   own fixed height to scroll in. */
+.mob-vlist-panel {
+    flex: none;
+    height: min(60vh, 480px);
+}
+
+/* Diagnostics (S8): the "Always send" tick on the consent sheet. */
+.mob-tick {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 44px;
+}
+
+.mob-tick input {
+    width: 22px;
+    height: 22px;
+    flex-shrink: 0;
+}
+
+/* Two equal answers side by side (Yes / No). */
+.mob-button-pair {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+}
+
+/* The report preview: the exact text that would be sent. */
+.mob-diagnostics-text {
+    margin: 0;
+    padding: 12px;
+    max-height: 45vh;
+    overflow: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.75rem;
+    line-height: 1.4;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    background: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: 8px;
+    -webkit-user-select: text;
+    user-select: text;
+}
+
+/* ── Path label (Fix Q) ────────────────────────────────────────── */
+/* The short location under a folder or file name. It is a button that
+   opens the full path, so it looks like a link: primary text (4.5:1 on the
+   page, a card and a sheet in both themes, see shared_ui mobile.rs) and an
+   underline, and it is a full 44 px tap target. */
+.mob-path-label {
+    display: flex;
+    align-items: center;
+    align-self: flex-start;
+    max-width: 100%;
+    min-height: var(--mob-touch);
+    padding: 0;
+    background: none;
+    font-size: 0.8125rem;
+    line-height: 1.3;
+    color: var(--mob-primary-text);
+    text-align: left;
+    text-decoration-line: underline;
+    text-underline-offset: 3px;
+}
+
+.mob-path-label-text {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    /* Fix S: at most two lines; the whole text is in the path sheet. */
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow: hidden;
+}
+
+/* The path as saved, in the path sheet: wraps anywhere and can be
+   selected and copied by hand (as the diagnostics preview can). */
+.mob-path-stored {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.8125rem;
+    overflow-wrap: anywhere;
+    -webkit-user-select: text;
+    user-select: text;
+}
+
+.mob-path-sheet .mob-wrap {
+    overflow-wrap: anywhere;
+}
+
+/* A row whose name opens something and whose path label sits under it:
+   the name button and the label stack, the trailing action stays at the
+   end. */
+.mob-row-stack {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+/* A row title on one line, cut with an ellipsis; the full name stays in
+   the DOM for screen readers and in the path sheet. */
+.mob-truncate {
+    display: block;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}

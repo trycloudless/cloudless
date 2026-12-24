@@ -1,7 +1,12 @@
+pub mod backup_config_actions;
+pub mod backup_folder_model;
 pub mod backup_outcome_panel;
 pub mod backup_progress_card;
+pub mod backup_report_model;
 pub mod backup_view;
 pub mod dashboard;
+pub mod dashboard_status;
+pub mod file_browser_model;
 pub mod files_view;
 pub mod interrupted_restore_banner;
 #[allow(

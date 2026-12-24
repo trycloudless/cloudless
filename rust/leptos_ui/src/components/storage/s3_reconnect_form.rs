@@ -38,6 +38,25 @@ pub fn reconnect_outcome(response: &ReconnectS3StorageResponse) -> (&'static str
     }
 }
 
+/// Tests the new keys against the storage's bucket and saves them only if
+/// backups can run (`reconnect_s3_storage`); bucket and region never change.
+/// `Err` is the message to show when the command itself failed. Shared by
+/// this form and the phone Settings → Storage screen.
+pub async fn reconnect_s3_keys(
+    storage_id: Uuid,
+    access_key: String,
+    secret: String,
+) -> Result<ReconnectS3StorageResponse, String> {
+    let req = ReconnectS3StorageRequest {
+        storage_id,
+        s3_access_key: access_key,
+        s3_secret: secret,
+    };
+    tauri_invoke::<_, ReconnectS3StorageResponse>("reconnect_s3_storage", "request", req)
+        .await
+        .map_err(|e| storage_error_message(&e))
+}
+
 /// Collapsible form that replaces an S3 storage's access keys after testing them.
 /// The bucket is not shown (the storage config stays encrypted until the desktop
 /// side decrypts it) and can't be changed. `on_saved` runs after a successful
@@ -67,15 +86,10 @@ pub fn S3ReconnectForm(storage_id: Uuid, on_saved: Callback<()>) -> impl IntoVie
         set_busy.set(true);
         set_result.set(None);
         spawn_local(async move {
-            let req = ReconnectS3StorageRequest {
+            match reconnect_s3_keys(
                 storage_id,
-                s3_access_key: access_key.get_untracked(),
-                s3_secret: secret.get_untracked(),
-            };
-            match tauri_invoke::<_, ReconnectS3StorageResponse>(
-                "reconnect_s3_storage",
-                "request",
-                req,
+                access_key.get_untracked(),
+                secret.get_untracked(),
             )
             .await
             {
@@ -88,8 +102,8 @@ pub fn S3ReconnectForm(storage_id: Uuid, on_saved: Callback<()>) -> impl IntoVie
                     }
                     let _ = set_result.try_set(Some(Ok(resp)));
                 }
-                Err(e) => {
-                    let _ = set_result.try_set(Some(Err(storage_error_message(&e))));
+                Err(message) => {
+                    let _ = set_result.try_set(Some(Err(message)));
                 }
             }
             let _ = set_busy.try_set(false);
