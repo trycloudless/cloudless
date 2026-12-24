@@ -207,6 +207,19 @@ html[data-kb="open"] .mob-kb-hide {
     color: var(--color-text-secondary);
 }
 
+/* F-20: iOS zooms the page into any field under 16px when it gets focus,
+   and does not zoom back out, so the page stayed panned and the tab bar
+   wider than the screen. Desktop forms reused on the phone (the SFTP form)
+   give their inputs `text-sm` (14px). Every field on the phone page,
+   including those in sheets (rendered outside .mob-shell), gets 1rem
+   (16px at default text size). Only index.mobile.html sets
+   data-shell="mobile", and only the phone build includes this file. */
+html[data-shell="mobile"] input,
+html[data-shell="mobile"] textarea,
+html[data-shell="mobile"] select {
+    font-size: 1rem;
+}
+
 /* 16px text stops iOS from zooming into the field on focus. */
 .mob-input {
     width: 100%;

@@ -62,6 +62,9 @@
 //!     primary text colour; its text is clamped to two lines (Fix S).
 //! 19. The path sheet's Copy path button is in the sheet's pinned footer,
 //!     not in its scrolling body, so it shows at the default height (Fix T).
+//! 20. Every input, textarea and select on the phone page has 1rem text, so
+//!     iOS doesn't zoom in on focus (F-20); the page is marked
+//!     `data-shell="mobile"`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1661,5 +1664,36 @@ fn path_sheet_copy_button_is_outside_the_scrolling_body() {
             .iter()
             .any(|d| d.selector == ".mob-sheet-foot" && d.property.starts_with("overflow")),
         "the footer must not scroll"
+    );
+}
+
+/// Rule 20 (MOB-UI F-20): iOS zooms into a focused field with text under
+/// 16px and stays zoomed, which left the page panned sideways after typing
+/// in the reused desktop SFTP form (`text-sm`, 14px). The phone stylesheet
+/// must give every field on the phone page 1rem, and the phone page must
+/// carry the `data-shell="mobile"` attribute the rule hangs off.
+#[test]
+fn phone_fields_never_trigger_ios_focus_zoom() {
+    let decls: Vec<CssDecl> = phone_stylesheets()
+        .iter()
+        .flat_map(|(_, css)| css_declarations(css))
+        .collect();
+    for field in ["input", "textarea", "select"] {
+        let selector = format!("html[data-shell=\"mobile\"] {field}");
+        assert!(
+            decls
+                .iter()
+                .any(|d| d.selector.split(',').any(|s| s.trim() == selector)
+                    && d.property == "font-size"
+                    && d.value == "1rem"),
+            "no 1rem font-size for {selector}"
+        );
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let page = fs::read_to_string(root.join("index.mobile.html"))
+        .unwrap_or_else(|e| panic!("can't read index.mobile.html: {e}"));
+    assert!(
+        page.contains("data-shell=\"mobile\""),
+        "the phone page is not marked"
     );
 }
