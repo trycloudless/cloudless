@@ -2,7 +2,9 @@ package app.tauri.folderpicker
 
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -13,13 +15,29 @@ import androidx.activity.result.ActivityResult
 import app.tauri.Logger
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
+import app.tauri.annotation.Permission
+import app.tauri.annotation.PermissionCallback
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 
-@TauriPlugin
+/** The permission that keeps photo locations (EXIF GPS) in path reads. */
+private const val MEDIA_LOCATION = "android.permission.ACCESS_MEDIA_LOCATION"
+
+/** Alias of [MEDIA_LOCATION] in the plugin's permission list. */
+private const val MEDIA_LOCATION_ALIAS = "mediaLocation"
+
+/** Preferences file and key that remember the app asked for [MEDIA_LOCATION]. */
+private const val PREFS = "cloudless_media_location"
+private const val KEY_ASKED = "asked"
+
+@TauriPlugin(
+    permissions = [
+        Permission(strings = [MEDIA_LOCATION], alias = MEDIA_LOCATION_ALIAS)
+    ]
+)
 class FolderPickerPlugin(private val activity: Activity) : Plugin(activity) {
 
     /**
@@ -179,6 +197,88 @@ class FolderPickerPlugin(private val activity: Activity) : Plugin(activity) {
                 }
             }
     }
+
+    /**
+     * Reports the photo-location permission (ACCESS_MEDIA_LOCATION) as raw
+     * facts: `{sdk, granted, asked, rationale}`. The Rust side turns them into
+     * a state (granted, not asked, denied, blocked, not applicable below
+     * Android 10), so that rule is unit tested on the host.
+     */
+    @Command
+    fun mediaLocationStatus(invoke: Invoke) {
+        invoke.resolve(mediaLocationReply())
+    }
+
+    /**
+     * Asks for ACCESS_MEDIA_LOCATION once (the system dialog) and replies
+     * like [mediaLocationStatus]. Below Android 10, or when already granted,
+     * it replies without asking. A refusal is a normal reply, never an error:
+     * the backup goes on without photo locations.
+     */
+    @Command
+    fun requestMediaLocation(invoke: Invoke) {
+        try {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || hasMediaLocation()) {
+                invoke.resolve(mediaLocationReply())
+                return
+            }
+            prefs().edit().putBoolean(KEY_ASKED, true).apply()
+            requestPermissionForAlias(MEDIA_LOCATION_ALIAS, invoke, "mediaLocationResult")
+        } catch (ex: Exception) {
+            val message = ex.message ?: "Failed to ask for the photo location permission"
+            Logger.error(message)
+            invoke.reject(message)
+        }
+    }
+
+    /** The system dialog closed: reply with the new state. */
+    @PermissionCallback
+    fun mediaLocationResult(invoke: Invoke) {
+        invoke.resolve(mediaLocationReply())
+    }
+
+    /**
+     * Opens this app's page in the system Settings (App info), where its
+     * permissions can be changed. Used by "Photo locations may not be backed
+     * up". The UI checks again when the app becomes visible.
+     */
+    @Command
+    fun openAppSettings(invoke: Invoke) {
+        try {
+            val intent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:" + activity.packageName)
+            )
+            activity.startActivity(intent)
+            invoke.resolve()
+        } catch (ex: Exception) {
+            val message = ex.message ?: "Failed to open the app settings"
+            Logger.error(message)
+            invoke.reject(message)
+        }
+    }
+
+    /** True when ACCESS_MEDIA_LOCATION is granted (Android 10+). */
+    private fun hasMediaLocation(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            activity.checkSelfPermission(MEDIA_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    /** `{sdk, granted, asked, rationale}` for the Rust state rule. */
+    private fun mediaLocationReply(): JSObject {
+        val ret = JSObject()
+        ret.put("sdk", Build.VERSION.SDK_INT)
+        ret.put("granted", hasMediaLocation())
+        ret.put("asked", prefs().getBoolean(KEY_ASKED, false))
+        ret.put(
+            "rationale",
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                activity.shouldShowRequestPermissionRationale(MEDIA_LOCATION)
+        )
+        return ret
+    }
+
+    /** This plugin's small preferences file (only the "asked" flag). */
+    private fun prefs() = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     @Command
     fun restoreAccess(invoke: Invoke) {
