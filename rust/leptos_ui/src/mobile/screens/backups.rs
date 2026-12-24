@@ -31,9 +31,10 @@ use crate::mobile::copy::{
 };
 use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::{FlowError, online_signal};
+use crate::mobile::media_location_watch::{MediaLocationWarning, MediaLocationWatch};
 use crate::mobile::nav::Route;
 use crate::mobile::path_label::PathLabel;
-use crate::mobile::photos_preset::row_preset_label;
+use crate::mobile::photos_preset::{preset_kind_for_path, row_preset_label};
 use crate::mobile::shell::MobileNav;
 use crate::state::{BackupProgress, BackupProgressSignal, LoadState, SessionSignal};
 
@@ -129,6 +130,9 @@ fn FolderList() -> impl IntoView {
     };
     store.ensure_configs();
     backups.ensure_unreadable();
+    // The photo location permission, read once for the card, its sheet and
+    // the preset's folder rows (Android).
+    let _ = MediaLocationWatch::provide();
     let online = online_signal();
     let restore_only = Memo::new(move |_| session.with(|s| s.restore_only));
 
@@ -265,6 +269,8 @@ fn FolderRow(
     let is_active = config.is_active;
     // "Camera", "Pictures", ... for a photos folder, beside the path line.
     let preset_label = row_preset_label(&config.source_directory, &config.display_name);
+    // A preset folder warns when photo locations may not be backed up.
+    let is_photo_folder = preset_kind_for_path(&config.source_directory).is_some();
     let status = move || {
         let count = backups.protected.with(|m| m.get(&id).copied());
         folder_row_status(is_active, protected_files_label(count).as_deref())
@@ -292,6 +298,10 @@ fn FolderRow(
                     <span class="mob-row-detail" data-testid="mobile-folder-preset-label">{label}</span>
                 })}
                 <PathLabel path=config.source_directory.clone() name=config.display_name.clone() leaf=LeafMode::Omit />
+                <MediaLocationWarning
+                    has_photo_folders=Signal::derive(move || is_photo_folder)
+                    testid="mobile-folder-location-warning"
+                />
             </div>
             {move || match action.get() {
                 FolderRowAction::RunNow => view! {

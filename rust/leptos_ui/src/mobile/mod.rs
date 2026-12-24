@@ -23,6 +23,7 @@ pub mod folder_readable;
 pub mod history;
 pub mod keep_awake;
 pub mod media_location;
+pub mod media_location_watch;
 pub mod nav;
 pub mod path_label;
 pub mod photos_preset;

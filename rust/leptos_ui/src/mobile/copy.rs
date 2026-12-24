@@ -3161,6 +3161,10 @@ mod count_lint_tests {
         ("history.rs", include_str!("history.rs")),
         ("keep_awake.rs", include_str!("keep_awake.rs")),
         ("media_location.rs", include_str!("media_location.rs")),
+        (
+            "media_location_watch.rs",
+            include_str!("media_location_watch.rs"),
+        ),
         ("mod.rs", include_str!("mod.rs")),
         ("nav.rs", include_str!("nav.rs")),
         ("path_label.rs", include_str!("path_label.rs")),
