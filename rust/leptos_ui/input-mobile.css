@@ -927,6 +927,12 @@ html[data-kb="open"] .mob-kb-hide {
 .mob-path-label-text {
     min-width: 0;
     overflow-wrap: anywhere;
+    /* Fix S: at most two lines; the whole text is in the path sheet. */
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow: hidden;
 }
 
 /* The path as saved, in the path sheet: wraps anywhere and can be

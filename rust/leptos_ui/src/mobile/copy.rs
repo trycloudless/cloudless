@@ -1556,10 +1556,29 @@ fn mapped_location(trimmed: &str, platform: PhonePlatform) -> Option<(&'static s
 /// Folder parts kept at the end of a shortened location.
 const SHORT_LOCATION_PARTS: usize = 2;
 
+/// Whether [`short_location_text`] keeps the path's last part (its leaf).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LeafMode {
+    /// Keep the leaf (the default): nothing above the line names it (a restored file, a
+    /// report's source line, the Folder settings "Source" row).
+    #[default]
+    Keep,
+    /// Leave the leaf out: the title right above already shows it (Fix S),
+    /// so the line shows only where the folder sits.
+    Omit,
+}
+
 /// The short form of a location for a row's second line (Fix Q): the
 /// friendly root and the last two folder parts, with an ellipsis part for
 /// what was left out ("On My iPhone › … › Scans › 2024"). A location with
 /// two parts or fewer after its root stays whole.
+///
+/// With [`LeafMode::Omit`] the last part is dropped first, so the parts
+/// kept are the last two PARENT parts ("…/Family Photos/2024/Goa" shows
+/// "On My iPhone › … › Family Photos › 2024"). A path with nothing above
+/// its leaf (a friendly root itself, "/Docs", "C:") has no parent to show
+/// and is shown as with [`LeafMode::Keep`]: the line is a tap target and
+/// is never empty.
 ///
 /// Paths no rule maps (another device's folders, an SD card, Windows) have
 /// no friendly root; a Windows drive ("C:") stands in for one. Such a path
@@ -1567,14 +1586,20 @@ const SHORT_LOCATION_PARTS: usize = 2;
 /// with the same separator. Display only: the full form is in the
 /// [`crate::mobile::path_label::PathLabel`] sheet, and the stored path is
 /// never changed.
-pub fn short_location_text(path: &str, platform: PhonePlatform) -> String {
+pub fn short_location_text(path: &str, platform: PhonePlatform, leaf: LeafMode) -> String {
     if let Some((root, rel)) = mapped_location(path.trim_end_matches('/'), platform) {
-        let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+        let mut parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+        if leaf == LeafMode::Omit {
+            parts.pop();
+        }
         return shortened(Some(root), &parts);
     }
-    let trimmed = path.trim_end_matches(['/', '\\']);
+    let mut trimmed = path.trim_end_matches(['/', '\\']);
     if trimmed.is_empty() {
         return path.to_string();
+    }
+    if leaf == LeafMode::Omit {
+        trimmed = unmapped_parent(trimmed);
     }
     let mut parts: Vec<&str> = trimmed
         .split(['/', '\\'])
@@ -1591,6 +1616,22 @@ pub fn short_location_text(path: &str, platform: PhonePlatform) -> String {
         trimmed.to_string()
     } else {
         shortened(drive, &parts)
+    }
+}
+
+/// The folder holding the last part of an unmapped, trimmed path:
+/// "/Docs/Work" -> "/Docs", "/Docs" -> "/", `C:\Users` -> "C:". A path
+/// with nothing above its last part ("Docs", "C:", "/") is returned
+/// unchanged.
+fn unmapped_parent(trimmed: &str) -> &str {
+    if is_windows_drive(trimmed) {
+        return trimmed;
+    }
+    match trimmed.rfind(['/', '\\']) {
+        // "/Docs": the parent is the leading separator itself.
+        Some(0) => &trimmed[..1],
+        Some(at) => trimmed[..at].trim_end_matches(['/', '\\']),
+        None => trimmed,
     }
 }
 
@@ -1905,114 +1946,168 @@ mod location_tests {
         parts.join(S)
     }
 
-    /// Fix Q: an "On My iPhone" folder keeps its root and its last two
-    /// parts; 0, 1 and 2 parts stay whole, 3 and 6 are shortened, and a
-    /// trailing slash changes nothing.
-    #[test]
-    fn short_location_of_an_on_my_iphone_folder() {
-        let base = "/private/var/mobile/Containers/Shared/AppGroup/0F6B/File Provider Storage";
-        let cases: [(&str, &[&str]); 6] = [
-            ("", &["On My iPhone"]),
-            ("/Scans", &["On My iPhone", "Scans"]),
-            ("/Scans/2024", &["On My iPhone", "Scans", "2024"]),
-            (
-                "/Work/Scans/2024",
-                &["On My iPhone", "\u{2026}", "Scans", "2024"],
-            ),
-            (
-                "/a/b/c/d/Scans/2024",
-                &["On My iPhone", "\u{2026}", "Scans", "2024"],
-            ),
-            (
-                "/Work/Scans/2024/",
-                &["On My iPhone", "\u{2026}", "Scans", "2024"],
-            ),
-        ];
-        for (rel, want) in cases {
-            let path = format!("{base}{rel}");
+    /// Checks every `(path, keep, omit)` case on `platform`: `keep` is the
+    /// line with the leaf kept, `omit` the line with it left out (Fix S).
+    fn check_both_modes(platform: PhonePlatform, cases: &[(&str, &str, &str)]) {
+        for (path, keep, omit) in cases {
             assert_eq!(
-                short_location_text(&path, PhonePlatform::Ios),
-                joined(want),
-                "{path}"
+                short_location_text(path, platform, LeafMode::Keep),
+                *keep,
+                "Keep: {path}"
+            );
+            assert_eq!(
+                short_location_text(path, platform, LeafMode::Omit),
+                *omit,
+                "Omit: {path}"
             );
         }
     }
 
-    /// Fix Q: iCloud Drive and the app's own Documents/CloudLess keep their
+    /// Fix Q/S: an "On My iPhone" folder keeps its root and its last two
+    /// parts; 0, 1 and 2 parts stay whole, 3 and 6 are shortened, and a
+    /// trailing slash changes nothing. Omit drops the leaf first, so the
+    /// two parts kept are the parents ("… › Family Photos › 2024" under a
+    /// "Goa" title); the root alone has no parent and stays as it is.
+    #[test]
+    fn short_location_of_an_on_my_iphone_folder() {
+        let base = "/private/var/mobile/Containers/Shared/AppGroup/0F6B/File Provider Storage";
+        let e = "\u{2026}";
+        let cases: [(&str, &[&str], &[&str]); 7] = [
+            ("", &["On My iPhone"], &["On My iPhone"]),
+            ("/Scans", &["On My iPhone", "Scans"], &["On My iPhone"]),
+            (
+                "/Scans/2024",
+                &["On My iPhone", "Scans", "2024"],
+                &["On My iPhone", "Scans"],
+            ),
+            (
+                "/Work/Scans/2024",
+                &["On My iPhone", e, "Scans", "2024"],
+                &["On My iPhone", "Work", "Scans"],
+            ),
+            (
+                "/a/b/c/d/Scans/2024",
+                &["On My iPhone", e, "Scans", "2024"],
+                &["On My iPhone", e, "d", "Scans"],
+            ),
+            (
+                "/Work/Scans/2024/",
+                &["On My iPhone", e, "Scans", "2024"],
+                &["On My iPhone", "Work", "Scans"],
+            ),
+            (
+                "/Pictures/Family Photos/2024/Goa Trip Holiday Pictures Extra Long Folder Name",
+                &[
+                    "On My iPhone",
+                    e,
+                    "2024",
+                    "Goa Trip Holiday Pictures Extra Long Folder Name",
+                ],
+                &["On My iPhone", e, "Family Photos", "2024"],
+            ),
+        ];
+        for (rel, keep, omit) in cases {
+            let path = format!("{base}{rel}");
+            check_both_modes(PhonePlatform::Ios, &[(&path, &joined(keep), &joined(omit))]);
+        }
+    }
+
+    /// Fix Q/S: iCloud Drive and the app's own Documents/CloudLess keep their
     /// friendly roots ("On this iPhone › CloudLess" counts as one root).
     #[test]
     fn short_location_of_icloud_and_the_app_folder() {
         let icloud = "/private/var/mobile/Library/Mobile Documents/com~apple~CloudDocs/Photos/2024/Trip/Day 1";
-        assert_eq!(
-            short_location_text(icloud, PhonePlatform::Ios),
-            joined(&["iCloud Drive", "\u{2026}", "Trip", "Day 1"])
-        );
         let app = "/private/var/mobile/Containers/Data/Application/77AA-BB/Documents/CloudLess/a/b/one.txt";
-        assert_eq!(
-            short_location_text(app, PhonePlatform::Ios),
-            format!("{IOS_CLOUDLESS_FOLDER_LABEL}{S}\u{2026}{S}b{S}one.txt")
-        );
         let app_root =
             "/private/var/mobile/Containers/Data/Application/77AA-BB/Documents/CloudLess";
-        assert_eq!(
-            short_location_text(app_root, PhonePlatform::Ios),
-            IOS_CLOUDLESS_FOLDER_LABEL
+        let c = IOS_CLOUDLESS_FOLDER_LABEL;
+        check_both_modes(
+            PhonePlatform::Ios,
+            &[
+                (
+                    icloud,
+                    &joined(&["iCloud Drive", "\u{2026}", "Trip", "Day 1"]),
+                    &joined(&["iCloud Drive", "\u{2026}", "2024", "Trip"]),
+                ),
+                (
+                    app,
+                    &format!("{c}{S}\u{2026}{S}b{S}one.txt"),
+                    &format!("{c}{S}a{S}b"),
+                ),
+                (app_root, c, c),
+            ],
         );
     }
 
-    /// Fix Q: Android internal storage keeps "Internal storage"; an SD card
-    /// is not mapped (the friendly rules are unchanged), so it is shortened
-    /// without a root.
+    /// Fix Q/S: Android internal storage keeps "Internal storage"; an SD
+    /// card is not mapped (the friendly rules are unchanged), so it is
+    /// shortened without a root.
     #[test]
     fn short_location_on_android() {
-        assert_eq!(
-            short_location_text("/storage/emulated/0/DCIM/Camera", PhonePlatform::Android),
-            joined(&["Internal storage", "DCIM", "Camera"])
-        );
-        assert_eq!(
-            short_location_text(
-                "/storage/emulated/0/Documents/Work/Scans/2024",
-                PhonePlatform::Android
-            ),
-            joined(&["Internal storage", "\u{2026}", "Scans", "2024"])
-        );
-        assert_eq!(
-            short_location_text(
-                "/storage/1A2B-3C4D/DCIM/Camera/2024",
-                PhonePlatform::Android
-            ),
-            joined(&["\u{2026}", "Camera", "2024"])
+        check_both_modes(
+            PhonePlatform::Android,
+            &[
+                (
+                    "/storage/emulated/0/DCIM/Camera",
+                    &joined(&["Internal storage", "DCIM", "Camera"]),
+                    &joined(&["Internal storage", "DCIM"]),
+                ),
+                (
+                    "/storage/emulated/0/Documents/Work/Scans/2024",
+                    &joined(&["Internal storage", "\u{2026}", "Scans", "2024"]),
+                    &joined(&["Internal storage", "\u{2026}", "Work", "Scans"]),
+                ),
+                (
+                    "/storage/1A2B-3C4D/DCIM/Camera/2024",
+                    &joined(&["\u{2026}", "Camera", "2024"]),
+                    &joined(&["\u{2026}", "DCIM", "Camera"]),
+                ),
+                // Three parts: Keep shortens; the two-part parent stays whole.
+                (
+                    "/storage/1A2B-3C4D/DCIM",
+                    &joined(&["\u{2026}", "1A2B-3C4D", "DCIM"]),
+                    "/storage/1A2B-3C4D",
+                ),
+            ],
         );
     }
 
-    /// Fix Q: a path no rule maps stays exactly as stored when it has two
+    /// Fix Q/S: a path no rule maps stays exactly as stored when it has two
     /// parts or fewer, else keeps its last two parts; a Windows drive is
-    /// kept as the root.
+    /// kept as the root. Omit shows the parent folder, and a path with no
+    /// parent ("/", "C:", "Docs") stays as it is.
     #[test]
     fn short_location_of_unmapped_and_windows_paths() {
-        assert_eq!(short_location_text("", PhonePlatform::Other), "");
-        assert_eq!(short_location_text("/", PhonePlatform::Other), "/");
-        assert_eq!(short_location_text("/Docs", PhonePlatform::Other), "/Docs");
-        assert_eq!(
-            short_location_text("/Docs/Work/", PhonePlatform::Other),
-            "/Docs/Work"
-        );
-        assert_eq!(
-            short_location_text("/Users/a/Docs/Work", PhonePlatform::Other),
-            joined(&["\u{2026}", "Docs", "Work"])
+        check_both_modes(
+            PhonePlatform::Other,
+            &[
+                ("", "", ""),
+                ("/", "/", "/"),
+                ("Docs", "Docs", "Docs"),
+                ("/Docs", "/Docs", "/"),
+                ("/Docs/Work/", "/Docs/Work", "/Docs"),
+                (
+                    "/Users/a/Docs/Work",
+                    &joined(&["\u{2026}", "Docs", "Work"]),
+                    &joined(&["\u{2026}", "a", "Docs"]),
+                ),
+                ("C:", "C:", "C:"),
+                ("C:\\Users\\me", "C:\\Users\\me", "C:\\Users"),
+                (
+                    "C:\\Users\\me\\Pictures\\",
+                    &joined(&["C:", "\u{2026}", "me", "Pictures"]),
+                    "C:\\Users\\me",
+                ),
+            ],
         );
         // An Android path read on an iPhone is not mapped.
-        assert_eq!(
-            short_location_text("/storage/emulated/0/A", PhonePlatform::Ios),
-            joined(&["\u{2026}", "0", "A"])
-        );
-        assert_eq!(
-            short_location_text("C:\\Users\\me", PhonePlatform::Other),
-            "C:\\Users\\me"
-        );
-        assert_eq!(
-            short_location_text("C:\\Users\\me\\Pictures\\", PhonePlatform::Other),
-            joined(&["C:", "\u{2026}", "me", "Pictures"])
+        check_both_modes(
+            PhonePlatform::Ios,
+            &[(
+                "/storage/emulated/0/A",
+                &joined(&["\u{2026}", "0", "A"]),
+                &joined(&["\u{2026}", "emulated", "0"]),
+            )],
         );
     }
 

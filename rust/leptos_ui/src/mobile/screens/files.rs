@@ -12,10 +12,10 @@ use super::ScreenHeader;
 use super::home::HomeRestoreBanner;
 use super::restore_progress::FilesRestoreBanner;
 use crate::components::device_card::{folder_device, show_folder_in_files};
-use crate::mobile::copy::session_platform;
 use crate::mobile::copy::{
     FILES_ALL_DEVICES_NOTE, FILES_EMPTY, FILES_THIS_DEVICE, TAB_LABELS, phone_folder_device_label,
 };
+use crate::mobile::copy::{LeafMode, session_platform};
 use crate::mobile::files_model::order_folders;
 use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::FlowError;
@@ -159,6 +159,7 @@ pub fn FilesScreen() -> impl IntoView {
                                                     path=row.source_directory
                                                     name=row.name
                                                     platform=row.platform
+                                                    leaf=LeafMode::Omit
                                                 />
                                             </div>
                                         </div>
@@ -182,27 +183,36 @@ mod tests {
 
     /// A folder row's path is named by the owning device's platform: an
     /// iPhone folder seen from any phone reads "On My iPhone", a
-    /// computer's folder keeps its last two parts (Fix Q).
+    /// computer's folder keeps its last two parts (Fix Q). The title above
+    /// is the folder's name, so the line shows only its parents (Fix S).
     #[test]
     fn folder_row_paths_follow_the_owning_device() {
+        use crate::mobile::copy::LeafMode;
         use crate::mobile::path_label::path_details;
         let iphone = "/private/var/mobile/Containers/Shared/AppGroup/0F6B/File Provider Storage/CloudlessIOS";
         assert_eq!(
-            path_details(iphone, None, PhonePlatform::Ios).short,
-            "On My iPhone \u{203a} CloudlessIOS"
+            path_details(iphone, None, PhonePlatform::Ios, LeafMode::Omit).short,
+            "On My iPhone"
         );
         assert_eq!(
-            path_details("/Users/a/Docs/Work", None, PhonePlatform::Other).short,
-            "\u{2026} \u{203a} Docs \u{203a} Work"
+            path_details(
+                "/Users/a/Docs/Work",
+                None,
+                PhonePlatform::Other,
+                LeafMode::Omit
+            )
+            .short,
+            "\u{2026} \u{203a} a \u{203a} Docs"
         );
         assert_eq!(
             path_details(
                 "/storage/emulated/0/DCIM/Camera",
                 None,
-                PhonePlatform::Android
+                PhonePlatform::Android,
+                LeafMode::Omit,
             )
             .short,
-            "Internal storage \u{203a} DCIM \u{203a} Camera"
+            "Internal storage \u{203a} DCIM"
         );
     }
 }

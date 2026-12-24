@@ -48,7 +48,7 @@ use crate::mobile::copy::{
     RESTORE_REPORT_TITLE, RESTORE_REPORTS_EMPTY, RESTORE_REPORTS_NO_MATCH, for_phone,
     report_load_error, reports_load_error, reports_page_text,
 };
-use crate::mobile::copy::{session_platform, short_location_text};
+use crate::mobile::copy::{LeafMode, session_platform, short_location_text};
 use crate::mobile::diagnostics::{
     DiagnosticsOffer, already_asked, failure_offer, report_shows_failure,
 };
@@ -875,7 +875,7 @@ fn BackupFailedFiles(job: DecryptedBackupJobDetail) -> impl IntoView {
                     // The virtual list's rows are one fixed-height line
                     // each, so the short location goes in as text (no
                     // PathLabel button); never the raw sandbox path.
-                    detail: short_location_text(path, platform),
+                    detail: short_location_text(path, platform, LeafMode::Keep),
                     open: None,
                 })
                 .collect();

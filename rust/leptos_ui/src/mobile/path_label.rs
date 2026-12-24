@@ -13,9 +13,9 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::components::recovery_key_flow::copy_text_to_clipboard;
 use crate::mobile::copy::{
-    FOLDER_NONE, LOCATION_SEPARATOR, PATH_COPIED, PATH_COPY, PATH_COPY_FAILED, PATH_FILE_LABEL,
-    PATH_FOLDER_LABEL, PATH_LOCATION_LABEL, PATH_SHEET_TITLE, PATH_SHOW_FULL, PATH_STORED_LABEL,
-    friendly_location, session_platform, short_location_text,
+    FOLDER_NONE, LOCATION_SEPARATOR, LeafMode, PATH_COPIED, PATH_COPY, PATH_COPY_FAILED,
+    PATH_FILE_LABEL, PATH_FOLDER_LABEL, PATH_LOCATION_LABEL, PATH_SHEET_TITLE, PATH_SHOW_FULL,
+    PATH_STORED_LABEL, friendly_location, session_platform, short_location_text,
 };
 use crate::mobile::files_model::file_name;
 use crate::mobile::restore_model::PhonePlatform;
@@ -45,34 +45,52 @@ pub struct PathDetails {
     pub stored: String,
 }
 
-/// The texts for `stored`: `name` when given and not blank, else the last
-/// part of the friendly location ("On My iPhone" for that folder itself,
-/// "Camera" for `…/DCIM/Camera`), and for a path no rule maps the last part
-/// of the path (the whole path when it has no parts).
-pub fn path_details(stored: &str, name: Option<&str>, platform: PhonePlatform) -> PathDetails {
+/// The texts for `stored`: `name` when given and not blank, else the leaf
+/// name ([`leaf_name`]).
+///
+/// `leaf` is what the caller asks for the short line. [`LeafMode::Omit`] is
+/// only honoured when the name really is the leaf's name (compared without
+/// case or surrounding spaces): a folder renamed "Holiday" whose folder is
+/// ".../2024/Goa" keeps "Goa" on its line, since the title doesn't show it.
+pub fn path_details(
+    stored: &str,
+    name: Option<&str>,
+    platform: PhonePlatform,
+    leaf: LeafMode,
+) -> PathDetails {
     let friendly = friendly_location(stored, platform);
+    let leaf_text = leaf_name(stored, &friendly);
     let name = name
         .map(str::trim)
         .filter(|n| !n.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            let last = if friendly != stored {
-                friendly
-                    .rsplit(LOCATION_SEPARATOR)
-                    .next()
-                    .unwrap_or(&friendly)
-            } else {
-                let trimmed = file_name(stored.trim_end_matches(['/', '\\']));
-                trimmed.rsplit('\\').next().unwrap_or(trimmed)
-            };
-            if last.is_empty() { stored } else { last }.to_string()
-        });
+        .map_or_else(|| leaf_text.clone(), str::to_string);
+    let leaf = match leaf {
+        LeafMode::Omit if name.to_lowercase() == leaf_text.trim().to_lowercase() => LeafMode::Omit,
+        _ => LeafMode::Keep,
+    };
     PathDetails {
         name,
-        short: short_location_text(stored, platform),
+        short: short_location_text(stored, platform, leaf),
         friendly,
         stored: stored.to_string(),
     }
+}
+
+/// The name of the path's last part: the last part of the friendly
+/// location when a rule maps the path ("On My iPhone" for that folder
+/// itself, "Camera" for `…/DCIM/Camera`), else the last part of the path
+/// (split on '/' and '\\'), else the whole stored path.
+fn leaf_name(stored: &str, friendly: &str) -> String {
+    let last = if friendly != stored {
+        friendly
+            .rsplit(LOCATION_SEPARATOR)
+            .next()
+            .unwrap_or(friendly)
+    } else {
+        let trimmed = file_name(stored.trim_end_matches(['/', '\\']));
+        trimmed.rsplit('\\').next().unwrap_or(trimmed)
+    };
+    if last.is_empty() { stored } else { last }.to_string()
 }
 
 /// What the last Copy path tap did, while the sheet is open.
@@ -162,9 +180,14 @@ pub fn PathLabel(
     /// `data-testid` of the button.
     #[prop(optional)]
     testid: Option<&'static str>,
+    /// [`LeafMode::Omit`] where the title right above shows the folder's
+    /// name (Fix S), so the line shows only where it sits. Keep (default)
+    /// elsewhere. See [`path_details`] for when Omit is not honoured.
+    #[prop(optional)]
+    leaf: LeafMode,
 ) -> impl IntoView {
     let platform = platform.unwrap_or_else(session_platform);
-    let details = StoredValue::new(path_details(&path, name.as_deref(), platform));
+    let details = StoredValue::new(path_details(&path, name.as_deref(), platform, leaf));
     let sheet = RwSignal::new(PathSheet::Closed);
     let close = Callback::new(move |()| sheet.update(|s| *s = s.close()));
     let copy = move |_| {
@@ -247,11 +270,12 @@ pub fn ChosenFolder(
             return view! { <p class="mob-card mob-card-title" data-testid=testid>{FOLDER_NONE}</p> }
                 .into_any();
         }
-        let name = path_details(&path, None, platform).name;
+        let name = path_details(&path, None, platform, LeafMode::Keep).name;
         view! {
             <div class="mob-card" data-testid=testid>
                 <p class="mob-card-title mob-truncate">{name}</p>
-                <PathLabel path=path platform=platform />
+                // The title is the folder's own name: the line shows its parents.
+                <PathLabel path=path platform=platform leaf=LeafMode::Omit />
             </div>
         }
         .into_any()
@@ -307,8 +331,10 @@ mod tests {
             stored,
             Some("Scans from the office, 2024"),
             PhonePlatform::Ios,
+            LeafMode::Omit,
         );
         assert_eq!(d.name, "Scans from the office, 2024");
+        // Omit asked, but the title isn't "2024": the leaf stays on the line.
         assert_eq!(
             d.short,
             "On My iPhone \u{203a} \u{2026} \u{203a} Scans \u{203a} 2024"
@@ -328,6 +354,7 @@ mod tests {
             "/storage/emulated/0/Download/CloudLess/a.pdf",
             None,
             PhonePlatform::Android,
+            LeafMode::Keep,
         );
         assert_eq!(file.name, "a.pdf");
         assert_eq!(
@@ -338,15 +365,38 @@ mod tests {
             "C:\\Users\\me\\Pictures\\",
             Some("  "),
             PhonePlatform::Other,
+            LeafMode::Keep,
         );
         // A picked "On My iPhone" itself is named by its friendly root.
         let root = "/private/var/mobile/Containers/Shared/AppGroup/0F6B/File Provider Storage";
         assert_eq!(
-            path_details(root, None, PhonePlatform::Ios).name,
+            path_details(root, None, PhonePlatform::Ios, LeafMode::Keep).name,
             "On My iPhone"
         );
         assert_eq!(windows.name, "Pictures");
-        assert_eq!(path_details("/", None, PhonePlatform::Other).name, "/");
+        assert_eq!(
+            path_details("/", None, PhonePlatform::Other, LeafMode::Keep).name,
+            "/"
+        );
+    }
+
+    /// Fix S: under a title that is the folder's own name (any case, extra
+    /// spaces) the line leaves the name out and shows the two parents;
+    /// with no name given the title is the leaf, so Omit applies too. Keep
+    /// is unchanged.
+    #[test]
+    fn omit_drops_the_leaf_only_when_the_title_shows_it() {
+        let stored = "/private/var/mobile/Containers/Shared/AppGroup/0F6B/File Provider Storage/Pictures/Family Photos/2024/Goa Trip";
+        let parents = "On My iPhone \u{203a} \u{2026} \u{203a} Family Photos \u{203a} 2024";
+        let with_leaf = "On My iPhone \u{203a} \u{2026} \u{203a} 2024 \u{203a} Goa Trip";
+        let short =
+            |name: Option<&str>, leaf| path_details(stored, name, PhonePlatform::Ios, leaf).short;
+        assert_eq!(short(Some("Goa Trip"), LeafMode::Omit), parents);
+        assert_eq!(short(Some(" goa trip "), LeafMode::Omit), parents);
+        assert_eq!(short(None, LeafMode::Omit), parents);
+        assert_eq!(short(Some("Holiday"), LeafMode::Omit), with_leaf);
+        assert_eq!(short(Some("Goa Trip"), LeafMode::Keep), with_leaf);
+        assert_eq!(LeafMode::default(), LeafMode::Keep);
     }
 
     /// The name label follows the kind; folders are the default.

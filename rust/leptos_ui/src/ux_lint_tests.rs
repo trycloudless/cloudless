@@ -59,7 +59,7 @@
 //! 18. The phone path label (`.mob-path-label`, a tap target that opens the
 //!     full path) is at least the touch size high, underlined (so it reads as
 //!     tappable without relying on colour) and uses the contrast-tested
-//!     primary text colour.
+//!     primary text colour; its text is clamped to two lines (Fix S).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1571,4 +1571,30 @@ fn phone_path_label_is_a_visible_tap_target() {
         Some("var(--mob-primary-text)"),
         "{decls:?}"
     );
+}
+
+/// Rule 18 (MOB-UI Fix S): the path line's text wraps to two lines at
+/// most (a line clamp with hidden overflow); the whole path is in the sheet.
+#[test]
+fn phone_path_label_text_is_clamped_to_two_lines() {
+    let decls: Vec<CssDecl> = phone_stylesheets()
+        .iter()
+        .flat_map(|(_, css)| css_declarations(css))
+        .filter(|d| d.selector == ".mob-path-label-text")
+        .collect();
+    let value_of = |property: &str| {
+        decls
+            .iter()
+            .rev()
+            .find(|d| d.property == property)
+            .map(|d| d.value.as_str())
+    };
+    assert_eq!(value_of("display"), Some("-webkit-box"), "{decls:?}");
+    assert_eq!(
+        value_of("-webkit-box-orient"),
+        Some("vertical"),
+        "{decls:?}"
+    );
+    assert_eq!(value_of("-webkit-line-clamp"), Some("2"), "{decls:?}");
+    assert_eq!(value_of("overflow"), Some("hidden"), "{decls:?}");
 }

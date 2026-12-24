@@ -39,6 +39,7 @@ use crate::components::main_layout::backup_progress_card::{
 };
 use crate::components::main_layout::backup_report_model::BACKUP_CANCELLED_SUMMARY;
 use crate::components::main_layout::dashboard_status::VIEW_REPORT_LABEL;
+use crate::mobile::copy::LeafMode;
 use crate::mobile::copy::{
     ACTIVE_JOB_TITLE, BACK_UP_NOW_LABEL, NOTHING_SAVED_SEE_REPORT, OFFLINE_NOTICE,
     PHONE_REPLACED_FOLDERS_NOTE, REPORT_NOT_FOUND, RUN_CANCELLED_DETAIL, RUN_CHECKING_FOLDER,
@@ -894,7 +895,7 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
                                             <span class="mob-row-label mob-truncate">{c.display_name.clone()}</span>
                                         </span>
                                     </button>
-                                    <PathLabel path=c.source_directory.clone() name=c.display_name.clone() />
+                                    <PathLabel path=c.source_directory.clone() name=c.display_name.clone() leaf=LeafMode::Omit />
                                 </div>
                             </div>
                         }
@@ -952,7 +953,7 @@ pub fn BackUpNowScreen(config_id: Option<Uuid>) -> impl IntoView {
         let header = view! {
             <div class="mob-card" data-testid="mobile-run-folder-card">
                 <p class="mob-card-title">{folder.display_name.clone()}</p>
-                <PathLabel path=folder.source_directory.clone() name=folder.display_name.clone() />
+                <PathLabel path=folder.source_directory.clone() name=folder.display_name.clone() leaf=LeafMode::Omit />
             </div>
         };
         if view_now == RunView::Live {

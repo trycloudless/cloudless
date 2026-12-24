@@ -20,6 +20,7 @@ use crate::components::main_layout::backup_folder_model::{
 };
 use crate::components::main_layout::report_history::protected_files_label;
 use crate::mobile::backups_store::BackupsStore;
+use crate::mobile::copy::LeafMode;
 use crate::mobile::copy::{
     BACKUPS_ADD_FIRST, BACKUPS_ADD_FOLDER, BACKUPS_CONFIG_DISABLED, BACKUPS_EMPTY,
     BACKUPS_OTHER_DEVICES_NOTE, BACKUPS_RUN_NOW, BACKUPS_RUNNING, BACKUPS_SEGMENTS,
@@ -277,7 +278,7 @@ fn FolderRow(
                         <span class="mob-row-detail">{status}</span>
                     </span>
                 </button>
-                <PathLabel path=config.source_directory.clone() name=config.display_name.clone() />
+                <PathLabel path=config.source_directory.clone() name=config.display_name.clone() leaf=LeafMode::Omit />
             </div>
             {move || match action.get() {
                 FolderRowAction::RunNow => view! {
