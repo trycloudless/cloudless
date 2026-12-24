@@ -351,6 +351,19 @@ pub const PHOTOS_KIND_PICTURES: &str = "Pictures";
 pub const PHOTOS_KIND_MOVIES: &str = "Movies";
 /// Short label of an SD card's DCIM. proposed copy
 pub const PHOTOS_KIND_SD_CARD_CAMERA: &str = "SD card camera";
+/// Shown above "Back up these folders" while the photo location
+/// permission has not been asked yet; Android's question follows the tap
+/// (A2 brief).
+pub const PHOTOS_LOCATION_REASON: &str = "CloudLess will then ask to read photo locations, so the place a photo was taken is kept in the backed-up copy.";
+/// The warning row on the Photos & videos card and the preset's folder
+/// rows when the photo location permission is refused (A2 brief).
+pub const PHOTOS_LOCATION_WARNING: &str = "Photo locations may not be backed up";
+/// The warning row's button: opens this app's page in the system settings.
+pub const PHOTOS_LOCATION_OPEN_SETTINGS: &str = "Open settings";
+/// When the app's settings page can't be opened: where to find it by hand.
+/// proposed copy
+pub const APP_SETTINGS_UNAVAILABLE: &str =
+    "Couldn't open settings. Open Settings, then Apps, then CloudLess, then Permissions.";
 
 /// A found folder's size line: "1,204 items \u{b7} 3.2 GB", "1 item
 /// \u{b7} 512 B", "Empty". A capped count is a lower bound, so it says
@@ -2706,6 +2719,10 @@ mod tests {
             PHOTOS_ALREADY_ADDED,
             PHOTOS_NONE_SELECTED,
             PHOTOS_SUBMIT,
+            PHOTOS_LOCATION_REASON,
+            PHOTOS_LOCATION_WARNING,
+            PHOTOS_LOCATION_OPEN_SETTINGS,
+            APP_SETTINGS_UNAVAILABLE,
             ADD_FOLDER_LEAD,
             ADD_FOLDER_IOS_HINT,
             ADD_FOLDER_DOWNLOADS_NOTE,
@@ -2751,6 +2768,25 @@ mod tests {
         for text in all.iter().chain(&BACKUPS_SEGMENTS).chain(&TAB_LABELS) {
             assert!(!text.to_lowercase().contains("computer"), "{text}");
         }
+    }
+
+    /// The photo location wording is the brief's: the warning says "may
+    /// not" (the redaction is not certain on every phone), and the reason
+    /// is one sentence naming what is kept.
+    #[test]
+    fn photo_location_copy_is_the_agreed_wording() {
+        assert_eq!(
+            PHOTOS_LOCATION_WARNING,
+            "Photo locations may not be backed up"
+        );
+        assert!(
+            PHOTOS_LOCATION_REASON
+                .contains("so the place a photo was taken is kept in the backed-up copy")
+        );
+        // One sentence: a single full stop, at the end.
+        assert_eq!(PHOTOS_LOCATION_REASON.matches(". ").count(), 0);
+        assert!(PHOTOS_LOCATION_REASON.ends_with('.'));
+        assert_eq!(PHOTOS_LOCATION_OPEN_SETTINGS, "Open settings");
     }
 
     /// The iOS note is the exact sentence agreed for this iteration.
@@ -3117,12 +3153,18 @@ mod count_lint_tests {
         ("flow.rs", include_str!("flow.rs")),
         ("flow_back.rs", include_str!("flow_back.rs")),
         ("folder_access.rs", include_str!("folder_access.rs")),
+        (
+            "folder_access_sheet.rs",
+            include_str!("folder_access_sheet.rs"),
+        ),
         ("folder_readable.rs", include_str!("folder_readable.rs")),
         ("history.rs", include_str!("history.rs")),
         ("keep_awake.rs", include_str!("keep_awake.rs")),
+        ("media_location.rs", include_str!("media_location.rs")),
         ("mod.rs", include_str!("mod.rs")),
         ("nav.rs", include_str!("nav.rs")),
         ("path_label.rs", include_str!("path_label.rs")),
+        ("photos_preset.rs", include_str!("photos_preset.rs")),
         ("restore_model.rs", include_str!("restore_model.rs")),
         ("reveal.rs", include_str!("reveal.rs")),
         ("run_outcome.rs", include_str!("run_outcome.rs")),
@@ -3166,6 +3208,10 @@ mod count_lint_tests {
             include_str!("screens/interrupted_restore.rs"),
         ),
         ("screens/mod.rs", include_str!("screens/mod.rs")),
+        (
+            "screens/photos_card.rs",
+            include_str!("screens/photos_card.rs"),
+        ),
         ("screens/reports.rs", include_str!("screens/reports.rs")),
         ("screens/restore.rs", include_str!("screens/restore.rs")),
         (
