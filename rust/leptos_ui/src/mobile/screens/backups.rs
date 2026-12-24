@@ -14,6 +14,7 @@ use shared_ui::mobile::SegmentedControl;
 use uuid::Uuid;
 
 use super::ScreenHeader;
+use super::photos_card::PhotosEntryPoint;
 use super::reports::ReportsList;
 use crate::components::main_layout::backup_folder_model::{
     BackupCardAction, backup_card_action, run_now_blocked_reason,
@@ -32,6 +33,7 @@ use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::{FlowError, online_signal};
 use crate::mobile::nav::Route;
 use crate::mobile::path_label::PathLabel;
+use crate::mobile::photos_preset::row_preset_label;
 use crate::mobile::shell::MobileNav;
 use crate::state::{BackupProgress, BackupProgressSignal, LoadState, SessionSignal};
 
@@ -193,6 +195,10 @@ fn FolderList() -> impl IntoView {
         })
     };
 
+    // The Photos & videos card (Android) or the iOS sentence, right above
+    // Add folder; not offered on a replaced phone, like Add folder.
+    let photos_entry = move || (!restore_only.get()).then(|| view! { <PhotosEntryPoint /> });
+
     let list = move || match folders.get() {
         LoadState::Loading => view! {
             <div class="mob-skeleton-card" aria-busy="true" data-testid="mobile-backups-loading">
@@ -207,6 +213,7 @@ fn FolderList() -> impl IntoView {
         .into_any(),
         LoadState::Ready(list) if list.is_empty() => view! {
             <EmptyState message=BACKUPS_EMPTY />
+            {photos_entry}
             {add_button(BACKUPS_ADD_FIRST)}
         }
         .into_any(),
@@ -218,6 +225,7 @@ fn FolderList() -> impl IntoView {
                     .map(|cfg| view! { <FolderRow config=cfg nav=nav restore_only=restore_only /> })
                     .collect_view()}
             </div>
+            {photos_entry}
             {add_button(BACKUPS_ADD_FOLDER)}
         }
         .into_any(),
@@ -255,6 +263,8 @@ fn FolderRow(
     };
     let id = config.config_id;
     let is_active = config.is_active;
+    // "Camera", "Pictures", ... for a photos folder, beside the path line.
+    let preset_label = row_preset_label(&config.source_directory, &config.display_name);
     let status = move || {
         let count = backups.protected.with(|m| m.get(&id).copied());
         folder_row_status(is_active, protected_files_label(count).as_deref())
@@ -278,6 +288,9 @@ fn FolderRow(
                         <span class="mob-row-detail">{status}</span>
                     </span>
                 </button>
+                {preset_label.map(|label| view! {
+                    <span class="mob-row-detail" data-testid="mobile-folder-preset-label">{label}</span>
+                })}
                 <PathLabel path=config.source_directory.clone() name=config.display_name.clone() leaf=LeafMode::Omit />
             </div>
             {move || match action.get() {

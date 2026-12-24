@@ -88,10 +88,16 @@ const LOAD_SITES: &[(&str, &str, &str)] = &[
         "let load_unreadable = move",
     ),
     (
-        // The storage list is loaded by the shared `load_storage_choices`.
+        // The storage list is loaded by the shared `load_storage_choices`
+        // (Add folder and the Photos & videos sheet).
         "mobile add_folder.rs storages",
         include_str!("mobile/screens/add_folder.rs"),
         "storages.set(LoadState::Loading);",
+    ),
+    (
+        "mobile photos_card.rs photo folders",
+        include_str!("mobile/screens/photos_card.rs"),
+        "let load_folders = move",
     ),
     (
         "mobile restore.rs default restore folder",

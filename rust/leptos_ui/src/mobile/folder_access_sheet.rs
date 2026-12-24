@@ -136,12 +136,13 @@ pub fn FolderAccessSheet(
 
 #[cfg(test)]
 mod tests {
-    /// Screens that need the permission use this one sheet, so its
+    /// Both screens that need the permission use this one sheet, so its
     /// wording and test ids are not copied into either of them.
     #[test]
     fn access_sheet_is_not_duplicated() {
         for src in [
             include_str!("screens/add_folder.rs"),
+            include_str!("screens/photos_card.rs"),
         ] {
             assert!(src.contains("FolderAccessSheet"), "uses the shared sheet");
             assert!(!src.contains("FOLDER_ACCESS_TITLE"), "no copy of the sheet");
