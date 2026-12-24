@@ -45,6 +45,41 @@ Non-goals (v1):
 - HEIC to JPEG conversion, video transcoding.
 - Unattended background backup on iOS (see section 6).
 
+## 1A. Iteration 1: Android only (decided)
+
+Decided by Rohit after review. Numbered 1A so the section numbers used elsewhere stay valid.
+
+In scope:
+
+- Slices A1, A2 and A3 (code), and A4 (the Play All files access declaration, which Rohit
+  files in the Play console). See section 9.
+- Android uses the existing path-based engine (section 3). No change to `core`, no index
+  migration, no `api_types` change, no iOS plugin.
+
+Deferred to a later release (the text stays unchanged and still valid):
+
+- Slices E1–E4, I1–I6, B1 and B2.
+- The iOS-only questions Q1, Q2, Q3, Q5, Q8, Q9, Q10 and Q11. Q9 (index migration) and Q10
+  (restore into Photos) are needed only when the iOS work starts.
+
+Decided answers for Android:
+
+- **Q4:** videos are in v1, Wi-Fi only by default.
+- **Q6:** option (a), All files access plus `ACCESS_MEDIA_LOCATION`. So the new permission in
+  A2 is approved.
+- **Q7:** foreground only in v1. B1 (Android background) comes later.
+
+iOS in iteration 1:
+
+- No Photos library backup. Backup of folders picked in Files only, as today.
+- Where Android shows the "Photos & videos" card, the iOS UI shows a plain note instead. Copy
+  proposal: "Backup of your Photos library is not available on iPhone yet; you can back up
+  folders from the Files app with Add folder."
+
+Revised estimate for iteration 1: A1 (~3 d) + A2 (~1.5 d) + A3 (~2 d) = **~6.5
+engineer-days**. On top of that: A4 filing (~1 d, Rohit) and the Play review time, which we
+do not control.
+
 ## 2. Current state: how the engine finds and reads files today
 
 ### 2.1 Scan: `sync_filesystem_to_index`
@@ -687,6 +722,9 @@ later optimization.
 
 ## 9. Phased delivery
 
+> **Iteration 1 (section 1A):** A1, A2, A3 and A4 only. Deferred to a later release: E1–E4,
+> I1–I6, B1, B2 (kept below unchanged).
+
 Estimates in engineer-days, one person, tests included. "Device" = a physical phone.
 **Gate** = needs Rohit's approval before merge.
 
@@ -731,6 +769,9 @@ B2. No new third-party dependency is planned; one that appears stops the slice f
 
 ## 10. Open questions for Rohit
 
+> **Iteration 1 (section 1A):** Q4, Q6 (a) and Q7 (a) are decided for Android. Deferred to the
+> iOS release: Q1, Q2, Q3, Q5, Q8, Q9, Q10, Q11 (kept below unchanged).
+
 Numbering is new to this document (not the earlier Q11/L1 series). Rec = recommendation.
 
 - **Q1. Live Photos.** (a) photo + paired video, restored as Live Photo; (b) still only.
@@ -760,8 +801,11 @@ Numbering is new to this document (not the earlier Q11/L1 series). Rec = recomme
 ## STATUS
 
 - Status: done (document only; no code, Cargo, CI or other docs changed).
-- Commit: the commit that adds this file on branch `docs/photos-backup-spec` (a file cannot
-  hold its own hash; the hash is in the run report).
+- Iteration 1 is Android only (section 1A).
+- Commits on branch `docs/photos-backup-spec`: `6abc2c9` adds this document. The follow-up
+  commit "docs: scope photos backup iteration 1 to Android" adds section 1A and the banners
+  in sections 9 and 10. A file cannot hold its own commit hash, so that hash is in the run
+  report.
 - Not determined (all marked [verify] above): EXIF GPS redaction for path reads under All
   files access; Play declaration form fields; whether PhotoKit exports are byte-stable;
   whether `modificationDate` changes on favourite; Recently Deleted and Shared Library
