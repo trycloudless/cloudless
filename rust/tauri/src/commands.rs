@@ -3170,6 +3170,87 @@ fn no_photo_folders() -> Vec<tauri_plugin_folder_picker::MediaFolder> {
     Vec::new()
 }
 
+/// The photo-location permission (Android `ACCESS_MEDIA_LOCATION`) for the
+/// "Photos & videos" preset: granted, not asked yet, denied, blocked, or not
+/// applicable (below Android 10, iOS, desktop). Read-only; never asks.
+#[tauri::command]
+pub async fn media_location_status(
+    app: tauri::AppHandle,
+) -> TauriResult<tauri_plugin_folder_picker::MediaLocationStatus> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(tauri_plugin_folder_picker::MediaLocationStatus::not_applicable())
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        use tauri::Manager;
+        let picker = app.state::<tauri_plugin_folder_picker::FolderPicker<tauri::Wry>>();
+        let picker = picker.inner().clone();
+        let status = tokio::task::spawn_blocking(move || picker.media_location_status())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok(status)
+    }
+}
+
+/// Asks for the photo-location permission once (the system dialog) and
+/// returns the new status. A refusal is a normal answer: the backup goes on
+/// without photo locations. Off Android it answers "not applicable" without
+/// asking anything.
+#[tauri::command]
+pub async fn request_media_location(
+    app: tauri::AppHandle,
+) -> TauriResult<tauri_plugin_folder_picker::MediaLocationStatus> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(tauri_plugin_folder_picker::MediaLocationStatus::not_applicable())
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        use tauri::Manager;
+        let picker = app.state::<tauri_plugin_folder_picker::FolderPicker<tauri::Wry>>();
+        let picker = picker.inner().clone();
+        let status = tokio::task::spawn_blocking(move || picker.request_media_location())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        tracing::info!(state = ?status.state, sdk = ?status.sdk, "photo location permission asked");
+        Ok(status)
+    }
+}
+
+/// Opens CloudLess's page in the system Settings (Android App info), where
+/// the photo-location permission can be changed. The UI checks
+/// [`media_location_status`] again when the app is visible again. Refused on
+/// iOS and desktop.
+#[tauri::command]
+pub async fn open_app_settings(app: tauri::AppHandle) -> TauriResult<()> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Err(TauriError::Validation {
+            message: "App settings can be opened only on Android".to_string(),
+        })
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        use tauri::Manager;
+        let picker = app.state::<tauri_plugin_folder_picker::FolderPicker<tauri::Wry>>();
+        let picker = picker.inner().clone();
+        tokio::task::spawn_blocking(move || picker.open_app_settings())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
 /// Resolve a well-known directory label ("Home", "Desktop", "Documents", "Pictures",
 /// "Downloads") to its absolute path without opening any OS file picker dialog.
 #[tauri::command(rename_all = "snake_case")]
@@ -4932,6 +5013,18 @@ mod tests {
     #[test]
     fn photo_folders_are_empty_off_android() {
         assert!(no_photo_folders().is_empty());
+    }
+
+    /// Off Android there is no photo-location permission: the status
+    /// commands answer "not applicable", so the UI never asks or warns.
+    #[test]
+    fn media_location_is_not_applicable_off_android() {
+        let status = tauri_plugin_folder_picker::MediaLocationStatus::not_applicable();
+        assert_eq!(
+            status.state,
+            tauri_plugin_folder_picker::MediaLocationState::NotApplicable
+        );
+        assert_eq!(status.sdk, None);
     }
 
     /// Fix H: an existing folder is readable; a missing one, a file, a
