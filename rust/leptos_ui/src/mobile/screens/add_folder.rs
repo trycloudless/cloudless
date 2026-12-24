@@ -26,13 +26,20 @@ use crate::mobile::folder_access::{
 use crate::mobile::history;
 use crate::mobile::path_label::ChosenFolder;
 use crate::mobile::restore_model::PhonePlatform;
+use crate::mobile::screens::setup::storage::phone_storage_row;
 use crate::mobile::shell::PhoneSheet;
 use crate::state::{LoadState, SessionSignal};
 
-/// The storages a new folder may use: only types this version supports.
+/// The storages a new folder may use, in the server's order: the ones the
+/// phone lists at all ([`phone_storage_row`], the same rule as the setup
+/// storage step and Settings › Storage). That drops External folder
+/// (`LocalFilesystem`, a disk path on another device that a phone can't
+/// reach, decision Q8) and types this build doesn't know. Only new choices
+/// are filtered: a folder already on such a storage is still listed and
+/// labelled as before.
 pub(crate) fn usable_storages(list: Vec<RemoteStorageSummary>) -> Vec<RemoteStorageSummary> {
     list.into_iter()
-        .filter(|s| s.storage_type.is_supported())
+        .filter(|s| phone_storage_row(s).is_some())
         .collect()
 }
 
@@ -426,6 +433,26 @@ mod tests {
         assert_eq!(default_storage(&list, Some(Uuid::now_v7())), Some(a.id));
         assert_eq!(default_storage(&list, None), Some(a.id));
         assert_eq!(default_storage(&[], Some(a.id)), None);
+    }
+
+    /// Fix R: of all six storage types plus one this build doesn't know,
+    /// a new folder may use exactly the five that work on a phone, in the
+    /// order the server sent them. External folder (a desktop disk path)
+    /// and the unknown type are not offered.
+    #[test]
+    fn usable_storages_drop_external_folder_and_unknown_types() {
+        use RemoteStorageType::*;
+        let list = vec![
+            storage("ext", LocalFilesystem),
+            storage("sftp", Sftp),
+            storage("drive", GoogleDrive),
+            storage("future", Unknown("tape".into())),
+            storage("s3", Aws),
+            storage("box", Dropbox),
+            storage("one", OneDrive),
+        ];
+        let names: Vec<String> = usable_storages(list).into_iter().map(|s| s.name).collect();
+        assert_eq!(names, vec!["sftp", "drive", "s3", "box", "one"]);
     }
 
     /// The name defaults to the folder's own name.

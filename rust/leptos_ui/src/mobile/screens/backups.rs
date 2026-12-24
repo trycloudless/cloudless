@@ -367,6 +367,20 @@ mod tests {
         assert_eq!(list[0].config_id, mine.config_id);
     }
 
+    /// Fix R hides External folder only from new storage choices: a folder
+    /// already saved on that storage type is still listed on Backups and
+    /// keeps today's label.
+    #[test]
+    fn a_folder_on_external_folder_storage_is_still_listed() {
+        use api_types::remote_storage::RemoteStorageType;
+        let mut on_external = folder("phone", true);
+        on_external.storage_type = RemoteStorageType::LocalFilesystem;
+        let list = this_phone_folders(&[on_external.clone()], "phone");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].config_id, on_external.config_id);
+        assert_eq!(list[0].storage_type.to_string(), "Local Filesystem");
+    }
+
     /// An idle, active folder offers Run Now.
     #[test]
     fn idle_active_folder_offers_run_now() {
