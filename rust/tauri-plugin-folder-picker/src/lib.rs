@@ -7,10 +7,15 @@ use tauri::{
 mod mobile;
 
 mod error;
+mod media_folders;
 mod models;
 mod tree_path;
 
 pub use error::{Error, Result};
+pub use media_folders::{
+    discover_media_folders, existing_media_folders, measure_folder, media_folder_candidates,
+    FolderSize, MediaFolder, MediaFolderCandidate, MediaFolderKind, MediaRoots, MEASURE_ENTRY_CAP,
+};
 pub use models::{
     interpret_pick, AccessStatus, PickReply, PickedFolder, RestoreReply, TreeDocument,
 };

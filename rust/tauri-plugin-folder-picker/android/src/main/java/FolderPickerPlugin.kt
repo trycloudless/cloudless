@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.provider.Settings
 import androidx.activity.result.ActivityResult
@@ -14,6 +15,7 @@ import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 
@@ -133,6 +135,50 @@ class FolderPickerPlugin(private val activity: Activity) : Plugin(activity) {
     /** True when the app may read shared storage paths. */
     private fun hasAllFilesAccess(): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()
+
+    /**
+     * Reports where this phone's shared storage lives, for the "Photos &
+     * videos" preset: `{primaryRoot, downloadsRoot, removableRoots: [..]}`.
+     * Removable roots are mounted SD cards and USB drives, as absolute paths
+     * (`/storage/<volume id>`). It only reports roots; the Rust side decides
+     * which media folders exist and measures them, so those rules are unit
+     * tested on the host.
+     */
+    @Command
+    fun mediaRoots(invoke: Invoke) {
+        try {
+            val ret = JSObject()
+            ret.put("primaryRoot", Environment.getExternalStorageDirectory().absolutePath)
+            ret.put(
+                "downloadsRoot",
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath
+            )
+            ret.put("removableRoots", JSArray(removableRoots()))
+            invoke.resolve(ret)
+        } catch (ex: Exception) {
+            val message = ex.message ?: "Failed to list the storage roots"
+            Logger.error(message)
+            invoke.reject(message)
+        }
+    }
+
+    /**
+     * Absolute paths of mounted removable volumes. Android 11+ reports the
+     * mount directory; older versions only the volume id, which Android
+     * mounts at `/storage/<volume id>` (the same rule the picker mapping uses).
+     */
+    private fun removableRoots(): List<String> {
+        val manager = activity.getSystemService(StorageManager::class.java) ?: return emptyList()
+        return manager.storageVolumes
+            .filter { it.isRemovable && it.state == Environment.MEDIA_MOUNTED }
+            .mapNotNull { volume ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    volume.directory?.absolutePath
+                } else {
+                    volume.uuid?.let { "/storage/$it" }
+                }
+            }
+    }
 
     @Command
     fun restoreAccess(invoke: Invoke) {
