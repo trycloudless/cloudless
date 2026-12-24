@@ -4,6 +4,7 @@ use crate::account_state::{
 };
 use crate::error::{TauriError, TauriResult};
 use crate::models::*;
+use crate::restore_media_scan::RestoreJobRef;
 use crate::session_keys::KeySlots;
 use api_types::{
     auth::{LoginRequest, LoginResponse},
@@ -2741,7 +2742,12 @@ pub async fn start_restore_command(
         request.overwrite_behavior,
         cancel,
     );
-    forward_restore_events(app_handle, rx, guard);
+    forward_restore_events(
+        app_handle,
+        rx,
+        guard,
+        RestoreJobRef::LatestFor(request.config_id),
+    );
 
     Ok(())
 }
@@ -2790,14 +2796,22 @@ async fn require_device_id(state: &State<'_, AppState>) -> TauriResult<uuid::Uui
 
 /// Relays restore events to the UI as "restore-progress" until the restore ends.
 /// Keeps `guard` alive until then so the restore stays cancellable while it runs.
+/// On Android, once it ends having written at least one file (completed,
+/// stopped or failed part way), the files of `job` in shared storage are
+/// handed to the media scanner so Gallery lists them (best effort).
 fn forward_restore_events(
     app_handle: AppHandle,
     mut rx: tokio::sync::mpsc::Receiver<RestoreResultType>,
     guard: ActiveJobGuard,
+    job: RestoreJobRef,
 ) {
     tokio::spawn(async move {
         let _guard = guard;
+        let mut wrote_files = false;
         while let Some(event) = rx.recv().await {
+            if matches!(event, RestoreResultType::FileCompleted { .. }) {
+                wrote_files = true;
+            }
             match &event {
                 cloudless_core::applications::restore::restore_job::RestoreResultType::Failed {
                     reason,
@@ -2819,6 +2833,12 @@ fn forward_restore_events(
                 break;
             }
         }
+        #[cfg(target_os = "android")]
+        if wrote_files {
+            crate::restore_media_scan::scan_restored_media(&app_handle, job).await;
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = (wrote_files, job);
     });
 }
 
@@ -2866,7 +2886,7 @@ pub async fn resume_restore_command(
     let cancel = CancellationToken::new();
     let guard = register_single_restore(&state.active_restores, job_id, &cancel)?;
     let rx = resume_restore((*state.env).clone(), dek, device_id, job_id, cancel);
-    forward_restore_events(app_handle, rx, guard);
+    forward_restore_events(app_handle, rx, guard, RestoreJobRef::Job(job_id));
     Ok(())
 }
 

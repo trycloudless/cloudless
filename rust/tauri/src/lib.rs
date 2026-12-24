@@ -22,6 +22,7 @@ pub mod platform;
 pub mod recovery_export;
 pub mod recovery_notice;
 pub mod restore_dir;
+mod restore_media_scan;
 mod sensitive_clipboard;
 pub mod session_keys;
 
