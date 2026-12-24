@@ -11,6 +11,7 @@ use tauri::{
 use crate::device_info::{
     interpret_device_info, DeviceInfo, DeviceInfoReply, NetworkReply, NetworkType,
 };
+use crate::media_scan::{ScanArgs, ScanReply};
 use crate::models::{interpret_action_reply, ActionReply, Outcome, PathArgs, TextArgs};
 use crate::sensitive::{ClearArgs, ClearReply, ClipArgs, ToggleArgs, CLIPBOARD_LABEL};
 
@@ -141,5 +142,16 @@ impl<R: Runtime> CloudlessDevice<R> {
         self.0
             .run_mobile_plugin::<serde_json::Value>("setKeepAwake", ToggleArgs { enabled })?;
         Ok(())
+    }
+
+    /// Hands one batch of restored files to the Android media scanner
+    /// (`MediaScannerConnection.scanFile`) and waits for its answer, so
+    /// Gallery lists them. Use [`crate::media_scan_batches`] for the paths;
+    /// the reply has counts only. Android only: iOS has no such command.
+    pub fn scan_media_files(&self, paths: Vec<String>) -> crate::Result<ScanReply> {
+        let reply = self
+            .0
+            .run_mobile_plugin::<Option<ScanReply>>("scanMediaFiles", ScanArgs { paths })?;
+        Ok(reply.unwrap_or_default())
     }
 }

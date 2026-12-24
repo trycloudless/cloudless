@@ -8,10 +8,13 @@ import android.content.ClipboardManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.media.MediaScannerConnection
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PersistableBundle
 import android.view.WindowManager
 import android.webkit.MimeTypeMap
@@ -24,6 +27,8 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /** `{path}`: an absolute file path, already checked on the Rust side. */
 @InvokeArg
@@ -50,6 +55,15 @@ class ClipArgs {
     var expirySecs: Long = 60
     lateinit var label: String
 }
+
+/** `{paths}`: restored files in shared storage, filtered and batched in Rust. */
+@InvokeArg
+class ScanArgs {
+    var paths: Array<String> = arrayOf()
+}
+
+/** How long one scan batch may take before it answers with what it has. */
+private const val SCAN_TIMEOUT_MS = 30_000L
 
 /** `{label}`: only a clip with this label is cleared. */
 @InvokeArg
@@ -256,6 +270,61 @@ class CloudlessDevicePlugin(private val activity: Activity) : Plugin(activity) {
             val ret = JSObject()
             ret.put("cleared", cleared)
             invoke.resolve(ret)
+        }
+    }
+
+    /**
+     * Hands restored files to the system media scanner so Gallery and Google
+     * Photos list them. Uses MediaScannerConnection.scanFile: the files were
+     * written by path (not through MediaStore), and the old
+     * ACTION_MEDIA_SCANNER_SCAN_FILE broadcast is deprecated since Android 10.
+     * Replies `{scanned, failed}` once every path has answered, or after
+     * [SCAN_TIMEOUT_MS] with the rest counted as failed. Best effort: never
+     * rejects. Logs counts only, never file names.
+     */
+    @Command
+    fun scanMediaFiles(invoke: Invoke) {
+        val paths = try {
+            invoke.parseArgs(ScanArgs::class.java).paths
+        } catch (ex: Exception) {
+            Logger.debug("scanMediaFiles: bad arguments")
+            arrayOf()
+        }
+        val total = paths.size
+        val scanned = AtomicInteger(0)
+        val failed = AtomicInteger(0)
+        val answered = AtomicBoolean(false)
+        val handler = Handler(Looper.getMainLooper())
+        // Answers once: when the last path is done, or at the timeout.
+        val reply = {
+            if (answered.compareAndSet(false, true)) {
+                val done = scanned.get()
+                val notDone = total - done
+                Logger.debug("scanMediaFiles: $done of $total scanned")
+                val ret = JSObject()
+                ret.put("scanned", done)
+                ret.put("failed", notDone)
+                invoke.resolve(ret)
+            }
+        }
+        if (total == 0) {
+            reply()
+            return
+        }
+        val timeout = Runnable { reply() }
+        handler.postDelayed(timeout, SCAN_TIMEOUT_MS)
+        try {
+            MediaScannerConnection.scanFile(activity.applicationContext, paths, null) { _, uri ->
+                if (uri != null) scanned.incrementAndGet() else failed.incrementAndGet()
+                if (scanned.get() + failed.get() >= total) {
+                    handler.removeCallbacks(timeout)
+                    reply()
+                }
+            }
+        } catch (ex: Exception) {
+            Logger.debug("scanMediaFiles: scanner not available")
+            handler.removeCallbacks(timeout)
+            reply()
         }
     }
 

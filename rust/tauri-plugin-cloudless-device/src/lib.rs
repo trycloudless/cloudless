@@ -2,7 +2,8 @@
 //! opening and sharing restored files, sharing the recovery key, the network
 //! type (Wi-Fi or mobile data), the device model and OS version, and the
 //! privacy screen and sensitive clipboard used while the recovery key shows,
-//! and keeping the screen on during a backup.
+//! keeping the screen on during a backup, and the media scan after a
+//! restore (Android).
 //!
 //! The Kotlin and Swift code stays thin: it only calls the OS and replies
 //! with a typed result. Everything that can be decided without a phone
@@ -20,6 +21,7 @@ mod mobile;
 mod device_info;
 mod error;
 mod file_path;
+mod media_scan;
 mod models;
 mod sensitive;
 
@@ -29,6 +31,9 @@ pub use device_info::{
 };
 pub use error::{Error, Result};
 pub use file_path::{validate_file, validate_share_text, FileProblem, MAX_SHARE_TEXT_BYTES};
+pub use media_scan::{
+    is_shared_storage_path, media_scan_batches, ScanArgs, ScanReply, MEDIA_SCAN_BATCH,
+};
 pub use models::{
     interpret_action, interpret_action_reply, ActionProblem, ActionReply, Outcome, PathArgs,
     TextArgs,
