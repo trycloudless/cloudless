@@ -11,14 +11,13 @@
 //! server's own limit answer stops the run ([`record_create_result`]), so
 //! the user is told exactly which folders were not added.
 //!
-//! The command's reply types are mirrored here
-//! (`tauri_plugin_folder_picker::MediaFolder`): `api_types` is not changed
-//! in this iteration, and the wire-form tests on both sides keep the two in
-//! step.
+//! The command's reply types are the shared
+//! `api_types::phone_media::{MediaFolder, MediaFolderKind, MediaFolderSize}`,
+//! the same definitions the plugin builds.
 
 use api_types::backup_config::{BackupExclusionConfig, BackupExclusionEntry};
 use api_types::capabilities::Capabilities;
-use serde::Deserialize;
+use api_types::phone_media::{MediaFolder, MediaFolderKind};
 
 use crate::mobile::copy::{
     PHOTOS_KIND_CAMERA, PHOTOS_KIND_MOVIES, PHOTOS_KIND_PICTURES, PHOTOS_KIND_SD_CARD_CAMERA,
@@ -49,50 +48,14 @@ pub fn photo_exclusions() -> BackupExclusionConfig {
     }
 }
 
-/// Which preset folder this is (mirror of the plugin's `MediaFolderKind`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PhotoFolderKind {
-    /// `<primary>/DCIM`.
-    Camera,
-    /// `<primary>/Pictures`.
-    Pictures,
-    /// `<primary>/Movies`.
-    Movies,
-    /// `DCIM` on an SD card or USB drive.
-    SdCardCamera,
-}
-
-/// What a capped walk of the folder found (mirror of `FolderSize`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-pub struct PhotoFolderSize {
-    /// Files counted.
-    pub files: u64,
-    /// Their total size in bytes.
-    pub bytes: u64,
-    /// The walk stopped early, so both numbers are lower bounds.
-    pub capped: bool,
-}
-
-/// One folder found by `list_photo_folders` (mirror of `MediaFolder`).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct PhotoFolder {
-    /// Which preset folder this is.
-    pub kind: PhotoFolderKind,
-    /// Absolute path.
-    pub path: String,
-    /// Files and bytes found.
-    pub size: PhotoFolderSize,
-}
-
 /// The short label of a preset folder: "Camera", "Pictures", "Movies",
 /// "SD card camera". The sheet's row title and the folder row's subtitle.
-pub fn kind_label(kind: PhotoFolderKind) -> &'static str {
+pub fn kind_label(kind: MediaFolderKind) -> &'static str {
     match kind {
-        PhotoFolderKind::Camera => PHOTOS_KIND_CAMERA,
-        PhotoFolderKind::Pictures => PHOTOS_KIND_PICTURES,
-        PhotoFolderKind::Movies => PHOTOS_KIND_MOVIES,
-        PhotoFolderKind::SdCardCamera => PHOTOS_KIND_SD_CARD_CAMERA,
+        MediaFolderKind::Camera => PHOTOS_KIND_CAMERA,
+        MediaFolderKind::Pictures => PHOTOS_KIND_PICTURES,
+        MediaFolderKind::Movies => PHOTOS_KIND_MOVIES,
+        MediaFolderKind::SdCardCamera => PHOTOS_KIND_SD_CARD_CAMERA,
     }
 }
 
@@ -100,9 +63,9 @@ pub fn kind_label(kind: PhotoFolderKind) -> &'static str {
 /// folder suggests ("DCIM", "Pictures", "Movies"), except an SD card's
 /// camera folder, which says where it is ("DCIM (SD card)") so it is not
 /// mistaken for the phone's own DCIM.
-pub fn preset_display_name(folder: &PhotoFolder) -> String {
+pub fn preset_display_name(folder: &MediaFolder) -> String {
     match folder.kind {
-        PhotoFolderKind::SdCardCamera => format!("{} (SD card)", suggested_name(&folder.path)),
+        MediaFolderKind::SdCardCamera => format!("{} (SD card)", suggested_name(&folder.path)),
         _ => suggested_name(&folder.path),
     }
 }
@@ -111,7 +74,7 @@ pub fn preset_display_name(folder: &PhotoFolder) -> String {
 /// alone: `/storage/emulated/<user>/DCIM|Pictures|Movies`, or
 /// `/storage/<volume id>/DCIM` for an SD card. Used for the folder row's
 /// subtitle, so a folder added through Add folder gets it too.
-pub fn preset_kind_for_path(path: &str) -> Option<PhotoFolderKind> {
+pub fn preset_kind_for_path(path: &str) -> Option<MediaFolderKind> {
     let rest = path.trim_end_matches('/').strip_prefix("/storage/")?;
     let parts: Vec<&str> = rest.split('/').collect();
     match parts.as_slice() {
@@ -119,14 +82,14 @@ pub fn preset_kind_for_path(path: &str) -> Option<PhotoFolderKind> {
             if !user.is_empty() && user.bytes().all(|b| b.is_ascii_digit()) =>
         {
             match *leaf {
-                "DCIM" => Some(PhotoFolderKind::Camera),
-                "Pictures" => Some(PhotoFolderKind::Pictures),
-                "Movies" => Some(PhotoFolderKind::Movies),
+                "DCIM" => Some(MediaFolderKind::Camera),
+                "Pictures" => Some(MediaFolderKind::Pictures),
+                "Movies" => Some(MediaFolderKind::Movies),
                 _ => None,
             }
         }
         [volume, "DCIM"] if !matches!(*volume, "" | "emulated" | "self") => {
-            Some(PhotoFolderKind::SdCardCamera)
+            Some(MediaFolderKind::SdCardCamera)
         }
         _ => None,
     }
@@ -145,7 +108,7 @@ pub fn row_preset_label(path: &str, display_name: &str) -> Option<&'static str> 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhotoChoice {
     /// The folder found.
-    pub folder: PhotoFolder,
+    pub folder: MediaFolder,
     /// A folder of this phone already has exactly this path.
     pub already_added: bool,
 }
@@ -154,7 +117,7 @@ pub struct PhotoChoice {
 /// when one of `existing_paths` (this phone's saved folders) is the same
 /// folder. Only the same path counts; a saved subfolder (`DCIM/Camera`)
 /// does not hide its parent.
-pub fn photo_choices(found: Vec<PhotoFolder>, existing_paths: &[String]) -> Vec<PhotoChoice> {
+pub fn photo_choices(found: Vec<MediaFolder>, existing_paths: &[String]) -> Vec<PhotoChoice> {
     let same = |a: &str, b: &str| a.trim_end_matches('/') == b.trim_end_matches('/');
     found
         .into_iter()
@@ -255,13 +218,14 @@ pub fn record_create_result<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use api_types::phone_media::MediaFolderSize;
 
     /// A found folder of `kind` at `path` with `files` files.
-    fn found(kind: PhotoFolderKind, path: &str, files: u64) -> PhotoFolder {
-        PhotoFolder {
+    fn found(kind: MediaFolderKind, path: &str, files: u64) -> MediaFolder {
+        MediaFolder {
             kind,
             path: path.into(),
-            size: PhotoFolderSize {
+            size: MediaFolderSize {
                 files,
                 bytes: files * 1000,
                 capped: false,
@@ -345,40 +309,45 @@ mod tests {
         ])
     }
 
-    /// The command's reply decodes: the same shape the plugin's wire-form
-    /// test pins (`media_folder_wire_form`), for every kind.
+    /// The command's reply decodes in the UI build: the same shape
+    /// `api_types::phone_media` pins (`media_folder_wire_form`), for every
+    /// kind, and an unknown kind is refused.
     #[test]
     fn decodes_the_command_reply() {
         use serde::Deserialize;
-        let decode = |v: V| PhotoFolder::deserialize(v).expect("decodes");
+        let decode = |v: V| MediaFolder::deserialize(v).expect("decodes");
         assert_eq!(
             decode(wire("camera", "/storage/emulated/0/DCIM", 3, false)),
-            found(PhotoFolderKind::Camera, "/storage/emulated/0/DCIM", 0).with_size(3, 42, false)
+            with_size(
+                found(MediaFolderKind::Camera, "/storage/emulated/0/DCIM", 0),
+                3,
+                42,
+                false
+            )
         );
         assert_eq!(
             decode(wire("pictures", "/p", 0, false)).kind,
-            PhotoFolderKind::Pictures
+            MediaFolderKind::Pictures
         );
         let movies = decode(wire("movies", "/m", 20_000, true));
-        assert_eq!(movies.kind, PhotoFolderKind::Movies);
+        assert_eq!(movies.kind, MediaFolderKind::Movies);
         assert!(movies.size.capped);
         assert_eq!(
             decode(wire("sd_card_camera", "/storage/1A2B-3C4D/DCIM", 1, false)).kind,
-            PhotoFolderKind::SdCardCamera
+            MediaFolderKind::SdCardCamera
         );
-        assert!(PhotoFolder::deserialize(wire("selfies", "/x", 1, false)).is_err());
+        assert!(MediaFolder::deserialize(wire("selfies", "/x", 1, false)).is_err());
     }
 
-    impl PhotoFolder {
-        /// The same folder with another size (test helper).
-        fn with_size(mut self, files: u64, bytes: u64, capped: bool) -> Self {
-            self.size = PhotoFolderSize {
-                files,
-                bytes,
-                capped,
-            };
-            self
-        }
+    /// The same folder with another size (test helper; `MediaFolder` lives
+    /// in api_types, so this is a free function).
+    fn with_size(mut folder: MediaFolder, files: u64, bytes: u64, capped: bool) -> MediaFolder {
+        folder.size = MediaFolderSize {
+            files,
+            bytes,
+            capped,
+        };
+        folder
     }
 
     /// The preset's exclusions are exactly the design's six globs, as plain
@@ -411,19 +380,19 @@ mod tests {
     /// Each kind has its short label.
     #[test]
     fn kinds_have_short_labels() {
-        assert_eq!(kind_label(PhotoFolderKind::Camera), "Camera");
-        assert_eq!(kind_label(PhotoFolderKind::Pictures), "Pictures");
-        assert_eq!(kind_label(PhotoFolderKind::Movies), "Movies");
-        assert_eq!(kind_label(PhotoFolderKind::SdCardCamera), "SD card camera");
+        assert_eq!(kind_label(MediaFolderKind::Camera), "Camera");
+        assert_eq!(kind_label(MediaFolderKind::Pictures), "Pictures");
+        assert_eq!(kind_label(MediaFolderKind::Movies), "Movies");
+        assert_eq!(kind_label(MediaFolderKind::SdCardCamera), "SD card camera");
     }
 
     /// Saved names are the folder's own name; an SD card's DCIM says so,
     /// so two folders are never both just "DCIM".
     #[test]
     fn display_names_follow_the_folder_name() {
-        let camera = found(PhotoFolderKind::Camera, "/storage/emulated/0/DCIM", 1);
-        let sd = found(PhotoFolderKind::SdCardCamera, "/storage/1A2B-3C4D/DCIM", 1);
-        let movies = found(PhotoFolderKind::Movies, "/storage/emulated/0/Movies", 1);
+        let camera = found(MediaFolderKind::Camera, "/storage/emulated/0/DCIM", 1);
+        let sd = found(MediaFolderKind::SdCardCamera, "/storage/1A2B-3C4D/DCIM", 1);
+        let movies = found(MediaFolderKind::Movies, "/storage/emulated/0/Movies", 1);
         assert_eq!(preset_display_name(&camera), "DCIM");
         assert_eq!(preset_display_name(&sd), "DCIM (SD card)");
         assert_eq!(preset_display_name(&movies), "Movies");
@@ -434,7 +403,7 @@ mod tests {
     /// is not a preset folder.
     #[test]
     fn preset_kind_comes_from_the_path() {
-        use PhotoFolderKind::*;
+        use MediaFolderKind::*;
         for (path, want) in [
             ("/storage/emulated/0/DCIM", Some(Camera)),
             ("/storage/emulated/0/DCIM/", Some(Camera)),
@@ -490,9 +459,9 @@ mod tests {
     fn already_added_folders_are_marked_and_unticked() {
         let choices = photo_choices(
             vec![
-                found(PhotoFolderKind::Camera, "/storage/emulated/0/DCIM", 5),
-                found(PhotoFolderKind::Pictures, "/storage/emulated/0/Pictures", 5),
-                found(PhotoFolderKind::Movies, "/storage/emulated/0/Movies", 5),
+                found(MediaFolderKind::Camera, "/storage/emulated/0/DCIM", 5),
+                found(MediaFolderKind::Pictures, "/storage/emulated/0/Pictures", 5),
+                found(MediaFolderKind::Movies, "/storage/emulated/0/Movies", 5),
             ],
             &[
                 "/storage/emulated/0/Pictures/".to_string(),

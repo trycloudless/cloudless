@@ -12,6 +12,7 @@
 //! [`crate::mobile::photos_preset`].
 
 use api_types::backup_config::CreateBackupConfigUiRequest;
+use api_types::phone_media::MediaFolder;
 use api_types::remote_storage::RemoteStorageSummary;
 use leptos::prelude::*;
 use uuid::Uuid;
@@ -36,9 +37,8 @@ use crate::mobile::media_location::{MediaLocationUi, has_photo_folders, request_
 use crate::mobile::media_location_watch::{MediaLocationWarning, MediaLocationWatch};
 use crate::mobile::path_label::PathLabel;
 use crate::mobile::photos_preset::{
-    CreateFailure, PhotoChoice, PhotoFolder, PresetOutcome, initially_selected, kind_label,
-    photo_choices, photo_exclusions, preset_display_name, record_create_result, room_for_folders,
-    split_by_room,
+    CreateFailure, PhotoChoice, PresetOutcome, initially_selected, kind_label, photo_choices,
+    photo_exclusions, preset_display_name, record_create_result, room_for_folders, split_by_room,
 };
 use crate::mobile::screens::add_folder::{StorageChoice, load_storage_choices};
 use crate::mobile::screens::backups::this_phone_folders;
@@ -204,7 +204,7 @@ fn PhotosSheet(
     let load_folders = move || {
         choices.set(LoadState::Loading);
         spawn_local(async move {
-            let result = tauri_invoke_no_args::<Vec<PhotoFolder>>("list_photo_folders")
+            let result = tauri_invoke_no_args::<Vec<MediaFolder>>("list_photo_folders")
                 .await
                 .map(|found| photo_choices(found, &existing_paths()))
                 .map_err(|e| format!("{PHOTOS_LIST_ERROR} {}", for_phone(e.user_message())));

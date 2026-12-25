@@ -10,45 +10,15 @@
 //!
 //! The native side answers through the Tauri commands
 //! `media_location_status`, `request_media_location` and
-//! `open_app_settings` (folder-picker plugin). The state names mirror the
-//! plugin's `MediaLocationState` wire form; every decision is a plain
-//! function so it is unit tested without a phone.
+//! `open_app_settings` (folder-picker plugin), with the shared
+//! `api_types::phone_media` types; every decision is a plain function so it
+//! is unit tested without a phone.
 
-use serde::Deserialize;
+use api_types::phone_media::{MEDIA_LOCATION_MIN_SDK, MediaLocationState, MediaLocationStatus};
 
 use super::copy::APP_SETTINGS_UNAVAILABLE;
 use super::photos_preset::preset_kind_for_path;
 use crate::components::common::tauri_invoke_no_args;
-
-/// The first Android version (10, API 29) with the photo location
-/// permission. Older versions never hide photo locations.
-pub const MEDIA_LOCATION_MIN_SDK: u32 = 29;
-
-/// The permission's state, as the native side reports it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MediaLocationState {
-    /// Granted: photo locations are read as they are.
-    Granted,
-    /// Never asked on this install: the sheet asks once.
-    NotAsked,
-    /// Refused, and Android would show the question again.
-    Denied,
-    /// Refused for good (or Android does not show a question): only the
-    /// app's settings page can change it.
-    Blocked,
-    /// No such permission here (Android 9 and older, iOS, desktop).
-    NotApplicable,
-}
-
-/// The answer of `media_location_status` / `request_media_location`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-pub struct MediaLocationStatus {
-    /// The permission's state.
-    pub state: MediaLocationState,
-    /// The Android API level, when on Android.
-    pub sdk: Option<u32>,
-}
 
 /// What the phone UI does about the permission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,9 +215,11 @@ mod tests {
         assert!(!has_photo_folders(std::iter::empty::<&str>()));
     }
 
-    /// The native wire form (snake_case state, nullable sdk) decodes.
+    /// The native wire form (snake_case state) decodes in the UI build
+    /// with the shared type (pinned in `api_types::phone_media`).
     #[test]
     fn decodes_the_native_answer() {
+        use serde::Deserialize;
         use serde::de::IntoDeserializer;
         use serde::de::value::{Error, StrDeserializer};
         let decode = |s: &'static str| {

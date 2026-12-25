@@ -7,14 +7,14 @@
 //! visible after the user was sent to the app's settings page. The rules
 //! are in [`crate::mobile::media_location`].
 
+use api_types::phone_media::MediaLocationStatus;
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::mobile::copy::{PHOTOS_LOCATION_OPEN_SETTINGS, PHOTOS_LOCATION_WARNING};
 use crate::mobile::folder_access::should_recheck_access;
 use crate::mobile::media_location::{
-    MediaLocationStatus, MediaLocationUi, media_location_status, media_location_ui_for,
-    open_app_settings,
+    MediaLocationUi, media_location_status, media_location_ui_for, open_app_settings,
 };
 use crate::state::SessionSignal;
 

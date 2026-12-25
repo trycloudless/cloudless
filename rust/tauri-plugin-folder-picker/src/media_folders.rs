@@ -290,7 +290,7 @@ mod tests {
         assert!(existing_media_folders(&roots(&[]), |_| false).is_empty());
     }
 
-    /// The kind's wire form is the snake_case the UI mirrors.
+    /// The kind keeps its snake_case wire form (shared with the UI via `api_types`).
     #[test]
     fn kinds_use_snake_case_on_the_wire() {
         for (kind, wire) in [
