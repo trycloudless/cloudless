@@ -131,6 +131,39 @@ pub fn initially_selected(choices: &[PhotoChoice]) -> Vec<String> {
         .collect()
 }
 
+/// What the card knows about the folders the preset would offer, checked
+/// when the Backups tab shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PresetCheck {
+    /// Not checked yet.
+    Pending,
+    /// "All files access" is off, so the folders can't be listed yet.
+    AccessOff,
+    /// Listing the folders failed (logged); the sheet shows the error.
+    Failed,
+    /// The folders the preset would offer.
+    Found(Vec<MediaFolder>),
+}
+
+/// Whether the "Photos & videos" card is shown, given the check and this
+/// phone's saved folder paths.
+///
+/// Hidden when it has nothing to offer: every found folder is already a
+/// backup folder of this phone (the same rule as the sheet's "Already
+/// backed up"), or the phone has none of the folders. Shown when the
+/// folders can't be known (access off, or the listing failed), since only
+/// the sheet can then explain; hidden until the first check answers, so it
+/// does not appear and vanish.
+pub fn photos_card_shown(check: &PresetCheck, existing_paths: &[String]) -> bool {
+    match check {
+        PresetCheck::Pending => false,
+        PresetCheck::AccessOff | PresetCheck::Failed => true,
+        PresetCheck::Found(found) => photo_choices(found.clone(), existing_paths)
+            .iter()
+            .any(|c| !c.already_added),
+    }
+}
+
 /// How many more folders the plan allows, given the account's folder
 /// count (the server counts every folder of the account, unreadable ones
 /// too). `None` when there is no limit or it is not known (loading or the
@@ -441,6 +474,56 @@ mod tests {
             initially_selected(&choices),
             ["/storage/emulated/0/DCIM", "/storage/emulated/0/Movies"]
         );
+    }
+
+    /// The card hides once every folder the preset would offer is a backup
+    /// folder of this phone, and when the phone has none of the folders;
+    /// with one folder still to add it stays.
+    #[test]
+    fn card_hides_when_nothing_is_left_to_offer() {
+        let found = vec![
+            found(MediaFolderKind::Camera, "/storage/emulated/0/DCIM", 5),
+            found(MediaFolderKind::Pictures, "/storage/emulated/0/Pictures", 5),
+        ];
+        let check = PresetCheck::Found(found);
+        let paths = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(photos_card_shown(&check, &[]), "nothing added yet");
+        assert!(
+            photos_card_shown(&check, &paths(&["/storage/emulated/0/DCIM"])),
+            "Pictures is still on offer"
+        );
+        assert!(
+            !photos_card_shown(
+                &check,
+                &paths(&["/storage/emulated/0/DCIM/", "/storage/emulated/0/Pictures"])
+            ),
+            "every offered folder is backed up (trailing slash or not)"
+        );
+        assert!(
+            photos_card_shown(
+                &check,
+                &paths(&[
+                    "/storage/emulated/0/DCIM/Camera",
+                    "/storage/emulated/0/Pictures"
+                ])
+            ),
+            "a saved subfolder does not count as the folder"
+        );
+        assert!(
+            !photos_card_shown(&PresetCheck::Found(vec![]), &[]),
+            "the phone has none of the folders"
+        );
+    }
+
+    /// When the folders can't be known the card stays, so the sheet can
+    /// explain (access off) or show the error with Retry (listing failed);
+    /// before the first answer it is not shown, so it never flashes.
+    #[test]
+    fn card_stays_when_the_folders_are_unknown() {
+        let added = vec!["/storage/emulated/0/DCIM".to_string()];
+        assert!(photos_card_shown(&PresetCheck::AccessOff, &added));
+        assert!(photos_card_shown(&PresetCheck::Failed, &added));
+        assert!(!photos_card_shown(&PresetCheck::Pending, &[]));
     }
 
     /// Room is the plan's maximum minus the account's folders, never below

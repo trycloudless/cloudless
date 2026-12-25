@@ -197,7 +197,10 @@ Behaviour worth knowing:
   (exclusion globs, labels, plan room, outcome) in `mobile/photos_preset.rs`.
   Each ticked folder becomes one normal backup config with the preset
   exclusions; the plan limit is checked first and the sheet names the
-  folders that were not added. The all-files-access sheet is the shared
+  folders that were not added. The card hides when every folder it would
+  offer is already a backup folder of this phone, or when the phone has none
+  of them (`photos_card_shown`): it lists the folders on each Backups visit
+  while access is on, and stays while access is off. The all-files-access sheet is the shared
   `mobile/folder_access_sheet.rs`, also used by Add folder. iOS shows a
   one-line note instead of the card; desktop shows neither. Off Android
   `list_photo_folders` returns an empty list.
@@ -412,7 +415,9 @@ Dynamic Island, unless an item names a platform.
       limit the sheet names the folders not added; created rows are named
       Camera / Pictures / Movies (the same names as the sheet, no second
       label line), and folders added before keep their stored names; thumbnails, trashed and
-      pending files are not backed up. iOS shows the one-line note.
+      pending files are not backed up; once every listed folder is backed
+      up (or on a phone with none of them) the card is gone, and with one
+      still to add it stays. iOS shows the one-line note.
 - [ ] Photo locations (Android 10+): "Back up these folders" asks once for
       photo locations after All files access, with the reason shown above
       the button; refusing still creates the backups; the Backups folder list

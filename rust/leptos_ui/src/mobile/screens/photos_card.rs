@@ -8,7 +8,8 @@
 //! said before saving and the server's limit answer stops the run; the sheet
 //! then says which folders were not added. Without "All files access" the
 //! shared access sheet is shown first. On iOS the card is replaced by one
-//! sentence; desktop shows neither. The rules live in
+//! sentence; desktop shows neither. The card hides once every folder it
+//! would offer is already backed up, or when the phone has none of them. The rules live in
 //! [`crate::mobile::photos_preset`].
 
 use api_types::backup_config::CreateBackupConfigUiRequest;
@@ -37,13 +38,14 @@ use crate::mobile::media_location::{MediaLocationUi, request_media_location};
 use crate::mobile::media_location_watch::MediaLocationWatch;
 use crate::mobile::path_label::PathLabel;
 use crate::mobile::photos_preset::{
-    CreateFailure, PhotoChoice, PresetOutcome, initially_selected, kind_label, photo_choices,
-    photo_exclusions, preset_display_name, record_create_result, room_for_folders, split_by_room,
+    CreateFailure, PhotoChoice, PresetCheck, PresetOutcome, initially_selected, kind_label,
+    photo_choices, photo_exclusions, photos_card_shown, preset_display_name, record_create_result,
+    room_for_folders, split_by_room,
 };
 use crate::mobile::screens::add_folder::{StorageChoice, load_storage_choices};
 use crate::mobile::screens::backups::this_phone_folders;
 use crate::mobile::shell::PhoneSheet;
-use crate::state::{LoadState, SessionSignal};
+use crate::state::{LoadState, SessionInfo, SessionSignal};
 
 /// What the Backups tab shows for the preset on `platform`: the card on
 /// Android, the "coming later" sentence on iOS, nothing elsewhere (desktop,
@@ -93,14 +95,75 @@ pub fn PhotosEntryPoint() -> impl IntoView {
     }
 }
 
+/// Checks which folders the preset would offer: lists them when "All
+/// files access" is on, else records that it is off. A failed listing is
+/// logged and kept as [`PresetCheck::Failed`] (the card stays).
+async fn check_preset_folders() -> PresetCheck {
+    match folder_access_status(false).await {
+        FolderAccess::Allowed => {
+            match tauri_invoke_no_args::<Vec<MediaFolder>>("list_photo_folders").await {
+                Ok(found) => PresetCheck::Found(found),
+                Err(e) => {
+                    leptos::logging::warn!("list_photo_folders failed: {}", e.user_message());
+                    PresetCheck::Failed
+                }
+            }
+        }
+        FolderAccess::NotAsked | FolderAccess::Denied => PresetCheck::AccessOff,
+    }
+}
+
+/// This phone's saved folder paths (empty until the folders load). Tracks
+/// the folders and the session when read inside a reactive scope.
+fn this_phone_paths(store: FilesStore, session: ReadSignal<SessionInfo>) -> Vec<String> {
+    let me = session.with(|s| s.physical_device_id.clone());
+    store.configs.with(|c| {
+        c.ready()
+            .map(|configs| {
+                this_phone_folders(configs, &me)
+                    .into_iter()
+                    .map(|c| c.source_directory)
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
 /// The Android card: checks folder access, then opens [`PhotosSheet`].
-/// The photo location notice is the folder list's, not the card's.
+/// Hidden while it has nothing to offer ([`photos_card_shown`]); the sheet
+/// is kept mounted outside that rule, so a result it shows stays. The
+/// photo location notice is the folder list's, not the card's.
 #[component]
 fn PhotosCard() -> impl IntoView {
+    let (Some(store), Some((session, _))) =
+        (FilesStore::from_context(), use_context::<SessionSignal>())
+    else {
+        leptos::logging::error!("PhotosCard: context missing");
+        return ().into_any();
+    };
+    let check = RwSignal::new(PresetCheck::Pending);
+    let run_check = move || {
+        spawn_local(async move {
+            let found = check_preset_folders().await;
+            let _ = check.try_set(found);
+        })
+    };
+    run_check();
+    // Reactive on the saved folders, so adding the last offered folder
+    // (here or through Add folder) hides the card.
+    let shown = move || check.with(|c| photos_card_shown(c, &this_phone_paths(store, session)));
     let open = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     // Back from the system screen with access on: go on to the sheet.
     let access = AccessSheet::new(Some(Callback::new(move |()| open.set(true))));
+    // Closing the sheet: list again if access was off when the card was
+    // checked (it is on now that the sheet was shown).
+    let on_close = Callback::new(move |()| {
+        open.set(false);
+        if check.with_untracked(|c| *c == PresetCheck::AccessOff) {
+            run_check();
+        }
+    });
 
     let on_tap = move |_| {
         error.set(None);
@@ -115,22 +178,22 @@ fn PhotosCard() -> impl IntoView {
     };
 
     view! {
-        <button
-            type="button"
-            class="mob-card mob-card-button"
-            data-testid="mobile-photos-card"
-            on:click=on_tap
-        >
-            <span class="mob-row-text">
-                <span class="mob-card-title">{PHOTOS_TITLE}</span>
-                <span class="mob-row-detail">{PHOTOS_CARD_BODY}</span>
-            </span>
-            <span class="mob-card-action">{PHOTOS_CARD_ACTION}</span>
-        </button>
-        {move || error.get().map(|m| view! { <FlowError message=m /> })}
-        {move || open.get().then(|| view! {
-            <PhotosSheet on_close=Callback::new(move |()| open.set(false)) />
+        {move || shown().then(|| view! {
+            <button
+                type="button"
+                class="mob-card mob-card-button"
+                data-testid="mobile-photos-card"
+                on:click=on_tap
+            >
+                <span class="mob-row-text">
+                    <span class="mob-card-title">{PHOTOS_TITLE}</span>
+                    <span class="mob-row-detail">{PHOTOS_CARD_BODY}</span>
+                </span>
+                <span class="mob-card-action">{PHOTOS_CARD_ACTION}</span>
+            </button>
         })}
+        {move || error.get().map(|m| view! { <FlowError message=m /> })}
+        {move || open.get().then(|| view! { <PhotosSheet on_close=on_close /> })}
         <FolderAccessSheet sheet=access on_error=Callback::new(move |m: String| error.set(Some(m))) />
     }
     .into_any()
@@ -166,19 +229,7 @@ fn PhotosSheet(
     let outcome = RwSignal::new(None::<PresetOutcome>);
 
     // This phone's saved folder paths, so a folder is not offered twice.
-    let existing_paths = move || {
-        let me = session.with_untracked(|s| s.physical_device_id.clone());
-        store.configs.with_untracked(|c| {
-            c.ready()
-                .map(|configs| {
-                    this_phone_folders(configs, &me)
-                        .into_iter()
-                        .map(|c| c.source_directory)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        })
-    };
+    let existing_paths = move || untrack(|| this_phone_paths(store, session));
 
     let load_folders = move || {
         choices.set(LoadState::Loading);
