@@ -4,9 +4,10 @@
 //! when the app reads the file, so the backed-up copy could lose it. The
 //! Photos & videos sheet asks for it once, after "All files access", when
 //! the user taps "Back up these folders"; a refusal never blocks the
-//! backup. When it is refused, the Photos & videos card and the preset's
-//! folder rows say "Photo locations may not be backed up" with a button to
-//! the app's settings page.
+//! backup. While it is not granted and this phone backs up a preset photo
+//! folder, ONE notice at the top of the Backups folder list says "Photo
+//! locations may not be backed up" with a button to the app's settings page
+//! ([`location_notice_shown`]); the folder rows carry no warning box.
 //!
 //! The native side answers through the Tauri commands
 //! `media_location_status`, `request_media_location` and
@@ -20,57 +21,69 @@ use super::copy::APP_SETTINGS_UNAVAILABLE;
 use super::photos_preset::preset_kind_for_path;
 use crate::components::common::tauri_invoke_no_args;
 
-/// What the phone UI does about the permission.
+/// What the Photos & videos sheet does about the permission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaLocationUi {
-    /// Nothing to ask or say.
+    /// Nothing to ask.
     Nothing,
     /// Ask once when the user taps "Back up these folders" (with the
     /// one-sentence reason shown above the button).
     AskOnSubmit,
-    /// Show the "Photo locations may not be backed up" row with the
-    /// button to the app's settings page.
-    Warn,
 }
 
-/// Decides what to do about the permission from the session's platform,
-/// the Android API level, the permission's state and whether this phone
-/// backs up (or is about to back up) a photo folder.
+/// Whether the permission exists here: Android 10 (API 29) and newer.
+fn has_permission(platform: &str, sdk: Option<u32>) -> bool {
+    platform == "android" && sdk.is_some_and(|s| s >= MEDIA_LOCATION_MIN_SDK)
+}
+
+/// Decides whether the sheet asks for the permission, from the session's
+/// platform, the Android API level and the permission's state.
 ///
-/// Only Android 10+ has the permission. A refusal is only worth a warning
-/// when a photo folder is backed up; asking happens once, so a denied
-/// permission is warned about, never asked again.
+/// Only Android 10+ has the permission, and asking happens once: only a
+/// permission never asked is asked for; a refusal is never asked again.
 pub fn media_location_ui(
     platform: &str,
     sdk: Option<u32>,
     state: MediaLocationState,
-    has_photo_folders: bool,
 ) -> MediaLocationUi {
-    let android_10_up = platform == "android" && sdk.is_some_and(|s| s >= MEDIA_LOCATION_MIN_SDK);
-    if !android_10_up {
-        return MediaLocationUi::Nothing;
-    }
-    match state {
-        MediaLocationState::Granted | MediaLocationState::NotApplicable => MediaLocationUi::Nothing,
-        MediaLocationState::NotAsked => MediaLocationUi::AskOnSubmit,
-        MediaLocationState::Denied | MediaLocationState::Blocked if has_photo_folders => {
-            MediaLocationUi::Warn
-        }
-        MediaLocationState::Denied | MediaLocationState::Blocked => MediaLocationUi::Nothing,
+    if has_permission(platform, sdk) && state == MediaLocationState::NotAsked {
+        MediaLocationUi::AskOnSubmit
+    } else {
+        MediaLocationUi::Nothing
     }
 }
 
 /// [`media_location_ui`] for a status that may be unknown: a failed or
-/// not yet answered check shows nothing (it never blocks or warns).
+/// not yet answered check asks nothing (it never blocks).
 pub fn media_location_ui_for(
     platform: &str,
     status: Option<MediaLocationStatus>,
-    has_photo_folders: bool,
 ) -> MediaLocationUi {
     match status {
-        Some(s) => media_location_ui(platform, s.sdk, s.state, has_photo_folders),
+        Some(s) => media_location_ui(platform, s.sdk, s.state),
         None => MediaLocationUi::Nothing,
     }
+}
+
+/// Whether the Backups folder list shows the one "Photo locations may not
+/// be backed up" notice: on Android 10+, while the permission is not
+/// granted (never asked, denied or blocked), when this phone backs up at
+/// least one preset photo folder. An unknown status (check pending or
+/// failed) shows nothing. It does not depend on the Photos & videos card,
+/// which hides once every preset folder is added.
+pub fn location_notice_shown(
+    platform: &str,
+    status: Option<MediaLocationStatus>,
+    has_preset_folders: bool,
+) -> bool {
+    let Some(status) = status else {
+        return false;
+    };
+    let not_granted = matches!(
+        status.state,
+        MediaLocationState::NotAsked | MediaLocationState::Denied | MediaLocationState::Blocked
+    );
+    has_permission(platform, status.sdk) && not_granted && has_preset_folders
 }
 
 /// Whether any of `paths` (this phone's backup folders) is a Photos &
@@ -122,45 +135,34 @@ mod tests {
     /// Android 13, the usual case in these tests.
     const SDK: Option<u32> = Some(33);
 
+    /// A status on Android 13 with `state`.
+    fn status(state: MediaLocationState) -> Option<MediaLocationStatus> {
+        Some(MediaLocationStatus { state, sdk: SDK })
+    }
+
     /// The sheet asks only while the permission was never asked, on
-    /// Android 10 and newer.
+    /// Android 10 and newer; a refusal is never asked again.
     #[test]
     fn asks_once_on_android_10_and_newer() {
         assert_eq!(
-            media_location_ui("android", SDK, NotAsked, false),
+            media_location_ui("android", SDK, NotAsked),
             MediaLocationUi::AskOnSubmit
         );
         assert_eq!(
-            media_location_ui("android", Some(29), NotAsked, true),
+            media_location_ui("android", Some(29), NotAsked),
             MediaLocationUi::AskOnSubmit
         );
-        // Granted: nothing to ask or say.
-        assert_eq!(
-            media_location_ui("android", SDK, Granted, true),
-            MediaLocationUi::Nothing
-        );
-    }
-
-    /// A refusal (either kind) is warned about only when a photo folder is
-    /// backed up, and never asked again ("ask once").
-    #[test]
-    fn refusal_warns_only_with_photo_folders() {
-        for refused in [Denied, Blocked] {
+        for state in [Granted, Denied, Blocked, NotApplicable] {
             assert_eq!(
-                media_location_ui("android", SDK, refused, true),
-                MediaLocationUi::Warn,
-                "{refused:?}"
-            );
-            assert_eq!(
-                media_location_ui("android", SDK, refused, false),
+                media_location_ui("android", SDK, state),
                 MediaLocationUi::Nothing,
-                "{refused:?}"
+                "{state:?}"
             );
         }
     }
 
-    /// Android 9 and older, iOS, desktop and an unknown API level never ask
-    /// or warn, whatever the state says.
+    /// Android 9 and older, iOS, desktop and an unknown API level never
+    /// ask, whatever the state says.
     #[test]
     fn nothing_without_the_permission() {
         for state in [Granted, NotAsked, Denied, Blocked, NotApplicable] {
@@ -172,34 +174,78 @@ mod tests {
                 ("", None),
             ] {
                 assert_eq!(
-                    media_location_ui(platform, sdk, state, true),
+                    media_location_ui(platform, sdk, state),
                     MediaLocationUi::Nothing,
                     "{platform} {sdk:?} {state:?}"
                 );
             }
         }
+    }
+
+    /// A failed or pending check asks nothing; a known one decides as
+    /// above.
+    #[test]
+    fn unknown_status_asks_nothing() {
         assert_eq!(
-            media_location_ui("android", SDK, NotApplicable, true),
+            media_location_ui_for("android", None),
             MediaLocationUi::Nothing
+        );
+        assert_eq!(
+            media_location_ui_for("android", status(NotAsked)),
+            MediaLocationUi::AskOnSubmit
         );
     }
 
-    /// A failed or pending check shows nothing; a known one decides as
-    /// above.
+    /// The notice: every permission state x preset folders or not, on
+    /// Android 13. It shows exactly while the permission is not granted
+    /// (never asked, denied, blocked) AND a preset folder is backed up.
     #[test]
-    fn unknown_status_shows_nothing() {
-        assert_eq!(
-            media_location_ui_for("android", None, true),
-            MediaLocationUi::Nothing
-        );
-        let blocked = MediaLocationStatus {
-            state: Blocked,
-            sdk: SDK,
-        };
-        assert_eq!(
-            media_location_ui_for("android", Some(blocked), true),
-            MediaLocationUi::Warn
-        );
+    fn notice_shows_while_not_granted_with_preset_folders() {
+        for (state, not_granted) in [
+            (NotAsked, true),
+            (Denied, true),
+            (Blocked, true),
+            (Granted, false),
+            (NotApplicable, false),
+        ] {
+            assert_eq!(
+                location_notice_shown("android", status(state), true),
+                not_granted,
+                "{state:?} with preset folders"
+            );
+            assert!(
+                !location_notice_shown("android", status(state), false),
+                "{state:?} without preset folders: nothing to warn about"
+            );
+        }
+    }
+
+    /// The notice is Android 10+ only: iOS, desktop, Android 9 and an
+    /// unknown API level never show it, and neither does an unknown status.
+    #[test]
+    fn notice_depends_on_the_platform() {
+        for state in [NotAsked, Denied, Blocked] {
+            for (platform, sdk) in [
+                ("ios", SDK),
+                ("macos", None),
+                ("", None),
+                ("android", Some(28)),
+                ("android", None),
+            ] {
+                let s = Some(MediaLocationStatus { state, sdk });
+                assert!(
+                    !location_notice_shown(platform, s, true),
+                    "{platform} {sdk:?} {state:?}"
+                );
+            }
+            // Android 10, the first version with the permission, shows it.
+            let android_10 = Some(MediaLocationStatus {
+                state,
+                sdk: Some(29),
+            });
+            assert!(location_notice_shown("android", android_10, true));
+        }
+        assert!(!location_notice_shown("android", None, true));
     }
 
     /// Photo folders are recognised from the path alone, like the row's

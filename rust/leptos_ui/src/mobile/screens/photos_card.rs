@@ -33,8 +33,8 @@ use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::FlowError;
 use crate::mobile::folder_access::{FolderAccess, folder_access_status, pick_gate};
 use crate::mobile::folder_access_sheet::{AccessSheet, FolderAccessSheet};
-use crate::mobile::media_location::{MediaLocationUi, has_photo_folders, request_media_location};
-use crate::mobile::media_location_watch::{MediaLocationWarning, MediaLocationWatch};
+use crate::mobile::media_location::{MediaLocationUi, request_media_location};
+use crate::mobile::media_location_watch::MediaLocationWatch;
 use crate::mobile::path_label::PathLabel;
 use crate::mobile::photos_preset::{
     CreateFailure, PhotoChoice, PresetOutcome, initially_selected, kind_label, photo_choices,
@@ -94,29 +94,9 @@ pub fn PhotosEntryPoint() -> impl IntoView {
 }
 
 /// The Android card: checks folder access, then opens [`PhotosSheet`].
-/// Under it, the photo location warning while a refusal may cost the
-/// backed-up photos their location.
+/// The photo location notice is the folder list's, not the card's.
 #[component]
 fn PhotosCard() -> impl IntoView {
-    let (Some(store), Some((session, _))) =
-        (FilesStore::from_context(), use_context::<SessionSignal>())
-    else {
-        leptos::logging::error!("PhotosCard: context missing");
-        return ().into_any();
-    };
-    // Whether this phone backs up a photo folder, however it was added.
-    let backs_up_photos = Signal::derive(move || {
-        let me = session.with(|s| s.physical_device_id.clone());
-        store.configs.with(|c| {
-            c.ready().is_some_and(|configs| {
-                has_photo_folders(
-                    this_phone_folders(configs, &me)
-                        .iter()
-                        .map(|c| c.source_directory.as_str()),
-                )
-            })
-        })
-    });
     let open = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     // Back from the system screen with access on: go on to the sheet.
@@ -147,7 +127,6 @@ fn PhotosCard() -> impl IntoView {
             </span>
             <span class="mob-card-action">{PHOTOS_CARD_ACTION}</span>
         </button>
-        <MediaLocationWarning has_photo_folders=backs_up_photos testid="mobile-photos-location-warning" />
         {move || error.get().map(|m| view! { <FlowError message=m /> })}
         {move || open.get().then(|| view! {
             <PhotosSheet on_close=Callback::new(move |()| open.set(false)) />
@@ -176,7 +155,7 @@ fn PhotosSheet(
     let location = MediaLocationWatch::from_context();
     // Whether the photo location permission is asked on "Back up these
     // folders" (once, never asked before; the folders are photo folders).
-    let ask_location = move || location.is_some_and(|w| w.ui(true) == MediaLocationUi::AskOnSubmit);
+    let ask_location = move || location.is_some_and(|w| w.ui() == MediaLocationUi::AskOnSubmit);
 
     let choices = RwSignal::new(LoadState::<Vec<PhotoChoice>>::Loading);
     let selected = RwSignal::new(Vec::<String>::new());

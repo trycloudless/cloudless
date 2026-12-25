@@ -1,6 +1,6 @@
 //! The photo location permission's state on the Backups tab, shared by the
-//! Photos & videos card and sheet and the preset's folder rows, and the
-//! "Photo locations may not be backed up" warning row.
+//! Photos & videos sheet and the folder list, and the one "Photo locations
+//! may not be backed up" notice at the top of that list.
 //!
 //! [`MediaLocationWatch`] reads the state once (Android only), takes the
 //! answer of the sheet's request, and reads it again when the app becomes
@@ -14,7 +14,8 @@ use wasm_bindgen_futures::spawn_local;
 use crate::mobile::copy::{PHOTOS_LOCATION_OPEN_SETTINGS, PHOTOS_LOCATION_WARNING};
 use crate::mobile::folder_access::should_recheck_access;
 use crate::mobile::media_location::{
-    MediaLocationUi, media_location_status, media_location_ui_for, open_app_settings,
+    MediaLocationUi, location_notice_shown, media_location_status, media_location_ui_for,
+    open_app_settings,
 };
 use crate::state::SessionSignal;
 
@@ -79,12 +80,18 @@ impl MediaLocationWatch {
         let _ = self.status.try_set(status);
     }
 
-    /// What to show, given whether a photo folder is (or is about to be)
-    /// backed up. Reactive.
-    pub fn ui(&self, has_photo_folders: bool) -> MediaLocationUi {
+    /// Whether the sheet asks for the permission on submit. Reactive.
+    pub fn ui(&self) -> MediaLocationUi {
+        let status = self.status.get();
+        self.platform.with(|p| media_location_ui_for(p, status))
+    }
+
+    /// Whether the folder list shows the notice, given whether this phone
+    /// backs up a preset photo folder. Reactive.
+    pub fn notice(&self, has_preset_folders: bool) -> bool {
         let status = self.status.get();
         self.platform
-            .with(|p| media_location_ui_for(p, status, has_photo_folders))
+            .with(|p| location_notice_shown(p, status, has_preset_folders))
     }
 
     /// Opens the app's settings page and reads the state again when the
@@ -99,17 +106,14 @@ impl MediaLocationWatch {
     }
 }
 
-/// "Photo locations may not be backed up" with "Open settings", shown
-/// while [`MediaLocationWatch::ui`] says [`MediaLocationUi::Warn`] for
-/// `has_photo_folders`. A failure to open the settings page is said in the
-/// row.
+/// "Photo locations may not be backed up" with "Open settings": the one
+/// notice at the top of the Backups folder list, shown while
+/// [`MediaLocationWatch::notice`] says so for `has_preset_folders`. A
+/// failure to open the settings page is said in the notice.
 #[component]
-pub fn MediaLocationWarning(
-    /// Whether the row is about photo folders (the card: any backed up;
-    /// a folder row: this one is a preset folder).
-    has_photo_folders: Signal<bool>,
-    /// The row's test id.
-    testid: &'static str,
+pub fn MediaLocationNotice(
+    /// Whether this phone backs up at least one preset photo folder.
+    has_preset_folders: Signal<bool>,
 ) -> impl IntoView {
     let Some(watch) = MediaLocationWatch::from_context() else {
         return ().into_any();
@@ -124,9 +128,9 @@ pub fn MediaLocationWarning(
         });
     };
     (move || {
-        (watch.ui(has_photo_folders.get()) == MediaLocationUi::Warn).then(|| {
+        watch.notice(has_preset_folders.get()).then(|| {
             view! {
-                <div class="mob-status mob-status-warning" role="status" data-testid=testid>
+                <div class="mob-status mob-status-warning" role="status" data-testid="mobile-location-notice">
                     <span>{PHOTOS_LOCATION_WARNING}</span>
                     {move || error.get().map(|m| view! { <span class="mob-hint">{m}</span> })}
                     <button type="button" class="mob-btn mob-btn-secondary" on:click=on_open>
@@ -141,24 +145,31 @@ pub fn MediaLocationWarning(
 
 #[cfg(test)]
 mod tests {
-    /// The card and the folder rows use this one row, so its wording and
-    /// test ids are not copied into either screen.
+    /// The notice is shown once, by the folder list, and never inside a
+    /// folder row or by the Photos & videos card (which hides once every
+    /// preset folder is added, so the notice must not depend on it).
     #[test]
-    fn warning_row_is_not_duplicated() {
-        for src in [
-            include_str!("screens/backups.rs"),
-            include_str!("screens/photos_card.rs"),
-        ] {
-            assert!(src.contains("MediaLocationWarning"), "uses the shared row");
-            assert!(
-                !src.contains("PHOTOS_LOCATION_WARNING"),
-                "no copy of the row"
-            );
+    fn notice_is_shown_once_by_the_folder_list() {
+        let backups = include_str!("screens/backups.rs");
+        assert_eq!(
+            backups.matches("<MediaLocationNotice").count(),
+            1,
+            "one notice on the Backups tab"
+        );
+        let row = &backups[backups.find("fn FolderRow(").expect("row component")..];
+        assert!(!row.contains("MediaLocationNotice"), "no notice in a row");
+        let card = include_str!("screens/photos_card.rs");
+        assert!(
+            !card.contains("MediaLocationNotice"),
+            "not tied to the card"
+        );
+        for src in [backups, card] {
+            assert!(!src.contains("PHOTOS_LOCATION_WARNING"), "no copy of it");
         }
     }
 
-    /// The Backups tab creates the watch, so the card, the sheet and the
-    /// rows read the same state.
+    /// The Backups tab creates the watch, so the sheet and the notice read
+    /// the same state.
     #[test]
     fn backups_tab_provides_the_watch() {
         let src = include_str!("screens/backups.rs");

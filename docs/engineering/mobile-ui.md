@@ -415,9 +415,11 @@ Dynamic Island, unless an item names a platform.
       pending files are not backed up. iOS shows the one-line note.
 - [ ] Photo locations (Android 10+): "Back up these folders" asks once for
       photo locations after All files access, with the reason shown above
-      the button; refusing still creates the backups; the card and preset
-      rows then show "Photo locations may not be backed up", Open settings
-      opens App info, and allowing it there removes the warning on return.
+      the button; refusing still creates the backups; the Backups folder list
+      then shows ONE "Photo locations may not be backed up" notice above all
+      folders (none inside the rows, Run Now stays in line), also after the
+      card is gone; Open settings opens App info, and allowing it there
+      removes the notice on return.
       Note whether the system shows a dialog at all, and whether it reads
       as "blocked" without `READ_MEDIA_IMAGES` (see the decisions file).
 
@@ -437,7 +439,7 @@ refused (App info › Permissions).
 6. `exiftool -gps:all /tmp/gps/original.jpg /tmp/gps/restored.jpg`: the
    restored copy has the same GPS tags. With the permission refused, write
    down whether the sums and tags differ (this answers whether All files
-   access reads are redacted) and that the warning row was shown.
+   access reads are redacted) and that the notice was shown.
 
 #### T-A-PATH: restore to the original folder
 
