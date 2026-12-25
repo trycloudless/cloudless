@@ -1,5 +1,6 @@
 # Functional Test Cases
 
+> Last updated: 2026-12-25 (RESTORE-MTIME: restored files keep the modified time recorded at backup: seven writer tests in `local_fs_restore_file_writer.rs` (original time set, access time untouched, no time keeps the restore time, Overwrite, a refused time never fails the write, a failed write cleans up, a pre-1980 time on unix) and six restore job tests in `restore_job.rs` (the pure version filter, and through the restore loop: new file, Overwrite, Keep both copy, Skip if exists untouched, failed lookup still restores); no new e2e test)
 > Last updated: 2026-12-23 (SCAN-1: a missing or unreadable source folder fails the scan without touching the index (`filesystem_scan.rs`, four new tests, `test_scan_nonexistent_directory` now expects an error) and a backup run of it ends `Failed` with a plain-words reason, not "up to date" (`backup_job.rs`, five `start_backup` tests on mocks and a local-filesystem storage); no new e2e test)
 > Last updated: 2026-12-23 (MOB-H: read-only `get_plan_limits` Tauri command tests in `commands.rs` (limits from one port call, no scheduler or auto-backup side effect, errors mapped for the UI); version history note in `shared_ui/src/history_note.rs` (text, singular day, zero days, no note when unlimited, no sales wording) and the per-session limits cache in `leptos_ui/src/components/plan_limits.rs`; no new e2e test)
 > Last updated: 2026-12-21 (COMPAT-1: unknown storage types: `api_types` `remote_storage.rs` (known types round-trip byte for byte, `FutureCloud` loads as `Unknown` in a storage list and entity, `FromStr` stays strict, create requests refuse to serialize or accept `Unknown`); the real HTTP adapters against a fixed-JSON local server (`test_json_server.rs`): `list_with_unknown_storage_type_loads`, `device_folder_list_with_unknown_storage_type_loads`, `all_folders_list_with_unknown_storage_type_loads`; `storage_factory.rs` guard and `open_backup_storage` refusing an unknown type before decrypting; `partition_sets_aside_folders_on_unknown_storage_types` in `backup_config.rs`; UI label, icon and note helpers in `common.rs` and the unreadable-folder text in `unreadable_folders.rs`; no new e2e test)
@@ -667,6 +668,13 @@ A fake S3 account (buckets plus the access keys "IAM" accepts) gives each client
 - **truncated_stream_is_rejected**: a stream that ends early is a length-mismatch error, never a short file
 - **failure_keeps_existing_file**: a failed write leaves an existing destination file untouched
 - **success_replaces_existing_file**: a successful write fully replaces a longer existing file
+- **sets_original_modified_time**: with a modified time given, the committed file carries it (within filesystem resolution), not the restore time
+- **leaves_access_time_alone**: only the modified time is set; the access time stays at the time of the write
+- **no_modified_time_keeps_restore_time**: without a time (old backups, failed lookup) the file gets the restore time, as before
+- **overwrite_sets_original_modified_time**: replacing an existing file gives the new file the original time
+- **failure_to_set_time_does_not_fail_the_write**: a filesystem that refuses the time still gets the full file (with the restore time) and no temp file
+- **failed_write_with_modified_time_cleans_up**: a failed write with a time given leaves no destination and no temp file
+- **sets_modified_time_before_1980** (unix): a 1975 modified time is kept
 
 #### HTTP API Auth (`rust/core/src/adapters/api/http_api_with_auth.rs`)
 Run against a small fake HTTP server on a local port. Like the real API, it rotates refresh tokens: each works once, and a reused one gets 401.
@@ -1017,6 +1025,12 @@ The real job loop (`run_backup_job_with_storage`) with real `S3StorageAdaptor`s 
 - **keep_both_resume_finds_copy_next_to_user_file**: the user's own `photo.txt` and the earlier run's `photo (1).txt` are both there; resume records `photo (1).txt` as skipped, writes no `photo (2).txt`, and leaves the user's file untouched
 - **keep_both_resume_with_different_content_keeps_both**: a same-sized file with different bytes is not proof; resume writes `photo (1).txt` and leaves the existing file untouched
 - **keep_both_fresh_restore_still_keeps_both**: a fresh (not resumed) Keep-both restore still writes `photo (1).txt` next to an identical file
+- **modified_times_for_keeps_only_selected_versions**: the time lookup keeps only the selected versions, each with its recorded `local_file_updated_at`; a selected version that is not listed gets no time
+- **restored_file_keeps_original_modified_time**: through the restore loop, a restored file gets the modified time the server listing recorded for its version, not an unrelated version's
+- **overwrite_keeps_original_modified_time**: Overwrite replaces the user's file and the replacement carries the original time
+- **keep_both_copy_keeps_original_modified_time**: the Keep-both copy `photo (1).txt` carries the original time; the user's `photo.txt` keeps its bytes and time
+- **skip_if_exists_leaves_existing_modified_time**: Skip if exists writes nothing and leaves the existing file's time alone
+- **failed_time_lookup_still_restores_with_restore_time**: when the version listing fails, the file is still restored completely, with the restore time
 
 #### Already-Restored Check (`rust/core/src/applications/restore/already_restored.rs`)
 - **reader_matches_exact_content**: content matching every chunk's size and SHA-256 is proof

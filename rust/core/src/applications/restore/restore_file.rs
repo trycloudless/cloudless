@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, time::SystemTime};
 
 use api_types::{chunk::ChunkStorageMeta, restore_file_info::RestoreChunkInfo};
 use tokio::sync::mpsc;
@@ -48,12 +48,35 @@ pub struct RestoreChunkMeta {
 /// and `dest` is left untouched. The returned stream then yields that error and closes
 /// only after the writer has finished, so a caller that drains it knows the temp file
 /// is already gone.
-#[tracing::instrument(skip(storage, writer, dek, chunks_info, cancel), fields(dest = %dest_path.display(), num_chunks = chunks_info.len()))]
+///
+/// The restored file gets the time of the restore as its modified time; use
+/// [`restore_file_with_modified_time`] to give it the original file's time.
 pub fn restore_file<S, W>(
     storage: S,
     writer: W,
     chunks_info: Vec<RestoreChunkInfo>,
     dest_path: PathBuf,
+    dek: Dek,
+    cancel: CancellationToken,
+) -> mpsc::Receiver<AppResult<RestoreChunkMeta>>
+where
+    S: StoragePort + 'static,
+    W: RestoreFileWriter + 'static,
+{
+    restore_file_with_modified_time(storage, writer, chunks_info, dest_path, None, dek, cancel)
+}
+
+/// [`restore_file`], and when `modified` is `Some` the restored file is given that
+/// modified time (the original file's, as recorded at backup) instead of the time of
+/// the restore. Setting the time is best effort and never fails the restore (see
+/// [`RestoreFileWriter::write_atomically_with_modified_time`]).
+#[tracing::instrument(skip(storage, writer, dek, chunks_info, cancel, modified), fields(dest = %dest_path.display(), num_chunks = chunks_info.len()))]
+pub fn restore_file_with_modified_time<S, W>(
+    storage: S,
+    writer: W,
+    chunks_info: Vec<RestoreChunkInfo>,
+    dest_path: PathBuf,
+    modified: Option<SystemTime>,
     dek: Dek,
     cancel: CancellationToken,
 ) -> mpsc::Receiver<AppResult<RestoreChunkMeta>>
@@ -122,7 +145,12 @@ where
         };
         let ((), write_result) = tokio::join!(
             produce,
-            writer.write_atomically(dest_path.clone(), expected_len, data_rx)
+            writer.write_atomically_with_modified_time(
+                dest_path.clone(),
+                expected_len,
+                modified,
+                data_rx
+            )
         );
 
         if let Err(e) = write_result {
