@@ -16,6 +16,7 @@ use api_types::backup_config::CreateBackupConfigUiRequest;
 use api_types::phone_media::MediaFolder;
 use api_types::remote_storage::RemoteStorageSummary;
 use leptos::prelude::*;
+use shared_ui::dialog::SheetSnap;
 use uuid::Uuid;
 use wasm_bindgen_futures::spawn_local;
 
@@ -393,9 +394,6 @@ fn PhotosSheet(
                     .into_iter()
                     .map(|line| view! { <p class="mob-flow-lead">{line}</p> })
                     .collect_view()}
-                <button type="button" class="mob-btn mob-btn-primary" on:click=move |_| on_close.run(())>
-                    {PHOTOS_DONE}
-                </button>
             </div>
         }
         .into_any(),
@@ -414,27 +412,57 @@ fn PhotosSheet(
                 {move || room_note().map(|note| view! {
                     <p class="mob-status mob-status-warning" role="status" data-testid="mobile-photos-room">{note}</p>
                 })}
-                {move || error.get().map(|m| view! { <FlowError message=m /> })}
-                {move || ask_location().then(|| view! {
-                    <p class="mob-hint" data-testid="mobile-photos-location-reason">{PHOTOS_LOCATION_REASON}</p>
-                })}
-                <button
-                    type="button"
-                    class="mob-btn mob-btn-primary"
-                    data-testid="mobile-photos-submit"
-                    disabled=move || saving.get() || choices.with(|c| c.ready().is_none())
-                    on:click=on_save
-                >
-                    {move || if saving.get() { PHOTOS_SUBMIT_BUSY } else { PHOTOS_SUBMIT }}
-                </button>
             </div>
         }
         .into_any(),
     }
     };
 
+    // Pinned under the scrolling body, so the action shows at any sheet
+    // height and folder count (as Copy path in the path sheet): the
+    // location sentence, a save error and "Back up these folders"; Done
+    // once the sheet shows what happened.
+    let footer = move || {
+        match outcome.with(Option::is_some) {
+        true => view! {
+            <button
+                type="button"
+                class="mob-btn mob-btn-primary"
+                data-testid="mobile-photos-done"
+                on:click=move |_| on_close.run(())
+            >
+                {PHOTOS_DONE}
+            </button>
+        }
+        .into_any(),
+        false => view! {
+            {move || error.get().map(|m| view! { <FlowError message=m /> })}
+            {move || ask_location().then(|| view! {
+                <p class="mob-hint" data-testid="mobile-photos-location-reason">{PHOTOS_LOCATION_REASON}</p>
+            })}
+            <button
+                type="button"
+                class="mob-btn mob-btn-primary"
+                data-testid="mobile-photos-submit"
+                disabled=move || saving.get() || choices.with(|c| c.ready().is_none())
+                on:click=on_save
+            >
+                {move || if saving.get() { PHOTOS_SUBMIT_BUSY } else { PHOTOS_SUBMIT }}
+            </button>
+        }
+        .into_any(),
+    }
+    };
+
+    // Opens expanded: at half height a 360x640 screen leaves about 130 px
+    // above the footer, too little to see the folders before saving.
     view! {
-        <PhoneSheet title=PHOTOS_TITLE on_close=on_close>
+        <PhoneSheet
+            title=PHOTOS_TITLE
+            on_close=on_close
+            initial_snap=SheetSnap::Full
+            footer=move || view! { {footer} }
+        >
             {body}
         </PhoneSheet>
     }
@@ -561,6 +589,39 @@ mod tests {
     }
 
     /// The card is an offer, not a problem: it uses the neutral card style,
+    /// D1: "Back up these folders", the location sentence and a save error
+    /// sit in the sheet's pinned footer, not in the scrolling body, so the
+    /// button is on screen at the default height with any number of
+    /// folders; the body keeps the folder list and the storage choice.
+    #[test]
+    fn submit_is_pinned_under_the_folder_list() {
+        let src = include_str!("photos_card.rs");
+        let sheet = &src[src.find("fn PhotosSheet(").unwrap_or(0)..];
+        let sheet = &sheet[..sheet.find("fn PhotoRow(").unwrap_or(sheet.len())];
+        let foot = sheet.find("let footer = move ||").expect("a footer");
+        let body = sheet.find("let body = move ||").expect("a body");
+        let footer = &sheet[foot..];
+        let body_src = &sheet[body..foot];
+        for testid in [
+            "mobile-photos-submit",
+            "mobile-photos-location-reason",
+            "mobile-photos-done",
+        ] {
+            assert!(footer.contains(testid), "{testid} is in the footer");
+            assert!(!body_src.contains(testid), "{testid} is not in the body");
+        }
+        assert!(
+            footer.contains("<FlowError message=m />"),
+            "save errors show by the button"
+        );
+        assert!(body_src.contains("{folder_rows}") && body_src.contains("<StorageChoice"));
+        assert!(
+            sheet.contains("footer=move ||"),
+            "the footer is passed to the sheet"
+        );
+        assert!(sheet.contains("initial_snap=SheetSnap::Full"));
+    }
+
     /// never the amber banner kept for warnings (unreadable folders).
     #[test]
     fn card_uses_the_neutral_style() {

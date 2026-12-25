@@ -417,7 +417,10 @@ Dynamic Island, unless an item names a platform.
       label line), and folders added before keep their stored names; thumbnails, trashed and
       pending files are not backed up; once every listed folder is backed
       up (or on a phone with none of them) the card is gone, and with one
-      still to add it stays. iOS shows the one-line note.
+      still to add it stays; the sheet opens expanded with "Back up these
+      folders" (and the location sentence) pinned at the bottom while the
+      folders and storage scroll above it, at 360x640 and 390x844, light
+      and dark, with 1 and 3 folders. iOS shows the one-line note.
 - [ ] Photo locations (Android 10+): "Back up these folders" asks once for
       photo locations after All files access, with the reason shown above
       the button; refusing still creates the backups; the Backups folder list
