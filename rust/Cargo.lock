@@ -8969,6 +8969,7 @@ dependencies = [
 name = "tauri-plugin-cloudless-device"
 version = "0.1.0"
 dependencies = [
+ "api_types",
  "serde",
  "serde_json",
  "tauri",

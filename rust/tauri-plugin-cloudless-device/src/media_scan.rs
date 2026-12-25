@@ -7,44 +7,14 @@
 //! means they show up in Gallery later. Only files in shared storage
 //! (`/storage/...`) are scanned; the app's own folders are not media. The
 //! filter and the batching are decided here so they are unit tested on the
-//! host.
-
-use serde::{Deserialize, Serialize};
+//! host. The request and reply of the native `scanMediaFiles` are
+//! `api_types::phone_media::{MediaScanRequest, MediaScanResponse}`, shared
+//! with the app.
 
 /// How many paths go to the native scanner in one call: small enough that
 /// one call answers quickly (and a failure loses little), large enough that
 /// a big photo restore needs few calls.
 pub const MEDIA_SCAN_BATCH: usize = 100;
-
-/// The argument of `scanMediaFiles`: absolute paths of restored files.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ScanArgs {
-    /// Paths to scan, all in shared storage ([`is_shared_storage_path`]).
-    pub paths: Vec<String>,
-}
-
-/// The reply of `scanMediaFiles`: how many paths the scanner took and how
-/// many it could not index (unknown types, removed files, a timeout).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-pub struct ScanReply {
-    /// Paths the scanner indexed.
-    #[serde(default)]
-    pub scanned: u32,
-    /// Paths it did not index.
-    #[serde(default)]
-    pub failed: u32,
-}
-
-impl ScanReply {
-    /// Adds another batch's counts (saturating, so a huge restore never
-    /// overflows a log line).
-    pub fn plus(self, other: ScanReply) -> ScanReply {
-        ScanReply {
-            scanned: self.scanned.saturating_add(other.scanned),
-            failed: self.failed.saturating_add(other.failed),
-        }
-    }
-}
 
 /// Whether `path` is a file in Android shared storage, the only place the
 /// media scanner indexes for other apps: an absolute path under
@@ -130,27 +100,5 @@ mod tests {
     fn nothing_to_scan_gives_no_batch() {
         assert!(media_scan_batches::<&str>(&[]).is_empty());
         assert!(media_scan_batches(&["/data/a.jpg"]).is_empty());
-    }
-
-    /// Batch counts add up, and a missing field reads as zero.
-    #[test]
-    fn replies_add_up() {
-        let total = ScanReply {
-            scanned: 3,
-            failed: 1,
-        }
-        .plus(ScanReply {
-            scanned: u32::MAX,
-            failed: 2,
-        });
-        assert_eq!(total.scanned, u32::MAX);
-        assert_eq!(total.failed, 3);
-        let empty: ScanReply = serde_json::from_str("{}").expect("decodes");
-        assert_eq!(empty, ScanReply::default());
-        let args = serde_json::to_string(&ScanArgs {
-            paths: vec!["/storage/emulated/0/a.jpg".into()],
-        })
-        .expect("encodes");
-        assert_eq!(args, r#"{"paths":["/storage/emulated/0/a.jpg"]}"#);
     }
 }

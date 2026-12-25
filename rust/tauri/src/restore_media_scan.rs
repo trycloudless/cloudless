@@ -84,7 +84,7 @@ pub(crate) async fn scan_restored_media(app: &tauri::AppHandle, job: RestoreJobR
     }
     let device = app.state::<crate::device_actions::Device>().inner().clone();
     let batch_count = batches.len();
-    let mut total = tauri_plugin_cloudless_device::ScanReply::default();
+    let mut total = api_types::phone_media::MediaScanResponse::default();
     let mut failed_batches = 0usize;
     for batch in batches {
         let size = u32::try_from(batch.len()).unwrap_or(u32::MAX);
@@ -93,7 +93,7 @@ pub(crate) async fn scan_restored_media(app: &tauri::AppHandle, job: RestoreJobR
             Ok(Ok(reply)) => total = total.plus(reply),
             _ => {
                 failed_batches += 1;
-                total = total.plus(tauri_plugin_cloudless_device::ScanReply {
+                total = total.plus(api_types::phone_media::MediaScanResponse {
                     scanned: 0,
                     failed: size,
                 });

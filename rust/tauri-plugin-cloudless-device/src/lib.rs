@@ -31,9 +31,7 @@ pub use device_info::{
 };
 pub use error::{Error, Result};
 pub use file_path::{validate_file, validate_share_text, FileProblem, MAX_SHARE_TEXT_BYTES};
-pub use media_scan::{
-    is_shared_storage_path, media_scan_batches, ScanArgs, ScanReply, MEDIA_SCAN_BATCH,
-};
+pub use media_scan::{is_shared_storage_path, media_scan_batches, MEDIA_SCAN_BATCH};
 pub use models::{
     interpret_action, interpret_action_reply, ActionProblem, ActionReply, Outcome, PathArgs,
     TextArgs,
