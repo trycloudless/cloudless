@@ -15,12 +15,9 @@ mod tree_path;
 pub use error::{Error, Result};
 pub use media_folders::{
     discover_media_folders, existing_media_folders, measure_folder, media_folder_candidates,
-    FolderSize, MediaFolder, MediaFolderCandidate, MediaFolderKind, MediaRoots, MEASURE_ENTRY_CAP,
+    MediaFolderCandidate, MediaRoots, MEASURE_ENTRY_CAP,
 };
-pub use media_location::{
-    media_location_state, media_location_status, MediaLocationReply, MediaLocationState,
-    MediaLocationStatus, MEDIA_LOCATION_MIN_SDK,
-};
+pub use media_location::{media_location_state, media_location_status, MediaLocationReply};
 pub use models::{
     interpret_pick, AccessStatus, PickReply, PickedFolder, RestoreReply, TreeDocument,
 };

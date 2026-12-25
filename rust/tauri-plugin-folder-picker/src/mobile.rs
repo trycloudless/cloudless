@@ -69,7 +69,9 @@ impl<R: Runtime> FolderPicker<R> {
 
     /// Reports the photo-location permission (Android `ACCESS_MEDIA_LOCATION`).
     /// Android only; the iOS plugin has no such command and returns its error.
-    pub fn media_location_status(&self) -> crate::Result<crate::MediaLocationStatus> {
+    pub fn media_location_status(
+        &self,
+    ) -> crate::Result<api_types::phone_media::MediaLocationStatus> {
         let reply = self
             .0
             .run_mobile_plugin::<crate::MediaLocationReply>("mediaLocationStatus", ())?;
@@ -78,7 +80,9 @@ impl<R: Runtime> FolderPicker<R> {
 
     /// Asks for the photo-location permission once (the system dialog) and
     /// returns the new status. Blocks until the dialog closes. Android only.
-    pub fn request_media_location(&self) -> crate::Result<crate::MediaLocationStatus> {
+    pub fn request_media_location(
+        &self,
+    ) -> crate::Result<api_types::phone_media::MediaLocationStatus> {
         let reply = self
             .0
             .run_mobile_plugin::<crate::MediaLocationReply>("requestMediaLocation", ())?;

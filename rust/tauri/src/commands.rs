@@ -3154,7 +3154,7 @@ pub async fn open_folder_access_settings(app: tauri::AppHandle) -> TauriResult<(
 #[tauri::command]
 pub async fn list_photo_folders(
     app: tauri::AppHandle,
-) -> TauriResult<Vec<tauri_plugin_folder_picker::MediaFolder>> {
+) -> TauriResult<Vec<api_types::phone_media::MediaFolder>> {
     #[cfg(not(target_os = "android"))]
     {
         let _ = app;
@@ -3186,7 +3186,7 @@ pub async fn list_photo_folders(
 /// The answer of [`list_photo_folders`] off Android: no preset folders.
 /// Separate so the answer is unit tested.
 #[cfg(not(target_os = "android"))]
-fn no_photo_folders() -> Vec<tauri_plugin_folder_picker::MediaFolder> {
+fn no_photo_folders() -> Vec<api_types::phone_media::MediaFolder> {
     Vec::new()
 }
 
@@ -3196,11 +3196,11 @@ fn no_photo_folders() -> Vec<tauri_plugin_folder_picker::MediaFolder> {
 #[tauri::command]
 pub async fn media_location_status(
     app: tauri::AppHandle,
-) -> TauriResult<tauri_plugin_folder_picker::MediaLocationStatus> {
+) -> TauriResult<api_types::phone_media::MediaLocationStatus> {
     #[cfg(not(target_os = "android"))]
     {
         let _ = app;
-        Ok(tauri_plugin_folder_picker::MediaLocationStatus::not_applicable())
+        Ok(api_types::phone_media::MediaLocationStatus::not_applicable())
     }
 
     #[cfg(target_os = "android")]
@@ -3223,11 +3223,11 @@ pub async fn media_location_status(
 #[tauri::command]
 pub async fn request_media_location(
     app: tauri::AppHandle,
-) -> TauriResult<tauri_plugin_folder_picker::MediaLocationStatus> {
+) -> TauriResult<api_types::phone_media::MediaLocationStatus> {
     #[cfg(not(target_os = "android"))]
     {
         let _ = app;
-        Ok(tauri_plugin_folder_picker::MediaLocationStatus::not_applicable())
+        Ok(api_types::phone_media::MediaLocationStatus::not_applicable())
     }
 
     #[cfg(target_os = "android")]
@@ -5039,10 +5039,10 @@ mod tests {
     /// commands answer "not applicable", so the UI never asks or warns.
     #[test]
     fn media_location_is_not_applicable_off_android() {
-        let status = tauri_plugin_folder_picker::MediaLocationStatus::not_applicable();
+        let status = api_types::phone_media::MediaLocationStatus::not_applicable();
         assert_eq!(
             status.state,
-            tauri_plugin_folder_picker::MediaLocationState::NotApplicable
+            api_types::phone_media::MediaLocationState::NotApplicable
         );
         assert_eq!(status.sdk, None);
     }

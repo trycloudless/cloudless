@@ -18,7 +18,8 @@
 
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use api_types::phone_media::{MediaFolder, MediaFolderKind, MediaFolderSize};
+use serde::Deserialize;
 
 use crate::tree_path::{validate_folder_path, StorageRoots};
 
@@ -42,21 +43,6 @@ pub struct MediaRoots {
     pub removable_roots: Vec<String>,
 }
 
-/// Which preset folder this is. The wire form is snake_case (`"camera"`,
-/// `"pictures"`, `"movies"`, `"sd_card_camera"`), mirrored in the UI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MediaFolderKind {
-    /// `<primary>/DCIM`: what the camera app writes.
-    Camera,
-    /// `<primary>/Pictures`: screenshots, edited and saved images.
-    Pictures,
-    /// `<primary>/Movies`: saved and edited videos.
-    Movies,
-    /// `DCIM` on an SD card or USB drive.
-    SdCardCamera,
-}
-
 /// A folder the preset could offer, before checking that it exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaFolderCandidate {
@@ -64,30 +50,6 @@ pub struct MediaFolderCandidate {
     pub kind: MediaFolderKind,
     /// Absolute path.
     pub path: String,
-}
-
-/// What a capped walk of a folder found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct FolderSize {
-    /// Regular files counted (hidden entries are skipped).
-    pub files: u64,
-    /// Total size of the counted files, in bytes.
-    pub bytes: u64,
-    /// True when the walk stopped at the entry cap, so `files` and `bytes`
-    /// are lower bounds.
-    pub capped: bool,
-}
-
-/// A preset folder that exists on this phone, with its measured size. This
-/// is the reply of the app's `list_photo_folders` command.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MediaFolder {
-    /// Which preset folder this is.
-    pub kind: MediaFolderKind,
-    /// Absolute path, ready to be a backup folder.
-    pub path: String,
-    /// Files and bytes found (possibly capped).
-    pub size: FolderSize,
 }
 
 /// The folders the preset would offer for `roots`, in display order
@@ -153,8 +115,8 @@ pub fn existing_media_folders(
 /// sheet, and the backup itself reports any file it cannot read.
 ///
 /// Blocking: it reads the filesystem. Call it off the async runtime.
-pub fn measure_folder(path: &Path, cap: u64) -> FolderSize {
-    let mut size = FolderSize::default();
+pub fn measure_folder(path: &Path, cap: u64) -> MediaFolderSize {
+    let mut size = MediaFolderSize::default();
     let mut pending = vec![path.to_path_buf()];
     let mut seen_entries: u64 = 0;
     while let Some(dir) = pending.pop() {
@@ -348,7 +310,7 @@ mod tests {
         let folder = MediaFolder {
             kind: MediaFolderKind::Camera,
             path: "/storage/emulated/0/DCIM".into(),
-            size: FolderSize {
+            size: MediaFolderSize {
                 files: 3,
                 bytes: 42,
                 capped: false,
@@ -389,7 +351,7 @@ mod tests {
         let size = measure_folder(&dir, MEASURE_ENTRY_CAP);
         assert_eq!(
             size,
-            FolderSize {
+            MediaFolderSize {
                 files: 2,
                 bytes: 35,
                 capped: false
@@ -420,7 +382,7 @@ mod tests {
     #[test]
     fn measure_of_a_missing_folder_is_empty() {
         let size = measure_folder(Path::new("/definitely/not/here/for/this/test"), 10);
-        assert_eq!(size, FolderSize::default());
+        assert_eq!(size, MediaFolderSize::default());
     }
 
     /// Symlinked folders are not followed, so a link back to a parent does
@@ -461,7 +423,7 @@ mod tests {
         assert_eq!(found[0].size.files, 1);
         assert_eq!(found[0].size.bytes, 7);
         assert_eq!(found[1].kind, MediaFolderKind::Movies);
-        assert_eq!(found[1].size, FolderSize::default());
+        assert_eq!(found[1].size, MediaFolderSize::default());
         std::fs::remove_dir_all(&dir).expect("clean up");
     }
 }
