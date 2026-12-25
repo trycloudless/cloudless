@@ -750,6 +750,13 @@ html[data-shell="mobile"] select {
     min-height: var(--mob-touch);
 }
 
+/* Run Now / Running in a folder row: full width and one line however long
+   the folder name is, so the buttons line up row to row at 44 px. */
+.mob-row > .mob-btn {
+    flex: none;
+    white-space: nowrap;
+}
+
 /* Why a row has no Run Now ("Phone replaced — restore only"). */
 .mob-row-reason {
     flex: none;
