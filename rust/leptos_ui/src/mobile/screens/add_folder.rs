@@ -20,14 +20,13 @@ use crate::mobile::files_model::file_name;
 use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::{FlowError, FlowField, online_signal};
 use crate::mobile::folder_access::{
-    FolderAccess, PickGate, PickOutcome, folder_access_status, open_folder_access_settings,
-    pick_gate, pick_phone_folder, should_recheck_access, validate_picked_path,
+    PickGate, PickOutcome, folder_access_status, pick_gate, pick_phone_folder, validate_picked_path,
 };
+use crate::mobile::folder_access_sheet::{AccessSheet, FolderAccessSheet};
 use crate::mobile::history;
 use crate::mobile::path_label::ChosenFolder;
 use crate::mobile::restore_model::PhonePlatform;
 use crate::mobile::screens::setup::storage::phone_storage_row;
-use crate::mobile::shell::PhoneSheet;
 use crate::state::{LoadState, SessionSignal};
 
 /// The storages a new folder may use, in the server's order: the ones the
@@ -84,6 +83,84 @@ pub(crate) fn add_folder_problem(
     }
 }
 
+/// Loads the storages a new folder may use ([`usable_storages`]) into
+/// `storages` and preselects [`default_storage`] in `storage`. Shared by
+/// Add folder and the Photos & videos sheet.
+pub(crate) fn load_storage_choices(
+    storages: RwSignal<LoadState<Vec<RemoteStorageSummary>>>,
+    storage: RwSignal<Option<Uuid>>,
+    session_storage: Option<Uuid>,
+) {
+    storages.set(LoadState::Loading);
+    spawn_local(async move {
+        let result = tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages")
+            .await
+            .map(|r| usable_storages(r.list))
+            .map_err(|e| format!("{ADD_FOLDER_STORAGES_ERROR} {}", e.user_message()));
+        let state = LoadState::from_result(result);
+        if let Some(list) = state.ready() {
+            let _ = storage.try_set(default_storage(list, session_storage));
+        }
+        let _ = storages.try_set(state);
+    });
+}
+
+/// The storage radio list of a new folder: a skeleton while loading, the
+/// error with Retry, "No storage is connected yet", or one radio per
+/// storage. The caller renders the heading with id `labelledby`.
+#[component]
+pub(crate) fn StorageChoice(
+    /// The storages, from [`load_storage_choices`].
+    storages: RwSignal<LoadState<Vec<RemoteStorageSummary>>>,
+    /// The chosen storage.
+    storage: RwSignal<Option<Uuid>>,
+    /// Loads the storages again after a failure.
+    on_retry: Callback<()>,
+    /// Id of the heading that names the radio group.
+    labelledby: &'static str,
+    /// `data-testid` of each radio.
+    testid: &'static str,
+) -> impl IntoView {
+    move || {
+        match storages.get() {
+        LoadState::Loading => view! {
+            <div class="mob-skeleton-card" aria-busy="true"><span class="mob-skeleton-line"></span></div>
+        }
+        .into_any(),
+        LoadState::Failed(message) => view! {
+            <FlowError message=message on_retry=on_retry />
+        }
+        .into_any(),
+        LoadState::Ready(list) if list.is_empty() => {
+            view! { <p class="mob-hint">{ADD_FOLDER_NO_STORAGE}</p> }.into_any()
+        }
+        LoadState::Ready(list) => view! {
+            <div class="mob-list" role="radiogroup" aria-labelledby=labelledby>
+                {list
+                    .into_iter()
+                    .map(|s| {
+                        let id = s.id;
+                        view! {
+                            <button
+                                type="button"
+                                role="radio"
+                                class="mob-card mob-choice"
+                                data-testid=testid
+                                aria-checked=move || (storage.get() == Some(id)).to_string()
+                                on:click=move |_| storage.set(Some(id))
+                            >
+                                {storage_option_label(&s.name, &s.storage_type)}
+                            </button>
+                        }
+                    })
+                    .collect_view()}
+            </div>
+        }
+        .into_any(),
+    }
+    }
+}
+
 /// The Add folder screen.
 #[component]
 pub fn AddFolderScreen() -> impl IntoView {
@@ -105,26 +182,10 @@ pub fn AddFolderScreen() -> impl IntoView {
     let storages = RwSignal::new(LoadState::<Vec<RemoteStorageSummary>>::Loading);
     let error = RwSignal::new(None::<String>);
     let saving = RwSignal::new(false);
-    let access_sheet = RwSignal::new(None::<PickGate>);
-    // Set when the user was sent to the system screen; the permission is
-    // checked again when the app is visible again.
-    let awaiting_settings = RwSignal::new(false);
+    let access_sheet = AccessSheet::new(None);
 
-    let load_storages = move || {
-        storages.set(LoadState::Loading);
-        spawn_local(async move {
-            let result = tauri_invoke_no_args::<ListRemoteStoragesResponse>("list_remote_storages")
-                .await
-                .map(|r| usable_storages(r.list))
-                .map_err(|e| format!("{ADD_FOLDER_STORAGES_ERROR} {}", e.user_message()));
-            let state = LoadState::from_result(result);
-            if let Some(list) = state.ready() {
-                let session_storage = session.with_untracked(|s| s.storage_id);
-                let _ = storage.try_set(default_storage(list, session_storage));
-            }
-            let _ = storages.try_set(state);
-        });
-    };
+    let load_storages =
+        move || load_storage_choices(storages, storage, session.with_untracked(|s| s.storage_id));
     load_storages();
 
     let set_path = move |picked: String| {
@@ -140,9 +201,7 @@ pub fn AddFolderScreen() -> impl IntoView {
             match pick_phone_folder().await {
                 PickOutcome::Picked(p) => set_path(p),
                 PickOutcome::Cancelled => {}
-                PickOutcome::NeedsAccess(gate) => {
-                    let _ = access_sheet.try_set(Some(gate));
-                }
+                PickOutcome::NeedsAccess(gate) => access_sheet.show(gate),
                 PickOutcome::Failed(message) => {
                     let _ = error.try_set(Some(message));
                 }
@@ -157,7 +216,7 @@ pub fn AddFolderScreen() -> impl IntoView {
         spawn_local(async move {
             let gate = pick_gate(folder_access_status(false).await);
             if gate != PickGate::OpenPicker {
-                let _ = access_sheet.try_set(Some(gate));
+                access_sheet.show(gate);
                 return;
             }
             match tauri_invoke::<_, String>("resolve_standard_dir", "dir", dir).await {
@@ -176,39 +235,6 @@ pub fn AddFolderScreen() -> impl IntoView {
             }
         });
     };
-
-    // Coming back from the system screen: check again, close the sheet when
-    // access is now allowed, or show the denied state.
-    let visibility = window_event_listener(leptos::ev::visibilitychange, move |_| {
-        let state = if document().hidden() {
-            "hidden"
-        } else {
-            "visible"
-        };
-        if should_recheck_access(awaiting_settings.get_untracked(), state) {
-            awaiting_settings.set(false);
-            spawn_local(async move {
-                // Back from the system screen: still off means declined.
-                let access = folder_access_status(true).await;
-                let _ = access_sheet.try_set(match access {
-                    FolderAccess::Allowed => None,
-                    other => Some(pick_gate(other)),
-                });
-            });
-        }
-    });
-    on_cleanup(move || visibility.remove());
-
-    let open_settings = Callback::new(move |()| {
-        awaiting_settings.set(true);
-        spawn_local(async move {
-            if let Err(message) = open_folder_access_settings().await {
-                let _ = awaiting_settings.try_set(false);
-                let _ = error.try_set(Some(message));
-                let _ = access_sheet.try_set(None);
-            }
-        });
-    });
 
     let on_save = move |_| {
         if saving.get_untracked() {
@@ -280,78 +306,6 @@ pub fn AddFolderScreen() -> impl IntoView {
     let ios_hint =
         (platform == "ios").then(|| view! { <p class="mob-hint">{ADD_FOLDER_IOS_HINT}</p> });
 
-    let storage_field = move || {
-        match storages.get() {
-        LoadState::Loading => view! {
-            <div class="mob-skeleton-card" aria-busy="true"><span class="mob-skeleton-line"></span></div>
-        }
-        .into_any(),
-        LoadState::Failed(message) => view! {
-            <FlowError message=message on_retry=Callback::new(move |()| load_storages()) />
-        }
-        .into_any(),
-        LoadState::Ready(list) if list.is_empty() => {
-            view! { <p class="mob-hint">{ADD_FOLDER_NO_STORAGE}</p> }.into_any()
-        }
-        LoadState::Ready(list) => view! {
-            <div class="mob-list" role="radiogroup" aria-labelledby="add-folder-storage-head">
-                {list
-                    .into_iter()
-                    .map(|s| {
-                        let id = s.id;
-                        view! {
-                            <button
-                                type="button"
-                                role="radio"
-                                class="mob-card mob-choice"
-                                data-testid="mobile-add-folder-storage"
-                                aria-checked=move || (storage.get() == Some(id)).to_string()
-                                on:click=move |_| storage.set(Some(id))
-                            >
-                                {storage_option_label(&s.name, &s.storage_type)}
-                            </button>
-                        }
-                    })
-                    .collect_view()}
-            </div>
-        }
-        .into_any(),
-    }
-    };
-
-    let access_view = move || {
-        access_sheet.get().map(|gate| {
-            let close = Callback::new(move |()| access_sheet.set(None));
-            let denied = gate == PickGate::Denied;
-            view! {
-                <PhoneSheet title=FOLDER_ACCESS_TITLE on_close=close>
-                    <div class="mob-sheet-stack" data-testid="mobile-folder-access">
-                        {if denied {
-                            view! {
-                                <p class="mob-flow-lead">{FOLDER_ACCESS_DENIED}</p>
-                                <p class="mob-hint">{FOLDER_ACCESS_RECHECK}</p>
-                            }
-                            .into_any()
-                        } else {
-                            view! { <p class="mob-flow-lead">{FOLDER_ACCESS_BODY}</p> }.into_any()
-                        }}
-                        <button
-                            type="button"
-                            class="mob-btn mob-btn-primary"
-                            data-testid="mobile-folder-access-open"
-                            on:click=move |_| open_settings.run(())
-                        >
-                            {FOLDER_ACCESS_OPEN}
-                        </button>
-                        <button type="button" class="mob-btn mob-btn-secondary" on:click=move |_| close.run(())>
-                            {FOLDER_ACCESS_NOT_NOW}
-                        </button>
-                    </div>
-                </PhoneSheet>
-            }
-        })
-    };
-
     view! {
         <section class="mob-screen" data-testid="mobile-add-folder-screen">
             <ScreenHeader title=ADD_FOLDER_TITLE can_go_back=true />
@@ -386,7 +340,13 @@ pub fn AddFolderScreen() -> impl IntoView {
                     />
                 </div>
                 <p class="mob-label" id="add-folder-storage-head">{ADD_FOLDER_STORAGE_LABEL}</p>
-                {storage_field}
+                <StorageChoice
+                    storages=storages
+                    storage=storage
+                    on_retry=Callback::new(move |()| load_storages())
+                    labelledby="add-folder-storage-head"
+                    testid="mobile-add-folder-storage"
+                />
                 {move || error.get().map(|m| view! { <FlowError message=m /> })}
             </div>
             <div class="mob-screen-actions">
@@ -400,7 +360,10 @@ pub fn AddFolderScreen() -> impl IntoView {
                     {move || if saving.get() { ADD_FOLDER_SUBMIT_BUSY } else { ADD_FOLDER_SUBMIT }}
                 </button>
             </div>
-            {access_view}
+            <FolderAccessSheet
+                sheet=access_sheet
+                on_error=Callback::new(move |m: String| error.set(Some(m)))
+            />
         </section>
     }
     .into_any()

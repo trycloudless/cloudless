@@ -140,6 +140,32 @@ Denies the open_file command without any pre-configured scope.
 <tr>
 <td>
 
+`cloudless-device:allow-scan-media-files`
+
+</td>
+<td>
+
+Enables the scan_media_files command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`cloudless-device:deny-scan-media-files`
+
+</td>
+<td>
+
+Denies the scan_media_files command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `cloudless-device:allow-set-keep-awake`
 
 </td>

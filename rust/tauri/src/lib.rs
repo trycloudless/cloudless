@@ -22,6 +22,7 @@ pub mod platform;
 pub mod recovery_export;
 pub mod recovery_notice;
 pub mod restore_dir;
+mod restore_media_scan;
 mod sensitive_clipboard;
 pub mod session_keys;
 
@@ -192,6 +193,10 @@ pub fn run() {
             pick_directory,
             pick_phone_folder,
             folder_access_status,
+            list_photo_folders,
+            media_location_status,
+            request_media_location,
+            open_app_settings,
             check_folder_readable,
             open_folder_access_settings,
             resolve_standard_dir,

@@ -17,8 +17,11 @@ use chrono::{DateTime, Duration, Utc};
 use crate::components::main_layout::file_browser_model::format_size;
 use crate::components::main_layout::restore_modal::RestoreSelection;
 use crate::mobile::copy::{
-    IOS_CLOUDLESS_FOLDER_LABEL, RESTORE_OPEN_IN_FILES, RESTORE_SHOW_IN_DOWNLOADS,
+    IOS_CLOUDLESS_FOLDER_LABEL, RESTORE_OPEN_IN_FILES, RESTORE_ORIGINAL_UNREACHABLE,
+    RESTORE_SHOW_IN_DOWNLOADS,
 };
+use crate::mobile::folder_readable::FolderReadable;
+use crate::mobile::photos_preset::preset_kind_for_path;
 use crate::state::{RestoreOutcome, RestoreProgress};
 
 /// The phone the app runs on, for the platform-specific restore choices.
@@ -79,6 +82,10 @@ pub enum DestinationError {
     NoChosenFolder,
     /// Original location was requested where it isn't offered.
     OriginalNotAllowed,
+    /// Original location was requested but the backed-up folder is gone or
+    /// can't be read on this phone now (deleted, SD card out, All files
+    /// access off), so the files have nowhere to go back to.
+    OriginalUnreachable,
 }
 
 impl DestinationError {
@@ -92,20 +99,26 @@ impl DestinationError {
             DestinationError::OriginalNotAllowed => {
                 "Original location is only available for this phone's own folders.".to_string()
             }
+            DestinationError::OriginalUnreachable => RESTORE_ORIGINAL_UNREACHABLE.to_string(),
         }
     }
 }
 
 /// What the restore sheet sends for `choice`. `default_dir` is the resolved
 /// CloudLess folder (or the reason it couldn't be resolved); `chosen` is the
-/// picked folder. Re-checks the Original location rule, so a stale choice can
-/// never send `OriginalPath` for another device's folder.
+/// picked folder; `original` is whether the backed-up folder can be read now
+/// (`check_folder_readable`). Re-checks the Original location rule, so a
+/// stale choice can never send `OriginalPath` for another device's folder,
+/// nor for a folder that is known to be gone. An unknown answer (the check
+/// failed or is still running) does not block, as for backups: the engine
+/// then reports each file it can't write.
 pub fn restore_destination(
     choice: DestinationChoice,
     platform: PhonePlatform,
     is_current_device: bool,
     default_dir: &Result<String, String>,
     chosen: Option<&str>,
+    original: FolderReadable,
 ) -> Result<RestoreDestination, DestinationError> {
     match choice {
         DestinationChoice::CloudLessFolder => match default_dir {
@@ -117,10 +130,12 @@ pub fn restore_destination(
             Err(reason) => Err(DestinationError::NoDefaultFolder(reason.clone())),
         },
         DestinationChoice::OriginalLocation => {
-            if destination_choices(platform, is_current_device).contains(&choice) {
-                Ok(RestoreDestination::OriginalPath)
-            } else {
+            if !destination_choices(platform, is_current_device).contains(&choice) {
                 Err(DestinationError::OriginalNotAllowed)
+            } else if !original_reachable(original) {
+                Err(DestinationError::OriginalUnreachable)
+            } else {
+                Ok(RestoreDestination::OriginalPath)
             }
         }
         DestinationChoice::ChosenFolder => match chosen.map(str::trim) {
@@ -128,6 +143,13 @@ pub fn restore_destination(
             _ => Err(DestinationError::NoChosenFolder),
         },
     }
+}
+
+/// Whether the Original location row can be used: only a folder known to be
+/// unreadable turns it off. `Unknown` stays usable so a failed check never
+/// takes the choice away.
+pub fn original_reachable(original: FolderReadable) -> bool {
+    original != FolderReadable::Unreadable
 }
 
 /// Label and detail line of a destination row (wireframe 18). A picked
@@ -387,6 +409,49 @@ pub fn openable_files(files: &[DecryptedRestoreJobFileSummary]) -> Vec<(String, 
         .collect()
 }
 
+/// Every restored file's path (completed, with a destination), uncapped,
+/// for rules that must see the whole restore rather than the listed files.
+pub fn restored_paths(files: &[DecryptedRestoreJobFileSummary]) -> Vec<&str> {
+    files
+        .iter()
+        .filter(|f| f.status == "completed")
+        .filter_map(|f| f.destination_path.as_deref())
+        .collect()
+}
+
+/// Whether the result card shows the gallery sentence
+/// ([`crate::mobile::copy::RESTORE_MEDIA_GALLERY_NOTE`]): on Android, for a
+/// restore onto the phone itself, when at least one restored file sits in a
+/// photo or video folder (`DCIM`, `Pictures`, `Movies`, or a card's `DCIM`,
+/// at any depth below it). Those are the files the app hands to the media
+/// scanner, so they appear in the gallery apps; a restore into
+/// `Download/CloudLess` says nothing, and so does iOS.
+pub fn restored_into_media_folder(
+    platform: PhonePlatform,
+    destination_type: &str,
+    paths: &[&str],
+) -> bool {
+    platform == PhonePlatform::Android
+        && destination_type != CONFIGURED_STORAGE_DESTINATION
+        && paths.iter().any(|path| in_media_folder(path))
+}
+
+/// Whether `path` is below a photo or video folder: one of its parent
+/// folders is a preset folder ([`preset_kind_for_path`]).
+fn in_media_folder(path: &str) -> bool {
+    let mut dir = path;
+    while let Some((parent, _)) = dir.rsplit_once('/') {
+        if parent.is_empty() {
+            return false;
+        }
+        if preset_kind_for_path(parent).is_some() {
+            return true;
+        }
+        dir = parent;
+    }
+    false
+}
+
 /// The folder a restored file is in, for the open failure message.
 pub fn containing_folder(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(dir, _)| dir)
@@ -441,7 +506,8 @@ mod tests {
                 PhonePlatform::Android,
                 false,
                 &dir,
-                None
+                None,
+                FolderReadable::Unknown
             ),
             Ok(RestoreDestination::CustomPath(
                 "/storage/emulated/0/Download/CloudLess".into()
@@ -453,7 +519,8 @@ mod tests {
                 PhonePlatform::Ios,
                 true,
                 &dir,
-                Some(" /picked ")
+                Some(" /picked "),
+                FolderReadable::Unknown
             ),
             Ok(RestoreDestination::CustomPath("/picked".into()))
         );
@@ -471,6 +538,7 @@ mod tests {
                 current,
                 &dir,
                 None,
+                FolderReadable::Unknown,
             )
         };
         assert_eq!(
@@ -487,6 +555,70 @@ mod tests {
         );
     }
 
+    /// Original location goes back to the backed-up folder only while that
+    /// folder is still there: a folder known to be gone (deleted, SD card
+    /// out, All files access off) is refused with a reason, a readable one
+    /// is sent, and an unknown answer (the check failed or hasn't come
+    /// back) is not blocked, the same rule as backups.
+    #[test]
+    fn original_location_needs_the_folder_to_still_exist() {
+        let dir = Ok("/x".to_string());
+        let send = |original| {
+            restore_destination(
+                DestinationChoice::OriginalLocation,
+                PhonePlatform::Android,
+                true,
+                &dir,
+                None,
+                original,
+            )
+        };
+        assert_eq!(
+            send(FolderReadable::Readable),
+            Ok(RestoreDestination::OriginalPath)
+        );
+        assert_eq!(
+            send(FolderReadable::Unknown),
+            Ok(RestoreDestination::OriginalPath)
+        );
+        assert_eq!(
+            send(FolderReadable::Unreadable),
+            Err(DestinationError::OriginalUnreachable)
+        );
+        assert_eq!(
+            DestinationError::OriginalUnreachable.message(),
+            RESTORE_ORIGINAL_UNREACHABLE
+        );
+        // Another device's folder is refused for that reason first, even
+        // when the path happens to exist on this phone.
+        assert_eq!(
+            restore_destination(
+                DestinationChoice::OriginalLocation,
+                PhonePlatform::Android,
+                false,
+                &dir,
+                None,
+                FolderReadable::Readable,
+            ),
+            Err(DestinationError::OriginalNotAllowed)
+        );
+        // The other destinations never look at the source folder.
+        assert_eq!(
+            restore_destination(
+                DestinationChoice::CloudLessFolder,
+                PhonePlatform::Android,
+                true,
+                &dir,
+                None,
+                FolderReadable::Unreadable,
+            ),
+            Ok(RestoreDestination::CustomPath("/x".into()))
+        );
+        assert!(original_reachable(FolderReadable::Readable));
+        assert!(original_reachable(FolderReadable::Unknown));
+        assert!(!original_reachable(FolderReadable::Unreadable));
+    }
+
     /// No folder picked, or no default folder, is an error with a reason
     /// instead of a restore to somewhere unexpected.
     #[test]
@@ -498,7 +630,8 @@ mod tests {
                 PhonePlatform::Android,
                 true,
                 &failed,
-                None
+                None,
+                FolderReadable::Unknown
             ),
             Err(DestinationError::NoDefaultFolder(
                 "Couldn't find this phone's Download folder.".into()
@@ -511,7 +644,8 @@ mod tests {
                 PhonePlatform::Ios,
                 true,
                 &empty,
-                None
+                None,
+                FolderReadable::Unknown
             )
             .is_err()
         );
@@ -521,6 +655,7 @@ mod tests {
             true,
             &Ok("/x".into()),
             Some(""),
+            FolderReadable::Unknown,
         );
         assert_eq!(err, Err(DestinationError::NoChosenFolder));
         assert_eq!(
@@ -879,5 +1014,76 @@ mod tests {
         );
         // No restore ran: nothing to say.
         assert_eq!(phone_restore_progress_label(&restore(0, 0, 0, false)), None);
+    }
+
+    /// A restored-file row of a job detail, with only the fields the rules
+    /// read (status and where the file was written).
+    fn restored_file(status: &str, path: Option<&str>) -> DecryptedRestoreJobFileSummary {
+        DecryptedRestoreJobFileSummary {
+            id: Uuid::now_v7(),
+            file_path: "/src/x".into(),
+            destination_path: path.map(str::to_string),
+            original_size: 1,
+            restored_size: 1,
+            total_chunks: 1,
+            chunks_completed: 1,
+            status: status.into(),
+            error_message: None,
+        }
+    }
+
+    /// The gallery rule sees every restored file, not the 20 listed with
+    /// Open: only completed files with a path count.
+    #[test]
+    fn restored_paths_are_every_completed_file() {
+        let mut files: Vec<_> = (0..30)
+            .map(|i| restored_file("completed", Some(&format!("/d/{i}.txt"))))
+            .collect();
+        files.push(restored_file(
+            "failed",
+            Some("/storage/emulated/0/DCIM/x.jpg"),
+        ));
+        files.push(restored_file("completed", None));
+        let paths = restored_paths(&files);
+        assert_eq!(paths.len(), 30);
+        assert!(!paths.contains(&"/storage/emulated/0/DCIM/x.jpg"));
+    }
+
+    /// The gallery sentence shows on Android only after a file went into a
+    /// photo or video folder, at any depth (Camera sub-folder, an album in
+    /// Pictures, a card's DCIM), and never for the CloudLess folder, a
+    /// look-alike name, iOS, or a restore into a configured storage.
+    #[test]
+    fn gallery_sentence_only_after_a_restore_into_a_media_folder() {
+        let android = |paths: &[&str]| {
+            restored_into_media_folder(PhonePlatform::Android, "custom_path", paths)
+        };
+        assert!(android(&["/storage/emulated/0/DCIM/Camera/IMG_1.jpg"]));
+        assert!(android(&["/storage/emulated/0/Pictures/Trips/a.png"]));
+        assert!(android(&["/storage/emulated/0/Movies/clip.mp4"]));
+        assert!(android(&["/storage/1A2B-3C4D/DCIM/Camera/b.jpg"]));
+        // One media file among others is enough.
+        assert!(android(&[
+            "/storage/emulated/0/Download/CloudLess/notes.txt",
+            "/storage/emulated/0/DCIM/c.jpg",
+        ]));
+        // The default restore folder, a folder named like a media folder
+        // deeper down, and the media folder path itself are not files in it.
+        assert!(!android(&[
+            "/storage/emulated/0/Download/CloudLess/IMG_1.jpg"
+        ]));
+        assert!(!android(&["/storage/emulated/0/Documents/DCIM/a.jpg"]));
+        assert!(!android(&["/storage/emulated/0/DCIM"]));
+        assert!(!android(&[]));
+        assert!(!restored_into_media_folder(
+            PhonePlatform::Ios,
+            "custom_path",
+            &["/storage/emulated/0/DCIM/a.jpg"]
+        ));
+        assert!(!restored_into_media_folder(
+            PhonePlatform::Android,
+            CONFIGURED_STORAGE_DESTINATION,
+            &["/storage/emulated/0/DCIM/a.jpg"]
+        ));
     }
 }

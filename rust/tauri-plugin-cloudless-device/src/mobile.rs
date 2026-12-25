@@ -2,6 +2,7 @@
 //! forwards calls to it. Every call blocks until the native code replies, so
 //! callers run it on a blocking thread.
 
+use api_types::phone_media::{MediaScanRequest, MediaScanResponse};
 use serde::de::DeserializeOwned;
 use tauri::{
     plugin::{PluginApi, PluginHandle},
@@ -141,5 +142,17 @@ impl<R: Runtime> CloudlessDevice<R> {
         self.0
             .run_mobile_plugin::<serde_json::Value>("setKeepAwake", ToggleArgs { enabled })?;
         Ok(())
+    }
+
+    /// Hands one batch of restored files to the Android media scanner
+    /// (`MediaScannerConnection.scanFile`) and waits for its answer, so
+    /// Gallery lists them. Use [`crate::media_scan_batches`] for the paths;
+    /// the reply has counts only. Android only: iOS has no such command.
+    pub fn scan_media_files(&self, paths: Vec<String>) -> crate::Result<MediaScanResponse> {
+        let reply = self.0.run_mobile_plugin::<Option<MediaScanResponse>>(
+            "scanMediaFiles",
+            MediaScanRequest { paths },
+        )?;
+        Ok(reply.unwrap_or_default())
     }
 }

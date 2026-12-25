@@ -58,6 +58,44 @@ impl<R: Runtime> FolderPicker<R> {
         Ok(())
     }
 
+    /// Reports where shared storage lives (primary root, Downloads, mounted
+    /// SD cards) for the "Photos & videos" preset. Android only; the iOS
+    /// plugin has no such command and returns its error.
+    pub fn media_roots(&self) -> crate::Result<crate::MediaRoots> {
+        Ok(self
+            .0
+            .run_mobile_plugin::<crate::MediaRoots>("mediaRoots", ())?)
+    }
+
+    /// Reports the photo-location permission (Android `ACCESS_MEDIA_LOCATION`).
+    /// Android only; the iOS plugin has no such command and returns its error.
+    pub fn media_location_status(
+        &self,
+    ) -> crate::Result<api_types::phone_media::MediaLocationStatus> {
+        let reply = self
+            .0
+            .run_mobile_plugin::<crate::MediaLocationReply>("mediaLocationStatus", ())?;
+        Ok(crate::media_location_status(reply))
+    }
+
+    /// Asks for the photo-location permission once (the system dialog) and
+    /// returns the new status. Blocks until the dialog closes. Android only.
+    pub fn request_media_location(
+        &self,
+    ) -> crate::Result<api_types::phone_media::MediaLocationStatus> {
+        let reply = self
+            .0
+            .run_mobile_plugin::<crate::MediaLocationReply>("requestMediaLocation", ())?;
+        Ok(crate::media_location_status(reply))
+    }
+
+    /// Opens this app's page in the system Settings (Android App info).
+    pub fn open_app_settings(&self) -> crate::Result<()> {
+        self.0
+            .run_mobile_plugin::<serde_json::Value>("openAppSettings", ())?;
+        Ok(())
+    }
+
     /// Restores security-scoped access to previously bookmarked folders
     /// (iOS; Android has none). Returns the folders whose access could not
     /// be restored; bookmarks that no longer resolve are removed natively.

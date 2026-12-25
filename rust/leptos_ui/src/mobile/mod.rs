@@ -18,11 +18,15 @@ pub mod files_store;
 pub mod flow;
 pub mod flow_back;
 pub mod folder_access;
+pub mod folder_access_sheet;
 pub mod folder_readable;
 pub mod history;
 pub mod keep_awake;
+pub mod media_location;
+pub mod media_location_watch;
 pub mod nav;
 pub mod path_label;
+pub mod photos_preset;
 pub mod restore_model;
 pub mod reveal;
 pub mod run_outcome;
@@ -132,6 +136,7 @@ mod tests {
                 "background: var(--mob-primary-bg);",
             ),
             (".mob-banner-action", "color: var(--mob-primary-text);"),
+            (".mob-card-action", "color: var(--mob-primary-text);"),
             (".mob-icon-btn", "color: var(--mob-primary-text);"),
         ] {
             let rule = body(selector);

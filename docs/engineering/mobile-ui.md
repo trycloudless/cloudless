@@ -157,6 +157,9 @@ fails if UI code starts calling `plugin:` commands or a permission is added.
 | `pick_folder` | System folder picker; Android returns a real filesystem path (or a readable refusal for `content://` and cloud-app folders); iOS saves a security-scoped bookmark |
 | `folder_access_status` / `open_folder_access_settings` | Android "All files access" state and its settings page (always granted on iOS) |
 | `restore_access` | iOS: reopen the saved bookmarks at launch |
+| `media_roots` | Android: the primary storage root and the mounted removable volumes (SD cards), for the Photos & videos preset |
+| `media_location_status` / `request_media_location` | Android 10+: the `ACCESS_MEDIA_LOCATION` state (`granted`, `not_asked`, `denied`, `blocked`, `not_applicable` below Android 10 and on iOS) and the one-time request; an "asked" flag in the plugin's preferences tells "not asked" from "blocked" |
+| `open_app_settings` | Android: this app's App info page, where a refused permission can be turned on |
 
 `tauri-plugin-cloudless-device` (Kotlin `CloudlessDevicePlugin.kt`, Swift
 `CloudlessDevicePlugin.swift`):
@@ -169,10 +172,13 @@ fails if UI code starts calling `plugin:` commands or a permission is added.
 | `set_privacy_screen` | Android `FLAG_SECURE`; iOS covers the app-switcher snapshot |
 | `copy_sensitive`, `clear_sensitive_clipboard` | Copy with the platform's sensitive flag and a timed clear that skips a newer copy |
 | `set_keep_awake` | Keep the screen on (Android window flag, iOS `isIdleTimerDisabled`) |
+| `scan_media_files` | Android: hand restored files to `MediaScannerConnection.scanFile` so Gallery and Google Photos list them; best effort, never fails, logs counts only |
 
 App commands the phone UI uses on top of the shared ones: `get_platform`,
 `get_app_info`, `get_network_type`, `pick_phone_folder`,
-`folder_access_status`, `open_folder_access_settings`, `default_restore_dir`,
+`folder_access_status`, `open_folder_access_settings`, `list_photo_folders`,
+`media_location_status`, `request_media_location`, `open_app_settings`,
+`default_restore_dir`,
 `share_file`, `share_text`, `show_restore_folder`, `open_restored_file`,
 `copy_sensitive_text`, `set_privacy_screen`, `set_keep_awake`,
 `resolve_mobile_device`, `confirm_mobile_device`, `build_diagnostics_report`,
@@ -181,6 +187,48 @@ feature is not available.
 
 Behaviour worth knowing:
 
+- Photos & videos (Android only, `mobile/screens/photos_card.rs`): a card on
+  the Backups tab above Add folder. `list_photo_folders` returns the existing
+  `DCIM`, `Pictures` and `Movies` folders of the primary storage and the DCIM
+  folder of each SD card, each with a file count and size from a walk capped
+  at 20,000 files (hidden entries skipped; a capped walk reads "More than
+  20,000 items"). The folder rules are pure and host-tested in
+  `tauri-plugin-folder-picker/src/media_folders.rs`; the preset rules
+  (exclusion globs, labels, plan room, outcome) in `mobile/photos_preset.rs`.
+  Each ticked folder becomes one normal backup config with the preset
+  exclusions; the plan limit is checked first and the sheet names the
+  folders that were not added. The card hides when every folder it would
+  offer is already a backup folder of this phone, or when the phone has none
+  of them (`photos_card_shown`): it lists the folders on each Backups visit
+  while access is on, and stays while access is off. The all-files-access sheet is the shared
+  `mobile/folder_access_sheet.rs`, also used by Add folder. iOS shows a
+  one-line note instead of the card; desktop shows neither. Off Android
+  `list_photo_folders` returns an empty list.
+
+- Photo locations (Android 10+, `mobile/media_location.rs` and
+  `mobile/media_location_watch.rs`): without `ACCESS_MEDIA_LOCATION`
+  Android may hide the GPS tags of photos from the app, so the backed-up
+  copy would lose them. The Photos & videos sheet asks once, after All
+  files access, when "Back up these folders" is tapped, with the reason
+  above the button; a refusal never blocks the backup. While it is refused
+  the card and each preset folder row show "Photo locations may not be
+  backed up" with Open settings (`open_app_settings`); the state is read
+  again when the app comes back from Settings.
+- Media scan after a restore (`tauri/src/restore_media_scan.rs`,
+  `tauri-plugin-cloudless-device/src/media_scan.rs`): on Android, when a
+  restore that wrote at least one file stops (any outcome), the app reads
+  the job's completed files, keeps the ones under `/storage/...` that still
+  exist and scans them in batches of 100. Files written by path are not
+  in the MediaStore until scanned, so without it restored photos would not
+  appear in the gallery apps. A failed scan is logged and never fails the
+  restore. When a file went into a photo or video folder the result card
+  says "Photos and videos you restored show up in Gallery and Google
+  Photos within a minute."
+- Original location on Android is turned off, with "This folder can't be
+  reached on this phone right now.", while the backed-up folder can't be
+  read (`check_folder_readable`); the conflict choice is the desktop's
+  (default Keep both). Restored files get the restore time as their
+  modified time: the restore engine does not set the original mtime.
 - Keep-awake is held by the shell (`mobile/keep_awake.rs`), not by the Back up
   now screen: it is turned on when a run starts with the switch on, and turned
   off when the run stops (finished, failed, cancelled) or the shell unmounts
@@ -357,6 +405,67 @@ Dynamic Island, unless an item names a platform.
       then back up (access restored); move, rename or delete the folder and
       relaunch (stale bookmark refreshed or removed, the backup fails loudly).
 - [ ] Quick folder chips (Documents, Pictures, Downloads) add the right paths.
+- [ ] Photos & videos (Android): the card opens the access sheet when access
+      is off and the folder sheet once it is on (also straight after
+      allowing it in Settings); DCIM, Pictures and Movies are listed only
+      when they exist, as "Camera", "Pictures" and "Movies"; an SD card's
+      DCIM shows as "SD card camera" on Android 9-10 and 11+; counts and sizes match the Files app and the
+      list appears quickly on a phone with a large camera roll; a folder
+      already backed up shows "Already backed up"; with a plan at its folder
+      limit the sheet names the folders not added; created rows are named
+      Camera / Pictures / Movies (the same names as the sheet, no second
+      label line), and folders added before keep their stored names; thumbnails, trashed and
+      pending files are not backed up; once every listed folder is backed
+      up (or on a phone with none of them) the card is gone, and with one
+      still to add it stays; the sheet opens expanded with "Back up these
+      folders" (and the location sentence) pinned at the bottom while the
+      folders and storage scroll above it, at 360x640 and 390x844, light
+      and dark, with 1 and 3 folders. iOS shows the one-line note.
+- [ ] Photo locations (Android 10+): "Back up these folders" asks once for
+      photo locations after All files access, with the reason shown above
+      the button; refusing still creates the backups; the Backups folder list
+      then shows ONE "Photo locations may not be backed up" notice above all
+      folders (none inside the rows, Run Now stays in line), also after the
+      card is gone; Open settings opens App info, and allowing it there
+      removes the notice on return.
+      Note whether the system shows a dialog at all, and whether it reads
+      as "blocked" without `READ_MEDIA_IMAGES` (see the decisions file).
+
+#### T-A-GPS: photo locations survive backup and restore
+
+Run on Android 13, 14 and 15, once with photo locations allowed and once
+refused (App info › Permissions).
+
+1. Take a photo with location on in the camera app. Find it:
+   `adb shell ls -t /sdcard/DCIM/Camera | head -1`.
+2. `adb pull /sdcard/DCIM/Camera/<file> /tmp/gps/original.jpg`.
+3. In CloudLess add the Camera folder with Photos & videos and run a backup.
+4. Restore the file to `Download/CloudLess`, then
+   `adb pull /sdcard/Download/CloudLess/<file> /tmp/gps/restored.jpg`.
+5. `shasum -a 256 /tmp/gps/original.jpg /tmp/gps/restored.jpg`: the two
+   sums must match when the permission is allowed.
+6. `exiftool -gps:all /tmp/gps/original.jpg /tmp/gps/restored.jpg`: the
+   restored copy has the same GPS tags. With the permission refused, write
+   down whether the sums and tags differ (this answers whether All files
+   access reads are redacted) and that the notice was shown.
+
+#### T-A-PATH: restore to the original folder
+
+1. Back up the Camera folder (T-A-GPS steps 1-3), note the sha256 of a
+   photo, then delete it in the Files app (not in Google Photos' trash
+   flow) so the original path is free.
+2. Restore it with Original location: the file is back at
+   `/sdcard/DCIM/Camera/<file>` with the same sha256 (`adb pull`, `shasum`).
+3. Restore it again with Original location and Keep both: a renamed copy
+   appears and the first one is untouched; repeat with Skip and Overwrite.
+4. Within a minute both copies show in Gallery and Google Photos, and the
+   result card shows the Gallery sentence; a restore to
+   `Download/CloudLess` of a text file shows no sentence.
+5. Note the modified time (`adb shell stat -c %y <path>`): expected to be
+   the restore time, not the photo's.
+6. Rename the Camera folder's parent away, or take the SD card out for an
+   SD-card backup: Original location is off with "This folder can't be
+   reached on this phone right now."
 
 ### Home, Backups and running a backup
 
@@ -383,7 +492,10 @@ Dynamic Island, unless an item names a platform.
       visible to other apps; a failed write stops the restore with a reason.
 - [ ] iOS default restore folder appears in Files under On My iPhone.
 - [ ] Original location is offered only on Android and only for this phone's
-      folders, and writes back to the original path.
+      folders, and writes back to the original path (T-A-PATH); it is off
+      with its reason while the folder can't be read.
+- [ ] Restored photos and videos appear in Gallery and Google Photos
+      within a minute, also when the restore was cancelled part-way.
 - [ ] Lost folder access: the interrupted-restore screen asks to choose the
       folder again; the same folder resumes, a different one shows the
       "can only continue in" message; iOS re-pick restores write access.

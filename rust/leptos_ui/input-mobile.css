@@ -189,6 +189,14 @@ html[data-kb="open"] .mob-kb-hide {
     display: none;
 }
 
+/* Android only: the WebView shrinks for the keyboard, so the tab bar would
+ * sit on top of it and take the form's room. mobile/viewport.rs sets
+ * data-tabbar="hidden" while typing there; iOS never sets it (the keyboard
+ * covers the tab bar). */
+html[data-tabbar="hidden"] .mob-tabbar {
+    display: none;
+}
+
 .mob-form {
     display: flex;
     flex-direction: column;
@@ -710,6 +718,20 @@ html[data-shell="mobile"] select {
     font-weight: 600;
 }
 
+/* A whole neutral card that is one button (the Photos & videos card). The
+   amber banner above is for problems only. */
+.mob-card-button {
+    width: 100%;
+    min-height: var(--mob-touch);
+    text-align: left;
+    color: var(--color-text-primary);
+}
+
+.mob-card-action {
+    color: var(--mob-primary-text);
+    font-weight: 600;
+}
+
 /* A folder row: the name opens its settings, Run Now sits at the end. */
 .mob-row-main {
     flex: 1;
@@ -726,6 +748,13 @@ html[data-shell="mobile"] select {
 .mob-row-trailing {
     flex: none;
     min-height: var(--mob-touch);
+}
+
+/* Run Now / Running in a folder row: full width and one line however long
+   the folder name is, so the buttons line up row to row at 44 px. */
+.mob-row > .mob-btn {
+    flex: none;
+    white-space: nowrap;
 }
 
 /* Why a row has no Run Now ("Phone replaced — restore only"). */

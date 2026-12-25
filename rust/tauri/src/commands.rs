@@ -4,6 +4,7 @@ use crate::account_state::{
 };
 use crate::error::{TauriError, TauriResult};
 use crate::models::*;
+use crate::restore_media_scan::RestoreJobRef;
 use crate::session_keys::KeySlots;
 use api_types::{
     auth::{LoginRequest, LoginResponse},
@@ -2741,7 +2742,12 @@ pub async fn start_restore_command(
         request.overwrite_behavior,
         cancel,
     );
-    forward_restore_events(app_handle, rx, guard);
+    forward_restore_events(
+        app_handle,
+        rx,
+        guard,
+        RestoreJobRef::LatestFor(request.config_id),
+    );
 
     Ok(())
 }
@@ -2790,14 +2796,22 @@ async fn require_device_id(state: &State<'_, AppState>) -> TauriResult<uuid::Uui
 
 /// Relays restore events to the UI as "restore-progress" until the restore ends.
 /// Keeps `guard` alive until then so the restore stays cancellable while it runs.
+/// On Android, once it ends having written at least one file (completed,
+/// stopped or failed part way), the files of `job` in shared storage are
+/// handed to the media scanner so Gallery lists them (best effort).
 fn forward_restore_events(
     app_handle: AppHandle,
     mut rx: tokio::sync::mpsc::Receiver<RestoreResultType>,
     guard: ActiveJobGuard,
+    job: RestoreJobRef,
 ) {
     tokio::spawn(async move {
         let _guard = guard;
+        let mut wrote_files = false;
         while let Some(event) = rx.recv().await {
+            if matches!(event, RestoreResultType::FileCompleted { .. }) {
+                wrote_files = true;
+            }
             match &event {
                 cloudless_core::applications::restore::restore_job::RestoreResultType::Failed {
                     reason,
@@ -2819,6 +2833,12 @@ fn forward_restore_events(
                 break;
             }
         }
+        #[cfg(target_os = "android")]
+        if wrote_files {
+            crate::restore_media_scan::scan_restored_media(&app_handle, job).await;
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = (wrote_files, job);
     });
 }
 
@@ -2866,7 +2886,7 @@ pub async fn resume_restore_command(
     let cancel = CancellationToken::new();
     let guard = register_single_restore(&state.active_restores, job_id, &cancel)?;
     let rx = resume_restore((*state.env).clone(), dek, device_id, job_id, cancel);
-    forward_restore_events(app_handle, rx, guard);
+    forward_restore_events(app_handle, rx, guard, RestoreJobRef::Job(job_id));
     Ok(())
 }
 
@@ -3117,6 +3137,133 @@ pub async fn open_folder_access_settings(app: tauri::AppHandle) -> TauriResult<(
         let picker = app.state::<tauri_plugin_folder_picker::FolderPicker<tauri::Wry>>();
         let picker = picker.inner().clone();
         tokio::task::spawn_blocking(move || picker.open_folder_access_settings())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+/// The phone's photo and video folders for the "Photos & videos" preset:
+/// `DCIM`, `Pictures` and `Movies` on shared storage and `DCIM` on each SD
+/// card, only those that exist, each with a capped file count and size.
+/// Android only; iOS and desktop answer an empty list (the UI hides the
+/// preset there). Read-only. Needs "All files access": without it the
+/// folders cannot be listed and the answer is empty, so the UI checks
+/// [`folder_access_status`] first.
+#[tauri::command]
+pub async fn list_photo_folders(
+    app: tauri::AppHandle,
+) -> TauriResult<Vec<api_types::phone_media::MediaFolder>> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(no_photo_folders())
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        use tauri::Manager;
+        let picker = app.state::<tauri_plugin_folder_picker::FolderPicker<tauri::Wry>>();
+        let picker = picker.inner().clone();
+        let folders = tokio::task::spawn_blocking(move || {
+            let roots = picker.media_roots()?;
+            Ok::<_, tauri_plugin_folder_picker::Error>(
+                tauri_plugin_folder_picker::discover_media_folders(
+                    &roots,
+                    tauri_plugin_folder_picker::MEASURE_ENTRY_CAP,
+                ),
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        tracing::info!(count = folders.len(), "listed photo folders");
+        Ok(folders)
+    }
+}
+
+/// The answer of [`list_photo_folders`] off Android: no preset folders.
+/// Separate so the answer is unit tested.
+#[cfg(not(target_os = "android"))]
+fn no_photo_folders() -> Vec<api_types::phone_media::MediaFolder> {
+    Vec::new()
+}
+
+/// The photo-location permission (Android `ACCESS_MEDIA_LOCATION`) for the
+/// "Photos & videos" preset: granted, not asked yet, denied, blocked, or not
+/// applicable (below Android 10, iOS, desktop). Read-only; never asks.
+#[tauri::command]
+pub async fn media_location_status(
+    app: tauri::AppHandle,
+) -> TauriResult<api_types::phone_media::MediaLocationStatus> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(api_types::phone_media::MediaLocationStatus::not_applicable())
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        use tauri::Manager;
+        let picker = app.state::<tauri_plugin_folder_picker::FolderPicker<tauri::Wry>>();
+        let picker = picker.inner().clone();
+        let status = tokio::task::spawn_blocking(move || picker.media_location_status())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok(status)
+    }
+}
+
+/// Asks for the photo-location permission once (the system dialog) and
+/// returns the new status. A refusal is a normal answer: the backup goes on
+/// without photo locations. Off Android it answers "not applicable" without
+/// asking anything.
+#[tauri::command]
+pub async fn request_media_location(
+    app: tauri::AppHandle,
+) -> TauriResult<api_types::phone_media::MediaLocationStatus> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(api_types::phone_media::MediaLocationStatus::not_applicable())
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        use tauri::Manager;
+        let picker = app.state::<tauri_plugin_folder_picker::FolderPicker<tauri::Wry>>();
+        let picker = picker.inner().clone();
+        let status = tokio::task::spawn_blocking(move || picker.request_media_location())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        tracing::info!(state = ?status.state, sdk = ?status.sdk, "photo location permission asked");
+        Ok(status)
+    }
+}
+
+/// Opens CloudLess's page in the system Settings (Android App info), where
+/// the photo-location permission can be changed. The UI checks
+/// [`media_location_status`] again when the app is visible again. Refused on
+/// iOS and desktop.
+#[tauri::command]
+pub async fn open_app_settings(app: tauri::AppHandle) -> TauriResult<()> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Err(TauriError::Validation {
+            message: "App settings can be opened only on Android".to_string(),
+        })
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        use tauri::Manager;
+        let picker = app.state::<tauri_plugin_folder_picker::FolderPicker<tauri::Wry>>();
+        let picker = picker.inner().clone();
+        tokio::task::spawn_blocking(move || picker.open_app_settings())
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
@@ -4878,6 +5025,26 @@ mod tests {
     #[test]
     fn desktop_folder_access_is_granted() {
         assert!(desktop_folder_access_status().granted);
+    }
+
+    /// Off Android the Photos & videos preset has no folders to offer, so
+    /// the command answers an empty list instead of failing.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn photo_folders_are_empty_off_android() {
+        assert!(no_photo_folders().is_empty());
+    }
+
+    /// Off Android there is no photo-location permission: the status
+    /// commands answer "not applicable", so the UI never asks or warns.
+    #[test]
+    fn media_location_is_not_applicable_off_android() {
+        let status = api_types::phone_media::MediaLocationStatus::not_applicable();
+        assert_eq!(
+            status.state,
+            api_types::phone_media::MediaLocationState::NotApplicable
+        );
+        assert_eq!(status.sdk, None);
     }
 
     /// Fix H: an existing folder is readable; a missing one, a file, a

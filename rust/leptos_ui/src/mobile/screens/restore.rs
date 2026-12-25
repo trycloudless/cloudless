@@ -3,7 +3,8 @@
 //!
 //! The destinations are the phone's ([`restore_model`]): the CloudLess
 //! folder from `default_restore_dir`, Original location on Android for this
-//! phone's own folders, or a picked folder. The start request, the conflict
+//! phone's own folders (turned off, with a reason, while the backed-up folder
+//! can't be reached: `check_folder_readable`), or a picked folder. The start request, the conflict
 //! policy keys and the "already running" rule are the desktop dialog's
 //! (`restore_modal`), so both apps start a restore the same way.
 
@@ -20,14 +21,15 @@ use crate::components::main_layout::restore_modal::{
 use crate::mobile::copy::{
     RESTORE_BACK, RESTORE_CONFIRM, RESTORE_CONFIRM_BUSY, RESTORE_CONFIRM_HEAD,
     RESTORE_DECRYPT_NOTE, RESTORE_DESTINATION_HEAD, RESTORE_IF_EXISTS_HEAD,
-    RESTORE_OVERWRITE_WARNING, RESTORE_REVIEW, RESTORE_ROW_FILES, RESTORE_ROW_SIZE,
-    RESTORE_SHEET_TITLE,
+    RESTORE_ORIGINAL_UNREACHABLE, RESTORE_OVERWRITE_WARNING, RESTORE_REVIEW, RESTORE_ROW_FILES,
+    RESTORE_ROW_SIZE, RESTORE_SHEET_TITLE,
 };
 use crate::mobile::flow::FlowError;
+use crate::mobile::folder_readable::{FolderReadable, check_folder_readable};
 use crate::mobile::nav::Route;
 use crate::mobile::restore_model::{
     DEFAULT_OVERWRITE_CHOICE, DestinationChoice, OVERWRITE_CHOICES, PhonePlatform,
-    destination_choices, destination_row_text, destination_summary, file_count,
+    destination_choices, destination_row_text, destination_summary, file_count, original_reachable,
     restore_destination, selection_bytes, selection_summary,
 };
 use crate::mobile::shell::{MobileNav, PhoneSheet};
@@ -49,13 +51,16 @@ fn default_dir_result(state: &LoadState<String>) -> Result<String, String> {
 }
 
 /// Restore `selections` of backup `config_id`. `is_current_device` says
-/// whether the backup is this phone's own folder (Original location).
-/// Starting the restore closes the sheet and opens the progress screen (19).
+/// whether the backup is this phone's own folder (Original location), and
+/// `source_directory` is that backed-up folder, checked before Original
+/// location can be used. Starting the restore closes the sheet and opens the
+/// progress screen (19).
 #[component]
 pub fn RestoreSheet(
     config_id: Uuid,
     selections: Vec<RestoreSelection>,
     is_current_device: bool,
+    source_directory: String,
     on_close: Callback<()>,
 ) -> impl IntoView {
     let (Some((restore_progress, set_restore_progress)), Some((session, _)), Some(nav)) = (
@@ -82,6 +87,23 @@ pub fn RestoreSheet(
     load_default_dir();
 
     let choice = RwSignal::new(DestinationChoice::CloudLessFolder);
+    // Original location writes each file back to its backed-up path, so it
+    // is offered only while that folder is still there. Unknown until the
+    // check answers (and when it fails), which does not block.
+    let original = RwSignal::new(FolderReadable::Unknown);
+    if choices.contains(&DestinationChoice::OriginalLocation) {
+        spawn_local(async move {
+            let readable = check_folder_readable(&source_directory).await;
+            let _ = original.try_set(readable);
+            // A row picked before the answer came back falls back to the
+            // default folder rather than staying on a folder that is gone.
+            if !original_reachable(readable)
+                && choice.try_get_untracked() == Some(DestinationChoice::OriginalLocation)
+            {
+                let _ = choice.try_set(DestinationChoice::CloudLessFolder);
+            }
+        });
+    }
     let chosen = RwSignal::new(None::<String>);
     let picker_error = RwSignal::new(None::<String>);
     let overwrite = RwSignal::new(DEFAULT_OVERWRITE_CHOICE);
@@ -124,6 +146,7 @@ pub fn RestoreSheet(
             is_current_device,
             &default_dir.with_untracked(default_dir_result),
             chosen.with_untracked(|c| c.clone()).as_deref(),
+            original.get_untracked(),
         )
     };
 
@@ -174,12 +197,24 @@ pub fn RestoreSheet(
         .into_iter()
         .map(|c| {
             let text = move || destination_row_text(c, platform, chosen.get().as_deref());
+            // Only the Original location row can be off: its folder is gone.
+            let off = move || {
+                c == DestinationChoice::OriginalLocation && !original_reachable(original.get())
+            };
+            let detail = move || {
+                if off() {
+                    RESTORE_ORIGINAL_UNREACHABLE.to_string()
+                } else {
+                    text().1
+                }
+            };
             view! {
                 <button
                     type="button"
                     role="radio"
                     class="mob-card mob-choice"
                     data-testid="mobile-restore-destination"
+                    disabled=off
                     aria-checked=move || (choice.get() == c).to_string()
                     on:click=move |_| {
                         if c == DestinationChoice::ChosenFolder {
@@ -190,7 +225,7 @@ pub fn RestoreSheet(
                     }
                 >
                     <span class="mob-card-title">{move || text().0}</span>
-                    <span class="mob-hint">{move || text().1}</span>
+                    <span class="mob-hint">{detail}</span>
                 </button>
             }
         })
