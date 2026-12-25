@@ -1,6 +1,7 @@
 use api_types::{
     backup_config::GetBackupConfigRequest,
     chunk::ChunkStorageMeta,
+    remote_file_version::ListAllVersionsRequest,
     remote_storage::{
         GetRemoteStorageRequest, RemoteStorageConfig, RemoteStorageStatus,
         UpdateRemoteStorageStatusRequest,
@@ -13,7 +14,11 @@ use api_types::{
     },
 };
 use chrono::Utc;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -28,7 +33,7 @@ use crate::{
                 find_restored_local_copy, find_restored_remote_copy, local_keep_both_candidate,
             },
             env::RestoreEnv,
-            restore_file::{restore_file, restore_single_chunk},
+            restore_file::{restore_file_with_modified_time, restore_single_chunk},
             resume::{RegisteredFile, resume_plan},
             storage_factory::{StorageLayout, create_storage_port, ensure_supported_storage_type},
         },
@@ -42,7 +47,9 @@ use crate::{
     model::file::ObjectKey,
     ports::{
         Encryptor, api::backup_config_api_port::BackupConfigApiPort,
-        api::chunk_api_port::ChunkApiPort, api::remote_storage_api_port::RemoteStorageApiPort,
+        api::chunk_api_port::ChunkApiPort,
+        api::remote_file_version_api_port::RemoteFileVersionApiPort,
+        api::remote_storage_api_port::RemoteStorageApiPort,
         api::restore_job_api_port::RestoreJobApiPort, storage::StoragePort,
     },
 };
@@ -80,6 +87,55 @@ enum RemoteRestoreOutcome {
     Skipped { destination_key: ObjectKey },
     /// The user cancelled while the file was downloading; nothing was written.
     Cancelled,
+}
+
+/// The modified time each selected version's file had when it was backed up, keyed
+/// by version id, so restored files keep their original time instead of the time of
+/// the restore (galleries and file managers sort files without metadata by it).
+///
+/// The time is the `local_file_updated_at` the backup recorded on the file version
+/// (plaintext metadata on the server, like the size), read with one
+/// `list_all_versions` call for the config; it does not depend on a local index,
+/// so it is also there on a new device.
+///
+/// Best effort: if the listing fails, the map is empty and every file is restored
+/// with the restore time, exactly as before this lookup existed. A version missing
+/// from the listing simply gets no time. Neither case fails the restore.
+async fn original_modified_times<E: RestoreEnv>(
+    env: &E,
+    backup_config_id: Uuid,
+    files: &[RegisteredFile],
+) -> HashMap<Uuid, SystemTime> {
+    let wanted: HashSet<Uuid> = files.iter().map(|f| f.selection.version_id).collect();
+    if wanted.is_empty() {
+        return HashMap::new();
+    }
+    match env
+        .remote_file_version_api()
+        .list_all_versions(ListAllVersionsRequest { backup_config_id })
+        .await
+    {
+        Ok(response) => modified_times_for(&wanted, response.versions),
+        Err(e) => {
+            warn!(
+                error = %e,
+                "Could not look up the original modified times; restored files get the restore time"
+            );
+            HashMap::new()
+        }
+    }
+}
+
+/// Keeps the recorded modified time of each wanted version (pure, for testing).
+fn modified_times_for(
+    wanted: &HashSet<Uuid>,
+    versions: Vec<api_types::remote_file_version::RemoteFileVersion>,
+) -> HashMap<Uuid, SystemTime> {
+    versions
+        .into_iter()
+        .filter(|v| wanted.contains(&v.id))
+        .map(|v| (v.id, SystemTime::from(v.local_file_updated_at)))
+        .collect()
 }
 
 /// `error_message` stored on a restore job the user cancelled. The job ends
@@ -794,6 +850,13 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
         },
     };
 
+    // Original modified times, only needed when files are written to local disk
+    // (objects in a configured storage get the storage's own upload time).
+    let modified_times = match &restore_target {
+        RestoreTarget::Local { .. } => original_modified_times(env, backup_config.id, files).await,
+        RestoreTarget::ConfiguredStorage { .. } => HashMap::new(),
+    };
+
     // ── Restore each file ──────────────────────────────────────
     info!(job_id = %job_id, "Starting file restores");
     let mut completed_files: usize = 0;
@@ -1035,11 +1098,12 @@ async fn run_restore_inner<E: RestoreEnv + Send + Sync + 'static>(
         )
         .await?;
 
-        let mut chunk_rx = restore_file(
+        let mut chunk_rx = restore_file_with_modified_time(
             file_storage,
             env.file_writer().clone(),
             chunks,
             dest_path,
+            modified_times.get(&selection.version_id).copied(),
             dek.clone(),
             cancel.clone(),
         );
@@ -1826,6 +1890,40 @@ mod tests {
         );
     }
 
+    /// Only the selected versions are kept, each with the time recorded at backup;
+    /// versions that were not selected are dropped, and a selected version missing
+    /// from the listing simply has no entry (it is restored with the restore time).
+    #[test]
+    fn modified_times_for_keeps_only_selected_versions() {
+        use api_types::remote_file_version::{FileVersionStatus, RemoteFileVersion};
+        use chrono::TimeZone;
+        let version = |id: Uuid, secs: i64| RemoteFileVersion {
+            id,
+            device_id: Uuid::now_v7(),
+            encrypted_name: vec![],
+            name_nonce: vec![],
+            name_blind_index: vec![],
+            version: 1,
+            size: 1,
+            status: FileVersionStatus::UploadCompleted,
+            local_file_updated_at: Utc.timestamp_opt(secs, 0).single().expect("time"),
+            created_at: Utc::now(),
+        };
+        let selected = Uuid::now_v7();
+        let not_listed = Uuid::now_v7();
+        let other = Uuid::now_v7();
+        let wanted: HashSet<Uuid> = [selected, not_listed].into_iter().collect();
+
+        let times = modified_times_for(&wanted, vec![version(other, 1), version(selected, 1_000)]);
+
+        assert_eq!(times.len(), 1);
+        assert_eq!(
+            times.get(&selected),
+            Some(&(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000)))
+        );
+        assert!(!times.contains_key(&not_listed));
+    }
+
     mod incomplete_version {
         use super::super::*;
         use crate::adapters::local_fs_restore_file_writer::{
@@ -1871,6 +1969,9 @@ mod tests {
             version_chunks: std::collections::HashMap<Uuid, Vec<RestoreChunkInfo>>,
             files_done: Arc<Mutex<Vec<CompleteRestoreJobFileRequest>>>,
             jobs_done: Arc<Mutex<Vec<CompleteRestoreJobRequest>>>,
+            /// What `list_all_versions` returns. Empty means the call fails, as in
+            /// the tests written before restore looked up original modified times.
+            versions: Vec<RemoteFileVersion>,
         }
 
         #[async_trait]
@@ -2052,7 +2153,12 @@ mod tests {
                 &self,
                 _: ListAllVersionsRequest,
             ) -> ApiResult<ListAllVersionsResponse> {
-                unused()
+                if self.versions.is_empty() {
+                    return unused();
+                }
+                Ok(ListAllVersionsResponse {
+                    versions: self.versions.clone(),
+                })
             }
             async fn move_to_bin(&self, _: MoveVersionToBinRequest) -> ApiResult<()> {
                 unused()
@@ -2143,6 +2249,29 @@ mod tests {
             resuming: bool,
             preexisting: &[(&str, &[u8])],
         ) -> Outcome {
+            restore_one_file_full(
+                content,
+                claimed_size,
+                overwrite_behavior,
+                resuming,
+                preexisting,
+                None,
+            )
+            .await
+        }
+
+        /// Like [`restore_one_file_with`]; when `original_mtime` is `Some`, the
+        /// server's version listing reports it as the time the file had at backup
+        /// (next to an unrelated version with another time, which must be ignored).
+        /// When `None`, the listing fails, as in the older tests.
+        async fn restore_one_file_full(
+            content: &[u8],
+            claimed_size: i64,
+            overwrite_behavior: &OverwriteBehavior,
+            resuming: bool,
+            preexisting: &[(&str, &[u8])],
+            original_mtime: Option<chrono::DateTime<Utc>>,
+        ) -> Outcome {
             let dek = Dek::generate().expect("dek");
             let storage_dir = tempfile::tempdir().expect("storage dir");
             let dest_dir = tempfile::tempdir().expect("dest dir");
@@ -2183,8 +2312,17 @@ mod tests {
                 }),
             };
 
+            let version_id = Uuid::now_v7();
+            let versions = match original_mtime {
+                Some(mtime) => vec![
+                    listed_version(Uuid::now_v7(), Utc::now()),
+                    listed_version(version_id, mtime),
+                ],
+                None => vec![],
+            };
             let apis = MockApis {
                 chunks: vec![chunk],
+                versions,
                 ..Default::default()
             };
             let env = MockEnv {
@@ -2207,7 +2345,7 @@ mod tests {
             };
             let files = vec![RegisteredFile {
                 selection: RestoreFileSelection {
-                    version_id: Uuid::now_v7(),
+                    version_id,
                     file_path: "/src/photo.txt".into(),
                     size: claimed_size,
                     version: 1,
@@ -2414,6 +2552,146 @@ mod tests {
                 dest_names(&out),
                 vec!["photo (1).txt".to_string(), "photo.txt".to_string()]
             );
+            let files_done = out.apis.files_done.lock().expect("lock");
+            assert_eq!(files_done[0].status, "completed");
+        }
+
+        // ── Original modified time ─────────────────────────────────────
+
+        /// A version as `list_all_versions` returns it, with the given id and the
+        /// modified time the file had at backup.
+        fn listed_version(id: Uuid, mtime: chrono::DateTime<Utc>) -> RemoteFileVersion {
+            RemoteFileVersion {
+                id,
+                device_id: Uuid::now_v7(),
+                encrypted_name: vec![],
+                name_nonce: vec![],
+                name_blind_index: vec![],
+                version: 1,
+                size: 11,
+                status: FileVersionStatus::UploadCompleted,
+                local_file_updated_at: mtime,
+                created_at: Utc::now(),
+            }
+        }
+
+        /// The time the photo had when it was backed up: 2019-03-04 05:06:07 UTC.
+        fn photo_taken_at() -> chrono::DateTime<Utc> {
+            use chrono::TimeZone;
+            Utc.with_ymd_and_hms(2019, 3, 4, 5, 6, 7)
+                .single()
+                .expect("valid date")
+        }
+
+        /// Whether the file at `path` has `expected` as its modified time, up to
+        /// filesystem resolution (2 s covers FAT; APFS/ext4/NTFS are finer).
+        fn has_mtime(path: &Path, expected: chrono::DateTime<Utc>) -> bool {
+            let actual = std::fs::metadata(path)
+                .expect("metadata")
+                .modified()
+                .expect("mtime");
+            let expected = SystemTime::from(expected);
+            let diff = actual
+                .duration_since(expected)
+                .or_else(|_| expected.duration_since(actual))
+                .expect("one order works");
+            diff < std::time::Duration::from_secs(2)
+        }
+
+        /// End to end through the restore loop: a file restored to a folder where
+        /// nothing exists gets the modified time recorded at backup, not "now".
+        /// The unrelated version in the listing (modified "now") is not used.
+        #[tokio::test]
+        async fn restored_file_keeps_original_modified_time() {
+            let out = restore_one_file_full(
+                b"hello world",
+                11,
+                &OverwriteBehavior::Overwrite,
+                false,
+                &[],
+                Some(photo_taken_at()),
+            )
+            .await;
+
+            assert_eq!(std::fs::read(&out.dest).expect("restored"), b"hello world");
+            assert!(has_mtime(&out.dest, photo_taken_at()));
+            let files_done = out.apis.files_done.lock().expect("lock");
+            assert_eq!(files_done[0].status, "completed");
+        }
+
+        /// "Overwrite": the user's existing file is replaced, and the replacement
+        /// carries the original time (not the old file's time, not "now").
+        #[tokio::test]
+        async fn overwrite_keeps_original_modified_time() {
+            let out = restore_one_file_full(
+                b"hello world",
+                11,
+                &OverwriteBehavior::Overwrite,
+                false,
+                &[("photo.txt", b"edited since")],
+                Some(photo_taken_at()),
+            )
+            .await;
+
+            assert_eq!(std::fs::read(&out.dest).expect("restored"), b"hello world");
+            assert!(has_mtime(&out.dest, photo_taken_at()));
+        }
+
+        /// "Keep both": the restored copy `photo (1).txt` gets the original time;
+        /// the user's own `photo.txt` keeps its content and its own (recent) time.
+        #[tokio::test]
+        async fn keep_both_copy_keeps_original_modified_time() {
+            let out = restore_one_file_full(
+                b"hello world",
+                11,
+                &OverwriteBehavior::KeepBoth,
+                false,
+                &[("photo.txt", b"HELLO WORLD")],
+                Some(photo_taken_at()),
+            )
+            .await;
+
+            let copy = out.dest.with_file_name("photo (1).txt");
+            assert_eq!(std::fs::read(&copy).expect("restored"), b"hello world");
+            assert!(has_mtime(&copy, photo_taken_at()));
+            assert_eq!(std::fs::read(&out.dest).expect("existing"), b"HELLO WORLD");
+            assert!(has_mtime(&out.dest, Utc::now()), "user's file untouched");
+        }
+
+        /// "Skip if exists" writes nothing, so the existing file's time is untouched.
+        #[tokio::test]
+        async fn skip_if_exists_leaves_existing_modified_time() {
+            let out = restore_one_file_full(
+                b"hello world",
+                11,
+                &OverwriteBehavior::SkipIfExists,
+                false,
+                &[("photo.txt", b"HELLO WORLD")],
+                Some(photo_taken_at()),
+            )
+            .await;
+
+            assert!(has_mtime(&out.dest, Utc::now()));
+            let files_done = out.apis.files_done.lock().expect("lock");
+            assert_eq!(files_done[0].status, "skipped");
+        }
+
+        /// The version listing fails (server error, or an older server): the file
+        /// is still restored completely, just with the restore time, as before.
+        #[tokio::test]
+        async fn failed_time_lookup_still_restores_with_restore_time() {
+            let out = restore_one_file_full(
+                b"hello world",
+                11,
+                &OverwriteBehavior::Overwrite,
+                false,
+                &[],
+                None,
+            )
+            .await;
+
+            assert_eq!(std::fs::read(&out.dest).expect("restored"), b"hello world");
+            assert!(has_mtime(&out.dest, Utc::now()));
             let files_done = out.apis.files_done.lock().expect("lock");
             assert_eq!(files_done[0].status, "completed");
         }
