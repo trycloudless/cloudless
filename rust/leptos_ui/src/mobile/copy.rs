@@ -352,13 +352,14 @@ pub const PHOTOS_SUBMIT: &str = "Back up these folders";
 pub const PHOTOS_SUBMIT_BUSY: &str = "Adding folders\u{2026}";
 /// Closes the sheet after a partial result. proposed copy
 pub const PHOTOS_DONE: &str = "Done";
-/// Short label of `<primary>/DCIM`.
+/// Name of `<primary>/DCIM` in the sheet and of a new preset folder.
 pub const PHOTOS_KIND_CAMERA: &str = "Camera";
-/// Short label of `<primary>/Pictures`.
+/// Name of `<primary>/Pictures` in the sheet and of a new preset folder.
 pub const PHOTOS_KIND_PICTURES: &str = "Pictures";
-/// Short label of `<primary>/Movies`.
+/// Name of `<primary>/Movies` in the sheet and of a new preset folder.
 pub const PHOTOS_KIND_MOVIES: &str = "Movies";
-/// Short label of an SD card's DCIM. proposed copy
+/// Name of an SD card's DCIM in the sheet and of a new preset folder.
+/// proposed copy
 pub const PHOTOS_KIND_SD_CARD_CAMERA: &str = "SD card camera";
 /// Shown above "Back up these folders" while the photo location
 /// permission has not been asked yet; Android's question follows the tap
@@ -2887,16 +2888,16 @@ mod tests {
     #[test]
     fn photos_outcome_says_which_folders_were_not_added() {
         let lines = photos_outcome_lines(
-            &["DCIM".to_string()],
+            &["Camera".to_string()],
             &["Pictures".to_string(), "Movies".to_string()],
-            &[("DCIM (SD card)".to_string(), "Offline.".to_string())],
+            &[("SD card camera".to_string(), "Offline.".to_string())],
         );
         assert_eq!(
             lines,
             [
-                "Added DCIM.",
+                "Added Camera.",
                 "Not added, because your plan's folder limit was reached: Pictures and Movies.",
-                "Couldn't add DCIM (SD card). Offline.",
+                "Couldn't add SD card camera. Offline.",
             ]
         );
         assert!(photos_outcome_lines(&[], &[], &[]).is_empty());

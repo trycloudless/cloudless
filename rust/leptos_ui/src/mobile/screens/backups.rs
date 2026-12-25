@@ -34,7 +34,7 @@ use crate::mobile::flow::{FlowError, online_signal};
 use crate::mobile::media_location_watch::{MediaLocationWarning, MediaLocationWatch};
 use crate::mobile::nav::Route;
 use crate::mobile::path_label::PathLabel;
-use crate::mobile::photos_preset::{preset_kind_for_path, row_preset_label};
+use crate::mobile::photos_preset::preset_kind_for_path;
 use crate::mobile::shell::MobileNav;
 use crate::state::{BackupProgress, BackupProgressSignal, LoadState, SessionSignal};
 
@@ -267,8 +267,6 @@ fn FolderRow(
     };
     let id = config.config_id;
     let is_active = config.is_active;
-    // "Camera", "Pictures", ... for a photos folder, beside the path line.
-    let preset_label = row_preset_label(&config.source_directory, &config.display_name);
     // A preset folder warns when photo locations may not be backed up.
     let is_photo_folder = preset_kind_for_path(&config.source_directory).is_some();
     let status = move || {
@@ -294,9 +292,6 @@ fn FolderRow(
                         <span class="mob-row-detail">{status}</span>
                     </span>
                 </button>
-                {preset_label.map(|label| view! {
-                    <span class="mob-row-detail" data-testid="mobile-folder-preset-label">{label}</span>
-                })}
                 <PathLabel path=config.source_directory.clone() name=config.display_name.clone() leaf=LeafMode::Omit />
                 <MediaLocationWarning
                     has_photo_folders=Signal::derive(move || is_photo_folder)

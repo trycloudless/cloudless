@@ -22,7 +22,6 @@ use api_types::phone_media::{MediaFolder, MediaFolderKind};
 use crate::mobile::copy::{
     PHOTOS_KIND_CAMERA, PHOTOS_KIND_MOVIES, PHOTOS_KIND_PICTURES, PHOTOS_KIND_SD_CARD_CAMERA,
 };
-use crate::mobile::screens::add_folder::suggested_name;
 
 /// The preset's default exclusions (photos backup design, 3.2): thumbnail
 /// caches, Android's trashed and pending media (`.trashed-*`, `.pending-*`),
@@ -48,8 +47,10 @@ pub fn photo_exclusions() -> BackupExclusionConfig {
     }
 }
 
-/// The short label of a preset folder: "Camera", "Pictures", "Movies",
-/// "SD card camera". The sheet's row title and the folder row's subtitle.
+/// The name of a preset folder: "Camera", "Pictures", "Movies", "SD card
+/// camera". The sheet's row title and the name a new preset folder is saved
+/// with, so the sheet and the Backups row say the same word. The path line
+/// under it already says where the folder is.
 pub fn kind_label(kind: MediaFolderKind) -> &'static str {
     match kind {
         MediaFolderKind::Camera => PHOTOS_KIND_CAMERA,
@@ -59,21 +60,19 @@ pub fn kind_label(kind: MediaFolderKind) -> &'static str {
     }
 }
 
-/// The name a preset folder is saved with: its own folder name, as Add
-/// folder suggests ("DCIM", "Pictures", "Movies"), except an SD card's
-/// camera folder, which says where it is ("DCIM (SD card)") so it is not
-/// mistaken for the phone's own DCIM.
+/// The name a NEW preset folder is saved with: its [`kind_label`] ("Camera"
+/// for DCIM, "SD card camera" for an SD card's DCIM, so the two are never
+/// both "DCIM"). Folders saved earlier keep their stored names; nothing is
+/// renamed.
 pub fn preset_display_name(folder: &MediaFolder) -> String {
-    match folder.kind {
-        MediaFolderKind::SdCardCamera => format!("{} (SD card)", suggested_name(&folder.path)),
-        _ => suggested_name(&folder.path),
-    }
+    kind_label(folder.kind).to_string()
 }
 
 /// Which preset folder a saved folder's path is, if any, from the path
 /// alone: `/storage/emulated/<user>/DCIM|Pictures|Movies`, or
-/// `/storage/<volume id>/DCIM` for an SD card. Used for the folder row's
-/// subtitle, so a folder added through Add folder gets it too.
+/// `/storage/<volume id>/DCIM` for an SD card. Used to tell whether this
+/// phone backs up a photo folder (the photo location notice), so a folder
+/// added through Add folder counts too.
 pub fn preset_kind_for_path(path: &str) -> Option<MediaFolderKind> {
     let rest = path.trim_end_matches('/').strip_prefix("/storage/")?;
     let parts: Vec<&str> = rest.split('/').collect();
@@ -93,14 +92,6 @@ pub fn preset_kind_for_path(path: &str) -> Option<MediaFolderKind> {
         }
         _ => None,
     }
-}
-
-/// The subtitle of a folder row: the preset label for a preset folder,
-/// left out when it would only repeat the folder's name ("Pictures" named
-/// "Pictures"), so the row never says the same word twice.
-pub fn row_preset_label(path: &str, display_name: &str) -> Option<&'static str> {
-    let label = kind_label(preset_kind_for_path(path)?);
-    (!label.eq_ignore_ascii_case(display_name.trim())).then_some(label)
 }
 
 /// One row of the sheet: a found folder and whether this phone already
@@ -386,15 +377,21 @@ mod tests {
         assert_eq!(kind_label(MediaFolderKind::SdCardCamera), "SD card camera");
     }
 
-    /// Saved names are the folder's own name; an SD card's DCIM says so,
-    /// so two folders are never both just "DCIM".
+    /// New preset folders are saved with the same friendly name the sheet
+    /// shows ("Camera", not "DCIM"); an SD card's camera folder is "SD card
+    /// camera", so two folders are never both "Camera".
     #[test]
-    fn display_names_follow_the_folder_name() {
+    fn display_names_are_the_sheet_labels() {
         let camera = found(MediaFolderKind::Camera, "/storage/emulated/0/DCIM", 1);
         let sd = found(MediaFolderKind::SdCardCamera, "/storage/1A2B-3C4D/DCIM", 1);
+        let pictures = found(MediaFolderKind::Pictures, "/storage/emulated/0/Pictures", 1);
         let movies = found(MediaFolderKind::Movies, "/storage/emulated/0/Movies", 1);
-        assert_eq!(preset_display_name(&camera), "DCIM");
-        assert_eq!(preset_display_name(&sd), "DCIM (SD card)");
+        for folder in [&camera, &sd, &pictures, &movies] {
+            assert_eq!(preset_display_name(folder), kind_label(folder.kind));
+        }
+        assert_eq!(preset_display_name(&camera), "Camera");
+        assert_eq!(preset_display_name(&sd), "SD card camera");
+        assert_eq!(preset_display_name(&pictures), "Pictures");
         assert_eq!(preset_display_name(&movies), "Movies");
     }
 
@@ -421,36 +418,6 @@ mod tests {
         ] {
             assert_eq!(preset_kind_for_path(path), want, "{path}");
         }
-    }
-
-    /// The row subtitle names the preset but never repeats the folder name.
-    #[test]
-    fn row_label_skips_the_folder_name() {
-        assert_eq!(
-            row_preset_label("/storage/emulated/0/DCIM", "DCIM"),
-            Some("Camera")
-        );
-        assert_eq!(
-            row_preset_label("/storage/emulated/0/Pictures", "Pictures"),
-            None
-        );
-        assert_eq!(
-            row_preset_label("/storage/emulated/0/Movies", "movies "),
-            None,
-            "case and spaces do not matter"
-        );
-        assert_eq!(
-            row_preset_label("/storage/emulated/0/Movies", "Videos"),
-            Some("Movies")
-        );
-        assert_eq!(
-            row_preset_label("/storage/1A2B-3C4D/DCIM", "DCIM (SD card)"),
-            Some("SD card camera")
-        );
-        assert_eq!(
-            row_preset_label("/storage/emulated/0/Documents", "Docs"),
-            None
-        );
     }
 
     /// A folder this phone already backs up (same path, trailing slash or
@@ -528,8 +495,8 @@ mod tests {
     /// All created: the sheet may close.
     #[test]
     fn all_created_is_complete() {
-        let outcome = run(&["DCIM", "Pictures"], vec![Ok(()), Ok(())]);
-        assert_eq!(outcome.added, ["DCIM", "Pictures"]);
+        let outcome = run(&["Camera", "Pictures"], vec![Ok(()), Ok(())]);
+        assert_eq!(outcome.added, ["Camera", "Pictures"]);
         assert!(outcome.all_added());
     }
 
@@ -538,10 +505,10 @@ mod tests {
     #[test]
     fn limit_answer_stops_and_lists_the_rest() {
         let outcome = run(
-            &["DCIM", "Pictures", "Movies"],
+            &["Camera", "Pictures", "Movies"],
             vec![Ok(()), Err(CreateFailure::LimitReached)],
         );
-        assert_eq!(outcome.added, ["DCIM"]);
+        assert_eq!(outcome.added, ["Camera"]);
         assert_eq!(outcome.over_limit, ["Pictures", "Movies"]);
         assert!(outcome.failed.is_empty());
         assert!(!outcome.all_added());
@@ -552,12 +519,12 @@ mod tests {
     #[test]
     fn other_failures_do_not_stop_the_run() {
         let outcome = run(
-            &["DCIM", "Pictures"],
+            &["Camera", "Pictures"],
             vec![Err(CreateFailure::Other("Offline".into())), Ok(())],
         );
         assert_eq!(
             outcome.failed,
-            [("DCIM".to_string(), "Offline".to_string())]
+            [("Camera".to_string(), "Offline".to_string())]
         );
         assert_eq!(outcome.added, ["Pictures"]);
         assert!(!outcome.all_added());

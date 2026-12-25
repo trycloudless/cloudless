@@ -405,12 +405,13 @@ Dynamic Island, unless an item names a platform.
 - [ ] Photos & videos (Android): the card opens the access sheet when access
       is off and the folder sheet once it is on (also straight after
       allowing it in Settings); DCIM, Pictures and Movies are listed only
-      when they exist; an SD card's DCIM shows as "DCIM (SD card)" on
-      Android 9-10 and 11+; counts and sizes match the Files app and the
+      when they exist, as "Camera", "Pictures" and "Movies"; an SD card's
+      DCIM shows as "SD card camera" on Android 9-10 and 11+; counts and sizes match the Files app and the
       list appears quickly on a phone with a large camera roll; a folder
       already backed up shows "Already backed up"; with a plan at its folder
-      limit the sheet names the folders not added; created rows show
-      Camera / Pictures / Movies next to the path; thumbnails, trashed and
+      limit the sheet names the folders not added; created rows are named
+      Camera / Pictures / Movies (the same names as the sheet, no second
+      label line), and folders added before keep their stored names; thumbnails, trashed and
       pending files are not backed up. iOS shows the one-line note.
 - [ ] Photo locations (Android 10+): "Back up these folders" asks once for
       photo locations after All files access, with the reason shown above
