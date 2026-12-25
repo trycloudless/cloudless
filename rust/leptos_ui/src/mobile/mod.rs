@@ -136,6 +136,7 @@ mod tests {
                 "background: var(--mob-primary-bg);",
             ),
             (".mob-banner-action", "color: var(--mob-primary-text);"),
+            (".mob-card-action", "color: var(--mob-primary-text);"),
             (".mob-icon-btn", "color: var(--mob-primary-text);"),
         ] {
             let rule = body(selector);

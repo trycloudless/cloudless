@@ -137,7 +137,7 @@ fn PhotosCard() -> impl IntoView {
     view! {
         <button
             type="button"
-            class="mob-card mob-banner"
+            class="mob-card mob-card-button"
             data-testid="mobile-photos-card"
             on:click=on_tap
         >
@@ -145,7 +145,7 @@ fn PhotosCard() -> impl IntoView {
                 <span class="mob-card-title">{PHOTOS_TITLE}</span>
                 <span class="mob-row-detail">{PHOTOS_CARD_BODY}</span>
             </span>
-            <span class="mob-banner-action">{PHOTOS_CARD_ACTION}</span>
+            <span class="mob-card-action">{PHOTOS_CARD_ACTION}</span>
         </button>
         <MediaLocationWarning has_photo_folders=backs_up_photos testid="mobile-photos-location-warning" />
         {move || error.get().map(|m| view! { <FlowError message=m /> })}
@@ -528,6 +528,20 @@ mod tests {
         };
         let expected = for_phone(other.user_message());
         assert_eq!(create_failure(other), CreateFailure::Other(expected));
+    }
+
+    /// The card is an offer, not a problem: it uses the neutral card style,
+    /// never the amber banner kept for warnings (unreadable folders).
+    #[test]
+    fn card_uses_the_neutral_style() {
+        let src = include_str!("photos_card.rs");
+        let banner = ["mob-", "banner"].concat();
+        assert!(!src.contains(&banner), "no amber banner classes");
+        assert!(src.contains(r#"class="mob-card mob-card-button""#));
+        let css = include_str!("../../../input-mobile.css");
+        let start = css.find(".mob-card-button {").expect("neutral card rule");
+        let rule = &css[start..start + css[start..].find('}').expect("rule ends")];
+        assert!(!rule.contains("warning"), "no warning colours: {rule}");
     }
 
     /// Source guard: the phone preset reads limits through the read-only

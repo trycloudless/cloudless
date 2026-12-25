@@ -718,6 +718,20 @@ html[data-shell="mobile"] select {
     font-weight: 600;
 }
 
+/* A whole neutral card that is one button (the Photos & videos card). The
+   amber banner above is for problems only. */
+.mob-card-button {
+    width: 100%;
+    min-height: var(--mob-touch);
+    text-align: left;
+    color: var(--color-text-primary);
+}
+
+.mob-card-action {
+    color: var(--mob-primary-text);
+    font-weight: 600;
+}
+
 /* A folder row: the name opens its settings, Run Now sits at the end. */
 .mob-row-main {
     flex: 1;
