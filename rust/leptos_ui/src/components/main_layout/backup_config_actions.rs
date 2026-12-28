@@ -14,7 +14,7 @@ use api_types::backup_config::{
 };
 use uuid::Uuid;
 
-use crate::components::common::{tauri_invoke, tauri_invoke_no_args};
+use crate::components::common::{TauriClientError, tauri_invoke, tauri_invoke_no_args};
 
 /// How many excluded files a preview lists, on both apps.
 pub(crate) const PREVIEW_SAMPLE_LIMIT: usize = 10;
@@ -36,10 +36,20 @@ pub(crate) fn save_folder_error(reason: &str) -> String {
 /// Saves a new backup folder (`create_backup_config`) and returns its id.
 /// Used by the setup folder step on both apps and the phone's Add folder.
 pub(crate) async fn create_backup_config(req: CreateBackupConfigUiRequest) -> Result<Uuid, String> {
+    create_backup_config_typed(req)
+        .await
+        .map_err(|e| save_folder_error(e.user_message()))
+}
+
+/// [`create_backup_config`] keeping the error's kind, for callers that must
+/// tell the plan's folder limit (`LimitReached`) from other failures (the
+/// phone's Photos & videos preset, which stops at the limit).
+pub(crate) async fn create_backup_config_typed(
+    req: CreateBackupConfigUiRequest,
+) -> Result<Uuid, TauriClientError> {
     tauri_invoke::<_, CreateBackupConfigResponse>("create_backup_config", "request", req)
         .await
         .map(|resp| resp.id)
-        .map_err(|e| save_folder_error(e.user_message()))
 }
 
 /// Turns backup folder `id` on or off (`toggle_backup_config`).

@@ -15,6 +15,7 @@ pub mod folder;
 pub mod folder_settings;
 pub mod home;
 pub mod interrupted_restore;
+pub mod photos_card;
 pub mod reports;
 pub mod restore;
 pub mod restore_progress;

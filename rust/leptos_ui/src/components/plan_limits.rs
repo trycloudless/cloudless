@@ -50,11 +50,20 @@ fn needs_load(user: Uuid, loaded: &HashMap<Uuid, Capabilities>, loading: &HashSe
 /// account and app session. `None` while unknown (signed out, loading, or the
 /// load failed) and when history is unlimited, so callers show nothing then.
 pub fn use_history_days() -> Signal<Option<u32>> {
+    let limits = use_plan_limits();
+    Signal::derive(move || limits.with(|l| l.as_ref().and_then(|c| c.history_days)))
+}
+
+/// The signed-in account's limits, loaded on first use per account and app
+/// session. `None` while unknown (signed out, loading, or the load failed):
+/// callers must treat that as "no limit known", never as "limit reached",
+/// because the server still enforces every limit.
+pub fn use_plan_limits() -> Signal<Option<Capabilities>> {
     let (Some(cache), Some((session, _))) = (
         use_context::<PlanLimitsCache>(),
         use_context::<SessionSignal>(),
     ) else {
-        leptos::logging::error!("use_history_days called without its contexts");
+        leptos::logging::error!("use_plan_limits called without its contexts");
         return Signal::derive(|| None);
     };
     let user = Memo::new(move |_| session.get().user_id);
@@ -97,9 +106,7 @@ pub fn use_history_days() -> Signal<Option<u32>> {
 
     Signal::derive(move || {
         let uid = user.get()?;
-        cache
-            .loaded
-            .with(|l| l.get(&uid).and_then(|c| c.history_days))
+        cache.loaded.with(|l| l.get(&uid).cloned())
     })
 }
 

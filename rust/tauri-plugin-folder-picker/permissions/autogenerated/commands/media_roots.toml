@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-media-roots"
+description = "Enables the media_roots command without any pre-configured scope."
+commands.allow = ["media_roots"]
+
+[[permission]]
+identifier = "deny-media-roots"
+description = "Denies the media_roots command without any pre-configured scope."
+commands.deny = ["media_roots"]

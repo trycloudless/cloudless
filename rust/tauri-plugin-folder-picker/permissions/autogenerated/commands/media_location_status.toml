@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-media-location-status"
+description = "Enables the media_location_status command without any pre-configured scope."
+commands.allow = ["media_location_status"]
+
+[[permission]]
+identifier = "deny-media-location-status"
+description = "Denies the media_location_status command without any pre-configured scope."
+commands.deny = ["media_location_status"]

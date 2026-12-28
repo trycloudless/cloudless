@@ -12,6 +12,7 @@ const COMMANDS: &[&str] = &[
     "copy_sensitive",
     "clear_sensitive_clipboard",
     "set_keep_awake",
+    "scan_media_files",
 ];
 
 fn main() {
