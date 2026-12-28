@@ -3,6 +3,15 @@ set -e
 
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 
+# Usage: sh launch-desktop.sh [--mobile-preview]
+# --mobile-preview: run the phone shell in a 390x844 desktop window (the
+#   dist-mobile build with tauri.mobile-preview.conf.json merged in), for a
+#   quick look at phone screens without an emulator.
+MOBILE_PREVIEW=false
+if [[ "$1" == "--mobile-preview" ]]; then
+    MOBILE_PREVIEW=true
+fi
+
 echo "Starting build process forCloudLess Desktop..."
 
 # Write dev config (override API URL, inherit everything else from .env)
@@ -28,6 +37,14 @@ fi
 npm install --prefer-offline
 npx tailwindcss -i ./input.css -o ./output.css --minify
 trunk build
+
+if [ "$MOBILE_PREVIEW" = true ]; then
+    sh "$DIR/leptos_ui/build-mobile.sh"
+    # Merged into tauri.conf.json at compile time (RFC 7396 merge patch):
+    # 390x844 window, frontendDist = dist-mobile.
+    TAURI_CONFIG="$(cat "$DIR/tauri/tauri.mobile-preview.conf.json")"
+    export TAURI_CONFIG
+fi
 
 # 2. Run Tauri App
 echo "Launching Tauri application..."

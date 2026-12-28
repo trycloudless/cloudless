@@ -9,12 +9,12 @@ use leptos::prelude::*;
 use shared_ui::display::ErrorAlert;
 use wasm_bindgen_futures::spawn_local;
 
-const WEBSITE_BASE_URL: &str = match option_env!("WEBSITE_BASE_URL") {
+pub(crate) const WEBSITE_BASE_URL: &str = match option_env!("WEBSITE_BASE_URL") {
     Some(url) => url,
     None => "http://localhost:3000",
 };
 
-fn policy_slug(policy_type: &PolicyType) -> Option<&'static str> {
+pub(crate) fn policy_slug(policy_type: &PolicyType) -> Option<&'static str> {
     match policy_type {
         PolicyType::TermsOfService => Some("terms-of-service"),
         PolicyType::PrivacyPolicy => Some("privacy-policy"),
@@ -66,6 +66,74 @@ pub(crate) fn next_phase_after_policies<T>(
     }
 }
 
+/// The page on the website with the full text of this policy, when it has one.
+pub(crate) fn policy_url(policy_type: &PolicyType) -> Option<String> {
+    policy_slug(policy_type).map(|slug| format!("{WEBSITE_BASE_URL}/legal/{slug}"))
+}
+
+/// How many more times this policy may be skipped, or `None` when skipping is
+/// not offered (never allowed, or the allowance is used up).
+pub(crate) fn skips_left(policy: &PendingPolicyResponse) -> Option<i32> {
+    (policy.max_skips > 0 && policy.times_skipped < policy.max_skips)
+        .then(|| policy.max_skips - policy.times_skipped)
+}
+
+/// The two answers the gate can record for a policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PolicyAnswer {
+    Accept,
+    Skip,
+}
+
+/// Fetches the policies this account still has to review. `Err` carries the
+/// error's user text for [`next_phase_after_policies`].
+pub(crate) async fn load_pending_policies() -> Result<Vec<PendingPolicyResponse>, String> {
+    tauri_invoke_no_args::<GetPendingPoliciesResponse>("get_pending_policies")
+        .await
+        .map(|r| r.list)
+        .map_err(|e| e.user_message().to_string())
+}
+
+/// Records `answer` for one policy version from this device. `Err` carries the
+/// full message to show ("Couldn't save your answer. ..."). Shared by the
+/// desktop gate and the phone policy screen.
+pub(crate) async fn answer_policy(
+    answer: PolicyAnswer,
+    policy_version_id: uuid::Uuid,
+    physical_device_id: String,
+) -> Result<(), String> {
+    let result = match answer {
+        PolicyAnswer::Accept => {
+            let req = AcceptPolicyRequest {
+                policy_version_id,
+                ip_address: None,
+                user_agent: None,
+                physical_device_id: Some(physical_device_id),
+            };
+            tauri_invoke::<_, AcceptPolicyResponse>("accept_policy", "request", req)
+                .await
+                .map(|_| ())
+        }
+        PolicyAnswer::Skip => {
+            let req = SkipPolicyRequest {
+                policy_version_id,
+                ip_address: None,
+                user_agent: None,
+                physical_device_id: Some(physical_device_id),
+            };
+            tauri_invoke::<_, SkipPolicyResponse>("skip_policy", "request", req)
+                .await
+                .map(|_| ())
+        }
+    };
+    result.map_err(|e| answer_error_message(e.user_message()))
+}
+
+/// The message shown when an accept or skip could not be saved.
+pub(crate) fn answer_error_message(reason: &str) -> String {
+    format!("Couldn't save your answer. {reason}")
+}
+
 /// Policy gate shown after every unlock and after sign-up. Loads pending policies and
 /// continues when none are pending; on a load error it stays put with Retry and Sign
 /// out rather than skipping the check.
@@ -99,10 +167,7 @@ pub fn PolicyAcceptance() -> impl IntoView {
         set_error.set(None);
         set_load_failed.set(false);
         spawn_local(async move {
-            let result = tauri_invoke_no_args::<GetPendingPoliciesResponse>("get_pending_policies")
-                .await
-                .map(|r| r.list)
-                .map_err(|e| e.user_message().to_string());
+            let result = load_pending_policies().await;
             match next_phase_after_policies(result, session.get_untracked().is_first_time_setup) {
                 PolicyGateStep::Proceed(next) => set_phase.set(next),
                 PolicyGateStep::Review(list) => {
@@ -130,15 +195,8 @@ pub fn PolicyAcceptance() -> impl IntoView {
         let physical_device_id = session.get_untracked().physical_device_id.clone();
 
         spawn_local(async move {
-            let req = AcceptPolicyRequest {
-                policy_version_id,
-                ip_address: None,
-                user_agent: None,
-                physical_device_id: Some(physical_device_id),
-            };
-
-            match tauri_invoke::<_, AcceptPolicyResponse>("accept_policy", "request", req).await {
-                Ok(_) => {
+            match answer_policy(PolicyAnswer::Accept, policy_version_id, physical_device_id).await {
+                Ok(()) => {
                     set_policies.update(|list| {
                         list.retain(|p| p.policy_version_id != policy_version_id);
                     });
@@ -146,12 +204,7 @@ pub fn PolicyAcceptance() -> impl IntoView {
                         navigate_after_policies();
                     }
                 }
-                Err(e) => {
-                    set_error.set(Some(format!(
-                        "Couldn't save your answer. {}",
-                        e.user_message()
-                    )));
-                }
+                Err(message) => set_error.set(Some(message)),
             }
             set_processing.set(false);
         });
@@ -163,15 +216,8 @@ pub fn PolicyAcceptance() -> impl IntoView {
         let physical_device_id = session.get_untracked().physical_device_id.clone();
 
         spawn_local(async move {
-            let req = SkipPolicyRequest {
-                policy_version_id,
-                ip_address: None,
-                user_agent: None,
-                physical_device_id: Some(physical_device_id),
-            };
-
-            match tauri_invoke::<_, SkipPolicyResponse>("skip_policy", "request", req).await {
-                Ok(_) => {
+            match answer_policy(PolicyAnswer::Skip, policy_version_id, physical_device_id).await {
+                Ok(()) => {
                     set_policies.update(|list| {
                         list.retain(|p| p.policy_version_id != policy_version_id);
                     });
@@ -179,12 +225,7 @@ pub fn PolicyAcceptance() -> impl IntoView {
                         navigate_after_policies();
                     }
                 }
-                Err(e) => {
-                    set_error.set(Some(format!(
-                        "Couldn't save your answer. {}",
-                        e.user_message()
-                    )));
-                }
+                Err(message) => set_error.set(Some(message)),
             }
             set_processing.set(false);
         });
@@ -240,8 +281,9 @@ pub fn PolicyAcceptance() -> impl IntoView {
                             <div class="space-y-6">
                                 {current_policies.into_iter().map(|policy| {
                                     let version_id = policy.policy_version_id;
-                                    let can_skip = policy.max_skips > 0 && policy.times_skipped < policy.max_skips;
-                                    let remaining = policy.max_skips - policy.times_skipped;
+                                    let skips_left = skips_left(&policy);
+                                    let can_skip = skips_left.is_some();
+                                    let remaining = skips_left.unwrap_or(0);
 
                                     view! {
                                         <div class="bg-surface border border-border rounded-2xl p-6">
@@ -256,8 +298,7 @@ pub fn PolicyAcceptance() -> impl IntoView {
 
                                             <PolicyContent content=policy.content.clone() class="mb-4" />
 
-                                            {if let Some(slug) = policy_slug(&policy.policy_type) {
-                                                let url = format!("{}/legal/{}", WEBSITE_BASE_URL, slug);
+                                            {if let Some(url) = policy_url(&policy.policy_type) {
                                                 view! {
                                                     <div class="mb-3">
                                                         <a
@@ -314,6 +355,44 @@ pub fn PolicyAcceptance() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pending policy with the given skip counters, for the skip tests.
+    fn policy(max_skips: i32, times_skipped: i32) -> PendingPolicyResponse {
+        PendingPolicyResponse {
+            policy_version_id: uuid::Uuid::nil(),
+            policy_type: PolicyType::TermsOfService,
+            policy_title: "Terms".to_string(),
+            version: 1,
+            content: String::new(),
+            max_skips,
+            times_skipped,
+        }
+    }
+
+    /// Skip is offered only while the allowance lasts, and says how many are left.
+    #[test]
+    fn skips_left_counts_down_and_stops_at_zero() {
+        assert_eq!(skips_left(&policy(0, 0)), None, "never skippable");
+        assert_eq!(skips_left(&policy(3, 0)), Some(3));
+        assert_eq!(skips_left(&policy(3, 2)), Some(1));
+        assert_eq!(skips_left(&policy(3, 3)), None, "allowance used up");
+    }
+
+    /// The full-policy link points at the website's legal page for that policy.
+    #[test]
+    fn policy_url_uses_the_legal_slug() {
+        let url = policy_url(&PolicyType::PrivacyPolicy).unwrap_or_default();
+        assert!(url.ends_with("/legal/privacy-policy"), "{url}");
+    }
+
+    /// Accept/skip errors keep the fixed lead-in and the reason.
+    #[test]
+    fn answer_error_names_the_reason() {
+        assert_eq!(
+            answer_error_message("Can't reach CloudLess."),
+            "Couldn't save your answer. Can't reach CloudLess."
+        );
+    }
 
     /// No pending policies: a returning user goes to the recovery key reminder
     /// (which passes straight through when a key exists), a new account goes to setup.

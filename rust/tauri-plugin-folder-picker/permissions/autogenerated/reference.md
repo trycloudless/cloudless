@@ -10,6 +10,58 @@
 <tr>
 <td>
 
+`folder-picker:allow-folder-access-status`
+
+</td>
+<td>
+
+Enables the folder_access_status command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`folder-picker:deny-folder-access-status`
+
+</td>
+<td>
+
+Denies the folder_access_status command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`folder-picker:allow-open-folder-access-settings`
+
+</td>
+<td>
+
+Enables the open_folder_access_settings command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`folder-picker:deny-open-folder-access-settings`
+
+</td>
+<td>
+
+Denies the open_folder_access_settings command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `folder-picker:allow-pick-folder`
 
 </td>

@@ -32,7 +32,7 @@ pub fn MainLayout(active_view: MainView) -> impl IntoView {
 }
 
 /// How to back up this computer again, under the restore-only banner (DEV-1).
-const RESTORE_ONLY_HINT: &str = "To back up this computer again, open Settings \u{203a} Storage \u{203a} Devices and replace the computer that replaced it.";
+pub(crate) const RESTORE_ONLY_HINT: &str = "To back up this computer again, open Settings \u{203a} Storage \u{203a} Devices and replace the computer that replaced it.";
 
 /// Banner on every main screen while this computer is in restore-only mode
 /// (it was replaced by another computer): browsing and restoring work, backups

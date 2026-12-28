@@ -14,6 +14,33 @@ use crate::components::common::tauri_invoke_no_args;
 use crate::components::recovery_key_flow::RecoveryKeyFlow;
 use crate::state::*;
 
+/// Shown while `has_recovery_key` runs. Shared with the phone reminder.
+pub(crate) const REMINDER_CHECKING: &str = "Checking your recovery key...";
+/// Heading when the account has no recovery key.
+pub(crate) const REMINDER_TITLE: &str = "Create a Recovery Key";
+/// Why a recovery key matters, under [`REMINDER_TITLE`].
+pub(crate) const REMINDER_BODY: &str = "Your account has no recovery key. If you forget your encryption password, CloudLess cannot reset it and your backup cannot be unlocked.";
+/// Cancel label of the create flow: the reminder can always be skipped.
+pub(crate) const REMINDER_NOT_NOW: &str = "Not now";
+/// Heading when the check failed: the app is unlocked either way.
+pub(crate) const REMINDER_FAILED_TITLE: &str = "Unlocked";
+/// Skips the reminder after a failed check.
+pub(crate) const REMINDER_CONTINUE_ANYWAY: &str = "Continue without checking";
+
+/// The failed-check line, with the reason from the app.
+pub(crate) fn reminder_failed_text(message: &str) -> String {
+    format!("Couldn't check your recovery key. {message}")
+}
+
+/// Asks the app whether the account has a recovery key and maps the answer
+/// with [`recovery_check_outcome`]. Shared with the phone reminder.
+pub(crate) async fn check_recovery_reminder() -> RecoveryCheck {
+    let result = tauri_invoke_no_args::<bool>("has_recovery_key")
+        .await
+        .map_err(|e| e.user_message().to_string());
+    recovery_check_outcome(result)
+}
+
 /// What to do given the result of `has_recovery_key`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RecoveryCheck {
@@ -57,10 +84,7 @@ pub fn RecoveryKeyReminder() -> impl IntoView {
     let run_check = move || {
         set_check.set(RecoveryCheck::Checking);
         spawn_local(async move {
-            let result = tauri_invoke_no_args::<bool>("has_recovery_key")
-                .await
-                .map_err(|e| e.user_message().to_string());
-            let _ = set_check.try_set(recovery_check_outcome(result));
+            let _ = set_check.try_set(check_recovery_reminder().await);
         });
     };
     run_check();
@@ -83,33 +107,31 @@ pub fn RecoveryKeyReminder() -> impl IntoView {
             <div class="w-full max-w-xl bg-surface border border-border rounded-2xl p-6 md:p-8">
                 {move || match check.get() {
                     RecoveryCheck::Checking | RecoveryCheck::Continue => view! {
-                        <p role="status" class="text-center text-text-secondary">"Checking your recovery key..."</p>
+                        <p role="status" class="text-center text-text-secondary">{REMINDER_CHECKING}</p>
                     }.into_any(),
                     RecoveryCheck::Nudge => view! {
                         <div>
-                            <h2 class="text-3xl font-display font-bold gradient-text mb-2">"Create a Recovery Key"</h2>
-                            <p class="text-text-secondary mb-6">
-                                "Your account has no recovery key. If you forget your encryption password, CloudLess cannot reset it and your backup cannot be unlocked."
-                            </p>
+                            <h2 class="text-3xl font-display font-bold gradient-text mb-2">{REMINDER_TITLE}</h2>
+                            <p class="text-text-secondary mb-6">{REMINDER_BODY}</p>
                             <RecoveryKeyFlow
                                 mode=RecoveryKeyMode::Create
                                 on_done=continue_to_app
                                 on_cancel=continue_to_app
-                                cancel_label="Not now"
+                                cancel_label=REMINDER_NOT_NOW
                             />
                         </div>
                     }.into_any(),
                     RecoveryCheck::Failed(message) => view! {
                         <div>
-                            <h2 class="text-3xl font-display font-bold gradient-text mb-2">"Unlocked"</h2>
-                            <ErrorAlert message=format!("Couldn't check your recovery key. {message}") />
+                            <h2 class="text-3xl font-display font-bold gradient-text mb-2">{REMINDER_FAILED_TITLE}</h2>
+                            <ErrorAlert message=reminder_failed_text(&message) />
                             <div class="flex gap-3">
                                 <button
                                     type="button"
                                     class="flex-1 py-3 rounded-xl text-sm font-medium border border-border text-text-secondary hover:bg-bg transition-all"
                                     on:click=move |_| continue_to_app.run(())
                                 >
-                                    "Continue without checking"
+                                    {REMINDER_CONTINUE_ANYWAY}
                                 </button>
                                 <button
                                     type="button"
@@ -142,6 +164,16 @@ mod tests {
         assert_eq!(
             recovery_check_outcome(Err("offline".to_string())),
             RecoveryCheck::Failed("offline".to_string())
+        );
+    }
+
+    /// The failed-check line keeps the app's reason after the fixed lead, so
+    /// the desktop and the phone show the same sentence.
+    #[test]
+    fn failed_text_appends_the_reason() {
+        assert_eq!(
+            reminder_failed_text("offline"),
+            "Couldn't check your recovery key. offline"
         );
     }
 }

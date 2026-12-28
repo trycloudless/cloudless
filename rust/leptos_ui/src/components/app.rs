@@ -1,12 +1,4 @@
-use crate::components::{
-    auth::auth_page::AuthPage,
-    auth::email_verification::EmailVerification,
-    auth::policy_acceptance::PolicyAcceptance,
-    auth::recovery_key_reminder::RecoveryKeyReminder,
-    common::{tauri_invoke_no_args, tauri_invoke_with_args, tauri_listen_event},
-    main_layout::main_layout::MainLayout,
-    setup::setup_wizard::SetupWizard,
-};
+use crate::components::common::{tauri_invoke_no_args, tauri_invoke_with_args, tauri_listen_event};
 use crate::state::*;
 use api_types::backup::BackupResult;
 use api_types::restore::RestoreResult;
@@ -14,6 +6,92 @@ use api_types::scheduler::SchedulerEvent;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
+
+/// True in the phone build (`mobile` feature). Desktop-only startup work (the
+/// update check, the tray status line) is skipped when it is set. A constant
+/// rather than `#[cfg]` blocks so both builds compile and lint the same code.
+const IS_MOBILE_SHELL: bool = cfg!(feature = "mobile");
+
+/// The signed-in app: the desktop sidebar layout, or the phone shell in the
+/// `mobile` build. The phone shell keeps its own navigation, so `active_view`
+/// only applies to the desktop layout.
+#[cfg(not(feature = "mobile"))]
+fn main_view(active_view: MainView) -> AnyView {
+    view! { <crate::components::main_layout::main_layout::MainLayout active_view=active_view /> }
+        .into_any()
+}
+
+/// The signed-in app: the desktop sidebar layout, or the phone shell in the
+/// `mobile` build. The phone shell keeps its own navigation, so `active_view`
+/// only applies to the desktop layout.
+#[cfg(feature = "mobile")]
+fn main_view(_active_view: MainView) -> AnyView {
+    view! { <crate::mobile::MobileShell /> }.into_any()
+}
+
+/// Sign-in, sign-up, reset and unlock: the desktop auth card, or the phone
+/// screens in the `mobile` build.
+#[cfg(not(feature = "mobile"))]
+fn auth_view() -> AnyView {
+    view! { <crate::components::auth::auth_page::AuthPage /> }.into_any()
+}
+
+/// Sign-in, sign-up, reset and unlock: the desktop auth card, or the phone
+/// screens in the `mobile` build.
+#[cfg(feature = "mobile")]
+fn auth_view() -> AnyView {
+    view! { <crate::mobile::screens::auth::MobileAuthPage /> }.into_any()
+}
+
+/// The email verification code screen, desktop or phone.
+#[cfg(not(feature = "mobile"))]
+fn email_verification_view() -> AnyView {
+    view! { <crate::components::auth::email_verification::EmailVerification /> }.into_any()
+}
+
+/// The email verification code screen, desktop or phone.
+#[cfg(feature = "mobile")]
+fn email_verification_view() -> AnyView {
+    view! { <crate::mobile::screens::auth::VerifyEmailScreen /> }.into_any()
+}
+
+/// The policy gate, desktop or phone.
+#[cfg(not(feature = "mobile"))]
+fn policy_view() -> AnyView {
+    view! { <crate::components::auth::policy_acceptance::PolicyAcceptance /> }.into_any()
+}
+
+/// The policy gate, desktop or phone.
+#[cfg(feature = "mobile")]
+fn policy_view() -> AnyView {
+    view! { <crate::mobile::screens::auth::PolicyScreen /> }.into_any()
+}
+
+/// The recovery key reminder after unlock, desktop or phone.
+#[cfg(not(feature = "mobile"))]
+fn recovery_reminder_view() -> AnyView {
+    view! { <crate::components::auth::recovery_key_reminder::RecoveryKeyReminder /> }.into_any()
+}
+
+/// The recovery key reminder after unlock, desktop or phone.
+#[cfg(feature = "mobile")]
+fn recovery_reminder_view() -> AnyView {
+    view! { <crate::mobile::screens::auth::RecoveryReminderScreen /> }.into_any()
+}
+
+/// The setup step `step`: the desktop wizard, or the phone setup screens in
+/// the `mobile` build.
+#[cfg(not(feature = "mobile"))]
+fn setup_view(step: SetupStep) -> AnyView {
+    view! { <crate::components::setup::setup_wizard::SetupWizard step=step /> }.into_any()
+}
+
+/// The setup step `step`: the desktop wizard, or the phone setup screens in
+/// the `mobile` build.
+#[cfg(feature = "mobile")]
+fn setup_view(step: SetupStep) -> AnyView {
+    view! { <crate::mobile::screens::setup::MobileSetup step=step /> }.into_any()
+}
 
 #[derive(Serialize)]
 struct SetTrayStatusArgs {
@@ -59,23 +137,36 @@ pub fn App() -> impl IntoView {
     let (update_version, set_update_version) = signal::<Option<String>>(None);
     let (update_banner_dismissed, set_update_banner_dismissed) = signal(false);
 
-    spawn_local(async move {
-        // A failed startup update check (e.g. offline) is not actionable for the
-        // user, so it is logged; Settings offers a manual check that shows errors.
-        match tauri_invoke_no_args::<Option<UpdateInfo>>("check_for_updates").await {
-            Ok(Some(info)) => set_update_version.set(Some(info.version)),
-            Ok(None) => {}
-            Err(e) => leptos::logging::error!("Update check failed: {}", e.user_message()),
-        }
-    });
+    // The phone apps update through the app stores and have no updater plugin,
+    // so the phone shell never asks (plan S1).
+    if !IS_MOBILE_SHELL {
+        spawn_local(async move {
+            // A failed startup update check (e.g. offline) is not actionable for the
+            // user, so it is logged; Settings offers a manual check that shows errors.
+            match tauri_invoke_no_args::<Option<UpdateInfo>>("check_for_updates").await {
+                Ok(Some(info)) => set_update_version.set(Some(info.version)),
+                Ok(None) => {}
+                Err(e) => leptos::logging::error!("Update check failed: {}", e.user_message()),
+            }
+        });
+    }
+
+    // Phone only: what the run's failed files have in common, for the plain
+    // "Backup failed" outcome of a run that saved nothing (F-16). Fed here
+    // because this listener is registered once for the whole app.
+    #[cfg(feature = "mobile")]
+    let run_failures = crate::mobile::run_outcome::RunFailures::provide();
 
     // ── Global event listeners (always active) ─────────────────────
     tauri_listen_event::<BackupResult, _>("backup-progress", move |event| {
         // Check before the move into .update() so we can spawn the tray update afterwards.
         let is_completed = matches!(event, BackupResult::Completed { .. });
+        #[cfg(feature = "mobile")]
+        run_failures.apply(&event);
         set_backup_progress.update(|bp| apply_backup_event(bp, event));
         // Update the tray "Last backup" status line after a successful backup.
-        if is_completed {
+        // Phones have no tray, so the phone shell skips it.
+        if is_completed && !IS_MOBILE_SHELL {
             spawn_local(async move {
                 let now = js_sys::Date::new_0();
                 let h = now.get_hours();
@@ -204,24 +295,14 @@ pub fn App() -> impl IntoView {
 
         {move || {
             match phase.get() {
-                AppPhase::Auth => {
-                    view! { <AuthPage /> }.into_any()
-                }
-                AppPhase::EmailVerification => {
-                    view! { <EmailVerification /> }.into_any()
-                }
-                AppPhase::Setup(step) => {
-                    view! { <SetupWizard step=step /> }.into_any()
-                }
-                AppPhase::PolicyAcceptance => {
-                    view! { <PolicyAcceptance /> }.into_any()
-                }
+                AppPhase::Auth => auth_view(),
+                AppPhase::EmailVerification => email_verification_view(),
+                AppPhase::Setup(step) => setup_view(step),
+                AppPhase::PolicyAcceptance => policy_view(),
                 AppPhase::RecoveryKeyReminder => {
-                    view! { <RecoveryKeyReminder /> }.into_any()
+                    recovery_reminder_view()
                 }
-                AppPhase::Main(active_view) => {
-                    view! { <MainLayout active_view=active_view /> }.into_any()
-                }
+                AppPhase::Main(active_view) => main_view(active_view),
             }
         }}
     }

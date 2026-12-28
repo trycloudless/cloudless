@@ -38,9 +38,89 @@ const LOAD_SITES: &[(&str, &str, &str)] = &[
         "let load_section = move",
     ),
     (
-        "settings_view.rs storage refresh",
-        include_str!("components/main_layout/settings_view.rs"),
+        "settings_view/storage.rs storage refresh",
+        include_str!("components/main_layout/settings_view/storage.rs"),
         "let refresh_storages = move",
+    ),
+    (
+        "mobile home.rs status",
+        include_str!("mobile/screens/home.rs"),
+        "let load_status = move",
+    ),
+    (
+        "mobile home.rs open backup jobs",
+        include_str!("mobile/screens/home.rs"),
+        "let load_resumable = move",
+    ),
+    (
+        "mobile home.rs stats",
+        include_str!("mobile/screens/home.rs"),
+        "let load_stats = move",
+    ),
+    (
+        "mobile home.rs activity",
+        include_str!("mobile/screens/home.rs"),
+        "let load_activity = move",
+    ),
+    (
+        "mobile home.rs interrupted restore",
+        include_str!("mobile/screens/home.rs"),
+        "let check_restore = move",
+    ),
+    (
+        "mobile files_store.rs folder list",
+        include_str!("mobile/files_store.rs"),
+        "let load_configs = move",
+    ),
+    (
+        "mobile files_store.rs folder files",
+        include_str!("mobile/files_store.rs"),
+        "let open_folder = move",
+    ),
+    (
+        "mobile files_store.rs bin",
+        include_str!("mobile/files_store.rs"),
+        "let load_bin = move",
+    ),
+    (
+        "mobile backups_store.rs unreadable folders",
+        include_str!("mobile/backups_store.rs"),
+        "let load_unreadable = move",
+    ),
+    (
+        "mobile add_folder.rs storages",
+        include_str!("mobile/screens/add_folder.rs"),
+        "let load_storages = move",
+    ),
+    (
+        "mobile restore.rs default restore folder",
+        include_str!("mobile/screens/restore.rs"),
+        "let load_default_dir = move",
+    ),
+    (
+        "mobile restore_progress.rs restored files",
+        include_str!("mobile/screens/restore_progress.rs"),
+        "let load_restored = move",
+    ),
+    (
+        "mobile interrupted_restore.rs check",
+        include_str!("mobile/screens/interrupted_restore.rs"),
+        "let load_interrupted = move",
+    ),
+    (
+        "mobile run.rs resumable backup",
+        include_str!("mobile/screens/run.rs"),
+        "let load_resumable = move",
+    ),
+    (
+        "mobile reports.rs report list",
+        include_str!("mobile/screens/reports.rs"),
+        "let load_jobs = move",
+    ),
+    (
+        "mobile reports.rs backup report",
+        include_str!("mobile/screens/reports.rs"),
+        "let load_report = move",
     ),
 ];
 
