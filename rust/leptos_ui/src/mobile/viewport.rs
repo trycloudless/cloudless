@@ -12,9 +12,19 @@
 //! the focused field is scrolled into the part of the screen above the pinned
 //! actions and the keyboard ([`super::reveal::reveal_element`]).
 //!
+//! Android resizes the WebView itself when the keyboard opens (the layout
+//! viewport shrinks with the visual one), so the inset above stays 0 there
+//! and the bottom tab bar would sit on top of the keyboard, taking screen
+//! height from the form. On Android `<html>` therefore carries
+//! `data-tabbar="hidden"` while a text field has focus and the page is
+//! clearly shorter than it was at this width ([`tab_bar_hidden`]); the phone
+//! CSS hides the tab bar then. iOS keeps its own path: the keyboard covers
+//! the tab bar there and nothing extra is set.
+//!
 //! `VisualViewport` is not among the `web-sys` features this crate enables, so
 //! it is read through `js_sys::Reflect`.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use js_sys::Reflect;
@@ -51,6 +61,69 @@ pub const KB_OPEN_VALUE: &str = "open";
 /// open. `keyboard_inset` already turns noise into 0.
 pub fn keyboard_open(inset: f64) -> bool {
     inset > 0.0
+}
+
+/// Attribute on `<html>` while the tab bar is hidden for the keyboard
+/// (Android only, see [`tab_bar_hidden`]).
+pub const TABBAR_ATTR: &str = "data-tabbar";
+/// Its value while hidden (the attribute is removed otherwise).
+pub const TABBAR_HIDDEN: &str = "hidden";
+
+/// How much shorter than its tallest height at this width the page must be
+/// before Android counts the keyboard as open. Phone keyboards are well over
+/// 200 CSS px; a suggestion strip or a system bar change is far less.
+const ANDROID_KEYBOARD_MIN_PX: f64 = 150.0;
+
+/// The layout viewport size (CSS px) the page reached, used as the "keyboard
+/// closed" height on Android.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewSize {
+    /// `window.innerWidth`.
+    pub width: f64,
+    /// `window.innerHeight`.
+    pub height: f64,
+}
+
+/// The new "keyboard closed" size after a resize to `now`: the tallest height
+/// seen at the same width, or `now` itself when the width changed (rotation,
+/// split screen), since heights at another width can't be compared.
+pub fn next_baseline(prev: Option<ViewSize>, now: ViewSize) -> ViewSize {
+    match prev {
+        Some(p) if p.width == now.width => ViewSize {
+            width: now.width,
+            height: p.height.max(now.height),
+        },
+        _ => now,
+    }
+}
+
+/// Whether the bottom tab bar is hidden for the on-screen keyboard.
+///
+/// Android only (`platform` is the `data-platform` value): the keyboard is
+/// open when it is reported as an inset (`kb_inset`, a WebView that overlays
+/// it), or when a text field has focus and the page is at least
+/// [`ANDROID_KEYBOARD_MIN_PX`] shorter than `baseline_height` (the WebView
+/// was resized for it). Focus is required for the second case so a split
+/// screen or a window resize never hides the tabs. Every other platform
+/// returns false: on iOS the keyboard already covers the tab bar, and that
+/// path stays as it is.
+pub fn tab_bar_hidden(
+    platform: Option<&str>,
+    kb_inset: f64,
+    baseline_height: f64,
+    layout_height: f64,
+    text_focused: bool,
+) -> bool {
+    if platform != Some("android") {
+        return false;
+    }
+    let resized = text_focused && baseline_height - layout_height >= ANDROID_KEYBOARD_MIN_PX;
+    keyboard_open(kb_inset) || resized
+}
+
+thread_local! {
+    /// The "keyboard closed" layout size, see [`next_baseline`].
+    static BASELINE: Cell<Option<ViewSize>> = const { Cell::new(None) };
 }
 
 /// Whether focusing an element of this tag (lower case) and `type` brings up
@@ -111,10 +184,51 @@ fn update_kb(viewport: &JsValue) {
     if let Err(e) = open {
         leptos::logging::error!("Couldn't mark the keyboard open: {e:?}");
     }
+    update_tab_bar(&window, &root, layout, inset);
     if let Ok(root) = root.dyn_into::<web_sys::HtmlElement>()
         && let Err(e) = root.style().set_property("--kb", &value)
     {
         leptos::logging::error!("Couldn't publish the keyboard height: {e:?}");
+    }
+}
+
+/// Records the layout size and sets or removes [`TABBAR_ATTR`] on `<html>`
+/// from [`tab_bar_hidden`]. The platform comes from `data-platform`, which
+/// the phone shell sets from the real platform.
+fn update_tab_bar(window: &web_sys::Window, root: &web_sys::Element, layout: f64, inset: f64) {
+    let width = window
+        .inner_width()
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let now = ViewSize {
+        width,
+        height: layout,
+    };
+    let baseline = BASELINE.with(|b| {
+        let next = next_baseline(b.get(), now);
+        b.set(Some(next));
+        next
+    });
+    let text_focused = focused_element().is_some_and(|el| {
+        let tag = el.tag_name().to_ascii_lowercase();
+        is_text_entry(&tag, el.get_attribute("type").as_deref())
+    });
+    let platform = root.get_attribute("data-platform");
+    let hidden = tab_bar_hidden(
+        platform.as_deref(),
+        inset,
+        baseline.height,
+        layout,
+        text_focused,
+    );
+    let set = if hidden {
+        root.set_attribute(TABBAR_ATTR, TABBAR_HIDDEN)
+    } else {
+        root.remove_attribute(TABBAR_ATTR)
+    };
+    if let Err(e) = set {
+        leptos::logging::error!("Couldn't update the tab bar for the keyboard: {e:?}");
     }
 }
 
@@ -270,6 +384,86 @@ mod tests {
         );
         assert!(!is_text_entry("button", None));
         assert!(!is_text_entry("select", None));
+    }
+
+    /// The "keyboard closed" height is the tallest seen at this width; a new
+    /// width (rotation, split screen) starts over, because heights at two
+    /// widths can't be compared.
+    #[test]
+    fn baseline_keeps_the_tallest_height_per_width() {
+        let size = |width, height| ViewSize { width, height };
+        assert_eq!(next_baseline(None, size(412.0, 915.0)), size(412.0, 915.0));
+        // The keyboard opens: the page gets shorter, the baseline stays.
+        assert_eq!(
+            next_baseline(Some(size(412.0, 915.0)), size(412.0, 600.0)),
+            size(412.0, 915.0)
+        );
+        // A taller page at the same width raises it.
+        assert_eq!(
+            next_baseline(Some(size(412.0, 900.0)), size(412.0, 915.0)),
+            size(412.0, 915.0)
+        );
+        // Rotated: start again at the new size.
+        assert_eq!(
+            next_baseline(Some(size(412.0, 915.0)), size(915.0, 380.0)),
+            size(915.0, 380.0)
+        );
+    }
+
+    /// Android hides the tab bar while the keyboard is open: when the
+    /// WebView shrank by a keyboard's height with a text field focused
+    /// (the usual Android case), or when the keyboard is reported as an
+    /// inset. It stays when nothing is focused (split screen), when the
+    /// page shrank only a little, and when the page is back to full height.
+    #[test]
+    fn android_hides_the_tab_bar_while_typing() {
+        let android = Some("android");
+        // Pixel 7a: 915 px tall, about 330 px of keyboard.
+        assert!(tab_bar_hidden(android, 0.0, 915.0, 585.0, true));
+        assert!(
+            tab_bar_hidden(android, 300.0, 915.0, 915.0, false),
+            "an overlaid keyboard counts too"
+        );
+        assert!(
+            !tab_bar_hidden(android, 0.0, 915.0, 585.0, false),
+            "no text field focused: a split screen, not the keyboard"
+        );
+        assert!(
+            !tab_bar_hidden(android, 0.0, 915.0, 860.0, true),
+            "a 55 px change is not a keyboard"
+        );
+        assert!(
+            !tab_bar_hidden(android, 0.0, 915.0, 915.0, true),
+            "keyboard closed with the field still focused"
+        );
+    }
+
+    /// iOS keeps its own behaviour (the keyboard covers the tab bar, nothing
+    /// is hidden by the app), and so does every other platform, whatever
+    /// the sizes say.
+    #[test]
+    fn other_platforms_never_hide_the_tab_bar() {
+        for platform in [Some("ios"), Some("macos"), None] {
+            assert!(
+                !tab_bar_hidden(platform, 300.0, 844.0, 544.0, true),
+                "{platform:?}"
+            );
+            assert!(
+                !tab_bar_hidden(platform, 0.0, 844.0, 500.0, true),
+                "{platform:?}"
+            );
+        }
+    }
+
+    /// The phone CSS hides the tab bar while `data-tabbar="hidden"` is set,
+    /// and the attribute name matches the one written here.
+    #[test]
+    fn css_hides_the_tab_bar_on_the_attribute() {
+        let css = include_str!("../../input-mobile.css");
+        let rule = format!(r#"html[{TABBAR_ATTR}="{TABBAR_HIDDEN}"] .mob-tabbar"#);
+        let start = css.find(&rule).expect("the tab bar rule exists");
+        let body = &css[start..start + css[start..].find('}').expect("rule ends")];
+        assert!(body.contains("display: none"));
     }
 
     /// The inset is rounded to whole pixels and written with a unit.

@@ -14,6 +14,7 @@ use shared_ui::mobile::SegmentedControl;
 use uuid::Uuid;
 
 use super::ScreenHeader;
+use super::photos_card::PhotosEntryPoint;
 use super::reports::ReportsList;
 use crate::components::main_layout::backup_folder_model::{
     BackupCardAction, backup_card_action, run_now_blocked_reason,
@@ -30,6 +31,8 @@ use crate::mobile::copy::{
 };
 use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::{FlowError, online_signal};
+use crate::mobile::media_location::has_photo_folders;
+use crate::mobile::media_location_watch::{MediaLocationNotice, MediaLocationWatch};
 use crate::mobile::nav::Route;
 use crate::mobile::path_label::PathLabel;
 use crate::mobile::shell::MobileNav;
@@ -127,6 +130,9 @@ fn FolderList() -> impl IntoView {
     };
     store.ensure_configs();
     backups.ensure_unreadable();
+    // The photo location permission, read once for the Photos & videos
+    // sheet and the notice above the folders (Android).
+    let _ = MediaLocationWatch::provide();
     let online = online_signal();
     let restore_only = Memo::new(move |_| session.with(|s| s.restore_only));
 
@@ -156,6 +162,16 @@ fn FolderList() -> impl IntoView {
         {
             backups.refresh_protected(ids);
         }
+    });
+
+    // Whether this phone backs up a preset photo folder, however it was
+    // added: the photo location notice is about those.
+    let has_preset_folders = Signal::derive(move || {
+        folders.with(|f| {
+            f.ready().is_some_and(|list| {
+                has_photo_folders(list.iter().map(|c| c.source_directory.as_str()))
+            })
+        })
     });
 
     let unreadable_banner = move || {
@@ -193,6 +209,10 @@ fn FolderList() -> impl IntoView {
         })
     };
 
+    // The Photos & videos card (Android) or the iOS sentence, right above
+    // Add folder; not offered on a replaced phone, like Add folder.
+    let photos_entry = move || (!restore_only.get()).then(|| view! { <PhotosEntryPoint /> });
+
     let list = move || match folders.get() {
         LoadState::Loading => view! {
             <div class="mob-skeleton-card" aria-busy="true" data-testid="mobile-backups-loading">
@@ -207,10 +227,13 @@ fn FolderList() -> impl IntoView {
         .into_any(),
         LoadState::Ready(list) if list.is_empty() => view! {
             <EmptyState message=BACKUPS_EMPTY />
+            {photos_entry}
             {add_button(BACKUPS_ADD_FIRST)}
         }
         .into_any(),
         LoadState::Ready(list) => view! {
+            // One photo location notice above all folders, never per row.
+            <MediaLocationNotice has_preset_folders=has_preset_folders />
             <p class="mob-list-head">{BACKUPS_THIS_PHONE}</p>
             <div class="mob-list" data-testid="mobile-backup-folders">
                 {list
@@ -218,6 +241,7 @@ fn FolderList() -> impl IntoView {
                     .map(|cfg| view! { <FolderRow config=cfg nav=nav restore_only=restore_only /> })
                     .collect_view()}
             </div>
+            {photos_entry}
             {add_button(BACKUPS_ADD_FOLDER)}
         }
         .into_any(),
@@ -351,6 +375,34 @@ pub(crate) fn test_folder(device: &str, active: bool) -> DecryptedBackupConfigWi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run Now (and Running) is a direct child of the folder row: the row
+    /// CSS keeps it from shrinking or wrapping, so a long folder name is
+    /// cut with an ellipsis while the button keeps its 44 px height and its
+    /// place at the row's end.
+    #[test]
+    fn run_now_keeps_its_size_beside_long_names() {
+        let css = include_str!("../../../input-mobile.css");
+        let rule = css
+            .split(".mob-row > .mob-btn {")
+            .nth(1)
+            .and_then(|r| r.split('}').next())
+            .expect("a rule for buttons in a row");
+        assert!(rule.contains("flex: none;") && rule.contains("white-space: nowrap;"));
+        let btn = css
+            .split("\n.mob-btn {")
+            .nth(1)
+            .and_then(|r| r.split('}').next());
+        assert!(
+            btn.is_some_and(|b| b.contains("min-height: var(--mob-touch);")),
+            "44 px"
+        );
+        let src = include_str!("backups.rs");
+        assert!(
+            src.contains(r#"class="mob-row-label mob-truncate""#),
+            "names are cut"
+        );
+    }
 
     /// A folder of `device` (shared fixture).
     fn folder(device: &str, active: bool) -> DecryptedBackupConfigWithRemoteStorage {

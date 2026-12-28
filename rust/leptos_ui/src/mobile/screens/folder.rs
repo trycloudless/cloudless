@@ -602,6 +602,7 @@ pub fn FolderScreen(config_id: Uuid, path: Vec<String>) -> impl IntoView {
                     config_id=config_id
                     selections=selections
                     is_current_device=is_current_device.get_untracked()
+                    source_directory=source_directory.get_untracked()
                     on_close=Callback::new(move |()| restore_with.set(None))
                 />
             })}

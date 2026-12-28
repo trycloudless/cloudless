@@ -1284,9 +1284,28 @@ mod tests {
         }
     }
 
-    /// A job of `config_id` with `status`, started `ago` before [`now`].
+    /// A job of `config_id` with `status`, started `ago` before the fixed
+    /// [`now`]. Only for code that takes `now` as an argument or ignores the
+    /// start time: never pass it to the activity-row text, which measures the
+    /// age against the real clock (see [`recent_job`]).
     fn job(config_id: Uuid, status: &str, ago: Duration) -> BackupJobSummary {
-        let started = now() - ago;
+        job_started_at(config_id, status, now() - ago)
+    }
+
+    /// A job of `config_id` with `status`, started `ago` before the real
+    /// `Utc::now()`. For tests of [`backup_activity_text`] and
+    /// [`running_activity_detail`]: they call `format_relative_time`, which
+    /// compares with the wall clock. A job built from the fixed [`now`] drifts
+    /// past a week old as the calendar moves on; then the text falls back to
+    /// the browser-only date format and the test panics on the host (CI went
+    /// red on 27 Dec 2026 that way).
+    fn recent_job(config_id: Uuid, status: &str, ago: Duration) -> BackupJobSummary {
+        job_started_at(config_id, status, Utc::now() - ago)
+    }
+
+    /// A finished job of `config_id` with `status`, started (and completed)
+    /// at `started`.
+    fn job_started_at(config_id: Uuid, status: &str, started: DateTime<Utc>) -> BackupJobSummary {
         BackupJobSummary {
             id: Uuid::now_v7(),
             backup_config_id: config_id,
@@ -1535,7 +1554,7 @@ mod tests {
     #[test]
     fn running_activity_row_shows_live_progress() {
         let folder = Uuid::now_v7();
-        let running = job(folder, "running", Duration::minutes(1));
+        let running = recent_job(folder, "running", Duration::minutes(1));
         let live = BackupProgress {
             is_running: true,
             active_config_id: Some(folder),
@@ -1568,13 +1587,13 @@ mod tests {
         assert!(text.starts_with(HOME_ACTIVITY_RUNNING), "{text}");
 
         // "in_progress" is a running job too.
-        let in_progress = job(folder, "in_progress", Duration::minutes(1));
+        let in_progress = recent_job(folder, "in_progress", Duration::minutes(1));
         assert!(running_activity_detail(&in_progress, &live).is_some());
 
         // An ended job keeps the report's numbers.
         for status in ["completed", "completed_with_errors", "failed"] {
             assert_eq!(
-                running_activity_detail(&job(folder, status, Duration::minutes(1)), &live),
+                running_activity_detail(&recent_job(folder, status, Duration::minutes(1)), &live),
                 None
             );
         }
@@ -1587,7 +1606,7 @@ mod tests {
         let j = BackupJobSummary {
             total_files: 142,
             uploaded_bytes: 12 * 1024 * 1024,
-            ..job(Uuid::now_v7(), "completed", Duration::hours(2))
+            ..recent_job(Uuid::now_v7(), "completed", Duration::hours(2))
         };
         let outcome = JobOutcome {
             cancelled: false,
@@ -1602,6 +1621,44 @@ mod tests {
             "{detail}"
         );
         assert!(detail.contains("uploaded \u{b7} "), "{detail}");
+        // The age is the relative label, not the browser-only date fallback.
+        assert!(detail.ends_with("2 hours ago"), "{detail}");
+    }
+
+    /// Regression for the CI break of 27 Dec 2026: the activity-row tests
+    /// built jobs from the fixed [`now`] (20 Dec 2026), but the row text ages
+    /// them against the real clock. A week later the relative label ran out
+    /// and the text fell back to `format_local_datetime`, which calls browser
+    /// APIs and panics off wasm ("cannot call wasm-bindgen imported functions
+    /// on non-wasm targets"). That fallback can't run on the host, so this
+    /// test pins the two facts the fix rests on instead:
+    /// - a job 30 days old has no relative label, so its row text would need
+    ///   the browser: such inputs must stay out of host tests;
+    /// - every age the activity-row tests use through [`recent_job`] has a
+    ///   relative label whatever today's date is, so they never reach it.
+    ///
+    /// With the old helper (`job`, fixed date) the second check fails from
+    /// 27 Dec 2026 on.
+    #[test]
+    fn activity_row_test_jobs_never_reach_the_browser_date_fallback() {
+        let old = recent_job(Uuid::now_v7(), "completed", Duration::days(30));
+        assert_eq!(
+            crate::components::common::relative_time_label(&old.started_at, Utc::now()),
+            None,
+            "a 30-day-old job must take the date fallback"
+        );
+        for ago in [
+            Duration::minutes(1),
+            Duration::minutes(2),
+            Duration::hours(1),
+            Duration::hours(2),
+        ] {
+            let j = recent_job(Uuid::now_v7(), "completed", ago);
+            assert!(
+                crate::components::common::relative_time_label(&j.started_at, Utc::now()).is_some(),
+                "{ago:?} old must have a relative label"
+            );
+        }
     }
 
     /// Walkthrough bug: a run the user stopped is stored as `failed`, and the
@@ -1609,7 +1666,7 @@ mod tests {
     /// "Cancelled"; a real failure still says "Failed".
     #[test]
     fn cancelled_backup_activity_row_says_cancelled() {
-        let j = job(Uuid::now_v7(), "failed", Duration::hours(1));
+        let j = recent_job(Uuid::now_v7(), "failed", Duration::hours(1));
         let cancel = JobOutcome {
             cancelled: true,
             real_failures: 0,
@@ -1638,7 +1695,7 @@ mod tests {
         let j = BackupJobSummary {
             total_files: 1,
             uploaded_bytes: 4 * 1024 * 1024,
-            ..job(Uuid::now_v7(), "failed", Duration::minutes(2))
+            ..recent_job(Uuid::now_v7(), "failed", Duration::minutes(2))
         };
         let report = detail(
             "failed",
@@ -1828,7 +1885,7 @@ mod tests {
             "Your latest backup failed"
         );
 
-        let job = job(Uuid::now_v7(), "completed_with_errors", Duration::hours(1));
+        let job = recent_job(Uuid::now_v7(), "completed_with_errors", Duration::hours(1));
         assert_eq!(
             backup_activity_text(&job, Some(outcome)).0,
             "Backup: Failed"

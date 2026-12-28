@@ -21,6 +21,7 @@ pub mod gc;
 pub mod local_device;
 pub mod media;
 pub mod password_reset;
+pub mod phone_media;
 pub mod policy;
 pub mod recovery_export;
 pub mod remote_file_version;

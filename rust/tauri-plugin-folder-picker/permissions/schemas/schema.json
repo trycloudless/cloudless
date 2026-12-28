@@ -307,6 +307,42 @@
           "markdownDescription": "Denies the folder_access_status command without any pre-configured scope."
         },
         {
+          "description": "Enables the media_location_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-media-location-status",
+          "markdownDescription": "Enables the media_location_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the media_location_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-media-location-status",
+          "markdownDescription": "Denies the media_location_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the media_roots command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-media-roots",
+          "markdownDescription": "Enables the media_roots command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the media_roots command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-media-roots",
+          "markdownDescription": "Denies the media_roots command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the open_app_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-app-settings",
+          "markdownDescription": "Enables the open_app_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_app_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-app-settings",
+          "markdownDescription": "Denies the open_app_settings command without any pre-configured scope."
+        },
+        {
           "description": "Enables the open_folder_access_settings command without any pre-configured scope.",
           "type": "string",
           "const": "allow-open-folder-access-settings",
@@ -329,6 +365,18 @@
           "type": "string",
           "const": "deny-pick-folder",
           "markdownDescription": "Denies the pick_folder command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the request_media_location command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-request-media-location",
+          "markdownDescription": "Enables the request_media_location command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the request_media_location command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-request-media-location",
+          "markdownDescription": "Denies the request_media_location command without any pre-configured scope."
         },
         {
           "description": "Enables the restore_access command without any pre-configured scope.",
