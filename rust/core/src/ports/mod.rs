@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, time::SystemTime};
 
 use tokio::sync::mpsc;
 
@@ -29,12 +29,31 @@ pub trait AsyncChunker {
 /// - On any failure the existing file at `dest` (if any) is left untouched and no
 ///   temporary data is left behind.
 /// - Memory use is independent of file size (chunks are written as they arrive).
+/// - When a modified time is given, the file at `dest` carries it once committed.
+///   Setting it is best effort: if the filesystem refuses, the write still succeeds
+///   (the restored bytes matter more than the timestamp). Creation and access times
+///   are not changed.
 #[async_trait::async_trait]
 pub trait RestoreFileWriter: Send + Sync {
+    /// Writes `dest` without setting its modified time (it gets the time of the write).
     async fn write_atomically(
         &self,
         dest: PathBuf,
         expected_len: u64,
+        chunks: mpsc::Receiver<AppResult<Vec<u8>>>,
+    ) -> AppResult<()> {
+        self.write_atomically_with_modified_time(dest, expected_len, None, chunks)
+            .await
+    }
+
+    /// Writes `dest` like [`Self::write_atomically`] and, when `modified` is `Some`,
+    /// gives it that modified time: the original file's time recorded at backup, so a
+    /// restored file sorts where it did before (galleries and file managers use it).
+    async fn write_atomically_with_modified_time(
+        &self,
+        dest: PathBuf,
+        expected_len: u64,
+        modified: Option<SystemTime>,
         chunks: mpsc::Receiver<AppResult<Vec<u8>>>,
     ) -> AppResult<()>;
 }
