@@ -334,6 +334,14 @@ There are no snapshots or DAGs.
   └──────────────┘
 ```
 
+Restored files keep their original modified time when the backup recorded it. Every file
+version stores the file's modified time at backup (`local_file_updated_at`, server-side
+metadata next to the size); a restore to local disk reads it with one `list_all_versions`
+call and sets it on the temp file before the rename, for new files, Overwrite and Keep-both
+copies alike. Creation and access times are not changed. This is best effort: if the lookup
+fails or the filesystem refuses the time, the file is still restored, with the restore time.
+Restores to a configured storage and the offline recovery tool do not set it.
+
 ---
 
 ## 9. CHUNKING & DEDUPLICATION
