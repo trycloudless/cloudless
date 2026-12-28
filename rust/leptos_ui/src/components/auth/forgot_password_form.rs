@@ -9,7 +9,7 @@ use wasm_bindgen_futures::spawn_local;
 /// through the Rust API client and the app's base URL, so it works in the
 /// phone apps too; the WebView `fetch` with a build-time URL did not. The
 /// `Err` is for logs only.
-async fn request_password_reset(email: String) -> Result<(), TauriClientError> {
+pub(crate) async fn request_password_reset(email: String) -> Result<(), TauriClientError> {
     tauri_invoke::<_, ()>("request_password_reset", "email", email).await
 }
 
@@ -27,7 +27,9 @@ const RESET_FAILED_MESSAGE: &str =
 /// command returns `Ok(())` for every accepted request, so an `Err` here is
 /// always a network or server failure and is safe to show: it can't be used to
 /// probe which emails have accounts. The error's own text is never shown.
-fn reset_request_feedback<E>(result: &Result<(), E>) -> Result<&'static str, &'static str> {
+pub(crate) fn reset_request_feedback<E>(
+    result: &Result<(), E>,
+) -> Result<&'static str, &'static str> {
     match result {
         Ok(()) => Ok(RESET_SENT_MESSAGE),
         Err(_) => Err(RESET_FAILED_MESSAGE),

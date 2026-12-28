@@ -1,4 +1,5 @@
-//! Accessible modal dialogs shared by the desktop UI.
+//! Accessible modal dialogs shared by the desktop UI, and the bottom sheet the
+//! phone shell uses in their place ([`Sheet`]).
 //!
 //! [`Modal`] is the one place that renders a full-screen overlay. It provides what
 //! every dialog needs and the hand-written overlays lacked:
@@ -76,6 +77,29 @@ pub fn wrap_focus_target(current: Option<usize>, len: usize, backwards: bool) ->
     }
 }
 
+/// Wire up what every dialog panel needs while it is mounted: with the `theme`
+/// feature, focus moves in, Tab stays inside, Escape closes and focus returns to
+/// the opener on unmount; without it, only Escape closes. Shared by [`Modal`] and
+/// [`Sheet`] so both behave the same.
+fn install_dialog_behaviour(
+    panel_ref: NodeRef<leptos::html::Div>,
+    on_close: Callback<()>,
+    can_dismiss: bool,
+) {
+    #[cfg(feature = "theme")]
+    dom::install(panel_ref, on_close, can_dismiss);
+    #[cfg(not(feature = "theme"))]
+    {
+        let _ = panel_ref;
+        let handle = window_event_listener(leptos::ev::keydown, move |e| {
+            if can_dismiss && e.key() == "Escape" {
+                on_close.run(());
+            }
+        });
+        on_cleanup(move || handle.remove());
+    }
+}
+
 /// Accessible modal dialog. Mount it while open; see the module docs.
 #[component]
 pub fn Modal(
@@ -103,17 +127,7 @@ pub fn Modal(
     let panel_ref = NodeRef::<leptos::html::Div>::new();
     let can_dismiss = !dismissible_disabled;
 
-    #[cfg(feature = "theme")]
-    dom::install(panel_ref, on_close, can_dismiss);
-    #[cfg(not(feature = "theme"))]
-    {
-        let handle = window_event_listener(leptos::ev::keydown, move |e| {
-            if can_dismiss && e.key() == "Escape" {
-                on_close.run(());
-            }
-        });
-        on_cleanup(move || handle.remove());
-    }
+    install_dialog_behaviour(panel_ref, on_close, can_dismiss);
 
     let on_backdrop = move |ev: leptos::ev::MouseEvent| {
         // Only a click on the backdrop itself, not one that bubbled from the panel.
@@ -219,6 +233,215 @@ pub fn ConfirmDialog(
                 </button>
             </div>
         </Modal>
+    }
+}
+
+/// How far up a [`Sheet`] is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SheetSnap {
+    /// About half the screen; the page stays visible above it.
+    Half,
+    /// Nearly the full screen, for long content.
+    Full,
+}
+
+impl SheetSnap {
+    /// Value of the panel's `data-snap` attribute, which the phone stylesheet
+    /// uses to set the panel height.
+    pub fn attr(self) -> &'static str {
+        match self {
+            SheetSnap::Half => "half",
+            SheetSnap::Full => "full",
+        }
+    }
+
+    /// The other snap point: what a tap on the grab handle switches to.
+    pub fn toggled(self) -> SheetSnap {
+        match self {
+            SheetSnap::Half => SheetSnap::Full,
+            SheetSnap::Full => SheetSnap::Half,
+        }
+    }
+}
+
+/// What a finished drag on a [`Sheet`]'s handle does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SheetDrag {
+    /// Settle at this snap point.
+    Snap(SheetSnap),
+    /// Close the sheet (dragged down from half height).
+    Close,
+}
+
+/// Distance in CSS pixels a drag must travel before it changes the snap
+/// point. Shorter drags spring back, so a shaky tap never closes a sheet.
+pub const SHEET_DRAG_THRESHOLD_PX: f64 = 80.0;
+
+/// Decide where a sheet settles after the user drags its handle by `dy` CSS
+/// pixels (positive is down) starting from `start`.
+///
+/// Down past the threshold steps one level down (full to half, half to
+/// closed); up past it opens fully. Anything shorter keeps the start point.
+pub fn sheet_drag_outcome(start: SheetSnap, dy: f64) -> SheetDrag {
+    if dy > SHEET_DRAG_THRESHOLD_PX {
+        match start {
+            SheetSnap::Full => SheetDrag::Snap(SheetSnap::Half),
+            SheetSnap::Half => SheetDrag::Close,
+        }
+    } else if dy < -SHEET_DRAG_THRESHOLD_PX {
+        SheetDrag::Snap(SheetSnap::Full)
+    } else {
+        SheetDrag::Snap(start)
+    }
+}
+
+/// Inline `transform` that makes the panel follow the finger during a drag.
+/// Only downward movement is shown; an upward drag snaps on release instead
+/// of pulling the panel off its bottom edge.
+pub fn sheet_drag_transform(dy: f64) -> String {
+    format!("translateY({}px)", dy.max(0.0))
+}
+
+/// `aria-expanded` of the sheet's drag handle: `"true"` at full height, so a
+/// screen reader says which snap point the handle button moves the sheet to.
+pub fn sheet_handle_expanded(snap: SheetSnap) -> &'static str {
+    match snap {
+        SheetSnap::Half => "false",
+        SheetSnap::Full => "true",
+    }
+}
+
+/// Accessible bottom sheet for the phone shell, the phone counterpart of
+/// [`Modal`]. Mount it while open, unmount to close, as with `Modal`.
+///
+/// It has a required title (its accessible name), opens at half height or
+/// full height, closes on a drag down from half height, on a tap on the dimmed
+/// backdrop and on Escape, and returns focus to the element that opened it.
+/// Like `Modal` it renders through a [`Portal`] so no ancestor can capture its
+/// fixed backdrop. Its look comes from the `mob-sheet*` classes in
+/// `shared_ui/mobile.css`, which only the phone stylesheet includes.
+///
+/// The phone shell also closes the top sheet on the system back gesture; it
+/// does that by calling the same `on_close`.
+#[component]
+pub fn Sheet(
+    /// Called when the user asks to close: drag down, backdrop tap, the close
+    /// button or Escape. The caller unmounts the sheet in response.
+    on_close: Callback<()>,
+    /// Sheet title, also used as its accessible name. Required: an unlabelled
+    /// sheet is announced as just "dialog".
+    #[prop(into)]
+    title: String,
+    /// Where the sheet opens. Half height unless set.
+    #[prop(default = SheetSnap::Half)]
+    initial_snap: SheetSnap,
+    /// Actions pinned under the body (`mob-sheet-foot`), outside the part
+    /// that scrolls: they show at any height, however long the body is.
+    /// Takes the `Option` as is, so a wrapper can pass its own through.
+    #[prop(optional_no_strip)]
+    footer: Option<ViewFn>,
+    children: Children,
+) -> impl IntoView {
+    let title_id = dialog_title_id(NEXT_DIALOG_ID.fetch_add(1, Ordering::Relaxed));
+    let heading_id = title_id.clone();
+    let panel_ref = NodeRef::<leptos::html::Div>::new();
+    let snap = RwSignal::new(initial_snap);
+    // Pointer y where the current drag started, and how far it has moved.
+    let drag_start = RwSignal::new(None::<f64>);
+    let drag_dy = RwSignal::new(0.0_f64);
+
+    install_dialog_behaviour(panel_ref, on_close, true);
+
+    let on_backdrop = move |ev: leptos::ev::MouseEvent| {
+        // Only a tap on the backdrop itself, not one that bubbled from the panel.
+        if ev.target() == ev.current_target() {
+            on_close.run(());
+        }
+    };
+    let on_pointer_down = move |ev: leptos::ev::PointerEvent| {
+        drag_start.set(Some(f64::from(ev.client_y())));
+        drag_dy.set(0.0);
+    };
+    let on_pointer_move = move |ev: leptos::ev::PointerEvent| {
+        if let Some(start) = drag_start.get_untracked() {
+            drag_dy.set(f64::from(ev.client_y()) - start);
+        }
+    };
+    let on_pointer_end = move |_: leptos::ev::PointerEvent| {
+        if drag_start.get_untracked().is_none() {
+            return;
+        }
+        drag_start.set(None);
+        let dy = drag_dy.get_untracked();
+        drag_dy.set(0.0);
+        match sheet_drag_outcome(snap.get_untracked(), dy) {
+            SheetDrag::Snap(next) => snap.set(next),
+            SheetDrag::Close => on_close.run(()),
+        }
+    };
+
+    let children = StoredValue::new_local(Some(children));
+
+    view! {
+        <Portal>
+            {
+                let title_id = title_id.clone();
+                let heading_id = heading_id.clone();
+                let title = title.clone();
+                let mut body = None;
+                children.update_value(|c| body = c.take());
+                view! {
+                    <div class="mob-sheet-scrim" on:click=on_backdrop>
+                        <div
+                            node_ref=panel_ref
+                            role="dialog"
+                            aria-modal="true"
+                            aria-labelledby=title_id
+                            tabindex="-1"
+                            class="mob-sheet"
+                            data-snap=move || snap.get().attr()
+                            data-testid="sheet"
+                            style:transform=move || sheet_drag_transform(drag_dy.get())
+                        >
+                            <div
+                                class="mob-sheet-grab"
+                                on:pointerdown=on_pointer_down
+                                on:pointermove=on_pointer_move
+                                on:pointerup=on_pointer_end
+                                on:pointercancel=on_pointer_end
+                            >
+                                // The handle is also a button, so the snap point can be
+                                // changed without dragging (screen readers, switch access).
+                                <button
+                                    type="button"
+                                    class="mob-sheet-handle"
+                                    aria-expanded=move || sheet_handle_expanded(snap.get())
+                                    aria-label=move || match snap.get() {
+                                        SheetSnap::Half => "Expand", // proposed copy
+                                        SheetSnap::Full => "Shrink", // proposed copy
+                                    }
+                                    on:click=move |_| snap.update(|s| *s = s.toggled())
+                                ></button>
+                            </div>
+                            <div class="mob-sheet-head">
+                                <h3 id=heading_id class="mob-sheet-title">{title}</h3>
+                                <button
+                                    type="button"
+                                    aria-label="Close"
+                                    class="mob-sheet-close"
+                                    on:click=move |_| on_close.run(())
+                                    inner_html=CLOSE_ICON
+                                ></button>
+                            </div>
+                            <div class="mob-sheet-body">{body.map(|render| render())}</div>
+                            {footer.clone().map(|footer| view! {
+                                <div class="mob-sheet-foot">{footer.run()}</div>
+                            })}
+                        </div>
+                    </div>
+                }
+            }
+        </Portal>
     }
 }
 
@@ -408,6 +631,127 @@ mod tests {
                 MODAL_BACKDROP_CLASS.split_whitespace().any(|c| c == part),
                 "missing {part}"
             );
+        }
+    }
+
+    /// A short drag (under the threshold) springs back to where it started, so a
+    /// shaky tap on the handle never closes or resizes the sheet.
+    #[test]
+    fn short_drag_keeps_the_snap_point() {
+        for start in [SheetSnap::Half, SheetSnap::Full] {
+            assert_eq!(sheet_drag_outcome(start, 0.0), SheetDrag::Snap(start));
+            assert_eq!(
+                sheet_drag_outcome(start, SHEET_DRAG_THRESHOLD_PX),
+                SheetDrag::Snap(start)
+            );
+            assert_eq!(
+                sheet_drag_outcome(start, -SHEET_DRAG_THRESHOLD_PX),
+                SheetDrag::Snap(start)
+            );
+        }
+    }
+
+    /// Dragging down steps one level: full height to half, half to closed. A
+    /// full-height sheet never closes in one drag, so long content isn't lost
+    /// by a single swipe.
+    #[test]
+    fn drag_down_steps_one_level_down() {
+        assert_eq!(
+            sheet_drag_outcome(SheetSnap::Full, 200.0),
+            SheetDrag::Snap(SheetSnap::Half)
+        );
+        assert_eq!(sheet_drag_outcome(SheetSnap::Half, 200.0), SheetDrag::Close);
+    }
+
+    /// Dragging up opens the sheet fully (and stays full if it already is).
+    #[test]
+    fn drag_up_opens_fully() {
+        assert_eq!(
+            sheet_drag_outcome(SheetSnap::Half, -200.0),
+            SheetDrag::Snap(SheetSnap::Full)
+        );
+        assert_eq!(
+            sheet_drag_outcome(SheetSnap::Full, -200.0),
+            SheetDrag::Snap(SheetSnap::Full)
+        );
+    }
+
+    /// The panel follows the finger down but never moves up past its edge.
+    #[test]
+    fn drag_transform_only_moves_down() {
+        assert_eq!(sheet_drag_transform(42.0), "translateY(42px)");
+        assert_eq!(sheet_drag_transform(-42.0), "translateY(0px)");
+    }
+
+    /// The handle button toggles between the two snap points, and each has the
+    /// attribute value the phone stylesheet sizes.
+    #[test]
+    fn snap_toggle_and_attribute() {
+        assert_eq!(SheetSnap::Half.toggled(), SheetSnap::Full);
+        assert_eq!(SheetSnap::Full.toggled(), SheetSnap::Half);
+        assert_eq!(SheetSnap::Half.attr(), "half");
+        assert_eq!(SheetSnap::Full.attr(), "full");
+    }
+
+    /// The handle reports itself expanded only at full height, matching its
+    /// label (it expands at half height and returns to half at full height).
+    #[test]
+    fn handle_is_expanded_only_at_full_height() {
+        assert_eq!(sheet_handle_expanded(SheetSnap::Half), "false");
+        assert_eq!(sheet_handle_expanded(SheetSnap::Full), "true");
+    }
+
+    /// The source of one component, from `pub fn <name>(` to the next `pub fn`
+    /// or the end of the file's components.
+    fn component_source(name: &str) -> &'static str {
+        let src = include_str!("dialog.rs");
+        let start = src
+            .find(&format!("pub fn {name}("))
+            .unwrap_or_else(|| panic!("{name} not found"));
+        let end = src[start + 1..]
+            .find("\n/// Browser-only parts")
+            .map_or(src.len(), |i| start + 1 + i);
+        &src[start..end]
+    }
+
+    /// The sheet gets the same focus handling as Modal: focus moves in on open
+    /// and returns to the opener on close (plus the Tab trap and Escape). Both
+    /// go through `install_dialog_behaviour`, which calls `dom::install` with the
+    /// `theme` feature. Read from source because focus needs a browser.
+    #[test]
+    fn sheet_returns_focus_like_modal() {
+        let sheet = component_source("Sheet");
+        assert!(sheet.contains("install_dialog_behaviour(panel_ref, on_close, true)"));
+        let modal = component_source("Modal");
+        assert!(modal.contains("install_dialog_behaviour(panel_ref, on_close, can_dismiss)"));
+        let install = include_str!("dialog.rs");
+        let start = install
+            .find("fn install_dialog_behaviour(")
+            .expect("install_dialog_behaviour not found");
+        assert!(install[start..].contains("dom::install(panel_ref, on_close, can_dismiss)"));
+        // dom::install's cleanup is what restores focus.
+        assert!(install.contains("if el.is_connected() {"));
+    }
+
+    /// The sheet is a labelled dialog rendered through a portal, like Modal,
+    /// and its title is the required `title` prop.
+    #[test]
+    fn sheet_is_a_labelled_dialog_in_a_portal() {
+        let sheet = component_source("Sheet");
+        let portal_open = sheet.find("<Portal>").expect("Sheet must use <Portal>");
+        let scrim = sheet
+            .find("class=\"mob-sheet-scrim\"")
+            .expect("Sheet must render the scrim");
+        let portal_close = sheet.find("</Portal>").expect("<Portal> must be closed");
+        assert!(portal_open < scrim && scrim < portal_close);
+        for part in [
+            "role=\"dialog\"",
+            "aria-modal=\"true\"",
+            "aria-labelledby=title_id",
+            "<h3 id=heading_id",
+            "title: String,",
+        ] {
+            assert!(sheet.contains(part), "Sheet is missing {part}");
         }
     }
 

@@ -54,6 +54,75 @@ jobs:
         working-directory: rust
         run: cargo test -p api_server --lib
 
+  # Unit tests of the app side: the shared UI components, the Leptos UI (desktop
+  # build and the phone build with the `mobile` feature), the two Tauri plugins
+  # and the Tauri app library. Also lints the Leptos UI for the WebView target
+  # (wasm32), with and without the phone feature. No server, no database.
+  ui-unit-tests:
+    name: UI & App Unit Tests
+    runs-on: ubuntu-latest
+    env:
+      SQLX_OFFLINE: "true"
+      # Read at compile time by the Tauri app (env! in tauri/src/lib.rs). The
+      # tests never call it.
+      API_BASE_URL: "http://localhost:9000"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev
+
+      # tauri::generate_context! needs the frontend folders named in the Tauri
+      # configs to exist; the tests don't need a built frontend in them.
+      - name: Create empty frontend folders
+        working-directory: rust
+        run: mkdir -p leptos_ui/dist leptos_ui/dist-mobile
+
+      - name: Run shared_ui unit tests
+        working-directory: rust
+        run: cargo test -p shared_ui
+
+      - name: Run leptos_ui unit tests (desktop)
+        working-directory: rust
+        run: cargo test -p leptos_ui --lib
+
+      - name: Run leptos_ui unit tests (phone)
+        working-directory: rust
+        run: cargo test -p leptos_ui --lib --features mobile
+
+      - name: Run folder picker plugin unit tests
+        working-directory: rust
+        run: cargo test -p tauri-plugin-folder-picker
+
+      - name: Run device plugin unit tests
+        working-directory: rust
+        run: cargo test -p tauri-plugin-cloudless-device
+
+      - name: Run Tauri app unit tests
+        working-directory: rust
+        run: cargo test -p cloudless_tauri --lib
+
+      - name: Clippy leptos_ui for the WebView (desktop)
+        working-directory: rust
+        run: cargo clippy -p leptos_ui --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Clippy leptos_ui for the WebView (phone)
+        working-directory: rust
+        run: cargo clippy -p leptos_ui --target wasm32-unknown-unknown --features mobile -- -D warnings
+
   # The desktop app ships on Windows, where file APIs differ from unix (e.g.
   # flushing a file needs a handle opened with write access). Runs only the
   # local index tests (account index creation, SQLite index) to keep it cheap:

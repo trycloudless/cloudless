@@ -1,6 +1,6 @@
 {
   "identifier": "default",
-  "description": "Default capabilities for the main window. The webview only calls app commands and listens to events (core:default); opener handles links with target=\"_blank\" (http, https, mailto, tel). Store, biometry, dialog and folder picker are used from Rust only and need no webview permission.",
+  "description": "Default capabilities for the main window. The webview only calls app commands and listens to events (core:default); opener handles links with target=\"_blank\" (http, https, mailto, tel). Store, biometry, dialog, folder picker and the device plugin are used from Rust only and need no webview permission.",
   "windows": ["main"],
   "permissions": [
     "core:default",

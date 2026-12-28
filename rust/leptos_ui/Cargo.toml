@@ -3,6 +3,12 @@ name = "leptos_ui"
 version = "0.10.0"
 edition = "2024"
 
+[features]
+# Build the phone shell (bottom tabs, per-tab stacks, sheets) instead of the
+# desktop sidebar layout. Used only for the Android/iOS frontend build
+# (`dist-mobile`); the desktop build never enables it.
+mobile = []
+
 [dependencies]
 leptos = { version = "0.8", features = ["csr"] }
 serde = { version = "1", features = ["derive"] }

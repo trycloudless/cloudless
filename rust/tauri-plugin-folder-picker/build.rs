@@ -1,4 +1,9 @@
-const COMMANDS: &[&str] = &["pick_folder", "restore_access"];
+const COMMANDS: &[&str] = &[
+    "pick_folder",
+    "restore_access",
+    "folder_access_status",
+    "open_folder_access_settings",
+];
 
 fn main() {
     tauri_plugin::Builder::new(COMMANDS)

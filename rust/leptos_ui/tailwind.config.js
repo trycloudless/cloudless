@@ -1,6 +1,9 @@
 /** @type {import('tailwindcss').Config} */
 module.exports = {
-  content: ["./src/**/*.rs", "../shared_ui/src/**/*.rs"],
+  // The phone shell (src/mobile) is styled by input-mobile.css and built by
+  // tailwind.mobile.config.js; it is left out here so it can never change
+  // the desktop stylesheet.
+  content: ["./src/**/*.rs", "!./src/mobile/**", "../shared_ui/src/**/*.rs"],
   theme: {
     extend: {
       colors: {

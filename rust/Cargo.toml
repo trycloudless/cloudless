@@ -4,6 +4,7 @@ members = [
     "core",
     "tauri",
     "tauri-plugin-folder-picker",
+    "tauri-plugin-cloudless-device",
     "cli",
     "recovery_cli",
     "api_server",

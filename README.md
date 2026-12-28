@@ -314,6 +314,7 @@ To report a vulnerability, see [`SECURITY.md`](SECURITY.md); please do not open 
 | [`docs/recovery-cli.md`](docs/recovery-cli.md) | Recovering files without CloudLess using only the recovery key (`cloudless-recover`) |
 | [`docs/engineering/known_issues.md`](docs/engineering/known_issues.md) | Current known bugs |
 | [`docs/engineering/release-recovery-cli.md`](docs/engineering/release-recovery-cli.md) | Maintainers: how a `cloudless-recover` release is made (tag, guard, draft release, attestations) |
+| [`docs/engineering/mobile-ui.md`](docs/engineering/mobile-ui.md) | Phone UI: the `mobile` build, Tauri configs per platform, navigation and back, sheets, safe areas, native plugins, lint rules, tests and the real-phone checklist |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | How to contribute: setup, PR process, coding conventions |
 | [`SECURITY.md`](SECURITY.md) | How to report a vulnerability |
 | [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) | Community standards |
