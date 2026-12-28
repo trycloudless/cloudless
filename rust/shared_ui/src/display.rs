@@ -200,16 +200,31 @@ pub fn toast_role(tone: ToastTone) -> &'static str {
     }
 }
 
+/// Stable `data-tone` value of a toast. It carries no desktop style; the phone
+/// stylesheet (`shared_ui/mobile.css`) keys each tone's opaque background on
+/// it, so the phone does not depend on Tailwind utility class names.
+pub fn toast_tone_name(tone: ToastTone) -> &'static str {
+    match tone {
+        ToastTone::Error => "error",
+        ToastTone::Success => "success",
+        ToastTone::Info => "info",
+    }
+}
+
 /// Stack of toasts in the bottom-right corner, used for errors from actions that
 /// have no inline place to show them (a failed open, refresh or delete). Each toast
 /// has a labelled Dismiss button; the app decides when toasts expire.
+///
+/// `cl-toast-stack`, `cl-toast` and `data-tone` are hooks for the phone
+/// stylesheet only (opaque backgrounds, placement above the tab bar and the
+/// keyboard). The desktop stylesheet does not style them.
 #[component]
 pub fn ToastStack(
     #[prop(into)] toasts: Signal<Vec<ToastItem>>,
     on_dismiss: Callback<u64>,
 ) -> impl IntoView {
     view! {
-        <div class="fixed bottom-4 right-4 z-[60] flex flex-col gap-2 max-w-sm w-[calc(100%-2rem)] pointer-events-none">
+        <div class="cl-toast-stack fixed bottom-4 right-4 z-[60] flex flex-col gap-2 max-w-sm w-[calc(100%-2rem)] pointer-events-none">
             <For
                 each=move || toasts.get()
                 key=|t| t.id
@@ -223,7 +238,8 @@ pub fn ToastStack(
                     view! {
                         <div
                             role=toast_role(t.tone)
-                            class=format!("pointer-events-auto border rounded-[var(--radius-base)] px-4 py-3 text-sm shadow-lg flex items-start gap-3 bg-surface {tone_class}")
+                            data-tone=toast_tone_name(t.tone)
+                            class=format!("cl-toast pointer-events-auto border rounded-[var(--radius-base)] px-4 py-3 text-sm shadow-lg flex items-start gap-3 bg-surface {tone_class}")
                         >
                             <span class="flex-1">{t.message}</span>
                             {t.action.map(|action| {
@@ -304,6 +320,16 @@ pub fn ProgressBar(
 #[cfg(test)]
 mod toast_tests {
     use super::*;
+
+    /// Each tone has its own `data-tone` value. The phone stylesheet styles
+    /// `.cl-toast[data-tone="..."]` with these exact strings, so renaming one
+    /// here would leave that tone see-through on the phone.
+    #[test]
+    fn toast_tone_names_are_the_phone_css_hooks() {
+        assert_eq!(toast_tone_name(ToastTone::Error), "error");
+        assert_eq!(toast_tone_name(ToastTone::Success), "success");
+        assert_eq!(toast_tone_name(ToastTone::Info), "info");
+    }
 
     /// Errors interrupt screen readers; success and info wait their turn.
     #[test]

@@ -19,6 +19,55 @@ struct SignupAndLoginResponse {
     pub email_verified: bool,
 }
 
+/// Creates the account and signs in. A verified address goes on to the policy
+/// step as a first-time setup; an unverified one goes to email verification and
+/// keeps the password for the sign-in after the code is entered.
+///
+/// Returns the message to show when sign-up failed; `None` means the app has
+/// navigated. Shared by the desktop form and the phone sign-up screen.
+pub(crate) async fn submit_signup(
+    name: String,
+    email: String,
+    password: String,
+    set_session: WriteSignal<SessionInfo>,
+    set_phase: WriteSignal<AppPhase>,
+) -> Option<String> {
+    let req = SignupAndLoginRequest {
+        name: name.clone(),
+        email: email.clone(),
+        password: password.clone(),
+    };
+
+    match tauri_invoke::<_, SignupAndLoginResponse>("signup_and_login", "request", req).await {
+        Ok(resp) => {
+            set_session.update(|s| {
+                s.user_id = Some(resp.user_id);
+                s.user_name = name;
+                s.user_email = email;
+                s.is_first_time_setup = resp.email_verified;
+                s.pending_password = if resp.email_verified {
+                    String::new()
+                } else {
+                    password
+                };
+            });
+            set_phase.set(phase_after_signup(resp.email_verified));
+            None
+        }
+        Err(e) => Some(e.user_message().to_string()),
+    }
+}
+
+/// Where a successful sign-up goes: straight to the policies when the address
+/// is already verified, otherwise to the verification code screen.
+pub(crate) fn phase_after_signup(email_verified: bool) -> AppPhase {
+    if email_verified {
+        AppPhase::PolicyAcceptance
+    } else {
+        AppPhase::EmailVerification
+    }
+}
+
 #[component]
 pub fn SignupForm() -> impl IntoView {
     let Some((_, set_phase)) = use_context::<PhaseSignal>() else {
@@ -47,44 +96,13 @@ pub fn SignupForm() -> impl IntoView {
         let email_val = form_data.get("email").as_string().unwrap_or_default();
         let password = form_data.get("password").as_string().unwrap_or_default();
 
-        let name_clone = name_val.clone();
-        let email_clone = email_val.clone();
-
         spawn_local(async move {
-            let password_clone = password.clone();
-            let req = SignupAndLoginRequest {
-                name: name_val,
-                email: email_val,
-                password,
-            };
-
-            match tauri_invoke::<_, SignupAndLoginResponse>("signup_and_login", "request", req)
-                .await
+            if let Some(message) =
+                submit_signup(name_val, email_val, password, set_session, set_phase).await
             {
-                Ok(resp) => {
-                    set_session.update(|s| {
-                        s.user_id = Some(resp.user_id);
-                        s.user_name = name_clone;
-                        s.user_email = email_clone;
-                        s.is_first_time_setup = resp.email_verified;
-                        s.pending_password = if resp.email_verified {
-                            String::new()
-                        } else {
-                            password_clone
-                        };
-                    });
-                    if resp.email_verified {
-                        set_phase.set(AppPhase::PolicyAcceptance);
-                    } else {
-                        set_phase.set(AppPhase::EmailVerification);
-                    }
-                    return;
-                }
-                Err(e) => {
-                    let _ = set_error.try_set(Some(e.user_message().to_string()));
-                }
+                let _ = set_error.try_set(Some(message));
+                let _ = set_loading.try_set(false);
             }
-            let _ = set_loading.try_set(false);
         });
     };
 
@@ -97,4 +115,17 @@ pub fn SignupForm() -> impl IntoView {
         </div>
     }
     .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A verified address skips the code screen; an unverified one must see it
+    /// before anything else, so no setup step runs on an unverified account.
+    #[test]
+    fn signup_goes_to_verification_only_when_unverified() {
+        assert_eq!(phase_after_signup(true), AppPhase::PolicyAcceptance);
+        assert_eq!(phase_after_signup(false), AppPhase::EmailVerification);
+    }
 }

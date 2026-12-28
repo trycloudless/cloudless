@@ -89,6 +89,10 @@ impl TryFrom<RawTauriError> for TauriClientError {
     /// caller falls back to `Internal` with the raw value.
     fn try_from(raw: RawTauriError) -> Result<Self, Self::Error> {
         let message = raw.message;
+        // The phone bundle shows core/Tauri errors written for desktop; swap
+        // their "this computer" for "this phone" once, here, for every command.
+        #[cfg(feature = "mobile")]
+        let message = crate::mobile::copy::for_phone(&message);
         Ok(match raw.code.as_str() {
             "not_found" => Self::NotFound { message },
             "unauthorized" => Self::Unauthorized { message },
@@ -497,6 +501,12 @@ pub fn format_bytes(bytes: u64) -> String {
     shared_ui::utils::format_bytes(bytes)
 }
 
+/// Whether `platform` (the value `get_platform` returns) is a phone: Android or
+/// iOS. The unlock and device steps branch on this, so it lives here once.
+pub(crate) fn is_mobile_platform(platform: &str) -> bool {
+    platform == "android" || platform == "ios"
+}
+
 /// Reads a value from localStorage, returning `None` if absent or unavailable.
 pub fn read_local_storage(key: &str) -> Option<String> {
     web_sys::window()
@@ -663,6 +673,21 @@ pub fn file_type_icon(filename: &str) -> &'static str {
             r#"<svg class="w-4 h-4 text-text-secondary flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>"#
         }
     }
+}
+
+/// On the phone, scroll the panel behind `node_ref` into the visible band each
+/// time it appears (see `crate::mobile::reveal`). Shared desktop forms that the
+/// phone reuses (SFTP storage, recovery key confirm) call this for inline
+/// confirmations and errors that open below the form, where the phone's tab
+/// bar or keyboard can cover them.
+///
+/// The desktop build has no tab bar and its own window scrolling, so there it
+/// does nothing.
+pub fn reveal_on_phone(node_ref: leptos::prelude::NodeRef<leptos::html::Div>) {
+    #[cfg(feature = "mobile")]
+    crate::mobile::reveal::reveal_when_shown(node_ref);
+    #[cfg(not(feature = "mobile"))]
+    let _ = node_ref;
 }
 
 #[cfg(test)]
@@ -897,6 +922,23 @@ mod tauri_client_error_tests {
         assert_eq!(e.user_message(), "m");
     }
 
+    /// Walkthrough bug: a Tauri error written for desktop ("... on this computer
+    /// ...") reached the phone screen as-is. The phone bundle decodes it with
+    /// "this phone"; the desktop bundle keeps the text byte for byte.
+    #[test]
+    fn this_computer_becomes_this_phone_only_in_the_phone_bundle() {
+        let desktop = "CloudLess couldn't prepare this account's list of backed-up files on this computer, so backups can't run yet.";
+        let e = parse("validation", desktop).expect("validation parses");
+        if cfg!(feature = "mobile") {
+            assert_eq!(
+                e.user_message(),
+                "CloudLess couldn't prepare this account's list of backed-up files on this phone, so backups can't run yet."
+            );
+        } else {
+            assert_eq!(e.user_message(), desktop);
+        }
+    }
+
     /// `internal` + `network` says "check your connection", never the raw text.
     #[test]
     fn network_flag_shows_connection_text() {
@@ -952,5 +994,22 @@ mod tauri_client_error_tests {
             parse("not_found", "n"),
             Ok(TauriClientError::NotFound { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::is_mobile_platform;
+
+    /// Only the two phone platforms count as mobile. Desktop names, an empty
+    /// string (platform not loaded yet) and other casing must not, so a desktop
+    /// never takes the phone device path by accident.
+    #[test]
+    fn only_android_and_ios_are_mobile() {
+        assert!(is_mobile_platform("android"));
+        assert!(is_mobile_platform("ios"));
+        for other in ["macos", "windows", "linux", "", "Android", "IOS"] {
+            assert!(!is_mobile_platform(other), "{other} must not be mobile");
+        }
     }
 }

@@ -274,8 +274,8 @@ pub fn Sidebar(active_view: MainView) -> impl IntoView {
 
         {move || confirm_sign_out.get().then(|| view! {
             <shared_ui::dialog::ConfirmDialog
-                title="Sign out?"
-                body="CloudLess will stop backing up this device until you sign in again. Your backups stay safe in your storage."
+                title=SIGN_OUT_TITLE
+                body=SIGN_OUT_BODY
                 confirm_label="Sign out"
                 on_confirm=do_sign_out
                 on_cancel=cancel_sign_out
@@ -284,6 +284,13 @@ pub fn Sidebar(active_view: MainView) -> impl IntoView {
     }
     .into_any()
 }
+
+/// Title of the "Sign out?" confirmation. Shared with the phone Account screen.
+pub(crate) const SIGN_OUT_TITLE: &str = "Sign out?";
+
+/// Body of the "Sign out?" confirmation: what stops and what stays. Shared
+/// with the phone Account screen.
+pub(crate) const SIGN_OUT_BODY: &str = "CloudLess will stop backing up this device until you sign in again. Your backups stay safe in your storage.";
 
 #[cfg(test)]
 mod tests {

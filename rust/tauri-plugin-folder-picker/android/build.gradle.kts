@@ -5,10 +5,11 @@ plugins {
 
 android {
     namespace = "app.tauri.folderpicker"
-    compileSdk = 34
+    // Same levels as the app (tauri/gen/android/app/build.gradle.kts).
+    compileSdk = 36
 
     defaultConfig {
-        minSdk = 24
+        minSdk = 28
     }
 
     buildTypes {

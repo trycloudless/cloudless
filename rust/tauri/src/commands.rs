@@ -213,7 +213,7 @@ pub async fn request_password_reset(state: State<'_, AppState>, email: String) -
 }
 
 #[tauri::command]
-#[tracing::instrument(skip(state, request), fields(email = %crate::logging::mask_email(&request.email)))]
+#[tracing::instrument(skip(state, app_handle, request), fields(email = %crate::logging::mask_email(&request.email)))]
 pub async fn signup_and_login(
     state: State<'_, AppState>,
     app_handle: AppHandle,
@@ -252,7 +252,7 @@ pub async fn signup_and_login(
 }
 
 #[tauri::command]
-#[tracing::instrument(skip(state, request), fields(email = %crate::logging::mask_email(&request.email)))]
+#[tracing::instrument(skip(state, app_handle, request), fields(email = %crate::logging::mask_email(&request.email)))]
 pub async fn login(
     state: State<'_, AppState>,
     app_handle: AppHandle,
@@ -1125,10 +1125,184 @@ pub async fn get_machine_id(
     }
 }
 
+/// The platform name for the frontend (`macos`, `android`, ...). E2E builds
+/// may override it with `CLOUDLESS_E2E_PLATFORM`; see [`crate::platform`].
 #[tauri::command]
 pub async fn get_platform() -> TauriResult<String> {
-    Ok(std::env::consts::OS.to_string())
+    Ok(crate::platform::current())
 }
+
+/// The diagnostics report exactly as the app would send it: app facts, the
+/// first 8 characters of the device id, failed backups among the most
+/// recent jobs and the redacted INFO+ log tail (see [`crate::diagnostics`]).
+/// The UI previews this text and would send the same text; nothing is sent
+/// by this command. Parts that can't be read (job list offline, no log
+/// file) are stated in the report instead of failing it.
+#[tauri::command]
+pub async fn build_diagnostics_report(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    request: api_types::diagnostics::BuildDiagnosticsReportRequest,
+) -> TauriResult<api_types::diagnostics::DiagnosticsReportResponse> {
+    use crate::diagnostics::{self, FailedJobs, LogSource, ReportFacts};
+    let _timer = crate::logging::CommandTimer::start("build_diagnostics_report");
+
+    let app_info = current_app_info(phone_device_info(&app).await);
+    let jobs_request = ListBackupJobsRequest {
+        page: 1,
+        page_size: diagnostics::DIAGNOSTICS_JOBS_CHECKED,
+    };
+    let failed_jobs = match state.env.backup_job_api().list_jobs(jobs_request).await {
+        Ok(response) => FailedJobs::Listed(diagnostics::failed_jobs_from(&response.jobs)),
+        Err(e) => {
+            tracing::warn!(error = %e, "Couldn't list backup jobs for the diagnostics report");
+            FailedJobs::Unavailable
+        }
+    };
+
+    // Full device ids to strip from the log: the one the UI knows and the
+    // one this session resolved.
+    let mut known_ids: Vec<String> = request
+        .physical_device_id
+        .iter()
+        .filter(|id| !id.trim().is_empty())
+        .cloned()
+        .collect();
+    if let Some(local) = *state.device_id_cache.read().await {
+        known_ids.push(local.to_string());
+    }
+
+    let log = match diagnostics::log_dir(&app) {
+        Some(dir) => tokio::task::spawn_blocking(move || diagnostics::read_log_source(&dir))
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "Diagnostics log read task failed");
+                LogSource::Unreadable
+            }),
+        None => LogSource::Unreadable,
+    };
+
+    let facts = ReportFacts {
+        app: app_info,
+        device_id: request.physical_device_id.clone(),
+        failed_jobs,
+    };
+    Ok(diagnostics::build_report(&facts, &log, &known_ids))
+}
+
+/// Whether the previous run ended in a crash (a panic, see
+/// [`crate::crash_marker`]). Answers `true` once, then the marker is gone.
+/// Desktop never writes the marker, so it always answers `false`.
+#[tauri::command]
+pub async fn take_previous_crash(state: State<'_, AppState>) -> TauriResult<bool> {
+    let dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || crate::crash_marker::take_crash_marker(&dir)).await {
+        Ok(Ok(crashed)) => Ok(crashed),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "Couldn't read the crash marker");
+            Err(e.into())
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "Crash marker task failed");
+            Err(TauriError::Internal {
+                message: "Couldn't check how the app last closed".to_string(),
+            })
+        }
+    }
+}
+
+/// Version, build channel, platform, OS version and model for the phone
+/// About screen. On phones the OS version and model come from the device
+/// plugin; if it cannot answer they stay `None` and About says "unknown"
+/// (the failure is logged). Desktop leaves both `None`.
+#[tauri::command]
+pub async fn get_app_info(
+    app: tauri::AppHandle,
+) -> TauriResult<api_types::app_info::AppInfoResponse> {
+    Ok(current_app_info(phone_device_info(&app).await))
+}
+
+/// The [`get_app_info`] answer for this build and platform, given what the
+/// device plugin reported.
+fn current_app_info(
+    device: Option<tauri_plugin_cloudless_device::DeviceInfo>,
+) -> api_types::app_info::AppInfoResponse {
+    app_info(crate::platform::current(), cfg!(debug_assertions), device)
+}
+
+/// The device plugin's model and OS version on phones, `None` elsewhere or
+/// when the plugin fails (logged, never fatal: About still opens).
+async fn phone_device_info(
+    app: &tauri::AppHandle,
+) -> Option<tauri_plugin_cloudless_device::DeviceInfo> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        use tauri::Manager;
+        let device = app.state::<crate::device_actions::Device>().inner().clone();
+        match tokio::task::spawn_blocking(move || device.device_info()).await {
+            Ok(Ok(info)) => Some(info),
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "Couldn't read the device model and OS version");
+                None
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Device info task failed");
+                None
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = app;
+        None
+    }
+}
+
+/// Builds the [`get_app_info`] answer from the platform name, whether this
+/// is a debug build and what the device plugin reported. Separate from the
+/// command so tests can drive every input.
+fn app_info(
+    platform: String,
+    debug_assertions: bool,
+    device: Option<tauri_plugin_cloudless_device::DeviceInfo>,
+) -> api_types::app_info::AppInfoResponse {
+    let device = device.unwrap_or_default();
+    api_types::app_info::AppInfoResponse {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        channel: api_types::app_info::channel_for(debug_assertions).to_string(),
+        platform,
+        os_version: device.os_version,
+        model: device.model,
+    }
+}
+
+/// The network in use: `wifi`, `cellular`, `other` or `none`, read once on
+/// phones through the device plugin. Desktop answers [`DESKTOP_NETWORK_TYPE`],
+/// so the informational mobile-data warning never shows there. A plugin
+/// failure is an error; the UI then starts without the warning.
+#[tauri::command]
+pub async fn get_network_type(app: tauri::AppHandle) -> TauriResult<String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        use tauri::Manager;
+        let device = app.state::<crate::device_actions::Device>().inner().clone();
+        let kind = tokio::task::spawn_blocking(move || device.network_type())
+            .await
+            .map_err(|e| TauriError::from(e.to_string()))?
+            .map_err(|e| TauriError::from(e.to_string()))?;
+        Ok(kind.as_str().to_string())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = app;
+        Ok(DESKTOP_NETWORK_TYPE.as_str().to_string())
+    }
+}
+
+/// What [`get_network_type`] answers on desktop: not a phone network.
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+const DESKTOP_NETWORK_TYPE: tauri_plugin_cloudless_device::NetworkType =
+    tauri_plugin_cloudless_device::NetworkType::Other;
 
 #[tauri::command]
 pub async fn list_remote_storages(
@@ -2189,13 +2363,15 @@ pub async fn count_protected_files(
     backup_config_id: uuid::Uuid,
 ) -> TauriResult<u64> {
     let _timer = crate::logging::CommandTimer::start("count_protected_files");
-    Ok(
-        cloudless_core::applications::backup::browse::count_protected_files(
-            &*state.env,
-            backup_config_id,
-        )
-        .await?,
+    // Phones ask on every launch, before a backup has opened the index: that
+    // "not open yet" answer is logged as not ready, not as a failure.
+    let quiet = cfg!(any(target_os = "android", target_os = "ios"));
+    cloudless_core::applications::backup::browse::count_protected_files(
+        &*state.env,
+        backup_config_id,
     )
+    .await
+    .map_err(|e| crate::error::index_read_error(e, quiet))
 }
 
 // ── Bin operations ─────────────────────────────────────────────────
@@ -2757,11 +2933,194 @@ pub async fn pick_directory(app: tauri::AppHandle) -> TauriResult<Option<String>
         use tauri::Manager;
         let picker = app.state::<tauri_plugin_folder_picker::FolderPicker<tauri::Wry>>();
         let picker = picker.inner().clone();
-        let result = tokio::task::spawn_blocking(move || picker.pick_folder())
+        let picked = tokio::task::spawn_blocking(move || picker.pick_folder())
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        Ok(result)
+        picked_folder_as_directory(picked)
+    }
+}
+
+/// Maps a phone pick to the `pick_directory` answer (used by the restore
+/// screen): a readable folder path, `None` on cancel, or an error the UI can
+/// show. Never a `content://` string. Desktop keeps its dialog, so this is
+/// only built for phones and tests.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn picked_folder_as_directory(
+    picked: tauri_plugin_folder_picker::PickedFolder,
+) -> TauriResult<Option<String>> {
+    use tauri_plugin_folder_picker::{PickProblem, PickedFolder};
+    match picked {
+        PickedFolder::Picked(path) => Ok(Some(path)),
+        PickedFolder::Cancelled => Ok(None),
+        PickedFolder::Problem(PickProblem::Denied) => Err(TauriError::UserFacing {
+            // proposed copy
+            message:
+                "Turn on All files access for CloudLess in the phone's Settings, then try again."
+                    .to_string(),
+        }),
+        PickedFolder::Problem(_) => Err(TauriError::UserFacing {
+            // proposed copy
+            message: "This folder can't be used. Choose a folder on the phone's storage."
+                .to_string(),
+        }),
+    }
+}
+
+/// Opens the phone's folder picker and reports what it ended with, for the
+/// mobile Add folder and setup screens: a readable absolute folder path, a
+/// cancel, or a typed problem (access denied, a cloud app's folder, not a
+/// readable path). The picker is not opened while access is denied.
+///
+/// On desktop (UI previews) it uses the desktop dialog and the same path
+/// check, so the answer has the same meaning.
+#[tauri::command]
+pub async fn pick_phone_folder(
+    app: tauri::AppHandle,
+) -> TauriResult<api_types::folder_access::PickPhoneFolderResponse> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let picked = {
+        use tauri_plugin_dialog::DialogExt;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.dialog().file().pick_folder(move |folder| {
+            let _ = tx.send(folder.map(|f| f.to_string()));
+        });
+        let chosen = rx.await.map_err(|_| "Dialog cancelled")?;
+        match chosen {
+            None => tauri_plugin_folder_picker::PickedFolder::Cancelled,
+            Some(path) => tokio::task::spawn_blocking(move || {
+                match tauri_plugin_folder_picker::validate_folder_path(&path) {
+                    Ok(p) => tauri_plugin_folder_picker::PickedFolder::Picked(p),
+                    Err(problem) => tauri_plugin_folder_picker::PickedFolder::Problem(problem),
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())?,
+        }
+    };
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let picked = {
+        use tauri::Manager;
+        let picker = app.state::<tauri_plugin_folder_picker::FolderPicker<tauri::Wry>>();
+        let picker = picker.inner().clone();
+        tokio::task::spawn_blocking(move || picker.pick_folder())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?
+    };
+
+    Ok(pick_phone_folder_response(picked))
+}
+
+/// Converts the plugin's pick result into the shared response type. Kept
+/// separate (and exhaustive) so a new plugin problem cannot be dropped
+/// silently and the mapping is unit tested.
+fn pick_phone_folder_response(
+    picked: tauri_plugin_folder_picker::PickedFolder,
+) -> api_types::folder_access::PickPhoneFolderResponse {
+    use api_types::folder_access::{PickFolderProblem, PickPhoneFolderResponse};
+    use tauri_plugin_folder_picker::{PickProblem, PickedFolder};
+    let problem = |p: PickProblem| match p {
+        PickProblem::Denied => PickFolderProblem::Denied,
+        PickProblem::UnsupportedProvider => PickFolderProblem::UnsupportedProvider,
+        PickProblem::NotAFilesystemPath => PickFolderProblem::NotAFilesystemPath,
+        PickProblem::AccessNotKept => PickFolderProblem::AccessNotKept,
+    };
+    match picked {
+        PickedFolder::Picked(path) => PickPhoneFolderResponse {
+            path: Some(path),
+            problem: None,
+        },
+        PickedFolder::Cancelled => PickPhoneFolderResponse::default(),
+        PickedFolder::Problem(p) => PickPhoneFolderResponse {
+            path: None,
+            problem: Some(problem(p)),
+        },
+    }
+}
+
+/// Whether a saved folder can be listed right now: it exists, is a folder,
+/// and `read_dir` works (the folder picker's own check). The phone asks this
+/// before a backup starts, because the backup scan treats a missing or
+/// unreadable source folder as "nothing to back up" (walkfix 3, fix H).
+/// Read-only; used by the phone UI only.
+#[tauri::command]
+pub async fn check_folder_readable(
+    request: api_types::folder_access::CheckFolderReadableRequest,
+) -> TauriResult<api_types::folder_access::CheckFolderReadableResponse> {
+    let path = request.path;
+    let readable = tokio::task::spawn_blocking(move || folder_path_readable(&path))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(api_types::folder_access::CheckFolderReadableResponse { readable })
+}
+
+/// The check behind [`check_folder_readable`]; blocking (file system calls).
+fn folder_path_readable(path: &str) -> bool {
+    tauri_plugin_folder_picker::validate_folder_path(path).is_ok()
+}
+
+/// Whether the phone lets the app read the folders the user picks (Android
+/// "All files access"). The Add folder screen asks this before it opens the
+/// picker, so the picker is never shown while access is denied. Desktop and
+/// iOS have no app-wide folder permission and always answer granted.
+#[tauri::command]
+pub async fn folder_access_status(
+    app: tauri::AppHandle,
+) -> TauriResult<api_types::folder_access::FolderAccessStatusResponse> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = app;
+        Ok(desktop_folder_access_status())
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        use tauri::Manager;
+        let picker = app.state::<tauri_plugin_folder_picker::FolderPicker<tauri::Wry>>();
+        let picker = picker.inner().clone();
+        let status = tokio::task::spawn_blocking(move || picker.folder_access_status())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok(api_types::folder_access::FolderAccessStatusResponse {
+            granted: status.granted,
+        })
+    }
+}
+
+/// The desktop answer of [`folder_access_status`]: desktop folder pickers
+/// need no extra permission. Separate so the answer is unit tested.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn desktop_folder_access_status() -> api_types::folder_access::FolderAccessStatusResponse {
+    api_types::folder_access::FolderAccessStatusResponse { granted: true }
+}
+
+/// Opens the system "All files access" page for CloudLess (Android). It
+/// returns as soon as the page is shown; the UI checks
+/// [`folder_access_status`] again when the app is visible again. Refused on
+/// iOS and desktop, which have no such page.
+#[tauri::command]
+pub async fn open_folder_access_settings(app: tauri::AppHandle) -> TauriResult<()> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = app;
+        Err(TauriError::Validation {
+            message: "Folder access settings exist only on Android".to_string(),
+        })
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        use tauri::Manager;
+        let picker = app.state::<tauri_plugin_folder_picker::FolderPicker<tauri::Wry>>();
+        let picker = picker.inner().clone();
+        tokio::task::spawn_blocking(move || picker.open_folder_access_settings())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 }
 
@@ -2794,6 +3153,25 @@ pub async fn resolve_standard_dir(app: tauri::AppHandle, dir: String) -> TauriRe
         .ok_or_else(|| TauriError::from("Path contains invalid UTF-8".to_string()))
 }
 
+/// The folder a phone restores to by default: `Download/CloudLess` on Android,
+/// `Documents/CloudLess` (shown in the Files app) on iOS. Errors on desktop,
+/// which has its own restore destinations. See `restore_dir` for why the
+/// Android path is built from the storage root.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn default_restore_dir(app: tauri::AppHandle) -> TauriResult<String> {
+    use tauri::Manager;
+    let resolver = app.path();
+    let path = crate::restore_dir::default_restore_dir_for(
+        &crate::platform::current(),
+        resolver.home_dir().ok(),
+        resolver.document_dir().ok(),
+    )
+    .map_err(TauriError::from)?;
+    path.to_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| TauriError::from("Path contains invalid UTF-8".to_string()))
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn open_path_in_explorer(app: tauri::AppHandle, path: String) -> TauriResult<()> {
     use tauri_plugin_opener::OpenerExt;
@@ -2809,13 +3187,140 @@ pub async fn open_path_in_explorer(app: tauri::AppHandle, path: String) -> Tauri
     Ok(())
 }
 
+/// Opens a local file in the app the OS picks. Phones go through the device
+/// plugin (FileProvider + `ACTION_VIEW` on Android, Quick Look on iOS) after
+/// the path is checked; desktop uses the opener plugin as before.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn open_file(app: tauri::AppHandle, path: String) -> TauriResult<()> {
-    use tauri_plugin_opener::OpenerExt;
-    app.opener()
-        .open_path(&path, None::<&str>)
-        .map_err(|e| TauriError::from(format!("Cannot open file: {}", e)))?;
-    Ok(())
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        open_local_file_on_phone(&app, &path).await
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        app.opener()
+            .open_path(&path, None::<&str>)
+            .map_err(|e| TauriError::from(format!("Cannot open file: {}", e)))?;
+        Ok(())
+    }
+}
+
+/// Checks a phone file path and opens it through the device plugin.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+async fn open_local_file_on_phone(app: &tauri::AppHandle, path: &str) -> TauriResult<()> {
+    let path = crate::device_actions::checked_file(path)?;
+    crate::device_actions::run(app, move |device| device.open_file(path)).await
+}
+
+/// Opens the share sheet for a restored file (phones only): Android
+/// `ACTION_SEND` with a read grant, iOS `UIActivityViewController`.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn share_file(app: tauri::AppHandle, path: String) -> TauriResult<()> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let path = crate::device_actions::checked_file(&path)?;
+        crate::device_actions::run(&app, move |device| device.share_file(path)).await
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = (app, path);
+        Err(TauriError::user_facing(PHONE_ONLY_MESSAGE))
+    }
+}
+
+/// Opens the share sheet for plain text (phones only). Used for the recovery
+/// key's "Save to Files / share": the text goes to the sheet and is never
+/// written to a file by the app.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn share_text(app: tauri::AppHandle, text: String) -> TauriResult<()> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let text = crate::device_actions::checked_share_text(&text)?;
+        crate::device_actions::run(&app, move |device| device.share_text(text)).await
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = (app, text);
+        Err(TauriError::user_facing(PHONE_ONLY_MESSAGE))
+    }
+}
+
+/// Turns the privacy screen on or off while the recovery key is visible:
+/// Android `FLAG_SECURE`, iOS an opaque cover in the app switcher. A no-op on
+/// desktop, which has no such screen (the desktop preview still works).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_privacy_screen(app: tauri::AppHandle, enabled: bool) -> TauriResult<()> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        use tauri::Manager;
+        let device = app.state::<crate::device_actions::Device>().inner().clone();
+        tokio::task::spawn_blocking(move || device.set_privacy_screen(enabled))
+            .await
+            .map_err(|e| TauriError::from(e.to_string()))?
+            .map_err(|e| TauriError::from(e.to_string()))
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = (app, enabled);
+        Ok(())
+    }
+}
+
+/// Keeps the phone screen on while a backup started from Back up now runs
+/// (Android `FLAG_KEEP_SCREEN_ON`, iOS idle timer off). The UI turns it off
+/// on finish, cancel, error and Lock. A no-op on desktop.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_keep_awake(app: tauri::AppHandle, enabled: bool) -> TauriResult<()> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        use tauri::Manager;
+        let device = app.state::<crate::device_actions::Device>().inner().clone();
+        tokio::task::spawn_blocking(move || device.set_keep_awake(enabled))
+            .await
+            .map_err(|e| TauriError::from(e.to_string()))?
+            .map_err(|e| TauriError::from(e.to_string()))
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = (app, enabled);
+        Ok(())
+    }
+}
+
+/// Copies the recovery key as sensitive (phones only) and clears it after
+/// a delay; returns that delay in seconds for the "Clears in 60 s" note.
+/// Android marks the clip sensitive on 13+; iOS keeps it local-only with an
+/// expiry. Desktop refuses: it keeps the web clipboard copy.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn copy_sensitive_text(app: tauri::AppHandle, text: String) -> TauriResult<u64> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let text = crate::device_actions::checked_share_text(&text)?;
+        crate::sensitive_clipboard::copy_and_schedule_clear(&app, text).await
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = (app, text);
+        Err(TauriError::user_facing(PHONE_ONLY_MESSAGE))
+    }
+}
+
+/// Shows the phone's default restore folder in the system files app:
+/// "Show in Downloads" on Android, "Open in Files" on iOS. Takes no path
+/// from the webview: the folder is always [`default_restore_dir`].
+#[tauri::command(rename_all = "snake_case")]
+pub async fn show_restore_folder(app: tauri::AppHandle) -> TauriResult<()> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let dir = default_restore_dir(app.clone()).await?;
+        crate::device_actions::run(&app, move |device| device.show_folder(dir)).await
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = app;
+        Err(TauriError::user_facing(PHONE_ONLY_MESSAGE))
+    }
 }
 
 /// Opens a restored file from the actual restore destination recorded in the
@@ -2831,10 +3336,16 @@ pub async fn open_restored_file(
     use tauri_plugin_opener::OpenerExt;
 
     if destination_type != "configured_storage" {
-        app.opener()
-            .open_path(&destination_path, None::<&str>)
-            .map_err(|e| TauriError::from(format!("Cannot open restored file: {}", e)))?;
-        return Ok(());
+        // Phones open local files through the device plugin.
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        return open_local_file_on_phone(&app, &destination_path).await;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            app.opener()
+                .open_path(&destination_path, None::<&str>)
+                .map_err(|e| TauriError::from(format!("Cannot open restored file: {}", e)))?;
+            return Ok(());
+        }
     }
 
     let storage_id = destination_storage_id.ok_or_else(|| {
@@ -4007,9 +4518,7 @@ pub struct UpdateInfo {
 /// Returns `Some(UpdateInfo)` if an update is available, `None` if already current.
 /// No-op stub on mobile (updater is desktop-only).
 #[tauri::command]
-pub async fn check_for_updates(
-    #[cfg(not(any(target_os = "android", target_os = "ios")))] app: AppHandle,
-) -> TauriResult<Option<UpdateInfo>> {
+pub async fn check_for_updates(app: AppHandle) -> TauriResult<Option<UpdateInfo>> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         use tauri_plugin_updater::UpdaterExt;
@@ -4030,6 +4539,10 @@ pub async fn check_for_updates(
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
+        // The handle is injected by Tauri on every platform; the cfg lives
+        // in the body because `#[tauri::command]` ignores a `#[cfg]` on an
+        // argument and fails to compile for phone targets.
+        let _ = app;
         Ok(None)
     }
 }
@@ -4060,9 +4573,7 @@ pub(crate) const fn restart_after_install() -> bool {
 ///   quit and reopen CloudLess.
 /// - No-op stub on mobile.
 #[tauri::command]
-pub async fn install_update(
-    #[cfg(not(any(target_os = "android", target_os = "ios")))] app: AppHandle,
-) -> TauriResult<()> {
+pub async fn install_update(app: AppHandle) -> TauriResult<()> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         use tauri_plugin_updater::UpdaterExt;
@@ -4090,6 +4601,8 @@ pub async fn install_update(
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
+        // See `check_for_updates`: the argument is kept on every platform.
+        let _ = app;
         Ok(())
     }
 }
@@ -4236,6 +4749,9 @@ pub async fn set_tray_configs(
         *tray_state.configs.write().await = configs;
         rebuild_tray_menu(&app_handle).await?;
     }
+    // Phones have no tray: the list is accepted and dropped.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = configs;
     let _ = app_handle;
     Ok(())
 }
@@ -4308,6 +4824,136 @@ pub async fn is_start_at_login_enabled(app_handle: AppHandle) -> TauriResult<boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The About facts carry this crate's version, the given platform and the
+    /// channel for the build kind; OS version and model stay unknown when the
+    /// device plugin reported nothing (desktop, or a failed plugin call).
+    #[test]
+    fn app_info_reports_version_platform_and_channel() {
+        let release = app_info("android".to_string(), false, None);
+        assert_eq!(release.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(release.platform, "android");
+        assert_eq!(release.channel, api_types::app_info::CHANNEL_RELEASE);
+        // Nothing reported by the plugin: both stay unknown.
+        assert_eq!(release.os_version, None);
+        assert_eq!(release.model, None);
+
+        let debug = app_info("macos".to_string(), true, None);
+        assert_eq!(debug.channel, api_types::app_info::CHANNEL_DEVELOPMENT);
+        assert_eq!(debug.platform, "macos");
+    }
+
+    /// What the device plugin reports goes into About unchanged (it is
+    /// already cleaned by the plugin).
+    #[test]
+    fn app_info_carries_the_reported_model_and_os() {
+        let info = app_info(
+            "ios".to_string(),
+            false,
+            Some(tauri_plugin_cloudless_device::DeviceInfo {
+                model: Some("iPhone".into()),
+                os_version: Some("iOS 18.2".into()),
+            }),
+        );
+        assert_eq!(info.model.as_deref(), Some("iPhone"));
+        assert_eq!(info.os_version.as_deref(), Some("iOS 18.2"));
+    }
+
+    /// The command answers with the same platform `get_platform` reports.
+    #[test]
+    fn get_app_info_uses_the_reported_platform() {
+        let info = current_app_info(None);
+        assert_eq!(info.platform, crate::platform::current());
+    }
+
+    /// Desktop answers `other`, which the UI treats as "no mobile-data
+    /// warning".
+    #[test]
+    fn desktop_network_type_is_other() {
+        assert_eq!(DESKTOP_NETWORK_TYPE.as_str(), "other");
+    }
+
+    /// Desktop pickers need no permission: the status is granted, so the
+    /// phone preview on a desktop window never blocks Add folder.
+    #[test]
+    fn desktop_folder_access_is_granted() {
+        assert!(desktop_folder_access_status().granted);
+    }
+
+    /// Fix H: an existing folder is readable; a missing one, a file, a
+    /// relative path and a URI are not, so the phone refuses to start.
+    #[test]
+    fn folder_path_readable_checks_existence_and_listing() {
+        let dir = std::env::temp_dir().join(format!("cl-readable-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"x").expect("temp file");
+        let dir_s = dir.to_string_lossy().to_string();
+        assert!(folder_path_readable(&dir_s));
+        assert!(!folder_path_readable(&file.to_string_lossy()));
+        assert!(!folder_path_readable(
+            &dir.join("missing").to_string_lossy()
+        ));
+        assert!(!folder_path_readable("relative/dir"));
+        assert!(!folder_path_readable("content://x/tree/y"));
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// Every plugin pick outcome maps to the matching shared response:
+    /// a path, a cancel (`{}`), or the same problem code.
+    #[test]
+    fn phone_pick_maps_to_the_shared_response() {
+        use api_types::folder_access::PickFolderProblem;
+        use tauri_plugin_folder_picker::{PickProblem, PickedFolder};
+        let picked = pick_phone_folder_response(PickedFolder::Picked("/p".into()));
+        assert_eq!(picked.path.as_deref(), Some("/p"));
+        assert_eq!(picked.problem, None);
+        assert_eq!(
+            pick_phone_folder_response(PickedFolder::Cancelled),
+            Default::default()
+        );
+        for (from, to) in [
+            (PickProblem::Denied, PickFolderProblem::Denied),
+            (
+                PickProblem::UnsupportedProvider,
+                PickFolderProblem::UnsupportedProvider,
+            ),
+            (
+                PickProblem::NotAFilesystemPath,
+                PickFolderProblem::NotAFilesystemPath,
+            ),
+            (PickProblem::AccessNotKept, PickFolderProblem::AccessNotKept),
+        ] {
+            let r = pick_phone_folder_response(PickedFolder::Problem(from));
+            assert_eq!((r.path, r.problem), (None, Some(to)));
+        }
+    }
+
+    /// The restore screen's `pick_directory` gets a path, `None` on cancel,
+    /// and a user-facing error (never a URI) for an unusable pick.
+    #[test]
+    fn phone_pick_as_directory_never_returns_a_problem_as_a_path() {
+        use tauri_plugin_folder_picker::{PickProblem, PickedFolder};
+        assert_eq!(
+            picked_folder_as_directory(PickedFolder::Picked("/p".into())).ok(),
+            Some(Some("/p".to_string()))
+        );
+        assert_eq!(
+            picked_folder_as_directory(PickedFolder::Cancelled).ok(),
+            Some(None)
+        );
+        for p in [
+            PickProblem::Denied,
+            PickProblem::UnsupportedProvider,
+            PickProblem::NotAFilesystemPath,
+            PickProblem::AccessNotKept,
+        ] {
+            assert!(matches!(
+                picked_folder_as_directory(PickedFolder::Problem(p)),
+                Err(TauriError::UserFacing { .. })
+            ));
+        }
+    }
 
     /// Dropbox credentials for the account-check tests (fake token).
     fn dropbox_creds(account: Option<&str>, email: Option<&str>) -> DropboxCredentials {

@@ -1,0 +1,329 @@
+/*
+ * Phone shell design tokens and the styles of the shared phone components
+ * (shared_ui/src/mobile.rs and the Sheet in shared_ui/src/dialog.rs).
+ *
+ * Only the phone stylesheet (leptos_ui/input-mobile.css) imports this file,
+ * so none of it reaches the desktop app. Sizes follow the phone wireframes
+ * (390x844 frame): 52 px bars and rows, 56 px settings rows, 44 px touch
+ * targets, 36 px segmented control.
+ */
+
+/* ── Tokens ────────────────────────────────────────────────────── */
+:root {
+    --mob-bar-h: 52px;
+    --mob-row-h: 52px;
+    --mob-row-tall-h: 56px;
+    --mob-touch: 44px;
+    --mob-seg-h: 36px;
+    /* Text sizes are in rem (16 px = 1 rem) so they follow the root font
+     * size; bars and rows use min-height so larger text makes them grow. */
+    --mob-title-size: 1.0625rem;
+    --mob-large-title-size: 1.875rem;
+    --mob-tab-label-size: 0.6875rem;
+    --mob-tab-glyph-size: 1.125rem;
+    --mob-scrim: rgba(15, 23, 42, 0.45);
+    --mob-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+
+    /* Safe areas: CSS env() first. --sat / --sab are the fallback seam: a
+     * native plugin can publish the insets there if a WebView reports env()
+     * as 0 (plan K1). max() keeps whichever is larger. */
+    --mob-safe-top: max(env(safe-area-inset-top, 0px), var(--sat, 0px));
+    --mob-safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--sab, 0px));
+    --mob-safe-left: env(safe-area-inset-left, 0px);
+    --mob-safe-right: env(safe-area-inset-right, 0px);
+
+    /* On-screen keyboard height, set by leptos_ui/src/mobile/viewport.rs from
+     * visualViewport. 0 when the keyboard is closed. */
+    --mob-kb: var(--kb, 0px);
+}
+
+/* Bottom sheets sit over the page, so their background must be opaque. The
+ * shared --color-surface is the desktop's translucent glass and lets the
+ * content behind a sheet show through. These are the surface's own colours
+ * at full opacity. */
+[data-theme="light"] {
+    --mob-sheet-bg: #ffffff;
+    /* Toast tints mixed over --mob-sheet-bg (10% --color-error-tint /
+     * --color-success-tint), written as opaque colours. A test in
+     * shared_ui/src/mobile.rs recomputes the mix from tokens.css. */
+    --mob-toast-error-bg: #fce9e9;
+    --mob-toast-success-bg: #e8f6ed;
+    /* Toast text, same hue as --color-error / --color-success / text-primary
+     * but at least 4.5:1 on the toast background above (the desktop tone
+     * colours are 4.13:1 and 4.50:1 here). Also tested in mobile.rs. */
+    --mob-toast-error-text: #ca2121;
+    --mob-toast-success-text: #147c3b;
+    --mob-toast-info-text: #0f172a;
+    /* Destructive buttons (.mob-btn-danger, e.g. "Stop backup"): white text
+     * on red, at least 4.5:1. */
+    --mob-danger-bg: #dc2626;
+    --mob-danger-text: #ffffff;
+    /* Primary actions and text, at least 4.5:1 (walkfix 7, fix I).
+     * --mob-primary-bg carries white text (.mob-btn-primary, a pressed chip);
+     * --mob-primary-text is primary-coloured text on the page, a card or the
+     * warning banner (banner action, current tab, link-like glyphs). */
+    --mob-primary-bg: #4f46e5;
+    --mob-primary-text: #4f46e5;
+    /* Status pill text on its own tint (.mob-pill-*), at least 4.5:1 over
+     * the page and over a sheet; the desktop tone colours were 4.29 (ok),
+     * 4.47 (warn) and 3.97 (error) here. Tested in mobile.rs. */
+    --mob-pill-ok-text: #137333;
+    --mob-pill-warn-text: #a14a08;
+    --mob-pill-error-text: #c81e1e;
+}
+
+[data-theme="dark"] {
+    --mob-sheet-bg: #1e293b;
+    --mob-toast-error-bg: #332c3c;
+    --mob-toast-success-bg: #1d353d;
+    /* Dark: the desktop tones are 3.56:1 (error) and 3.91:1 (success) on the
+     * toast background, so the phone uses lighter shades of the same hue. */
+    --mob-toast-error-text: #f37171;
+    --mob-toast-success-text: #18b552;
+    --mob-toast-info-text: #f8fafc;
+    /* White on the dark theme's --color-error (#ef4444) is 3.76:1; the
+     * light theme's red keeps white text above 4.5:1. */
+    --mob-danger-bg: #dc2626;
+    --mob-danger-text: #ffffff;
+    /* White on the dark theme's --color-primary (#6366f1) was 4.47:1 and
+     * primary text on the page 4.0:1 (3.45:1 on the warning banner). */
+    --mob-primary-bg: #4f46e5;
+    --mob-primary-text: #818cf8;
+    --mob-pill-ok-text: #22c55e;
+    --mob-pill-warn-text: #f59e0b;
+    --mob-pill-error-text: #f87171;
+}
+
+/* ── Tab bar ───────────────────────────────────────────────────── */
+.mob-tabbar {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    background: var(--color-sidebar);
+    border-top: 1px solid var(--color-border);
+    padding-bottom: var(--mob-safe-bottom);
+    padding-left: var(--mob-safe-left);
+    padding-right: var(--mob-safe-right);
+}
+
+.mob-tab {
+    min-height: var(--mob-bar-h);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    font-size: var(--mob-tab-label-size);
+    color: var(--color-text-secondary);
+    background: none;
+    border: 0;
+}
+
+.mob-tab[aria-current="page"] {
+    color: var(--mob-primary-text);
+    font-weight: 700;
+}
+
+.mob-tab-glyph {
+    font-size: var(--mob-tab-glyph-size);
+    line-height: 1;
+}
+
+.mob-tab-label {
+    line-height: 1.2;
+}
+
+/* ── List rows ─────────────────────────────────────────────────── */
+.mob-row {
+    width: 100%;
+    min-height: var(--mob-row-h);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--color-border);
+    background: none;
+    color: var(--color-text-primary);
+    text-align: left;
+}
+
+.mob-row-tall {
+    min-height: var(--mob-row-tall-h);
+}
+
+.mob-row-text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.mob-row-label {
+    font-size: 0.9375rem;
+}
+
+.mob-row-detail {
+    font-size: 0.8125rem;
+    color: var(--color-text-secondary);
+}
+
+.mob-row-chevron {
+    color: var(--color-text-secondary);
+    font-size: 1.25rem;
+}
+
+/* ── Segmented control ─────────────────────────────────────────── */
+.mob-seg {
+    display: grid;
+    grid-auto-columns: 1fr;
+    grid-auto-flow: column;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--radius-sm);
+    background: var(--color-input);
+}
+
+.mob-seg-item {
+    min-height: var(--mob-seg-h);
+    border-radius: var(--radius-sm);
+    font-size: 0.8125rem;
+    color: var(--color-text-secondary);
+    background: none;
+    border: 0;
+}
+
+.mob-seg-item[aria-selected="true"] {
+    background: var(--color-bg);
+    color: var(--color-text-primary);
+    font-weight: 600;
+    box-shadow: var(--elevation-3-shadow);
+}
+
+/* ── Toasts (shared_ui ToastStack) ─────────────────────────────── */
+/* The desktop toast is glass (bg-surface and translucent tints), so on the
+ * phone the list or sheet behind it showed through. These rules only exist in
+ * the phone stylesheet; the desktop leaves cl-toast* and data-tone unstyled.
+ * Text uses phone tokens with at least 4.5:1 contrast; borders keep the
+ * desktop tone colours (they are not text).
+ *
+ * Placement: the stack sits above the tab bar (bar + 1 px border + home
+ * indicator) or, when it is taller, the on-screen keyboard. The tab bar is in
+ * every shell screen; sign-in and setup have none, where the stack just sits
+ * a bar higher than it needs to. */
+.cl-toast-stack {
+    left: calc(16px + var(--mob-safe-left));
+    right: calc(16px + var(--mob-safe-right));
+    bottom: calc(12px + max(var(--mob-kb), calc(var(--mob-bar-h) + 1px + var(--mob-safe-bottom))));
+    width: auto;
+    max-width: 24rem;
+    margin-left: auto;
+}
+
+.cl-toast[data-tone="error"] {
+    background: var(--mob-toast-error-bg);
+    color: var(--mob-toast-error-text);
+}
+
+.cl-toast[data-tone="success"] {
+    background: var(--mob-toast-success-bg);
+    color: var(--mob-toast-success-text);
+}
+
+.cl-toast[data-tone="info"] {
+    background: var(--mob-sheet-bg);
+    color: var(--mob-toast-info-text);
+}
+
+/* The dismiss cross is at 70% opacity on the desktop (opacity-70), which
+ * drops it below its tone's 4.5:1 text contrast. Full strength on the phone. */
+.cl-toast button[aria-label="Dismiss"] {
+    opacity: 1;
+}
+
+/* ── Bottom sheet ──────────────────────────────────────────────── */
+.mob-sheet-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    display: flex;
+    align-items: flex-end;
+    background: var(--mob-scrim);
+}
+
+.mob-sheet {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    background: var(--mob-sheet-bg);
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+    padding: 0 16px calc(16px + var(--mob-safe-bottom) + var(--mob-kb));
+    outline: none;
+    transition: height var(--transition-fast);
+}
+
+.mob-sheet[data-snap="half"] {
+    height: 50%;
+}
+
+.mob-sheet[data-snap="full"] {
+    height: 88%;
+}
+
+/* The grab zone takes the drag gesture, so the browser must not scroll it. */
+.mob-sheet-grab {
+    display: flex;
+    justify-content: center;
+    padding: 8px 0;
+    touch-action: none;
+}
+
+.mob-sheet-handle {
+    width: 36px;
+    height: 5px;
+    border-radius: 3px;
+    background: var(--color-border);
+    border: 0;
+    /* Keep the visual bar small but the touch target 44 px tall. */
+    box-sizing: content-box;
+    padding: 19px 20px;
+    margin: -19px 0;
+    background-clip: content-box;
+}
+
+.mob-sheet-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.mob-sheet-title {
+    font-size: var(--mob-title-size);
+    font-weight: 600;
+}
+
+.mob-sheet-close {
+    min-width: var(--mob-touch);
+    min-height: var(--mob-touch);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--color-text-secondary);
+    background: none;
+    border: 0;
+}
+
+.mob-sheet-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding-top: 8px;
+}
+
+/* A sheet's pinned actions: below the scrolling body, never scrolled away. */
+.mob-sheet-foot {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 12px;
+}
