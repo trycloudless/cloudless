@@ -1,3 +1,4 @@
+pub(crate) mod api_retry;
 pub mod backup_candidates;
 pub mod backup_config;
 pub mod backup_file;

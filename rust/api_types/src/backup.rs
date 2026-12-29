@@ -76,3 +76,11 @@ pub const BACKUP_CANCELLED_MESSAGE: &str = "Cancelled by user";
 /// nothing in it readable). The full reason is this text, the folder path and a
 /// plain-words hint; it is shown to the user as is.
 pub const SOURCE_FOLDER_UNREADABLE_MESSAGE: &str = "Source folder can't be read";
+
+/// Marker in the reason of a backup (and of its job and file entries) that
+/// stopped because the connection to the CloudLess server kept failing after
+/// the in-run retries, typically because the phone was locked or went offline.
+/// The full reason is this text followed by the network error; the phone UI
+/// matches it to show a plain "run the backup again" message.
+pub const API_CONNECTION_INTERRUPTED_MESSAGE: &str =
+    "The connection to the CloudLess server was interrupted";

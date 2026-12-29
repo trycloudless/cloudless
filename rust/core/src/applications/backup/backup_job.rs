@@ -25,6 +25,9 @@ use crate::{
         sftp_storage_adaptor::SftpStorageAdaptor,
     },
     applications::backup::{
+        api_retry::{
+            API_RETRY_BACKOFF, ApiRetry, RepeatSafety, api_failure, is_connection_interrupted,
+        },
         backup_candidates::find_backup_candidates,
         backup_config::{
             decrypt_backup_config, encrypt_create_job_file_request, unreadable_config_error,
@@ -319,12 +322,16 @@ async fn run_backup<E: BackupEnv + Send + Sync + 'static>(
     .await
     {
         error!(job_id = %job_id, error = %reason, "Backup job failed — marking as failed in DB");
-        if let Err(e) = env
-            .backup_job_api()
-            .complete_job(CompleteBackupJobRequest {
-                id: job_id,
-                status: "failed".to_string(),
-                error_message: Some(reason.to_string()),
+        // An absolute update of the job: safe to repeat after a network failure
+        // (likely when the job failed because the connection was interrupted).
+        let request = CompleteBackupJobRequest {
+            id: job_id,
+            status: "failed".to_string(),
+            error_message: Some(reason.to_string()),
+        };
+        if let Err(e) = ApiRetry::new(&API_RETRY_BACKOFF, cancel.clone())
+            .call("complete_job", RepeatSafety::Repeatable, || {
+                env.backup_job_api().complete_job(request.clone())
             })
             .await
         {
@@ -460,9 +467,8 @@ async fn build_storage_at_job_start(
     }
 }
 
-/// The file loop of a created job: one job file per candidate, all files
-/// uploaded through one storage adapter from `build_storage` (rebuilt only
-/// after a failed file).
+/// The file loop of a created job (see [`run_backup_job_with_retries`]), with
+/// the production waits between retries of a failed API call.
 #[allow(clippy::too_many_arguments)]
 async fn run_backup_job_with_storage<E: BackupEnv + Send + Sync + 'static>(
     tx: &mpsc::Sender<BackupResult>,
@@ -480,6 +486,76 @@ async fn run_backup_job_with_storage<E: BackupEnv + Send + Sync + 'static>(
     cleanup_type: api_types::backup_config::CleanupType,
     cancel: &CancellationToken,
 ) -> AppResult<()> {
+    run_backup_job_with_retries(
+        tx,
+        env,
+        dek,
+        derived_keys,
+        device_id,
+        config_id,
+        job_id,
+        storage_id,
+        user_id,
+        candidates,
+        build_storage,
+        start_backoff,
+        &API_RETRY_BACKOFF,
+        cleanup_type,
+        cancel,
+    )
+    .await
+}
+
+/// Marks a job file failed with `error_message` and the counters reached so
+/// far. Best-effort: the update is retried after a network failure (it is an
+/// absolute update, safe to repeat) and a final failure is logged, so the
+/// caller's own error or event still goes out. Leaving no file in `uploading`
+/// matters because such a file counts as "in progress" until a stale-job
+/// cleanup runs.
+async fn mark_job_file_failed<E: BackupEnv>(
+    env: &E,
+    retry: &ApiRetry,
+    request: CompleteBackupJobFileRequest,
+) {
+    let job_file_id = request.id;
+    if let Err(api_err) = retry
+        .call("complete_job_file", RepeatSafety::Repeatable, || {
+            env.backup_job_api().complete_job_file(request.clone())
+        })
+        .await
+    {
+        error!(job_file_id = %job_file_id, error = %api_err, "Failed to mark job file as failed");
+    }
+}
+
+/// The file loop of a created job: one job file per candidate, all files
+/// uploaded through one storage adapter from `build_storage` (rebuilt only
+/// after a failed file).
+///
+/// API calls that fail on the network are retried after the waits in
+/// `api_backoff` (see [`ApiRetry`]); tests pass zeros. A call that still fails
+/// on the network stops the job (every later call would fail the same way)
+/// after the file in progress is marked failed, so no job file is left
+/// `uploading`. Pressing Stop during a wait ends the job as cancelled.
+#[allow(clippy::too_many_arguments)]
+async fn run_backup_job_with_retries<E: BackupEnv + Send + Sync + 'static>(
+    tx: &mpsc::Sender<BackupResult>,
+    env: &E,
+    dek: &Dek,
+    derived_keys: &DerivedKeys,
+    device_id: Uuid,
+    config_id: Uuid,
+    job_id: Uuid,
+    storage_id: Uuid,
+    user_id: Uuid,
+    candidates: Vec<crate::model::backup_candidate::ClientBackupCandidate>,
+    build_storage: &StorageBuilder<'_>,
+    start_backoff: &[Duration],
+    api_backoff: &'static [Duration],
+    cleanup_type: api_types::backup_config::CleanupType,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    let retry = ApiRetry::new(api_backoff, cancel.clone());
     // Backup each candidate file, skipping already completed ones
     let mut completed_files: usize = 0;
     let mut failed_files: usize = 0;
@@ -488,7 +564,8 @@ async fn run_backup_job_with_storage<E: BackupEnv + Send + Sync + 'static>(
     let mut total_deduplicated_bytes: u64 = 0;
     // Shared by every file of this job: the server's version list is read at most
     // once, and only if some file's local version turns out to be behind the server.
-    let server_versions = ServerVersionCache::new();
+    // It also carries `retry` into every file task.
+    let server_versions = ServerVersionCache::with_retry(retry.clone());
 
     // One storage adapter for the whole job: one HTTP connection pool, one OAuth
     // access token (refreshed only when it is about to expire) and one folder
@@ -526,10 +603,26 @@ async fn run_backup_job_with_storage<E: BackupEnv + Send + Sync + 'static>(
         let job_file_started = Instant::now();
         let job_file_request =
             encrypt_create_job_file_request(job_id, &candidate.path, candidate.size, derived_keys)?;
-        let job_file_response = env
-            .backup_job_api()
-            .create_job_file(job_file_request)
-            .await?;
+        // The server inserts a new job file for every request (no unique key on
+        // job and file), so a repeat after a lost answer would leave a second
+        // file in `uploading`: it is sent again only when it provably never left
+        // the device. No job file exists if this fails, so there is nothing to
+        // mark.
+        let created = retry
+            .call("create_job_file", RepeatSafety::OnlyIfNotSent, || {
+                env.backup_job_api()
+                    .create_job_file(job_file_request.clone())
+            })
+            .await;
+        let job_file_response = match created {
+            Ok(response) => response,
+            // Stop pressed during a retry wait.
+            Err(_) if cancel.is_cancelled() => {
+                finish_cancelled_backup(tx, env, job_id, completed_files).await;
+                return Ok(());
+            }
+            Err(e) => return Err(api_failure(e)),
+        };
         let job_file_id = job_file_response.id;
         let job_file_elapsed = job_file_started.elapsed();
 
@@ -557,9 +650,10 @@ async fn run_backup_job_with_storage<E: BackupEnv + Send + Sync + 'static>(
                     error = %e,
                     "Storage adaptor creation failed — marking job file as failed"
                 );
-                let _ = env
-                    .backup_job_api()
-                    .complete_job_file(CompleteBackupJobFileRequest {
+                mark_job_file_failed(
+                    env,
+                    &retry,
+                    CompleteBackupJobFileRequest {
                         id: job_file_id,
                         uploaded_size: 0,
                         deduplicated_size: 0,
@@ -567,8 +661,9 @@ async fn run_backup_job_with_storage<E: BackupEnv + Send + Sync + 'static>(
                         deduplicated_chunks: 0,
                         status: "failed".to_string(),
                         error_message: Some(e.to_string()),
-                    })
-                    .await;
+                    },
+                )
+                .await;
                 return Err(e);
             }
         };
@@ -615,9 +710,11 @@ async fn run_backup_job_with_storage<E: BackupEnv + Send + Sync + 'static>(
                     // send. The partial version is never marked backed up locally, so
                     // the next backup picks this file up again.
                     drop(chunk_rx);
-                    if let Err(api_err) = env
-                        .backup_job_api()
-                        .complete_job_file(CompleteBackupJobFileRequest {
+                    // The job is cancelled, so a network failure gets no retry wait.
+                    mark_job_file_failed(
+                        env,
+                        &retry,
+                        CompleteBackupJobFileRequest {
                             id: job_file_id,
                             uploaded_size: file_uploaded_bytes as i64,
                             deduplicated_size: file_deduplicated_bytes as i64,
@@ -625,11 +722,9 @@ async fn run_backup_job_with_storage<E: BackupEnv + Send + Sync + 'static>(
                             deduplicated_chunks: file_deduplicated_chunks,
                             status: "failed".to_string(),
                             error_message: Some(BACKUP_CANCELLED_MESSAGE.to_string()),
-                        })
-                        .await
-                    {
-                        error!(job_file_id = %job_file_id, error = %api_err, "Failed to mark cancelled job file as failed");
-                    }
+                        },
+                    )
+                    .await;
                     finish_cancelled_backup(tx, env, job_id, completed_files).await;
                     return Ok(());
                 }
@@ -684,9 +779,10 @@ async fn run_backup_job_with_storage<E: BackupEnv + Send + Sync + 'static>(
                     );
 
                     // Complete the job file as failed
-                    if let Err(api_err) = env
-                        .backup_job_api()
-                        .complete_job_file(CompleteBackupJobFileRequest {
+                    mark_job_file_failed(
+                        env,
+                        &retry,
+                        CompleteBackupJobFileRequest {
                             id: job_file_id,
                             uploaded_size: file_uploaded_bytes as i64,
                             deduplicated_size: file_deduplicated_bytes as i64,
@@ -694,11 +790,9 @@ async fn run_backup_job_with_storage<E: BackupEnv + Send + Sync + 'static>(
                             deduplicated_chunks: file_deduplicated_chunks,
                             status: "failed".to_string(),
                             error_message: Some(e.to_string()),
-                        })
-                        .await
-                    {
-                        error!(job_file_id = %job_file_id, error = %api_err, "Failed to mark job file as failed");
-                    }
+                        },
+                    )
+                    .await;
 
                     let _ = tx
                         .send(BackupResult::FileFailed {
@@ -715,6 +809,21 @@ async fn run_backup_job_with_storage<E: BackupEnv + Send + Sync + 'static>(
                         return Err(e);
                     }
 
+                    // Stop pressed during a retry wait of this file's API call:
+                    // the file is marked failed above; end as cancelled.
+                    if cancel.is_cancelled() {
+                        finish_cancelled_backup(tx, env, job_id, completed_files).await;
+                        return Ok(());
+                    }
+
+                    // The connection to the API server stayed broken through the
+                    // retries (phone locked or offline): every later file would
+                    // fail the same way. Stop the job with the reason; the next
+                    // run continues where this one stopped.
+                    if is_connection_interrupted(&e) {
+                        return Err(e);
+                    }
+
                     // Continue to the next file instead of aborting the job
                     file_failed = true;
                     break;
@@ -728,9 +837,10 @@ async fn run_backup_job_with_storage<E: BackupEnv + Send + Sync + 'static>(
                 elapsed_ms = duration_millis(file_started.elapsed()),
                 "File backup ended without completing"
             );
-            if let Err(api_err) = env
-                .backup_job_api()
-                .complete_job_file(CompleteBackupJobFileRequest {
+            mark_job_file_failed(
+                env,
+                &retry,
+                CompleteBackupJobFileRequest {
                     id: job_file_id,
                     uploaded_size: file_uploaded_bytes as i64,
                     deduplicated_size: file_deduplicated_bytes as i64,
@@ -738,11 +848,9 @@ async fn run_backup_job_with_storage<E: BackupEnv + Send + Sync + 'static>(
                     deduplicated_chunks: file_deduplicated_chunks,
                     status: "failed".to_string(),
                     error_message: Some(FILE_BACKUP_INCOMPLETE_MESSAGE.to_string()),
-                })
-                .await
-            {
-                error!(job_file_id = %job_file_id, error = %api_err, "Failed to mark job file as failed");
-            }
+                },
+            )
+            .await;
             let _ = tx
                 .send(BackupResult::FileFailed {
                     file_path: candidate.path.clone(),
@@ -762,17 +870,22 @@ async fn run_backup_job_with_storage<E: BackupEnv + Send + Sync + 'static>(
             continue;
         }
 
-        // Complete the job file as succeeded
-        if let Err(api_err) = env
-            .backup_job_api()
-            .complete_job_file(CompleteBackupJobFileRequest {
-                id: job_file_id,
-                uploaded_size: file_uploaded_bytes as i64,
-                deduplicated_size: file_deduplicated_bytes as i64,
-                total_chunks: total_chunks as i32,
-                deduplicated_chunks: file_deduplicated_chunks,
-                status: "completed".to_string(),
-                error_message: None,
+        // Complete the job file as succeeded: an absolute update, safe to
+        // repeat. A final failure is logged and the file still counts as backed
+        // up (its version is complete on the server), as before.
+        let completed_request = CompleteBackupJobFileRequest {
+            id: job_file_id,
+            uploaded_size: file_uploaded_bytes as i64,
+            deduplicated_size: file_deduplicated_bytes as i64,
+            total_chunks: total_chunks as i32,
+            deduplicated_chunks: file_deduplicated_chunks,
+            status: "completed".to_string(),
+            error_message: None,
+        };
+        if let Err(api_err) = retry
+            .call("complete_job_file", RepeatSafety::Repeatable, || {
+                env.backup_job_api()
+                    .complete_job_file(completed_request.clone())
             })
             .await
         {
@@ -838,12 +951,15 @@ async fn run_backup_job_with_storage<E: BackupEnv + Send + Sync + 'static>(
         ("completed".to_string(), None)
     };
 
-    if let Err(api_err) = env
-        .backup_job_api()
-        .complete_job(CompleteBackupJobRequest {
-            id: job_id,
-            status,
-            error_message,
+    // Totals are recomputed by the server: safe to repeat.
+    let complete_request = CompleteBackupJobRequest {
+        id: job_id,
+        status,
+        error_message,
+    };
+    if let Err(api_err) = retry
+        .call("complete_job", RepeatSafety::Repeatable, || {
+            env.backup_job_api().complete_job(complete_request.clone())
         })
         .await
     {
@@ -3246,4 +3362,8 @@ mod tests {
         };
         assert_eq!(backup_failure_reason(&other), "Not found: Backup config");
     }
+
+    /// Job-level tests of the API retries, in
+    /// `backup_job/tests/api_retries.rs`.
+    mod api_retries;
 }

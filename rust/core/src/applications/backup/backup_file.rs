@@ -22,6 +22,7 @@ use crate::{
         zstd_compressor::ZstdCompressor,
     },
     applications::backup::{
+        api_retry::{ApiRetry, RepeatSafety, api_failure},
         chunk_lock::chunk_locks,
         env::BackupEnv,
         version_conflict::{
@@ -125,22 +126,28 @@ async fn create_file_version<E: BackupEnv>(
         &candidate.blind_index,
         candidate.base_version,
     );
-    let first_attempt = send_create_file_version(
-        env,
-        candidate,
-        backup_config_id,
-        device_id,
-        storage_id,
-        candidate.base_version,
-        idempotency_key,
-    )
-    .await;
+    // Creating a version is idempotent (deterministic key, same request), so a
+    // network failure is retried.
+    let retry = server_versions.api_retry();
+    let first_attempt = retry
+        .call("create_file_version", RepeatSafety::Repeatable, || {
+            send_create_file_version(
+                env,
+                candidate,
+                backup_config_id,
+                device_id,
+                storage_id,
+                candidate.base_version,
+                idempotency_key,
+            )
+        })
+        .await;
     let error = match first_attempt {
         Ok(created) => return Ok(created),
         Err(error) => error,
     };
     let Some(conflict) = classify_version_conflict(&error) else {
-        return Err(error.into());
+        return Err(api_failure(error));
     };
 
     // Newer servers report the file's latest version with the conflict; older
@@ -177,16 +184,19 @@ async fn create_file_version<E: BackupEnv>(
         candidate.size,
         candidate.mtime,
     );
-    match send_create_file_version(
-        env,
-        candidate,
-        backup_config_id,
-        device_id,
-        storage_id,
-        adopted,
-        retry_key,
-    )
-    .await
+    match retry
+        .call("create_file_version", RepeatSafety::Repeatable, || {
+            send_create_file_version(
+                env,
+                candidate,
+                backup_config_id,
+                device_id,
+                storage_id,
+                adopted,
+                retry_key,
+            )
+        })
+        .await
     {
         Ok(created) => Ok(created),
         Err(retry_error) => match classify_version_conflict(&retry_error) {
@@ -198,7 +208,7 @@ async fn create_file_version<E: BackupEnv>(
                 );
                 Err(unresolved_version_conflict())
             }
-            None => Err(retry_error.into()),
+            None => Err(api_failure(retry_error)),
         },
     }
 }
@@ -308,8 +318,18 @@ fn v2_storage_meta(storage_key: &ObjectKey, chunk_id: &[u8; CHUNK_ID_LEN]) -> Ch
 /// (keyed by `(chunk_id, user, storage)`) and claims slot `chunk_index` of the
 /// file version for it. Returns the raw API result so the caller can tell a
 /// conflict on that slot apart from other failures (see [`adopt_registered_slot`]).
+///
+/// A network failure is retried by `retry` with the same request: its status
+/// history carries a timestamp that is part of the server's idempotency
+/// fingerprint, so a rebuilt request would be refused as a different payload
+/// for the same key after a lost answer.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the chunk's identity, its slot and the job's retry policy"
+)]
 async fn register_chunk<E: BackupEnv>(
     env: &E,
+    retry: &ApiRetry,
     chunk_id: &[u8; CHUNK_ID_LEN],
     size: usize,
     storage_key: &ObjectKey,
@@ -330,7 +350,11 @@ async fn register_chunk<E: BackupEnv>(
         }],
         idempotency_key: chunk_idempotency_key(file_version_id, chunk_index, chunk_id),
     };
-    let response = env.chunk_api().create(create_chunk_request).await?;
+    let response = retry
+        .call("create_chunk", RepeatSafety::Repeatable, || {
+            env.chunk_api().create(create_chunk_request.clone())
+        })
+        .await?;
     trace!(
         chunk_index,
         storage_key = %storage_key.as_str(),
@@ -402,6 +426,37 @@ async fn adopt_registered_slot<E: BackupEnv>(
     }
 }
 
+/// Reads the chunks registered for `file_version_id` into `slots`, once per
+/// file (no-op when already read), retrying a network failure with `retry` (a
+/// read). [`adopt_registered_slot`] then works from the cached slots.
+async fn read_registered_slots<E: BackupEnv>(
+    env: &E,
+    retry: &ApiRetry,
+    slots: &mut Option<RegisteredSlots>,
+    file_version_id: Uuid,
+) -> AppResult<()> {
+    if slots.is_some() {
+        return Ok(());
+    }
+    let response = retry
+        .call("get_chunks_for_version", RepeatSafety::Repeatable, || {
+            env.chunk_api()
+                .get_chunks_for_version(GetFileVersionChunksRequest {
+                    version_id: file_version_id,
+                })
+        })
+        .await
+        .map_err(api_failure)?;
+    *slots = Some(
+        response
+            .chunks
+            .into_iter()
+            .map(|c| (c.chunk_index, c.hash))
+            .collect(),
+    );
+    Ok(())
+}
+
 /// Result of [`backup_chunk`] when no error occurred.
 #[derive(Debug)]
 enum ChunkOutcome {
@@ -439,6 +494,7 @@ fn is_conflict(error: &ApiClientError) -> bool {
 )]
 async fn backup_chunk<E: BackupEnv>(
     env: &E,
+    retry: &ApiRetry,
     storage: &dyn StoragePort,
     compressor: &ZstdCompressor,
     codec: &ChunkCodec,
@@ -491,6 +547,7 @@ async fn backup_chunk<E: BackupEnv>(
     let register_started = Instant::now();
     let registered = register_chunk(
         env,
+        retry,
         &chunk_id,
         chunk.data.len(),
         &object_key,
@@ -505,9 +562,20 @@ async fn backup_chunk<E: BackupEnv>(
             response
         }
         Err(error) if is_conflict(&error) => {
-            let slot =
-                adopt_registered_slot(env, codec, slots, file_version_id, chunk_index, &chunk.data)
-                    .await;
+            let slot = match read_registered_slots(env, retry, slots, file_version_id).await {
+                Ok(()) => {
+                    adopt_registered_slot(
+                        env,
+                        codec,
+                        slots,
+                        file_version_id,
+                        chunk_index,
+                        &chunk.data,
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
             timings.register += register_started.elapsed();
             match slot? {
                 SlotState::Same(registered) => {
@@ -532,10 +600,10 @@ async fn backup_chunk<E: BackupEnv>(
                     );
                     return Ok(ChunkOutcome::SlotHoldsOtherData);
                 }
-                SlotState::Empty => return Err(error.into()),
+                SlotState::Empty => return Err(api_failure(error)),
             }
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(api_failure(error)),
     };
 
     let mut meta = ChunkMeta {
@@ -568,12 +636,21 @@ async fn backup_chunk<E: BackupEnv>(
         .await?;
         timings.upload += reupload_started.elapsed();
         let patch_started = Instant::now();
-        env.chunk_api()
-            .update_storage_meta(UpdateChunkStorageMetaRequest {
-                chunk_id: response.id,
-                storage_meta: v2_storage_meta(&object_key, &chunk_id),
-            })
-            .await?;
+        // An absolute update of the row: safe to repeat.
+        retry
+            .call(
+                "update_chunk_storage_meta",
+                RepeatSafety::Repeatable,
+                || {
+                    env.chunk_api()
+                        .update_storage_meta(UpdateChunkStorageMetaRequest {
+                            chunk_id: response.id,
+                            storage_meta: v2_storage_meta(&object_key, &chunk_id),
+                        })
+                },
+            )
+            .await
+            .map_err(api_failure)?;
         timings.register += patch_started.elapsed();
         meta.deduplicated = false;
         meta.uploaded_size = uploaded_size;
@@ -594,15 +671,19 @@ pub(crate) const VERSION_CHUNKS_MISMATCH_MESSAGE: &str =
 /// backed up.
 async fn version_chunks_match<E: BackupEnv>(
     env: &E,
+    retry: &ApiRetry,
     file_version_id: Uuid,
     expected: &[([u8; CHUNK_ID_LEN], u32)],
 ) -> AppResult<bool> {
-    let mut registered = env
-        .chunk_api()
-        .get_chunks_for_version(GetFileVersionChunksRequest {
-            version_id: file_version_id,
+    let mut registered = retry
+        .call("get_chunks_for_version", RepeatSafety::Repeatable, || {
+            env.chunk_api()
+                .get_chunks_for_version(GetFileVersionChunksRequest {
+                    version_id: file_version_id,
+                })
         })
-        .await?
+        .await
+        .map_err(api_failure)?
         .chunks;
     registered.sort_by_key(|c| c.chunk_index);
     Ok(registered.len() == expected.len()
@@ -633,6 +714,8 @@ enum VersionUpload {
 /// Per-file context shared by every version upload attempt of one file.
 struct FileUploadContext<'a, E, S> {
     env: &'a E,
+    /// The job's retry policy for API calls.
+    retry: &'a ApiRetry,
     storage: &'a S,
     compressor: &'a ZstdCompressor,
     codec: &'a ChunkCodec,
@@ -667,6 +750,7 @@ async fn upload_version_chunks<E: BackupEnv, S: StoragePort>(
                 Ok(chunk_index) => {
                     backup_chunk(
                         ctx.env,
+                        ctx.retry,
                         ctx.storage,
                         ctx.compressor,
                         ctx.codec,
@@ -705,7 +789,7 @@ async fn upload_version_chunks<E: BackupEnv, S: StoragePort>(
         }
     }
     let check_started = Instant::now();
-    let chunks_match = version_chunks_match(ctx.env, file_version_id, &produced).await;
+    let chunks_match = version_chunks_match(ctx.env, ctx.retry, file_version_id, &produced).await;
     timings.register += check_started.elapsed();
     match chunks_match {
         Ok(true) => VersionUpload::Complete,
@@ -824,6 +908,7 @@ where
         };
         let ctx = FileUploadContext {
             env: &env,
+            retry: server_versions.api_retry(),
             storage: &storage,
             compressor: &compressor,
             codec: &codec,
@@ -904,23 +989,36 @@ where
         }
 
         // Mark the file version as UploadCompleted, then VerifiedOnRemoteStorage.
+        // The server appends each status without checking the order, so a late
+        // repeat of UploadCompleted could land after Verified and move the version
+        // back: it is sent again only when it provably never left the device.
+        // Verified is the final status, so repeating it is harmless.
         let version_started = Instant::now();
-        if let Err(e) = env
-            .remote_file_version_api()
-            .update_status(UpdateFileVersionStatusRequest {
-                id: file_version_id,
-                status: FileVersionStatus::UploadCompleted,
-            })
+        let retry = server_versions.api_retry();
+        if let Err(e) = retry
+            .call(
+                "update_status_upload_completed",
+                RepeatSafety::OnlyIfNotSent,
+                || {
+                    env.remote_file_version_api()
+                        .update_status(UpdateFileVersionStatusRequest {
+                            id: file_version_id,
+                            status: FileVersionStatus::UploadCompleted,
+                        })
+                },
+            )
             .await
         {
             tracing::error!(version_id = %file_version_id, error = %e, "Failed to mark file version as UploadCompleted");
         }
 
-        if let Err(e) = env
-            .remote_file_version_api()
-            .update_status(UpdateFileVersionStatusRequest {
-                id: file_version_id,
-                status: FileVersionStatus::VerifiedOnRemoteStorage,
+        if let Err(e) = retry
+            .call("update_status_verified", RepeatSafety::Repeatable, || {
+                env.remote_file_version_api()
+                    .update_status(UpdateFileVersionStatusRequest {
+                        id: file_version_id,
+                        status: FileVersionStatus::VerifiedOnRemoteStorage,
+                    })
             })
             .await
         {
