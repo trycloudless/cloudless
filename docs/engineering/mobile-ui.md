@@ -158,8 +158,6 @@ fails if UI code starts calling `plugin:` commands or a permission is added.
 | `folder_access_status` / `open_folder_access_settings` | Android "All files access" state and its settings page (always granted on iOS) |
 | `restore_access` | iOS: reopen the saved bookmarks at launch |
 | `media_roots` | Android: the primary storage root and the mounted removable volumes (SD cards), for the Photos & videos preset |
-| `media_location_status` / `request_media_location` | Android 10+: the `ACCESS_MEDIA_LOCATION` state (`granted`, `not_asked`, `denied`, `blocked`, `not_applicable` below Android 10 and on iOS) and the one-time request; an "asked" flag in the plugin's preferences tells "not asked" from "blocked" |
-| `open_app_settings` | Android: this app's App info page, where a refused permission can be turned on |
 
 `tauri-plugin-cloudless-device` (Kotlin `CloudlessDevicePlugin.kt`, Swift
 `CloudlessDevicePlugin.swift`):
@@ -177,7 +175,6 @@ fails if UI code starts calling `plugin:` commands or a permission is added.
 App commands the phone UI uses on top of the shared ones: `get_platform`,
 `get_app_info`, `get_network_type`, `pick_phone_folder`,
 `folder_access_status`, `open_folder_access_settings`, `list_photo_folders`,
-`media_location_status`, `request_media_location`, `open_app_settings`,
 `default_restore_dir`,
 `share_file`, `share_text`, `show_restore_folder`, `open_restored_file`,
 `copy_sensitive_text`, `set_privacy_screen`, `set_keep_awake`,
@@ -205,15 +202,11 @@ Behaviour worth knowing:
   one-line note instead of the card; desktop shows neither. Off Android
   `list_photo_folders` returns an empty list.
 
-- Photo locations (Android 10+, `mobile/media_location.rs` and
-  `mobile/media_location_watch.rs`): without `ACCESS_MEDIA_LOCATION`
-  Android may hide the GPS tags of photos from the app, so the backed-up
-  copy would lose them. The Photos & videos sheet asks once, after All
-  files access, when "Back up these folders" is tapped, with the reason
-  above the button; a refusal never blocks the backup. While it is refused
-  the card and each preset folder row show "Photo locations may not be
-  backed up" with Open settings (`open_app_settings`); the state is read
-  again when the app comes back from Settings.
+- Photo locations: the app does not request `ACCESS_MEDIA_LOCATION` and
+  shows no photo-location prompt or notice. Backups read photo files by
+  path under All files access, which Android does not redact (see the
+  29 Dec 2026 result in section 9), so the backed-up copy keeps its GPS
+  tags without that permission.
 - Media scan after a restore (`tauri/src/restore_media_scan.rs`,
   `tauri-plugin-cloudless-device/src/media_scan.rs`): on Android, when a
   restore that wrote at least one file stops (any outcome), the app reads
@@ -418,49 +411,37 @@ Dynamic Island, unless an item names a platform.
       pending files are not backed up; once every listed folder is backed
       up (or on a phone with none of them) the card is gone, and with one
       still to add it stays; the sheet opens expanded with "Back up these
-      folders" (and the location sentence) pinned at the bottom while the
+      folders" pinned at the bottom while the
       folders and storage scroll above it, at 360x640 and 390x844, light
       and dark, with 1 and 3 folders. iOS shows the one-line note.
-- [ ] Photo locations (Android 10+): "Back up these folders" asks once for
-      photo locations after All files access, with the reason shown above
-      the button; refusing still creates the backups; the Backups folder list
-      then shows ONE "Photo locations may not be backed up" notice above all
-      folders (none inside the rows, Run Now stays in line), also after the
-      card is gone; Open settings opens App info, and allowing it there
-      removes the notice on return.
-      Note whether the system shows a dialog at all, and whether it reads
-      as "blocked" without `READ_MEDIA_IMAGES` (see the decisions file).
+- [ ] Photo locations: "Back up these folders" asks for nothing after All
+      files access, and the Backups folder list shows no photo-location
+      notice.
 
-#### T-A-GPS: photo locations survive backup and restore
+#### Photo locations: result (29 Dec 2026, Samsung Android 17)
 
-Run on Android 13, 14 and 15, once with photo locations allowed and once
-refused (App info › Permissions).
-
-1. Take a photo with location on in the camera app. Find it:
-   `adb shell ls -t /sdcard/DCIM/Camera | head -1`.
-2. `adb pull /sdcard/DCIM/Camera/<file> /tmp/gps/original.jpg`.
-3. In CloudLess add the Camera folder with Photos & videos and run a backup.
-4. Restore the file to `Download/CloudLess`, then
-   `adb pull /sdcard/Download/CloudLess/<file> /tmp/gps/restored.jpg`.
-5. `shasum -a 256 /tmp/gps/original.jpg /tmp/gps/restored.jpg`: the two
-   sums must match when the permission is allowed.
-6. `exiftool -gps:all /tmp/gps/original.jpg /tmp/gps/restored.jpg`: the
-   restored copy has the same GPS tags. With the permission refused, write
-   down whether the sums and tags differ (this answers whether All files
-   access reads are redacted) and that the notice was shown.
+With All files access (`MANAGE_EXTERNAL_STORAGE`) the backup reads photo
+files by path without redaction, even with `ACCESS_MEDIA_LOCATION` revoked.
+A geotagged JPEG backed up with the permission revoked uploaded 0 bytes (its
+chunks deduplicated against the earlier backup of the same file, so the
+bytes read were identical), and restored with an identical SHA-1 and a
+byte-identical 47 KB EXIF block, GPS tags present. The permission and the
+"Photo locations may not be backed up" notice gave no benefit and were
+removed; the former T-A-GPS script is no longer needed.
 
 #### T-A-PATH: restore to the original folder
 
-1. Back up the Camera folder (T-A-GPS steps 1-3), note the sha256 of a
-   photo, then delete it in the Files app (not in Google Photos' trash
-   flow) so the original path is free.
+1. Add the Camera folder with Photos & videos and run a backup. Note the
+   sha256 of a photo (`adb pull`, `shasum -a 256`), then delete it in the
+   Files app (not in Google Photos' trash flow) so the original path is
+   free.
 2. Restore it with Original location: the file is back at
    `/sdcard/DCIM/Camera/<file>` with the same sha256 (`adb pull`, `shasum`).
 3. Restore it again with Original location and Keep both: a renamed copy
    appears and the first one is untouched; repeat with Skip and Overwrite.
-4. Within a minute both copies show in Gallery and Google Photos, and the
-   result card shows the Gallery sentence; a restore to
-   `Download/CloudLess` of a text file shows no sentence.
+4. Within a minute both copies show in Gallery and Google Photos (the media
+   scan after the restore), and the result card shows the Gallery sentence;
+   a restore to `Download/CloudLess` of a text file shows no sentence.
 5. Note the modified time (`adb shell stat -c %y <path>`): expected to be
    the restore time, not the photo's.
 6. Rename the Camera folder's parent away, or take the SD card out for an

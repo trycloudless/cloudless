@@ -1,6 +1,6 @@
 # Play Console: All files access declaration
 
-> Last updated: 2026-12-24
+> Last updated: 2026-12-29
 
 CloudLess for Android declares `MANAGE_EXTERNAL_STORAGE` ("All files
 access"). Google Play treats it as a restricted permission: an app that
@@ -65,6 +65,15 @@ Points for the "why a less broad permission won't work" field:
 - The app reads only the folders the user picked; it does not scan the
   whole device and sends no file content or names to the CloudLess server
   in plaintext.
+- **No media permissions on top.** All files access is the only storage
+  permission the app requests: no `READ_MEDIA_IMAGES`, `READ_MEDIA_VIDEO`,
+  `READ_MEDIA_VISUAL_USER_SELECTED` or `READ_EXTERNAL_STORAGE`, and no
+  `ACCESS_MEDIA_LOCATION`. Files are read by path, not through MediaStore,
+  so the media permissions would grant nothing more. Reads under All files
+  access are not redacted either: on a Samsung phone with Android 17
+  (29 Dec 2026) a geotagged photo backed up with `ACCESS_MEDIA_LOCATION`
+  revoked restored byte for byte, GPS tags included, so the app no longer
+  asks for it.
 
 ## 4. In-app rationale (exact wording)
 
@@ -127,8 +136,7 @@ Screens to show, in order:
   could restore but not back up folders).
 - Re-declaration is needed when the app's core function changes, and the
   form may be re-checked at any later update.
-- Photo locations (`ACCESS_MEDIA_LOCATION`) are not a restricted
-  permission and need no declaration; the Data safety form must still say
-  that photo files (which may hold location) are collected only as
-  end-to-end encrypted backup content. *To verify against the current Data
-  safety questions.*
+- The app does not request `ACCESS_MEDIA_LOCATION` (see section 3). The
+  Data safety form must still say that photo files (which may hold
+  location) are collected only as end-to-end encrypted backup content.
+  *To verify against the current Data safety questions.*
