@@ -4,9 +4,6 @@ const COMMANDS: &[&str] = &[
     "folder_access_status",
     "open_folder_access_settings",
     "media_roots",
-    "media_location_status",
-    "request_media_location",
-    "open_app_settings",
 ];
 
 fn main() {
