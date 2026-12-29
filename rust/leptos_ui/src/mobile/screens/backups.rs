@@ -31,8 +31,6 @@ use crate::mobile::copy::{
 };
 use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::{FlowError, online_signal};
-use crate::mobile::media_location::has_photo_folders;
-use crate::mobile::media_location_watch::{MediaLocationNotice, MediaLocationWatch};
 use crate::mobile::nav::Route;
 use crate::mobile::path_label::PathLabel;
 use crate::mobile::shell::MobileNav;
@@ -130,9 +128,6 @@ fn FolderList() -> impl IntoView {
     };
     store.ensure_configs();
     backups.ensure_unreadable();
-    // The photo location permission, read once for the Photos & videos
-    // sheet and the notice above the folders (Android).
-    let _ = MediaLocationWatch::provide();
     let online = online_signal();
     let restore_only = Memo::new(move |_| session.with(|s| s.restore_only));
 
@@ -162,16 +157,6 @@ fn FolderList() -> impl IntoView {
         {
             backups.refresh_protected(ids);
         }
-    });
-
-    // Whether this phone backs up a preset photo folder, however it was
-    // added: the photo location notice is about those.
-    let has_preset_folders = Signal::derive(move || {
-        folders.with(|f| {
-            f.ready().is_some_and(|list| {
-                has_photo_folders(list.iter().map(|c| c.source_directory.as_str()))
-            })
-        })
     });
 
     let unreadable_banner = move || {
@@ -232,8 +217,6 @@ fn FolderList() -> impl IntoView {
         }
         .into_any(),
         LoadState::Ready(list) => view! {
-            // One photo location notice above all folders, never per row.
-            <MediaLocationNotice has_preset_folders=has_preset_folders />
             <p class="mob-list-head">{BACKUPS_THIS_PHONE}</p>
             <div class="mob-list" data-testid="mobile-backup-folders">
                 {list

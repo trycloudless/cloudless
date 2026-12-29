@@ -27,16 +27,14 @@ use crate::mobile::backups_store::BackupsStore;
 use crate::mobile::copy::{
     ADD_FOLDER_NO_STORAGE, ADD_FOLDER_STORAGE_LABEL, LeafMode, PHOTOS_ALREADY_ADDED,
     PHOTOS_CARD_ACTION, PHOTOS_CARD_BODY, PHOTOS_DONE, PHOTOS_EXCLUSIONS_NOTE,
-    PHOTOS_FOLDERS_LABEL, PHOTOS_IOS_NOTE, PHOTOS_LIST_ERROR, PHOTOS_LOCATION_REASON,
-    PHOTOS_NONE_FOUND, PHOTOS_NONE_SELECTED, PHOTOS_SHEET_LEAD, PHOTOS_SUBMIT, PHOTOS_SUBMIT_BUSY,
-    PHOTOS_TITLE, for_phone, photo_folder_size_text, photos_outcome_lines, photos_room_note,
+    PHOTOS_FOLDERS_LABEL, PHOTOS_IOS_NOTE, PHOTOS_LIST_ERROR, PHOTOS_NONE_FOUND,
+    PHOTOS_NONE_SELECTED, PHOTOS_SHEET_LEAD, PHOTOS_SUBMIT, PHOTOS_SUBMIT_BUSY, PHOTOS_TITLE,
+    for_phone, photo_folder_size_text, photos_outcome_lines, photos_room_note,
 };
 use crate::mobile::files_store::FilesStore;
 use crate::mobile::flow::FlowError;
 use crate::mobile::folder_access::{FolderAccess, folder_access_status, pick_gate};
 use crate::mobile::folder_access_sheet::{AccessSheet, FolderAccessSheet};
-use crate::mobile::media_location::{MediaLocationUi, request_media_location};
-use crate::mobile::media_location_watch::MediaLocationWatch;
 use crate::mobile::path_label::PathLabel;
 use crate::mobile::photos_preset::{
     CreateFailure, PhotoChoice, PresetCheck, PresetOutcome, initially_selected, kind_label,
@@ -132,8 +130,7 @@ fn this_phone_paths(store: FilesStore, session: ReadSignal<SessionInfo>) -> Vec<
 
 /// The Android card: checks folder access, then opens [`PhotosSheet`].
 /// Hidden while it has nothing to offer ([`photos_card_shown`]); the sheet
-/// is kept mounted outside that rule, so a result it shows stays. The
-/// photo location notice is the folder list's, not the card's.
+/// is kept mounted outside that rule, so a result it shows stays.
 #[component]
 fn PhotosCard() -> impl IntoView {
     let (Some(store), Some((session, _))) =
@@ -216,10 +213,6 @@ fn PhotosSheet(
         return ().into_any();
     };
     let limits = use_plan_limits();
-    let location = MediaLocationWatch::from_context();
-    // Whether the photo location permission is asked on "Back up these
-    // folders" (once, never asked before; the folders are photo folders).
-    let ask_location = move || location.is_some_and(|w| w.ui() == MediaLocationUi::AskOnSubmit);
 
     let choices = RwSignal::new(LoadState::<Vec<PhotoChoice>>::Loading);
     let selected = RwSignal::new(Vec::<String>::new());
@@ -301,19 +294,9 @@ fn PhotosSheet(
             return;
         };
         let (fits, over) = split_by_room(picked, room());
-        let ask_first = untrack(ask_location);
         error.set(None);
         saving.set(true);
         spawn_local(async move {
-            // After "All files access" (checked before the sheet opened):
-            // the photo location question, once. Any answer, or a failed
-            // request, goes on to the backup.
-            if ask_first {
-                let answer = request_media_location().await;
-                if let (Some(watch), Some(_)) = (location, answer) {
-                    watch.set(answer);
-                }
-            }
             let mut result = PresetOutcome::default();
             let mut go_on = true;
             for (path, name) in fits {
@@ -419,11 +402,10 @@ fn PhotosSheet(
     };
 
     // Pinned under the scrolling body, so the action shows at any sheet
-    // height and folder count (as Copy path in the path sheet): the
-    // location sentence, a save error and "Back up these folders"; Done
+    // height and folder count (as Copy path in the path sheet): a save
+    // error and "Back up these folders"; Done
     // once the sheet shows what happened.
-    let footer = move || {
-        match outcome.with(Option::is_some) {
+    let footer = move || match outcome.with(Option::is_some) {
         true => view! {
             <button
                 type="button"
@@ -437,9 +419,6 @@ fn PhotosSheet(
         .into_any(),
         false => view! {
             {move || error.get().map(|m| view! { <FlowError message=m /> })}
-            {move || ask_location().then(|| view! {
-                <p class="mob-hint" data-testid="mobile-photos-location-reason">{PHOTOS_LOCATION_REASON}</p>
-            })}
             <button
                 type="button"
                 class="mob-btn mob-btn-primary"
@@ -451,7 +430,6 @@ fn PhotosSheet(
             </button>
         }
         .into_any(),
-    }
     };
 
     // Opens expanded: at half height a 360x640 screen leaves about 130 px
@@ -589,8 +567,7 @@ mod tests {
     }
 
     /// The card is an offer, not a problem: it uses the neutral card style,
-    /// D1: "Back up these folders", the location sentence and a save error
-    /// sit in the sheet's pinned footer, not in the scrolling body, so the
+    /// D1: "Back up these folders" and a save error sit in the sheet's pinned footer, not in the scrolling body, so the
     /// button is on screen at the default height with any number of
     /// folders; the body keeps the folder list and the storage choice.
     #[test]
@@ -602,11 +579,7 @@ mod tests {
         let body = sheet.find("let body = move ||").expect("a body");
         let footer = &sheet[foot..];
         let body_src = &sheet[body..foot];
-        for testid in [
-            "mobile-photos-submit",
-            "mobile-photos-location-reason",
-            "mobile-photos-done",
-        ] {
+        for testid in ["mobile-photos-submit", "mobile-photos-done"] {
             assert!(footer.contains(testid), "{testid} is in the footer");
             assert!(!body_src.contains(testid), "{testid} is not in the body");
         }
