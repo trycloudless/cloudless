@@ -6,9 +6,121 @@ use base64::Engine as _;
 use reqwest::RequestBuilder;
 use serde::de::DeserializeOwned;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::ports::api::{ApiClientError, ApiResult};
+
+/// Whole-request timeout of every API call.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// On phones, how long an idle connection may stay in the pool before it is
+/// dropped, and how long (by the wall clock) the pool may go unused before it is
+/// replaced as a whole (see [`idle_pool_is_stale`]).
+///
+/// Why 10 s: iOS suspends the app a few seconds after the screen locks, and a
+/// connection left idle across that is often dead when the app wakes (the API
+/// server logged 13-34 s silent gaps; a lock of a few seconds resumed fine).
+/// Within a backup the gap between two API calls is usually one 4 MiB chunk
+/// upload to storage, a few seconds on a phone link, so the connection is still
+/// reused while the backup runs; a longer gap costs only one new connection.
+/// Desktop keeps reqwest's default (90 s): it is not suspended under a backup.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const PHONE_POOL_IDLE: Duration = Duration::from_secs(10);
+
+/// Builds the HTTP client used for API calls (see [`HttpApi::new`]).
+fn build_client() -> reqwest::Client {
+    let builder = reqwest::Client::builder().timeout(REQUEST_TIMEOUT);
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let builder = builder.pool_idle_timeout(PHONE_POOL_IDLE);
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Milliseconds since the Unix epoch by the wall clock (0 if the clock is before
+/// 1970).
+fn wall_clock_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_default()
+}
+
+/// True when a pool last used at `last_used_ms` (wall clock, 0 = never) has been
+/// idle for longer than `limit` at `now_ms`.
+///
+/// The wall clock is used on purpose: reqwest's own `pool_idle_timeout` measures
+/// with a monotonic clock, which may not advance while the phone sleeps, so after
+/// a long lock it can still hand out a connection the OS has already killed.
+/// Only phones use it (desktop apps are not suspended under a backup).
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+fn idle_pool_is_stale(last_used_ms: u64, now_ms: u64, limit: Duration) -> bool {
+    let limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+    last_used_ms != 0 && now_ms.saturating_sub(last_used_ms) > limit_ms
+}
+
+/// The client that actually sends API requests, shared by every clone of an
+/// [`HttpApi`] so that replacing it gives all adapters fresh connections at once.
+struct Transport {
+    client: std::sync::RwLock<reqwest::Client>,
+    /// Wall-clock milliseconds of the last request start or end (0 = never).
+    last_used_ms: AtomicU64,
+    /// How many times the client was replaced (for logs and tests).
+    resets: AtomicU64,
+}
+
+impl Transport {
+    /// A transport with a newly built client.
+    fn new() -> Self {
+        Self {
+            client: std::sync::RwLock::new(build_client()),
+            last_used_ms: AtomicU64::new(0),
+            resets: AtomicU64::new(0),
+        }
+    }
+
+    /// The current client (a cheap handle onto its connection pool).
+    fn client(&self) -> reqwest::Client {
+        self.client
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Replaces the client with a new one, so the next request opens a new
+    /// connection instead of reusing one from the old pool. Requests already in
+    /// flight keep the old client until they finish.
+    fn reset(&self) {
+        *self
+            .client
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = build_client();
+        self.resets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records that the pool was just used.
+    fn touch(&self) {
+        self.last_used_ms
+            .store(wall_clock_millis(), Ordering::Relaxed);
+    }
+
+    /// The client for the next request. On phones, a pool unused for longer than
+    /// [`PHONE_POOL_IDLE`] by the wall clock is replaced first (see
+    /// [`idle_pool_is_stale`]).
+    fn client_for_request(&self) -> reqwest::Client {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if idle_pool_is_stale(
+            self.last_used_ms.load(Ordering::Relaxed),
+            wall_clock_millis(),
+            PHONE_POOL_IDLE,
+        ) {
+            tracing::debug!("API connection pool idle too long, opening a new connection");
+            self.reset();
+        }
+        self.touch();
+        self.client()
+    }
+}
 
 #[derive(Clone)]
 pub struct HttpApi {
@@ -22,7 +134,11 @@ pub struct HttpApi {
     /// "session expired" and failed its request, which failed the whole backup.
     refresh_lock: Arc<Mutex<()>>,
     base_url: reqwest::Url,
+    /// Builds requests: adapters call `client.post(url)` and pass the builder to
+    /// [`HttpApi::send_with_auth`]. Requests sent through `HttpApi` run on the
+    /// shared [`Transport`] client instead, so a broken pool can be replaced.
     pub client: reqwest::Client,
+    transport: Arc<Transport>,
 }
 
 impl HttpApi {
@@ -31,10 +147,33 @@ impl HttpApi {
             inner: Arc::new(RwLock::new(None)),
             refresh_lock: Arc::new(Mutex::new(())),
             base_url,
-            client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            client: build_client(),
+            transport: Arc::new(Transport::new()),
+        }
+    }
+
+    /// Sends `request` on the shared transport client.
+    ///
+    /// After a transient network failure (see
+    /// [`ApiClientError::transient_network_error`]) the transport's client is
+    /// replaced, so a retry by the caller goes out on a new connection instead of
+    /// another pooled one that died with it (e.g. all idle connections are dead
+    /// after the phone was locked). This never retries by itself: whether a
+    /// request may be sent again is the caller's decision.
+    async fn execute(&self, request: RequestBuilder) -> ApiResult<reqwest::Response> {
+        let request = request.build()?;
+        let result = self.transport.client_for_request().execute(request).await;
+        self.transport.touch();
+        match result {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                let error = ApiClientError::Transport(error);
+                if error.transient_network_error().is_some() {
+                    tracing::debug!(error = %error, "API request failed on the network, resetting connections");
+                    self.transport.reset();
+                }
+                Err(error)
+            }
         }
     }
 
@@ -91,6 +230,7 @@ impl HttpApi {
             refresh_lock: Arc::new(Mutex::new(())),
             base_url: self.base_url.clone(),
             client: self.client.clone(),
+            transport: self.transport.clone(),
         }
     }
 
@@ -102,6 +242,7 @@ impl HttpApi {
             refresh_lock: Arc::new(Mutex::new(())),
             base_url: self.base_url.clone(),
             client: self.client.clone(),
+            transport: self.transport.clone(),
         }
     }
 
@@ -133,10 +274,11 @@ impl HttpApi {
 
         let url = self.get_url("auth/refresh")?;
         let res = self
-            .client
-            .post(url)
-            .json(&RefreshRequest { refresh_token })
-            .send()
+            .execute(
+                self.client
+                    .post(url)
+                    .json(&RefreshRequest { refresh_token }),
+            )
             .await?;
 
         if res.status().is_success() {
@@ -151,7 +293,7 @@ impl HttpApi {
 
     pub async fn login(&self, request: LoginRequest) -> ApiResult<LoginResponse> {
         let url = self.get_url("auth/login")?;
-        let res = self.client.post(url).json(&request).send().await?;
+        let res = self.execute(self.client.post(url).json(&request)).await?;
         if res.status().is_success() {
             let login_response = res.json::<LoginResponse>().await?;
             self.update_token(Tokens {
@@ -169,7 +311,7 @@ impl HttpApi {
     #[tracing::instrument(skip(self, request))]
     pub async fn send<T: DeserializeOwned>(&self, request: RequestBuilder) -> ApiResult<T> {
         tracing::debug!("Sending request...");
-        let res = request.send().await.map_err(|e| {
+        let res = self.execute(request).await.map_err(|e| {
             tracing::error!("Request failed: {}", e);
             e
         })?;
@@ -265,7 +407,9 @@ impl HttpApi {
         // Clone the request for a potential retry after token refresh
         let retry_request = request.try_clone();
 
-        let res = request.bearer_auth(&tokens.access_token).send().await?;
+        let res = self
+            .execute(request.bearer_auth(&tokens.access_token))
+            .await?;
 
         // On 401, attempt token refresh and retry once
         if res.status() == reqwest::StatusCode::UNAUTHORIZED
@@ -277,7 +421,9 @@ impl HttpApi {
                 .get_tokens()
                 .await
                 .ok_or_else(|| ApiClientError::InvalidUrl("Not authenticated".to_string()))?;
-            return Ok(retry.bearer_auth(&new_tokens.access_token).send().await?);
+            return self
+                .execute(retry.bearer_auth(&new_tokens.access_token))
+                .await;
         }
 
         Ok(res)
@@ -443,6 +589,119 @@ mod tests {
     async fn ping(api: &HttpApi) -> ApiResult<serde_json::Value> {
         let url = api.get_url("ping")?;
         api.send_with_auth(api.client.get(url)).await
+    }
+
+    /// Fake server for the connection tests: answers `GET /ping` with 200 and
+    /// keeps the connection open, and closes the connection without answering
+    /// `GET /drop` (what a request on a connection killed by a phone lock looks
+    /// like). Returns the base URL and the number of connections accepted.
+    async fn start_connection_server() -> (reqwest::Url, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counter = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    while let Some((line, _, _)) = read_request(&mut stream).await {
+                        if line.starts_with("GET /drop") {
+                            return;
+                        }
+                        respond(&mut stream, "200 OK", "{}").await;
+                    }
+                });
+            }
+        });
+        let url = reqwest::Url::parse(&format!("http://{addr}/")).expect("url");
+        (url, connections)
+    }
+
+    /// Sends one unauthenticated `GET /<path>` through `HttpApi::send`.
+    async fn get(api: &HttpApi, path: &str) -> ApiResult<serde_json::Value> {
+        let url = api.get_url(path)?;
+        api.send(api.client.get(url)).await
+    }
+
+    /// The wall-clock idle check: a never-used pool is not stale, a pool used
+    /// within the limit is kept, one idle for longer is replaced. A clock that went
+    /// backwards (now before last use) does not count as idle.
+    #[test]
+    fn idle_pool_is_stale_only_after_the_limit() {
+        let limit = Duration::from_secs(10);
+        assert!(!idle_pool_is_stale(0, 99_000_000, limit), "never used");
+        assert!(
+            !idle_pool_is_stale(1_000_000, 1_010_000, limit),
+            "exactly at the limit"
+        );
+        assert!(
+            idle_pool_is_stale(1_000_000, 1_010_001, limit),
+            "past the limit"
+        );
+        assert!(
+            !idle_pool_is_stale(1_000_000, 900_000, limit),
+            "clock went back"
+        );
+    }
+
+    /// A request whose connection closes before the answer (the phone-lock case)
+    /// replaces the client, so the caller's retry goes out on a new connection;
+    /// the retry then succeeds.
+    #[tokio::test]
+    async fn connection_closed_mid_request_resets_the_pool() {
+        let (url, connections) = start_connection_server().await;
+        let api = HttpApi::new(url);
+        assert!(get(&api, "ping").await.is_ok());
+
+        let err = get(&api, "drop")
+            .await
+            .expect_err("server closed the connection");
+        assert!(err.transient_network_error().is_some(), "got: {err:?}");
+        assert_eq!(api.transport.resets.load(Ordering::Relaxed), 1);
+
+        assert!(get(&api, "ping").await.is_ok(), "retry succeeds");
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+    }
+
+    /// After a reset, the next request opens a new connection even though the
+    /// old pooled one is still alive: a retry never reuses a pooled connection
+    /// that may have died together with the one that failed.
+    #[tokio::test]
+    async fn reset_makes_the_next_request_use_a_new_connection() {
+        let (url, connections) = start_connection_server().await;
+        let api = HttpApi::new(url);
+        assert!(get(&api, "ping").await.is_ok());
+        assert!(get(&api, "ping").await.is_ok());
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            1,
+            "keep-alive reuses it"
+        );
+
+        api.transport.reset();
+        assert!(get(&api, "ping").await.is_ok());
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+    }
+
+    /// An answer from the server, even an error (401 here), is not a network
+    /// failure and leaves the pool alone; clones share the same transport.
+    #[tokio::test]
+    async fn api_error_answers_do_not_reset_the_pool() {
+        let (url, _server) = start_fake_server(Tokens {
+            access_token: "server-only".into(),
+            refresh_token: "r-server".into(),
+        })
+        .await;
+        let api = HttpApi::new(url);
+        let clone = api.with_empty_tokens();
+        api.set_tokens(fake_jwt(now() + 5, "a0"), "r-revoked".into())
+            .await;
+
+        let err = ping(&api).await.expect_err("must fail");
+        assert!(matches!(err, ApiClientError::Api(ApiError::Unauthorized)));
+        assert_eq!(api.transport.resets.load(Ordering::Relaxed), 0);
+        clone.transport.reset();
+        assert_eq!(api.transport.resets.load(Ordering::Relaxed), 1, "shared");
     }
 
     /// The pure check: refresh only while the stored token is the one we saw.
