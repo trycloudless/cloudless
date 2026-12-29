@@ -1,6 +1,5 @@
-//! Photos and videos on Android phones: the preset's folders, the
-//! photo-location permission (`ACCESS_MEDIA_LOCATION`) and the media scan
-//! after a restore.
+//! Photos and videos on Android phones: the preset's folders and the
+//! media scan after a restore.
 //!
 //! Client-side only: the folder-picker and device plugins produce these
 //! from their Kotlin replies, the Tauri app returns them from its commands
@@ -9,50 +8,6 @@
 //! pinned by the tests below, and the Kotlin side depends on them.
 
 use serde::{Deserialize, Serialize};
-
-/// First Android API level with `ACCESS_MEDIA_LOCATION` (Android 10).
-/// Older versions never hide photo locations.
-pub const MEDIA_LOCATION_MIN_SDK: u32 = 29;
-
-/// The photo-location permission as the app sees it. Wire form is
-/// snake_case: `"granted"`, `"not_asked"`, `"denied"`, `"blocked"`,
-/// `"not_applicable"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MediaLocationState {
-    /// Granted: photo locations are read as they are.
-    Granted,
-    /// Never asked on this install: the Photos & videos sheet asks once.
-    NotAsked,
-    /// Refused, and Android would show the question again.
-    Denied,
-    /// Refused for good (or Android did not show a question): only the
-    /// app's settings page can change it.
-    Blocked,
-    /// No such permission here (Android 9 and older, iOS, desktop).
-    NotApplicable,
-}
-
-/// Answer of the `media_location_status` and `request_media_location`
-/// commands: the state and, on Android, the API level (for the UI rule and
-/// the logs). Wire form: `{"state":"not_asked","sdk":34}`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MediaLocationStatus {
-    /// The permission's state.
-    pub state: MediaLocationState,
-    /// `None` off Android.
-    pub sdk: Option<u32>,
-}
-
-impl MediaLocationStatus {
-    /// The status off Android: nothing to ask.
-    pub fn not_applicable() -> Self {
-        Self {
-            state: MediaLocationState::NotApplicable,
-            sdk: None,
-        }
-    }
-}
 
 /// Which preset folder this is. Wire form is snake_case: `"camera"`,
 /// `"pictures"`, `"movies"`, `"sd_card_camera"`.
@@ -138,36 +93,6 @@ mod tests {
         assert_eq!(serde_json::to_string(value).expect("encodes"), json);
         let back: T = serde_json::from_str(json).expect("decodes");
         assert_eq!(&back, value);
-    }
-
-    /// Every permission state has the snake_case name the Kotlin side and
-    /// the UI use; an unknown name is refused, not guessed.
-    #[test]
-    fn media_location_state_wire_names() {
-        pinned(&MediaLocationState::Granted, r#""granted""#);
-        pinned(&MediaLocationState::NotAsked, r#""not_asked""#);
-        pinned(&MediaLocationState::Denied, r#""denied""#);
-        pinned(&MediaLocationState::Blocked, r#""blocked""#);
-        pinned(&MediaLocationState::NotApplicable, r#""not_applicable""#);
-        assert!(serde_json::from_str::<MediaLocationState>(r#""notAsked""#).is_err());
-    }
-
-    /// The status carries the state and the API level; off Android the
-    /// level is an explicit `null`.
-    #[test]
-    fn media_location_status_wire_form() {
-        pinned(
-            &MediaLocationStatus {
-                state: MediaLocationState::NotAsked,
-                sdk: Some(34),
-            },
-            r#"{"state":"not_asked","sdk":34}"#,
-        );
-        pinned(
-            &MediaLocationStatus::not_applicable(),
-            r#"{"state":"not_applicable","sdk":null}"#,
-        );
-        assert_eq!(MEDIA_LOCATION_MIN_SDK, 29);
     }
 
     /// The preset folder kinds keep their snake_case names.
