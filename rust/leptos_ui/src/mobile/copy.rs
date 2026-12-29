@@ -361,19 +361,6 @@ pub const PHOTOS_KIND_MOVIES: &str = "Movies";
 /// Name of an SD card's DCIM in the sheet and of a new preset folder.
 /// proposed copy
 pub const PHOTOS_KIND_SD_CARD_CAMERA: &str = "SD card camera";
-/// Shown above "Back up these folders" while the photo location
-/// permission has not been asked yet; Android's question follows the tap
-/// (A2 brief).
-pub const PHOTOS_LOCATION_REASON: &str = "CloudLess will then ask to read photo locations, so the place a photo was taken is kept in the backed-up copy.";
-/// The warning row on the Photos & videos card and the preset's folder
-/// rows when the photo location permission is refused (A2 brief).
-pub const PHOTOS_LOCATION_WARNING: &str = "Photo locations may not be backed up";
-/// The warning row's button: opens this app's page in the system settings.
-pub const PHOTOS_LOCATION_OPEN_SETTINGS: &str = "Open settings";
-/// When the app's settings page can't be opened: where to find it by hand.
-/// proposed copy
-pub const APP_SETTINGS_UNAVAILABLE: &str =
-    "Couldn't open settings. Open Settings, then Apps, then CloudLess, then Permissions.";
 
 /// A found folder's size line: "1,204 items \u{b7} 3.2 GB", "1 item
 /// \u{b7} 512 B", "Empty". A capped count is a lower bound, so it says
@@ -2729,10 +2716,6 @@ mod tests {
             PHOTOS_ALREADY_ADDED,
             PHOTOS_NONE_SELECTED,
             PHOTOS_SUBMIT,
-            PHOTOS_LOCATION_REASON,
-            PHOTOS_LOCATION_WARNING,
-            PHOTOS_LOCATION_OPEN_SETTINGS,
-            APP_SETTINGS_UNAVAILABLE,
             RESTORE_ORIGINAL_UNREACHABLE,
             RESTORE_MEDIA_GALLERY_NOTE,
             ADD_FOLDER_LEAD,
@@ -2780,25 +2763,6 @@ mod tests {
         for text in all.iter().chain(&BACKUPS_SEGMENTS).chain(&TAB_LABELS) {
             assert!(!text.to_lowercase().contains("computer"), "{text}");
         }
-    }
-
-    /// The photo location wording is the brief's: the warning says "may
-    /// not" (the redaction is not certain on every phone), and the reason
-    /// is one sentence naming what is kept.
-    #[test]
-    fn photo_location_copy_is_the_agreed_wording() {
-        assert_eq!(
-            PHOTOS_LOCATION_WARNING,
-            "Photo locations may not be backed up"
-        );
-        assert!(
-            PHOTOS_LOCATION_REASON
-                .contains("so the place a photo was taken is kept in the backed-up copy")
-        );
-        // One sentence: a single full stop, at the end.
-        assert_eq!(PHOTOS_LOCATION_REASON.matches(". ").count(), 0);
-        assert!(PHOTOS_LOCATION_REASON.ends_with('.'));
-        assert_eq!(PHOTOS_LOCATION_OPEN_SETTINGS, "Open settings");
     }
 
     /// The restore wording for photos: the gallery sentence is the brief's,
@@ -3186,11 +3150,6 @@ mod count_lint_tests {
         ("folder_readable.rs", include_str!("folder_readable.rs")),
         ("history.rs", include_str!("history.rs")),
         ("keep_awake.rs", include_str!("keep_awake.rs")),
-        ("media_location.rs", include_str!("media_location.rs")),
-        (
-            "media_location_watch.rs",
-            include_str!("media_location_watch.rs"),
-        ),
         ("mod.rs", include_str!("mod.rs")),
         ("nav.rs", include_str!("nav.rs")),
         ("path_label.rs", include_str!("path_label.rs")),
@@ -3492,5 +3451,27 @@ mod count_lint_tests {
         assert_eq!(was_were(0), "were");
         assert_eq!(was_were(1), "was");
         assert_eq!(was_were(2), "were");
+    }
+
+    /// Backups read photo files by path under All files access, which
+    /// Android does not redact (measured 29 Dec 2026), so no phone source
+    /// asks for photo locations or warns that they may be lost. The
+    /// needles are split so this test does not find itself in copy.rs.
+    #[test]
+    fn no_photo_location_prompt_or_notice() {
+        let gone = [
+            ["Photo locations may not", " be backed up"].concat(),
+            ["ask to read photo", " locations"].concat(),
+            ["request_media", "_location"].concat(),
+            ["media_location", "_status"].concat(),
+        ];
+        for (name, src) in PHONE_SOURCES {
+            for needle in &gone {
+                assert!(
+                    !src.contains(needle.as_str()),
+                    "{name} still has {needle:?}"
+                );
+            }
+        }
     }
 }

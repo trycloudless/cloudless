@@ -70,8 +70,8 @@ pub fn preset_display_name(folder: &MediaFolder) -> String {
 
 /// Which preset folder a saved folder's path is, if any, from the path
 /// alone: `/storage/emulated/<user>/DCIM|Pictures|Movies`, or
-/// `/storage/<volume id>/DCIM` for an SD card. Used to tell whether this
-/// phone backs up a photo folder (the photo location notice), so a folder
+/// `/storage/<volume id>/DCIM` for an SD card. Used by the restore model
+/// to tell whether a restored file sits in a photo folder, so a folder
 /// added through Add folder counts too.
 pub fn preset_kind_for_path(path: &str) -> Option<MediaFolderKind> {
     let rest = path.trim_end_matches('/').strip_prefix("/storage/")?;

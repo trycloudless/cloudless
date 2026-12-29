@@ -8,7 +8,6 @@ mod mobile;
 
 mod error;
 mod media_folders;
-mod media_location;
 mod models;
 mod tree_path;
 
@@ -17,7 +16,6 @@ pub use media_folders::{
     discover_media_folders, existing_media_folders, measure_folder, media_folder_candidates,
     MediaFolderCandidate, MediaRoots, MEASURE_ENTRY_CAP,
 };
-pub use media_location::{media_location_state, media_location_status, MediaLocationReply};
 pub use models::{
     interpret_pick, AccessStatus, PickReply, PickedFolder, RestoreReply, TreeDocument,
 };

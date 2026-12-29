@@ -225,6 +225,14 @@ variant [code: `rust/api_types/src/backup_config.rs`]. Globs need no `api_types`
 Recommendation: M1 (Q6). One model for folders and photos, originals by path; the app ships
 `MANAGE_EXTERNAL_STORAGE` for folders already, so the form is needed anyway.
 
+**Update 29 Dec 2026 (measured, T-A-GPS settled).** On a Samsung phone with Android 17, path
+reads under All files access are not redacted: a geotagged JPEG backed up with
+`ACCESS_MEDIA_LOCATION` revoked uploaded 0 bytes (its chunks deduplicated against the earlier
+backup, so the bytes read were identical) and restored with an identical SHA-1 and a
+byte-identical 47 KB EXIF block, GPS present. The app therefore no longer requests
+`ACCESS_MEDIA_LOCATION` and shows no photo-location prompt or notice; the M1 text above and
+the warning row in 3.6 are kept as the record of the proposal.
+
 ### 3.4 Restore into the right folder and media scan
 
 - Photo configs get "Back to the original folder" (`OriginalPath`, writes `DCIM/Camera/...`).
