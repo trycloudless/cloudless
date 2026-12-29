@@ -41,9 +41,9 @@ use crate::components::main_layout::backup_report_model::BACKUP_CANCELLED_SUMMAR
 use crate::components::main_layout::dashboard_status::VIEW_REPORT_LABEL;
 use crate::mobile::copy::LeafMode;
 use crate::mobile::copy::{
-    ACTIVE_JOB_TITLE, BACK_UP_NOW_LABEL, NOTHING_SAVED_SEE_REPORT, OFFLINE_NOTICE,
-    PHONE_REPLACED_FOLDERS_NOTE, REPORT_NOT_FOUND, RUN_CANCELLED_DETAIL, RUN_CHECKING_FOLDER,
-    RUN_CHOOSE_FOLDER, RUN_CONTINUE, RUN_CONTINUE_LABEL, RUN_KEEP_SCREEN_ON,
+    ACTIVE_JOB_TITLE, BACK_UP_NOW_LABEL, FAILURE_INTERRUPTED_PLAIN, NOTHING_SAVED_SEE_REPORT,
+    OFFLINE_NOTICE, PHONE_REPLACED_FOLDERS_NOTE, REPORT_NOT_FOUND, RUN_CANCELLED_DETAIL,
+    RUN_CHECKING_FOLDER, RUN_CHOOSE_FOLDER, RUN_CONTINUE, RUN_CONTINUE_LABEL, RUN_KEEP_SCREEN_ON,
     RUN_KEEP_SCREEN_ON_HINT, RUN_MOBILE_DATA_BODY, RUN_MOBILE_DATA_TITLE, RUN_NO_FOLDER,
     RUN_NOTHING_RUNNING, RUN_RECONNECT_STORAGE, RUN_STOP_BODY, RUN_STOP_CONFIRM, RUN_STOP_KEEP,
     RUN_STOP_TITLE, RUN_UP_TO_DATE_DETAIL, RUN_UP_TO_DATE_TITLE, reports_load_error,
@@ -65,7 +65,7 @@ use crate::mobile::folder_readable::{
 use crate::mobile::keep_awake::KeepAwake;
 use crate::mobile::nav::{Route, SettingsPage};
 use crate::mobile::path_label::PathLabel;
-use crate::mobile::run_outcome::{RunFailures, nothing_saved};
+use crate::mobile::run_outcome::{FailureClass, RunFailures, classify_failure, nothing_saved};
 use crate::mobile::run_seams::{StartGate, keep_awake_available, network_type, start_gate_for};
 use crate::mobile::shell::{MobileNav, PhoneConfirmSheet};
 use crate::state::{
@@ -177,7 +177,9 @@ pub(crate) fn outcome_card(
                 PanelTone::Error => "mob-status mob-status-error",
             };
             // The phone's own count sentences (F-19: the desktop panel says
-            // "All 1 files"); a failure keeps the engine's reason.
+            // "All 1 files"); a failure keeps the engine's reason, except a
+            // connection that stayed interrupted through core's retries
+            // (phone locked or offline), which gets the plain sentence.
             let detail = match &bp.outcome {
                 Some(BackupOutcome::Cancelled) => BACKUP_CANCELLED_SUMMARY.to_string(),
                 Some(BackupOutcome::Succeeded) => {
@@ -185,6 +187,11 @@ pub(crate) fn outcome_card(
                 }
                 Some(BackupOutcome::CompletedWithErrors { failed, total }) => {
                     run_some_failed(*failed, *total, bp.cleaned_up_files)
+                }
+                Some(BackupOutcome::Failed(reason))
+                    if classify_failure(reason) == Some(FailureClass::Interrupted) =>
+                {
+                    FAILURE_INTERRUPTED_PLAIN.to_string()
                 }
                 Some(BackupOutcome::Failed(_)) | None => detail,
             };
@@ -1485,6 +1492,28 @@ mod tests {
         let (class, title, detail) = outcome_card(&failed, None).expect("failed card");
         assert_eq!(title, "Backup failed");
         assert_eq!(detail, "disk full");
+        assert!(class.contains("mob-status-error"));
+    }
+
+    /// A backup stopped because the connection to the CloudLess server kept
+    /// failing through core's retries (the iPhone was locked mid-backup) shows
+    /// the plain "connection was interrupted" sentence, not the raw reqwest
+    /// text with its URL. The reason is the exact text core writes.
+    #[test]
+    fn interrupted_connection_failure_reads_in_plain_words() {
+        let failed = BackupProgress {
+            outcome: Some(BackupOutcome::Failed(format!(
+                "Network error: {}: error sending request for url (http://host:9099/api/backup_job/file/create)",
+                api_types::backup::API_CONNECTION_INTERRUPTED_MESSAGE
+            ))),
+            ..BackupProgress::default()
+        };
+        let (class, title, detail) = outcome_card(&failed, None).expect("failed card");
+        assert_eq!(title, "Backup failed");
+        assert_eq!(
+            detail,
+            "The connection was interrupted, for example because the phone was locked or went offline. Run the backup again to continue."
+        );
         assert!(class.contains("mob-status-error"));
     }
 

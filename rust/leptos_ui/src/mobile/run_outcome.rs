@@ -3,8 +3,9 @@
 //! Core writes one technical reason per failed file ("Network error: SFTP
 //! server not reachable: Connection refused (os error 61)"). The phone keeps
 //! that text as it is (it is shown in a small secondary line) and adds a plain
-//! sentence for the few classes a user can act on: the storage server can't
-//! be reached, it refused the sign-in, or it is full. Files that failed with
+//! sentence for the few classes a user can act on: the connection to the
+//! CloudLess server was interrupted (phone locked or offline), the storage
+//! server can't be reached, it refused the sign-in, or it is full. Files that failed with
 //! the very same reason are shown once, with their count ([`group_failures`]).
 //!
 //! A run that finished "with errors" but saved no file at all is a failure
@@ -15,18 +16,23 @@
 //! The rules are pure, so they are unit tested without a WebView. Core error
 //! strings and job statuses are not changed; desktop shows them as before.
 
-use api_types::backup::BackupResult;
+use api_types::backup::{API_CONNECTION_INTERRUPTED_MESSAGE, BackupResult};
 use leptos::prelude::*;
 
 use crate::mobile::copy::{
-    FAILURE_FULL_PLAIN, FAILURE_REFUSED_PLAIN, FAILURE_UNREACHABLE_PLAIN, NOTHING_SAVED_LEAD,
-    NOTHING_SAVED_TAIL, NOTHING_SAVED_TITLE, count_text_usize,
+    FAILURE_FULL_PLAIN, FAILURE_INTERRUPTED_PLAIN, FAILURE_REFUSED_PLAIN,
+    FAILURE_UNREACHABLE_PLAIN, NOTHING_SAVED_LEAD, NOTHING_SAVED_TAIL, NOTHING_SAVED_TITLE,
+    count_text_usize,
 };
 
 /// What kind of problem a failed file's reason describes, when the phone has
 /// plain words for it. Reasons that fit none of these stay as core wrote them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureClass {
+    /// The connection to the CloudLess server kept failing through core's
+    /// retries (reason carries `API_CONNECTION_INTERRUPTED_MESSAGE`), e.g.
+    /// the phone was locked or went offline. Running again continues.
+    Interrupted,
     /// The storage server could not be reached: connection refused, not
     /// reachable, a timeout, or a name (DNS) lookup that failed.
     Unreachable,
@@ -84,9 +90,15 @@ const REFUSED_MARKERS: [&str; 8] = [
 /// The checks run full first, then unreachable, then refused: "quota" or "no
 /// space" is the actionable part even when the text also says "permission",
 /// and an "SFTP authentication timed out" is a connection problem (the server
-/// did not answer), not a refused sign-in.
+/// did not answer), not a refused sign-in. Before all of them, core's
+/// "connection to the CloudLess server was interrupted" marker: its network
+/// error text often says "timed out", which would otherwise read as the
+/// storage server being unreachable.
 pub fn classify_failure(raw: &str) -> Option<FailureClass> {
     let text = raw.to_lowercase();
+    if text.contains(&API_CONNECTION_INTERRUPTED_MESSAGE.to_lowercase()) {
+        return Some(FailureClass::Interrupted);
+    }
     if FULL_MARKERS.iter().any(|m| text.contains(m)) {
         return Some(FailureClass::Full);
     }
@@ -118,6 +130,7 @@ fn is_refused(text: &str) -> bool {
 /// The plain sentence of a failure class (Fix M wording).
 pub fn plain_reason(class: FailureClass) -> &'static str {
     match class {
+        FailureClass::Interrupted => FAILURE_INTERRUPTED_PLAIN,
         FailureClass::Unreachable => FAILURE_UNREACHABLE_PLAIN,
         FailureClass::Refused => FAILURE_REFUSED_PLAIN,
         FailureClass::Full => FAILURE_FULL_PLAIN,
@@ -348,6 +361,35 @@ mod tests {
         assert_eq!(
             plain_reason(FailureClass::Unreachable),
             "CloudLess couldn't reach your storage server. Check that it is online and that this phone is connected."
+        );
+    }
+
+    /// Core's "connection to the CloudLess server was interrupted" reason
+    /// (a network failure that survived the API retries, e.g. the phone was
+    /// locked) reads as an interrupted connection, even though its transport
+    /// text says "timed out" or "connection refused", which alone would mean
+    /// the storage server is unreachable.
+    #[test]
+    fn interrupted_api_connection_reads_as_interrupted() {
+        let marker = api_types::backup::API_CONNECTION_INTERRUPTED_MESSAGE;
+        for raw in [
+            format!(
+                "Network error: {marker}: error sending request for url (http://h:9099/api/backup_job/file/create): operation timed out"
+            ),
+            format!(
+                "Network error: {marker}: error sending request: Connection refused (os error 61)"
+            ),
+            marker.to_uppercase(),
+        ] {
+            assert_eq!(
+                classify_failure(&raw),
+                Some(FailureClass::Interrupted),
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            plain_reason(FailureClass::Interrupted),
+            "The connection was interrupted, for example because the phone was locked or went offline. Run the backup again to continue."
         );
     }
 

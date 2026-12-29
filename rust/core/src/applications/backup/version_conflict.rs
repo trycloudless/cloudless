@@ -35,7 +35,10 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::{
-    applications::backup::env::BackupEnv,
+    applications::backup::{
+        api_retry::{ApiRetry, RepeatSafety, api_failure},
+        env::BackupEnv,
+    },
     model::app_error::AppError,
     ports::api::{ApiClientError, remote_file_version_api_port::RemoteFileVersionApiPort},
 };
@@ -135,15 +138,34 @@ type LatestVersions = HashMap<Vec<u8>, u32>;
 /// retry the listing for each file, and those files fail with the reason.
 ///
 /// Cloning shares the same cache.
+///
+/// It also carries the job's retry policy for API calls ([`ApiRetry`]), since it
+/// is the one value already handed to every file of the job.
 #[derive(Clone, Default)]
 pub struct ServerVersionCache {
     latest: Arc<OnceCell<Result<LatestVersions, String>>>,
+    retry: ApiRetry,
 }
 
 impl ServerVersionCache {
-    /// Creates an empty cache for one backup job.
+    /// Creates an empty cache for one backup job, with the production retry
+    /// waits and no cancel (see [`ServerVersionCache::with_retry`]).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty cache for one backup job whose API calls are retried
+    /// with `retry` (the job's waits and cancel token).
+    pub(crate) fn with_retry(retry: ApiRetry) -> Self {
+        Self {
+            latest: Arc::default(),
+            retry,
+        }
+    }
+
+    /// The job's retry policy for API calls.
+    pub(crate) fn api_retry(&self) -> &ApiRetry {
+        &self.retry
     }
 
     /// Returns the server's latest version of one file, `None` when it lists none.
@@ -162,7 +184,7 @@ impl ServerVersionCache {
         let latest = self
             .latest
             .get_or_init(|| async {
-                fetch_latest_versions(env, backup_config_id)
+                fetch_latest_versions(env, backup_config_id, &self.retry)
                     .await
                     .map_err(|e| e.to_string())
             })
@@ -180,17 +202,25 @@ impl ServerVersionCache {
 }
 
 /// Reads live and bin versions of a folder and keeps the highest number per file.
+/// Both are reads, so a network failure is retried with `retry`.
 async fn fetch_latest_versions<E: BackupEnv>(
     env: &E,
     backup_config_id: Uuid,
+    retry: &ApiRetry,
 ) -> Result<LatestVersions, AppError> {
     let api = env.remote_file_version_api();
-    let live = api
-        .list_all_versions(ListAllVersionsRequest { backup_config_id })
-        .await?;
-    let bin = api
-        .list_bin_versions(ListBinVersionsRequest { backup_config_id })
-        .await?;
+    let live = retry
+        .call("list_all_versions", RepeatSafety::Repeatable, || {
+            api.list_all_versions(ListAllVersionsRequest { backup_config_id })
+        })
+        .await
+        .map_err(api_failure)?;
+    let bin = retry
+        .call("list_bin_versions", RepeatSafety::Repeatable, || {
+            api.list_bin_versions(ListBinVersionsRequest { backup_config_id })
+        })
+        .await
+        .map_err(api_failure)?;
 
     let mut latest = LatestVersions::new();
     let mut record = |blind_index: &[u8], version: u32| {

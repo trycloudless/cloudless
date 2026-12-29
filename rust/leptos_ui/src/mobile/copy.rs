@@ -730,6 +730,11 @@ pub const FAILURE_REFUSED_PLAIN: &str =
     "The storage server refused the sign-in or the folder permissions.";
 /// Plain reason of failed files when the storage has no room left. proposed copy
 pub const FAILURE_FULL_PLAIN: &str = "Your storage is full.";
+/// Plain reason of a backup (and its file) stopped because the connection to
+/// the CloudLess server kept failing through the retries: core's
+/// `API_CONNECTION_INTERRUPTED_MESSAGE` reason, usually after the phone was
+/// locked or went offline mid-backup. The next run continues where it stopped.
+pub const FAILURE_INTERRUPTED_PLAIN: &str = "The connection was interrupted, for example because the phone was locked or went offline. Run the backup again to continue.";
 /// Headline of a run that saved no file (F-16): a failure on the phone, even
 /// though core stores it as "completed with errors". proposed copy
 pub const NOTHING_SAVED_TITLE: &str = "Backup failed";
